@@ -196,4 +196,3 @@ print("P2_7_NATIVE_GPU_COMMAND_FETCH_OWNER_PASS real_dma=1 selected_owner=dma_pu
       " guest_words=live_fetch synthetic_prefetch=fences_only"
       " upstream_submitted_snapshot=inapplicable"
       " gpu_write_readback=SOURCE_CHAIN_PRESENT hardware_completion=P5")
-

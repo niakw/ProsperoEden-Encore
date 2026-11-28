@@ -113,12 +113,24 @@ struct Gpu {
     bool native{};
     bool native_channel_enabled{};
     bool native_gpfifo_configured{};
+    std::map<int,u32> pre_native_gpfifo_entries;
     std::map<int,int> sessions;
     SessionRegistry core;
     SyncpointManager syncpoint_manager;
     unsigned initializations{}, binds{}, enqueues{}, reservations{};
     std::optional<Tegra::NativeSyncpointWait> submitted_wait;
     bool UsesNativeAbi(int) const { return native; }
+    bool AdoptPreNativeGpfifo(int fd) {
+        const auto allocation = pre_native_gpfifo_entries.find(fd);
+        if (allocation == pre_native_gpfifo_entries.end())
+            return false;
+        if (!NativeEpochCurrent(fd) ||
+            !Service::Nvidia::Devices::ValidNativeGpfifoLegacyAllocationCount(allocation->second))
+            return false;
+        native_gpfifo_configured = true;
+        pre_native_gpfifo_entries.erase(allocation);
+        return true;
+    }
     NvResult Submit(Params& params,int fd) {
         Tegra::Entries entries{};
 __ADMISSION__
@@ -161,6 +173,21 @@ int main() {
     // CHANNEL_ENABLE without ALLOC_GPFIFO/SETUP_BIND must not publish a
     // native GPU command or reserve even a zero-entry completion fence.
     denied(0x102,3,NvResult::InvalidState);
+    // A GPFIFO successfully allocated before GSV publication is promoted
+    // only for the exact FD after native identity/epoch validation.
+    Gpu promoted;
+    promoted.native=true;
+    promoted.native_channel_enabled=false;
+    promoted.sessions[42]=1;
+    promoted.core.entries[1]={&alice};
+    promoted.pre_native_gpfifo_entries[42]=7;
+    Params promoted_submit{{0x102},{1,3}};
+    assert(promoted.Submit(promoted_submit,42)==NvResult::Success);
+    assert(promoted.native_gpfifo_configured &&
+           promoted.native_channel_enabled &&
+           promoted.pre_native_gpfifo_entries.empty() &&
+           promoted.initializations==1 && promoted.binds==1 &&
+           promoted.reservations==1 && promoted.enqueues==1);
     gpu.native_gpfifo_configured=true; // actual successful allocation
     gpu.epoch_current=false;
     denied(0x102,3,NvResult::InvalidState);

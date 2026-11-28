@@ -187,8 +187,8 @@ checks = [
     (ampere_dma_bind.count(binding_write) == 1 and
      ampere_dma_bind.index(binding_write) > ampere_dma_bind.index("IsNative("),
      "native DMA bind commits only after channel authorization"),
-    (re.search(r"\\bUsesNativeAbi\\s*\\(\\s*\\)",
-               re.sub(r"//[^\\n]*|/\\*.*?\\*/", "", source + header,
+    (re.search(r"\bUsesNativeAbi\s*\(\s*\)",
+               re.sub(r"//[^\n]*|/\*.*?\*/", "", source + header,
                       flags=re.DOTALL)) is None,
      "no unscoped native ABI call"),
     (source.count("return SubmitGPFIFOImpl(params, std::move(entries), fd);") == 2,

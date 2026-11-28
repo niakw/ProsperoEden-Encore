@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reject process-wide GPU ABI promotion in the real NS2 research NVDRV channel."""
 from pathlib import Path
+import re
 import sys
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,11 +62,12 @@ required_puller = (
 )
 
 required_cpp = (
-    "bool nvhost_gpu::UsesNativeAbi(DeviceFD fd) const {",
+    "bool nvhost_gpu::UsesNativeAbi(DeviceFD fd) {",
     "const auto session_it = sessions.find(fd);",
     "native_generations.contains(fd)",
     "NativeGpuProcessRegistry::Instance().CaptureTicket(session->process)",
     "native_generations.emplace(fd, ticket->generation);",
+    "std::scoped_lock identity_lock{native_identity_mutex};",
     "bool nvhost_gpu::NativeEpochCurrent(DeviceFD fd) const {",
     "native_generations.find(fd)",
     "NativeGpuProcessRegistry::Instance().IsCurrent(",
@@ -139,8 +141,9 @@ assert "u32{params.fence.value}" in submit
 required_header = (
     "NvResult AllocateObjectContext(IoctlAllocObjCtx& params, DeviceFD fd);",
     "NvResult SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries, DeviceFD fd);",
-    "bool UsesNativeAbi(DeviceFD fd) const;",
+    "bool UsesNativeAbi(DeviceFD fd);",
     "bool NativeEpochCurrent(DeviceFD fd) const;",
+    "mutable std::mutex native_identity_mutex;",
 )
 # Native H:0x1b kickoff pointer lists must be mapped in their exact FD
 # process before any command reads or GPU queue submission.
@@ -184,7 +187,10 @@ checks = [
     (ampere_dma_bind.count(binding_write) == 1 and
      ampere_dma_bind.index(binding_write) > ampere_dma_bind.index("IsNative("),
      "native DMA bind commits only after channel authorization"),
-    ("UsesNativeAbi()" not in source + header, "no unscoped native ABI call"),
+    (re.search(r"\\bUsesNativeAbi\\s*\\(\\s*\\)",
+               re.sub(r"//[^\\n]*|/\\*.*?\\*/", "", source + header,
+                      flags=re.DOTALL)) is None,
+     "no unscoped native ABI call"),
     (source.count("return SubmitGPFIFOImpl(params, std::move(entries), fd);") == 2,
      "both GPFIFO submit paths propagate FD"),
     ("output, fd);" in source, "inline submit passes FD"),

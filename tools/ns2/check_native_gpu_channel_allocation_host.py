@@ -17,7 +17,7 @@ ROOT=Path(__file__).resolve().parents[2]
 CPP=ROOT/'vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_gpu.cpp'
 HEADER=ROOT/'vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_gpu.h'
 code=CPP.read_text()
-name='NvResult nvhost_gpu::ValidateChannelOwner(DeviceFD fd, u64& program_id) const'
+name='NvResult nvhost_gpu::ValidateChannelOwner(DeviceFD fd, u64& program_id)'
 assert code.count(name)==1
 start=code.index(name)
 brace=code.index('{',start)
@@ -42,7 +42,7 @@ def extract_method(signature):
     begin = code.index(signature)
     end = code.index('\n}', begin) + 2
     return code[begin:end]
-abi = extract_method('bool nvhost_gpu::UsesNativeAbi(DeviceFD fd) const')
+abi = extract_method('bool nvhost_gpu::UsesNativeAbi(DeviceFD fd)')
 epoch = extract_method('bool nvhost_gpu::NativeEpochCurrent(DeviceFD fd) const')
 assert 'const auto session_it = sessions.find(fd);' in abi
 assert 'native_generations.contains(fd)' in abi
@@ -50,7 +50,11 @@ assert 'NativeGpuProcessRegistry::Instance().CaptureTicket(session->process)' in
 assert 'native_generations.emplace(fd, ticket->generation);' in abi
 assert 'NativeGpuProcessRegistry::Instance().IsCurrent(' in epoch
 assert body.index('sessions.find(fd)') < body.index('program_id = process->GetProgramId();')
-assert '[[nodiscard]] NvResult ValidateChannelOwner(DeviceFD fd, u64& program_id) const;' in HEADER.read_text()
+assert '[[nodiscard]] NvResult ValidateChannelOwner(DeviceFD fd, u64& program_id);' in HEADER.read_text()
+assert 'mutable std::mutex native_identity_mutex;' in HEADER.read_text()
+assert 'mutable ::Common::unordered_map<DeviceFD, u64> native_generations;' not in HEADER.read_text()
+assert 'std::scoped_lock identity_lock{native_identity_mutex};' in abi
+assert 'std::scoped_lock identity_lock{native_identity_mutex};' in epoch
 for method in ('AllocGPFIFOEx','AllocGPFIFOEx2'):
     segment=code.split(f'NvResult nvhost_gpu::{method}(',1)[1].split('return NvResult::Success;\n}',1)[0]
     assert 'sessions[fd]' not in segment
@@ -78,6 +82,7 @@ fixture=r'''
 #include <unordered_map>
 #include <unordered_set>
 #include <optional>
+#include <mutex>
 #include <cstdio>
 namespace Service::Nvidia::Devices {
 using u64=std::uint64_t;
@@ -118,11 +123,12 @@ public:
 class nvhost_gpu {
 public:
     explicit nvhost_gpu(FakeCore& core_):core(core_){}
-    NvResult ValidateChannelOwner(DeviceFD fd,u64& program_id) const;
-    bool UsesNativeAbi(DeviceFD fd) const;
+    NvResult ValidateChannelOwner(DeviceFD fd,u64& program_id);
+    bool UsesNativeAbi(DeviceFD fd);
     bool NativeEpochCurrent(DeviceFD fd) const;
     FakeCore& core;
     std::unordered_map<DeviceFD,int> sessions;
+    mutable std::mutex native_identity_mutex;
     std::unordered_map<DeviceFD,u64> native_generations;
 };
 __OWNER_BODY__

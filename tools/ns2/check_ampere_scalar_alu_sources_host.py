@@ -19,7 +19,11 @@ assert 'if (opcode == 0x905) mov_imm(252, insn.words[1]);' in LOWER
 assert 'case 0x307: case 0x907: case 0xb07: case 0xd07:' in LOWER
 assert 'op == 0xd07' in LOWER
 assert 'immediate ? 0U : insn.Bits(63, 1)' in LOWER
-assert 'constant_source && (!valid_cbuf() || insn.Bits(54, 5) >= 18)' in LOWER
+assert '(constant_source && (!valid_cbuf()))' in LOWER
+assert 'const auto root_bank = [&] { return insn.Bits(54, 5) >= 24; };' in LOWER
+assert 'return root_bank() ? 17U : insn.Bits(54, 5);' in LOWER
+assert 'return !insn.Bits(91, 1) && bank() < 18 &&' in LOWER
+assert 'return !root_bank() || insn.Bits(38, 16) < 256U;' in LOWER
 assert 'constant_source ? cbuf()' in LOWER
 assert 'case 0x207: case 0x807: case 0xa07: case 0xc07:' in LOWER
 assert 'case 0x20a: case 0x80a: case 0xa0a: case 0xc0a:' in LOWER

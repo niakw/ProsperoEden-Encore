@@ -34,8 +34,10 @@ cpp=r"""
 #include <array>
 #include <cassert>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 #define LAMBDA_FORCEINLINE
+using u32=std::uint32_t;
 struct Info {
     unsigned constant_buffer_mask=0;
     std::vector<int> storage_buffers_descriptors;

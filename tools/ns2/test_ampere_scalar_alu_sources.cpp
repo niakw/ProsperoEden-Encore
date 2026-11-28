@@ -186,9 +186,24 @@ int main() {
     bad_frnd_uniform.words[0]=(7U<<12)|0xd07U|(220U<<16);
     bad_frnd_uniform.words[1]=4;
     Require(!Bridge(bad_frnd_uniform).Ready(),"FRND uniform register bank cannot alias output");
-    for (const auto invalid : {Frnd(0xb07,5,1,7), // unaligned offset
-                              Frnd(0xb07,5,4,18), // descriptor beyond supported stage slots
-                              Frnd(0xb07,5,4,31)}) {
+    // Native NVN2 root tables 24..31 are intentionally concatenated into
+    // Maxwell constant bank 17. Exercise the last table and its exact upper
+    // direct-read boundary so this fixture follows the shipping lowerer.
+    const auto root_frnd=Frnd(0xb07,5,252,31);
+    Require(Reviewed(root_frnd), "FRND root-table CBUF passes actual ISA review");
+    const auto root_lowered=Lower(root_frnd);
+    Require(bool(root_lowered), root_lowered.error.data());
+    const u64 root_word=root_lowered.instructions[root_lowered.source_instruction_offsets[0]];
+    Require((root_word>>56)==0x4c && (root_word&255)==5,
+            "FRND root-table CBUF keeps constant-source opcode and destination");
+    Require(((root_word>>20)&0x3fff)==511 && ((root_word>>34)&0x1f)==17,
+            "native bank 31 offset 252 maps to Maxwell bank 17 word 511");
+    Require(Bridge(root_frnd).Ready(),
+            "renderer bridge accepts reviewed NVN2 root-table FRND semantics");
+
+    for (const auto invalid : {Frnd(0xb07,5,1,7),   // unaligned byte offset
+                              Frnd(0xb07,5,4,18),  // neither a legacy nor root-table bank
+                              Frnd(0xb07,5,256,31)}) { // direct read escapes 256-byte root table
         Require(!Lower(invalid), "invalid CBUF rejected, not reinterpreted as a GPR");
         Require(Bridge(invalid).status==LowerBridgeStatus::UnsupportedSemantics,
                 "bridge rejects invalid CBUF with explicit unsupported semantics");

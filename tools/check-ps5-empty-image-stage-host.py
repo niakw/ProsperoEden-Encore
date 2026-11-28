@@ -53,7 +53,12 @@ struct BufferCache {
     void BindHostStageBuffers(std::size_t) { ++calls; }
 };
 struct Clip { int width=1920,height=1080; };
-struct Registers { Clip surface_clip; };
+struct RenderTarget { u32 width=1920,height=1080; };
+struct Registers {
+    Clip surface_clip;
+    std::array<RenderTarget,8> rt{};
+    Registers() { rt[0] = {1920,1080}; }
+};
 struct Engine { Registers regs; };
 struct RenderArea { bool uses_render_area=false; std::array<float,2> words{}; };
 struct Rescaling {};

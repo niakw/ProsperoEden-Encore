@@ -155,6 +155,7 @@ struct FakePageTable {
 };
 struct KProcess {
     bool m_is_application = false;
+    bool m_is_switch2 = false;
     std::size_t m_max_process_memory = 0;
     FakePageTable m_page_table{};
     unsigned m_ideal_core_id = 999;
@@ -255,6 +256,8 @@ static void VerifySwitch2Budget(const FileSys::ProgramMetadata& metadata,
     const auto result = process.LoadFromMetadata(kernel, m, code_bytes, 0x200000, 0x4000);
     Require(result.IsSuccess(), "Switch2 KProcess metadata path did not initialize");
 #if EXPECT_NS2_BUDGET
+    Require(process.m_is_switch2,
+            "shipping KProcess did not persist NPDM generation");
     Require(process.m_max_process_memory == 0x80000000ULL,
             "selected NS2 KProcess did not count alias region in memory budget");
 #else
@@ -291,7 +294,8 @@ static void VerifyCase(const FileSys::ProgramMetadata& metadata,
              (app ? Svc::CreateProcessFlag::IsApplication :
                     static_cast<Svc::CreateProcessFlag>(0));
     Require(process.captured.flags==expected_flags &&
-            process.m_is_application==app && process.m_ideal_core_id==0,
+            process.m_is_application==app && !process.m_is_switch2 &&
+            process.m_ideal_core_id==0,
             "real KProcess CPU/ASLR/application flags incorrect");
     Require(process.captured.program_id==0x0100000000000420ULL &&
             std::equal(process.captured.name.begin(),process.captured.name.end(),

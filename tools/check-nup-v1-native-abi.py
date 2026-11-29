@@ -43,8 +43,13 @@ def main() -> None:
     assert "(packages[*newest].title_id >> 56) != 0x01" in content
     embedded = content.split("std::optional<EmbeddedSwitch2Program> FindEmbeddedSwitch2Program", 1)[1].split("} // namespace", 1)[0]
     assert "if (p.kind == 0) return std::nullopt" not in embedded
-    assert "base ? mount.PackageView(*base, ContentView::ExeFS)" in embedded
-    assert "!newest || base_exefs ||" in embedded
+    # A verified embedded program1 must remain selectable alongside an NS1 base.
+    # This remains fail-closed: a wrong or missing NPDM cannot activate NS2.
+    assert "base ? mount.PackageView(*base, ContentView::ExeFS)" not in embedded
+    assert "!newest || base_exefs ||" not in embedded
+    assert "if (!newest || (packages[*newest].title_id >> 56) != 0x01)" in embedded
+    assert "metadata.IsSwitch2()" in embedded
+    assert "metadata.GetTitleID() != expected_id" in embedded
     assert "standalone_update" not in embedded
     loader = (ROOT / "headless/nup_v1_native_loader.cpp").read_text()
     identity = loader.split("const bool matching_embedded_edition =", 1)[1].split("if ((declared->kind == 0", 1)[0]

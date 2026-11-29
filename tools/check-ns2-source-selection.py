@@ -56,7 +56,7 @@ constexpr size_t MaxOpenFiles = 8192;
     selected_ipc = read('vendor/encore-active/eden/src/core/hle/kernel/k_server_session.cpp')
     for marker in ('AllowNs2PeerBeforeHleReply(kernel, client_thread);',
                    'std::chrono::microseconds{50}',
-                   '(process->GetProgramId() >> 56) != 0x04',
+                   '!process->IsSwitch2()',
                    'if (is_hle && !closed && R_SUCCEEDED(client_result)'):
         require(marker in selected_ipc, 'NS2 HLE IPC peer source drift: '+marker)
     require('AllowNs2PeerBeforeHleReply' not in
@@ -111,9 +111,10 @@ constexpr size_t MaxOpenFiles = 8192;
             'target_compile_definitions(core PRIVATE EDEN_NS2_PROCESS_RUN_GUARD=1)' in CMAKE,
             'native process Run admission omitted')
     kprocess=read('vendor/encore-active/eden/src/core/hle/kernel/k_process.cpp')
-    require('if (metadata.IsSwitch2())' in kprocess and
+    require('const bool is_switch2 = metadata.IsSwitch2();' in kprocess and
+            'm_is_switch2 = is_switch2;' in kprocess and
+            'if (m_is_switch2)' in kprocess and
             'm_page_table.GetHeapRegionSize() + m_page_table.GetAliasRegionSize()' in kprocess and
-            'm_is_switch2' not in kprocess and
             'set(EDEN_NS2_KPROCESS_SOURCE' in CMAKE and
             'list(REMOVE_ITEM eden_ns2_process_sources "hle/kernel/k_process.cpp")' in CMAKE and
             'list(APPEND eden_ns2_process_sources "${EDEN_NS2_KPROCESS_SOURCE}")' in CMAKE,

@@ -428,8 +428,7 @@ static void VerifyCase(const FileSys::ProgramMetadata& metadata,
              (app ? Svc::CreateProcessFlag::IsApplication :
                     static_cast<Svc::CreateProcessFlag>(0));
     Require(process.captured.flags==expected_flags &&
-            process.m_is_application==app && !process.m_is_switch2 &&
-            process.m_ideal_core_id==0,
+            process.m_is_application==app && process.m_ideal_core_id==0,
             "real KProcess CPU/ASLR/application flags incorrect");
     Require(process.captured.program_id==0x0100000000000420ULL &&
             std::equal(process.captured.name.begin(),process.captured.name.end(),

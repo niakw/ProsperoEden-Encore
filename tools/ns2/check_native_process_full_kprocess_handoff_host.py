@@ -46,7 +46,7 @@ struct KernelCore {
     void AppendNewProcess(KProcess*);
     void RemoveProcess(KProcess*);
     DummySystem sys;""")
-prefix=sub(prefix,"struct KProcess {\n    bool m_is_application=false;","""struct KProcess {
+prefix=sub(prefix,"struct KProcess {\n    bool m_is_application=false;\n    bool m_is_switch2=false;","""struct KProcess {
     unsigned refs{1};
     bool released{};
     static KProcess* Create(KernelCore&);
@@ -55,7 +55,8 @@ prefix=sub(prefix,"struct KProcess {\n    bool m_is_application=false;","""struc
     void Open(KernelCore&){++refs;}
     void Terminate(KernelCore&){}
     u64 GetProcessId()const{return m_process_id;}
-    bool m_is_application=false;""")
+    bool m_is_application=false;
+    bool m_is_switch2=false;""")
 
 kernel_methods=r"""
 inline KProcess* KProcess::Create(KernelCore& kernel) {

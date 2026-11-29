@@ -62,7 +62,7 @@ replace_once("    u64 next_pid{200};",
     KProcess* latest{};
     void AppendNewProcess(KProcess*);
     void RemoveProcess(KProcess*);""")
-replace_once("struct KProcess {\n    bool m_is_application=false;",
+replace_once("struct KProcess {\n    bool m_is_application=false;\n    bool m_is_switch2=false;",
              """struct KProcess {
     unsigned references{1},opens{},closes{},terminations{},runs{};
     bool fail_run{};
@@ -73,7 +73,8 @@ replace_once("struct KProcess {\n    bool m_is_application=false;",
     Result Run(KernelCore&,int,std::size_t);
     Result Terminate(KernelCore&);
     u64 GetProcessId()const{return m_process_id;}
-    bool m_is_application=false;""")
+    bool m_is_application=false;
+    bool m_is_switch2=false;""")
 kernel_addons=r"""
 inline KProcess* KProcess::Create(KernelCore& kernel) {
     auto* process=new(std::nothrow) KProcess{};

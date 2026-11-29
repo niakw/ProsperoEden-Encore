@@ -18,7 +18,11 @@ assert 'if(PS5_NATIVE AND EDEN_REVIEWED_DUAL_NPDM)' in recipe
 assert 'EDEN_FINAL_RELEASE_PROFILE' not in recipe
 assert 'list(REMOVE_ITEM eden_ns2_gpu_access_sources "hle/kernel/svc.cpp")' in recipe
 assert 'target_include_directories(core BEFORE PUBLIC "${EDEN_NS2_GPU_ACCESS_ROOT}")' in recipe
-assert 'Eden::NS2::SvcTrace::IsActive(process.GetProcessId())' in src
+assert 'if (imm == 0x80 && process.Is64Bit() && process.IsSwitch2()' in src
+svc80 = src.split('if (imm == 0x80 && process.Is64Bit() && process.IsSwitch2()', 1)[1].split(
+    '} else if (process.Is64Bit())', 1
+)[0]
+assert 'Eden::NS2::SvcTrace::IsActive' not in svc80
 assert 'Settings::values.memory_layout_mode.GetValue() == Settings::MemoryLayout::Memory_12Gb' in src
 assert 'process.Is64Bit()' in src
 assert 'process.GetPageTable().Contains(address, size)' in src

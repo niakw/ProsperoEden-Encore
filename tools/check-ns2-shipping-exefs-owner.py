@@ -208,7 +208,11 @@ assert 'python3 -B tools/ns2/check_native_streamplay_guest_hid_host.py' in (
 # Shared NS2 GPU-access SVC 0x80 is restricted to an actual NS2
 # ExeFS process and the 12 GiB profile; no blanket success of unknown calls.
 gpu_svc = (ROOT / 'vendor/encore-active/eden/src/core/hle/kernel/svc.cpp').read_text()
-assert 'Eden::NS2::SvcTrace::IsActive(process.GetProcessId())' in gpu_svc
+assert 'if (imm == 0x80 && process.Is64Bit() && process.IsSwitch2()' in gpu_svc
+svc80 = gpu_svc.split(
+    'if (imm == 0x80 && process.Is64Bit() && process.IsSwitch2()', 1
+)[1].split('} else if (process.Is64Bit())', 1)[0]
+assert 'SvcTrace::IsActive' not in svc80
 assert 'Settings::MemoryLayout::Memory_12Gb' in gpu_svc
 assert 'process.GetPageTable().Contains(address, size)' in gpu_svc
 assert 'process.GetPageTable().SetMemoryAttribute(' in gpu_svc

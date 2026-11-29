@@ -65,7 +65,8 @@ for kind, (rel, expected_tables, expected_rows) in owners.items():
     summary[kind] = (len(tables), total)
 assert "ScratchSystemAccount" not in files["acc"], "Re-audit conditional scratch profile ownership"
 assert '{2, &ILogger::TransmitHashedLog, "TransmitHashedLog"}' in files["lm"]
-assert "if (process && (process->GetProgramId() >> 56) == 0x04)" in files["lm"]
+assert "if (process && process->IsSwitch2())" in files["lm"]
+assert "GetProgramId() >> 56" not in files["lm"]
 assert "IPC::ResponseBuilder rb{ctx, 2};" in files["lm"]
 # The selected FSP owner now intentionally layers reviewed NS1/HOS additions
 # on top of the earlier Eglantine baseline. Pin the structural additions

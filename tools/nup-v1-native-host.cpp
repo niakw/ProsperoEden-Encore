@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
         assert(selected);
         assert(Read(selected->GetFile("main")) == "native-main");
         assert(Read(selected->GetFile("main.npdm")) == "switch2-npdm");
-        assert(Read(mixed.CreateRomFS()).find("state.bin=native-state\\n") !=
+        assert(Read(mixed.CreateRomFS()).find("state.bin=native-state\n") !=
                std::string::npos);
         assert(mixed.AddOns().size() == 1);
         auto selected_loader = Eden::NupV1::Native::NupAppLoader::Open(

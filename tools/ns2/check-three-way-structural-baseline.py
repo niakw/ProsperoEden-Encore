@@ -93,7 +93,9 @@ npdm = (V / "encore-active/eden/src/core/file_sys/program_metadata.cpp").read_te
 kp = (V / "encore-active/eden/src/core/hle/kernel/k_process.cpp").read_text()
 assert "Eden::NS2::FindAcidBody(" in npdm
 assert "uses_extended_acid = false;" in npdm and "is_switch2 = false;" in npdm
-assert "if (metadata.IsSwitch2())" in kp
+assert "const bool is_switch2 = metadata.IsSwitch2();" in kp
+assert "m_is_switch2 = is_switch2;" in kp
+assert "if (m_is_switch2)" in kp
 assert "m_page_table.GetHeapRegionSize() + m_page_table.GetAliasRegionSize()" in kp
 print("NS2_THREE_WAY_SELECTED_OWNER_SOURCE_PASS vendor=" + pinned[:12] +
       " tables=" + str(sum(x[0] for x in summary.values())) +

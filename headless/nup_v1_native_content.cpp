@@ -62,18 +62,17 @@ struct EmbeddedSwitch2Program {
 std::optional<EmbeddedSwitch2Program> FindEmbeddedSwitch2Program(const Mount& mount) {
     const auto& packages = mount.Packages();
     std::optional<std::size_t> newest;
-    std::optional<std::size_t> base;
     for (std::size_t i = 0; i < packages.size(); ++i) {
         const auto& p = packages[i];
-        if (p.kind == 0 && !base) base = i;
         if (p.kind == 1 && (!newest || p.version > packages[*newest].version))
             newest = i;
     }
-    // Match Lichii SelectProgram: program1/exefs is considered when no base
-    // ExeFS is actually present, not merely when no base package record exists.
-    const auto base_exefs =
-        base ? mount.PackageView(*base, ContentView::ExeFS) : FileSys::VirtualDir{};
-    if (!newest || base_exefs || (packages[*newest].title_id >> 56) != 0x01)
+    // A verified NS2 program1 in an NS1 update must win even when an NS1
+    // base ExeFS is present. Otherwise a mixed Switch 2 Edition archive
+    // silently boots the NS1 program and cannot activate the NS2 runtime.
+    // The strict NPDM generation and exact program-index identity checks
+    // below still reject missing, malformed and unrelated program1 payloads.
+    if (!newest || (packages[*newest].title_id >> 56) != 0x01)
         return std::nullopt;
     const auto root = mount.PackageRoot(*newest);
     const auto program1 = root ? root->GetSubdirectory("program1") : FileSys::VirtualDir{};

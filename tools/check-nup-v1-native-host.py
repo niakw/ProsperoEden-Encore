@@ -107,6 +107,22 @@ def main():
              "files": {"romfs/bonus.bin": b"edition-addon",
                        "romfs/System/AoCUpgradeVersion.txt": b"7"}},
         ]))
+        mixed_edition = temp / "mixed-edition.nup"
+        mixed_edition.write_bytes(content_module.build([
+            {"title_id": 0x0100123400000000, "version": 0, "kind": 0,
+             "files": {"exefs/main": b"base-main",
+                       "exefs/main.npdm": b"latest-npdm",
+                       "romfs/state.bin": b"base-state"}},
+            {"title_id": 0x0100123400000800, "version": 7, "kind": 1,
+             "files": {"exefs/main": b"legacy-update-main",
+                       "exefs/main.npdm": b"latest-npdm",
+                       "program1/exefs/main": b"native-main",
+                       "program1/exefs/main.npdm": b"switch2-npdm",
+                       "program1/romfs/state.bin": b"native-state"}},
+            {"title_id": 0x0100123400001000, "version": 2, "kind": 2,
+             "files": {"romfs/bonus.bin": b"edition-addon",
+                       "romfs/System/AoCUpgradeVersion.txt": b"7"}},
+        ]))
         native_only_edition = temp / "native-only-edition.nup"
         native_only_edition.write_bytes(content_module.build([
             {"title_id": 0x0100123400000800, "version": 7, "kind": 1,
@@ -134,7 +150,7 @@ def main():
              str(nacp_extracted), str(corrupt_nacp),
              str(short_nacp), str(valid_compressed),
              str(overlong_compressed), str(partial_compressed),
-             str(oversized_icon), str(large_raw), str(edition), str(paired_edition), str(native_only_edition)],
+             str(oversized_icon), str(large_raw), str(edition), str(paired_edition), str(native_only_edition), str(mixed_edition)],
             check=False, capture_output=True, text=True)
         # Preserve the fail-closed exit but expose the C++ assertion that
         # selected the aborting fixture; CalledProcessError previously hid it.

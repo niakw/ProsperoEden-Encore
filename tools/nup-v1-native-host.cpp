@@ -107,7 +107,7 @@ std::unique_ptr<AppLoader> GetLoader(
 } // namespace Loader
 
 int main(int argc, char** argv) {
-    assert(argc >= 21 && argc <= 23);
+    assert(argc >= 21 && argc <= 24);
     auto input = std::make_shared<MemoryFile>(Load(argv[1]));
     // File recognition must be based on the superblock, not .nup extension.
     // This cheap probe does not replace the full archive validation.
@@ -169,6 +169,32 @@ int main(int argc, char** argv) {
     assert(!mount->Effective(ContentView::ExeFS));
     assert(!mount->PackageView(100, ContentView::RomFS));
 
+
+    if (argc >= 24) {
+        // A real NS1 base may coexist with a legacy update ExeFS AND an
+        // authenticated Switch 2 Edition program1. Select the NS2 owner,
+        // not the valid but wrong NS1 base/update executable.
+        auto mixed_mount = Eden::NupV1::Native::Mount::Open(
+            std::make_shared<MemoryFile>(Load(argv[23])), &error);
+        assert(mixed_mount && error.empty());
+        Eden::NupV1::Native::ContentSet mixed{
+            mixed_mount, 0x0400123400000001ULL};
+        assert(mixed.HasExecutableMain());
+        const auto selected = mixed.ExeFS();
+        assert(selected);
+        assert(Read(selected->GetFile("main")) == "native-main");
+        assert(Read(selected->GetFile("main.npdm")) == "switch2-npdm");
+        assert(Read(mixed.CreateRomFS()).find("state.bin=native-state\\n") !=
+               std::string::npos);
+        assert(mixed.AddOns().size() == 1);
+        auto selected_loader = Eden::NupV1::Native::NupAppLoader::Open(
+            std::make_shared<MemoryFile>(Load(argv[23])), &error);
+        assert(selected_loader && error.empty());
+        u64 selected_id{};
+        assert(selected_loader->ReadProgramId(selected_id) ==
+               Loader::ResultStatus::Success);
+        assert(selected_id == 0x0400123400000001ULL);
+    }
 
     // A standalone NS1 update can contain an ordinary, valid NS1 ExeFS and
     // a separate NPDM-verified Switch 2 program1. Prefer the latter, then
@@ -273,7 +299,7 @@ int main(int argc, char** argv) {
         Settings::values.disabled_addons.clear();
     }
 
-    if (argc == 23) {
+    if (argc >= 23) {
         // A program1-only edition has no ordinary RomFS. A marked upgrade
         // still supplies shared resources; the native file wins conflicts.
         auto native_only_mount = Eden::NupV1::Native::Mount::Open(

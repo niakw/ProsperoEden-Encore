@@ -56,8 +56,8 @@ def main()->int:
     ):
         assert source in text, "Missing real GSV NVMap lifetime owner: " + source
     assert 'm_native_memory.Create(size)' not in text, "Synthetic GSV native memory ID in runtime"
-    # VI2 Event is a COPY descriptor; GSV GPU slot event (12) is MOVE
-    # per libounce. Both retain the service-owned event and fail closed.
+    # VI2 Event, GPU slot event (TIPC 12), and Syncpt slot event (TIPC 22)
+    # are COPY descriptors. Each retains the service-owned event on failure.
     vi_notify=text.split('void Event(HLERequestContext& ctx) {',1)[1].split('void VsyncEvent(',1)[0]
     assert 'IPC::ResponseBuilder rb{ctx,2,1,0};' in vi_notify
     assert 'rb.PushCopyObjects(ctx,m_event->GetReadableEvent());' in vi_notify
@@ -65,16 +65,23 @@ def main()->int:
     assert 'readable->Open(kernel)' not in vi_notify
     gpu_session=(ROOT/"vendor/encore-active/eden/src/core/hle/service/am/service/gpu_session.cpp").read_text()
     gpu_notify=gpu_session.split('void IGpuSession::GetNotificationEvent(HLERequestContext& ctx) {',1)[1].split('IGpuSession::ResolveOpenedAddressSpace',1)[0]
-    assert 'IPC::ResponseBuilder rb{ctx, 2, 0, 1};' in gpu_notify
-    assert 'ctx.AddMoveObject(readable);' in gpu_notify
-    assert 'ctx.AddCopyObject(readable);' not in gpu_notify
-    assert 'readable->Open(kernel)' in gpu_notify
-    assert 'readable->Close(kernel);' in gpu_notify
+    assert 'IPC::ResponseBuilder rb{ctx, 2, 1, 0};' in gpu_notify
+    assert 'ctx.AddCopyObject(readable);' in gpu_notify
+    assert 'ctx.AddMoveObject(readable);' not in gpu_notify
+    assert 'readable->Open(kernel)' not in gpu_notify
+    assert 'readable->Close(kernel);' not in gpu_notify
     assert 'catch (const std::bad_alloc&)' in gpu_notify
     assert 'result = Kernel::ResultOutOfResource;' in gpu_notify
-    assert gpu_notify.index('ctx.AddMoveObject(readable);') < gpu_notify.index(
-        'readable->Close(kernel);') < gpu_notify.index(
-        'IPC::ResponseBuilder rb{ctx, 2, 0, 1};')
+    assert gpu_notify.index('ctx.AddCopyObject(readable);') < gpu_notify.index(
+        'IPC::ResponseBuilder rb{ctx, 2, 1, 0};')
+    syncpt_event=text.split('void GetSlotEvent(HLERequestContext& ctx) {',1)[1].split(
+        'void RequestSlotEvent(HLERequestContext& ctx) {',1)[0]
+    assert 'ctx.AddCopyObject(readable);' in syncpt_event
+    assert 'ctx.AddMoveObject(readable);' not in syncpt_event
+    assert 'readable->Open(system.Kernel())' not in syncpt_event
+    assert 'IPC::ResponseBuilder rb{ctx, 2, 1, 0};' in syncpt_event
+    assert syncpt_event.index('ctx.AddCopyObject(readable);') < syncpt_event.index(
+        'IPC::ResponseBuilder rb{ctx, 2, 1, 0};')
     # NX2 VI2 has an empty request-group acknowledgement only for 51.
     # Queries 103/104/105 must fill their full SDK payload, not return
     # success with stale input buffer words (HDR 104 can black out graphics).

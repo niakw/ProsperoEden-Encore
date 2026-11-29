@@ -231,8 +231,42 @@ FileSys::VirtualDir ContentSet::ExeFS() const {
         if (update) {
             // Incomplete executable updates cannot be repaired by mixing
             // their code and NPDM with a different package's revision.
-            if (!update->GetFile("main") || !update->GetFile("main.npdm"))
+            const auto update_npdm = update->GetFile("main.npdm");
+            if (!update->GetFile("main") || !update_npdm)
                 return {};
+
+            // Lichii SelectProgram: a Switch 2 Edition base may be paired
+            // with a legacy Switch 1 application update. In that exact case
+            // the legacy update must not replace the native base executable.
+            // Trust only parsed NPDM generation + the exact cross-platform
+            // program identity relation; never infer this from filenames.
+            if (base) {
+                const auto base_exefs = mount_->PackageView(*base, ContentView::ExeFS);
+                const auto base_npdm =
+                    base_exefs ? base_exefs->GetFile("main.npdm") : FileSys::VirtualFile{};
+                if (base_exefs && base_exefs->GetFile("main") && base_npdm) {
+                    FileSys::ProgramMetadata base_metadata;
+                    FileSys::ProgramMetadata update_metadata;
+                    if (base_metadata.Load(base_npdm) == Loader::ResultStatus::Success &&
+                        update_metadata.Load(update_npdm) == Loader::ResultStatus::Success) {
+                        constexpr std::uint64_t PlatformMask = 0xFF00000000000000ULL;
+                        constexpr std::uint64_t LowTitleMask = ~PlatformMask;
+                        const auto base_id = base_metadata.GetTitleID();
+                        const auto update_id = update_metadata.GetTitleID();
+                        const auto switch1_program =
+                            0x0100000000000000ULL | (base_id & LowTitleMask);
+                        const bool matching_legacy_update =
+                            base_metadata.IsSwitch2() && !update_metadata.IsSwitch2() &&
+                            (base_id & PlatformMask) == 0x0400000000000000ULL &&
+                            (update_id & PlatformMask) == 0x0100000000000000ULL &&
+                            update_id == FileSys::GetBaseTitleID(update_id) &&
+                            update_id != std::numeric_limits<std::uint64_t>::max() &&
+                            switch1_program == update_id + 1;
+                        if (matching_legacy_update)
+                            return base_exefs;
+                    }
+                }
+            }
             return update;
         }
     }

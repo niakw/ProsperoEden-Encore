@@ -107,7 +107,7 @@ std::unique_ptr<AppLoader> GetLoader(
 } // namespace Loader
 
 int main(int argc, char** argv) {
-    assert(argc >= 21 && argc <= 24);
+    assert(argc >= 21 && argc <= 25);
     auto input = std::make_shared<MemoryFile>(Load(argv[1]));
     // File recognition must be based on the superblock, not .nup extension.
     // This cheap probe does not replace the full archive validation.
@@ -189,6 +189,28 @@ int main(int argc, char** argv) {
         assert(mixed.AddOns().size() == 1);
         auto selected_loader = Eden::NupV1::Native::NupAppLoader::Open(
             std::make_shared<MemoryFile>(Load(argv[23])), &error);
+        assert(selected_loader && error.empty());
+        u64 selected_id{};
+        assert(selected_loader->ReadProgramId(selected_id) ==
+               Loader::ResultStatus::Success);
+        assert(selected_id == 0x0400123400000001ULL);
+    }
+
+    if (argc >= 25) {
+        // Lichii SelectProgram keeps a verified native base when a newer
+        // package contains the matching legacy NS1 executable. This models
+        // Switch 2 Edition archives whose update metadata remains 01-platform.
+        auto native_base_mount = Eden::NupV1::Native::Mount::Open(
+            std::make_shared<MemoryFile>(Load(argv[24])), &error);
+        assert(native_base_mount && error.empty());
+        Eden::NupV1::Native::ContentSet native_base{native_base_mount};
+        assert(native_base.HasExecutableMain());
+        const auto selected = native_base.ExeFS();
+        assert(selected);
+        assert(Read(selected->GetFile("main")) == "native-base-main");
+        assert(Read(selected->GetFile("main.npdm")) == "switch2-npdm");
+        auto selected_loader = Eden::NupV1::Native::NupAppLoader::Open(
+            std::make_shared<MemoryFile>(Load(argv[24])), &error);
         assert(selected_loader && error.empty());
         u64 selected_id{};
         assert(selected_loader->ReadProgramId(selected_id) ==

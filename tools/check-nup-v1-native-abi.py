@@ -39,6 +39,16 @@ def main() -> None:
     exefs = content.split("FileSys::VirtualDir ContentSet::ExeFS() const {", 1)[1].split(
         "FileSys::VirtualFile ContentSet::CreateRomFS(", 1)[0]
     assert exefs.index("FindEmbeddedSwitch2Program(*mount_)") < exefs.index("if (newest_update)")
+    # A verified NS2 base must survive a newer legacy NS1 update when the
+    # parsed NPDM identities are the exact cross-platform program pair.
+    for needle in (
+        "base_metadata.IsSwitch2()",
+        "!update_metadata.IsSwitch2()",
+        "update_id == FileSys::GetBaseTitleID(update_id)",
+        "switch1_program == update_id + 1",
+        "return base_exefs;",
+    ):
+        assert needle in exefs, needle
     assert "metadata.IsSwitch2()" in content
     assert "(packages[*newest].title_id >> 56) != 0x01" in content
     embedded = content.split("std::optional<EmbeddedSwitch2Program> FindEmbeddedSwitch2Program", 1)[1].split("} // namespace", 1)[0]

@@ -177,7 +177,6 @@ def normalize_sm_factory_retirement(data: bytes) -> bytes:
         )
         helper = b'''namespace {
 
-
 // A missing NS2-only service never becomes registered on an NS1-derived
 // service set. Match Lichii: return a real kernel session backed by the
 // generic NS2 stub interface instead of deferring the guest forever.

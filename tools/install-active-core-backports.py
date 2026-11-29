@@ -103,6 +103,9 @@ SM_MAINTAINED_SOURCE = ACTIVE / SM_SOURCE_OWNER
 # maintained successor selected by CMake.
 SM_SHIPPING_GIT_BLOB = "c75c5437dfae5176d25a9994ff8aa7164d8b6713"
 SM_HOS23_GIT_BLOB = "7dcef506262120194a8c62caff7dcf289156fc03"
+# fa174ebf adds the generic NS2 missing-service session on top of the reviewed
+# HOS23/shutdown owner. Keep the exact predecessor independently sealed below.
+SM_RUNTIME_GIT_BLOB = "673840cb128aa164cd75e00ae1ca8cc00ea69132"
 SM_SHUTDOWN_PREVIOUS_GIT_BLOB = "494ee50d2880a491b07c2b981193df1a686c696a"
 SM_FACTORY_RETIREMENT_GIT_BLOB = "34c7c85f1476a3ba819ad20b8a4f8150cca86e16"
 SM_SHUTDOWN_GIT_BLOB = "2ef914e3f1b24442e1fa0130d5f8175111e7d316"
@@ -145,8 +148,98 @@ def preserve_known_owned_cache_source(destination: Path, target: Path, digest: s
 
 
 def normalize_sm_factory_retirement(data: bytes) -> bytes:
-    """Replay the exact HOS23 + NVDRV-last successors for provenance only."""
+    """Replay exact NS2-missing-service, HOS23 and NVDRV-last successors for provenance."""
     current_blob = git_blob_sha1(data)
+    if current_blob == SM_RUNTIME_GIT_BLOB:
+        include_successor = (
+            b'#include "core/hle/kernel/k_port.h"\n'
+            b'#include "core/hle/kernel/kernel.h"\n'
+            b'#include "core/hle/kernel/k_thread.h"\n'
+            b'#include "core/hle/kernel/k_session.h"\n'
+            b'#include "core/hle/kernel/k_resource_limit.h"\n'
+            b'#include "core/hle/kernel/k_process.h"\n'
+            b'#include "core/hle/kernel/k_scoped_resource_reservation.h"\n'
+        )
+        include_predecessor = (
+            b'#include "core/hle/kernel/k_port.h"\n'
+            b'#include "core/hle/kernel/k_scoped_resource_reservation.h"\n'
+        )
+        service_include_successor = (
+            b'#include "core/hle/service/ipc_helpers.h"\n'
+            b'#include "core/hle/service/nx2_stub_interface.h"\n'
+            b'#include "core/hle/service/nx2_streamplay.h"\n'
+            b'#include "core/hle/service/hle_ipc.h"\n'
+            b'#include "core/hle/service/server_manager.h"\n'
+        )
+        service_include_predecessor = (
+            b'#include "core/hle/service/ipc_helpers.h"\n'
+            b'#include "core/hle/service/server_manager.h"\n'
+        )
+        helper = b'''namespace {
+
+
+// A missing NS2-only service never becomes registered on an NS1-derived
+// service set. Match Lichii: return a real kernel session backed by the
+// generic NS2 stub interface instead of deferring the guest forever.
+Kernel::KClientSession* CreateNx2StubSession(Core::System& system, HLERequestContext& ctx,
+                                             const std::string& name) {
+    auto& kernel = system.Kernel();
+    ASSERT(Kernel::GetCurrentProcess(kernel).GetResourceLimit()->Reserve(
+        kernel, Kernel::LimitableResource::SessionCountMax, 1));
+
+    auto* session = Kernel::KSession::Create(kernel);
+    session->Initialize(kernel, nullptr, 0);
+    Kernel::KSession::Register(kernel, session);
+
+    auto manager =
+        std::make_shared<SessionRequestManager>(kernel, ctx.GetManager()->GetServerManager());
+    if (name == "stpl:u") {
+        manager->SetSessionHandler(std::make_shared<INx2StreamPlayService>(system));
+    } else {
+        manager->SetSessionHandler(std::make_shared<INx2StubInterface>(
+            system, INx2StubInterface::InternName(fmt::format("{}{}", Nx2StubPrefix, name))));
+    }
+    ctx.GetManager()->GetServerManager().RegisterSession(&session->GetServerSession(), manager);
+    return &session->GetClientSession();
+}
+
+} // namespace
+
+'''
+        expanded_missing = b'''    if (port_result != ResultSuccess) {
+        // NS2 programs request services which do not exist in the inherited
+        // NS1 service set. Nothing will register those later, so deferring
+        // here is a permanent boot wait. Preserve the legacy wait for NS1.
+        const auto* const caller = ctx.GetThread().GetOwnerProcess();
+        if (caller != nullptr && caller->IsSwitch2()) {
+            LOG_WARNING(Service_SM,
+                        "(STUBBED) Switch 2 service {} does not exist, returning a stub", name);
+            *out_client_session = CreateNx2StubSession(system, ctx, name);
+            return ResultSuccess;
+        }
+        LOG_INFO(Service_SM, "Waiting for service {} to become available", name);
+        ctx.SetIsDeferred();
+        return Service::SM::ResultNotRegistered;
+    }
+'''
+        legacy_missing = b'''    if (port_result != ResultSuccess) {
+        LOG_INFO(Service_SM, "Waiting for service {} to become available", name);
+        ctx.SetIsDeferred();
+        return Service::SM::ResultNotRegistered;
+    }
+'''
+        for successor, predecessor, label in (
+            (include_successor, include_predecessor, "kernel includes"),
+            (service_include_successor, service_include_predecessor, "service includes"),
+            (helper, b"", "stub helper"),
+            (expanded_missing, legacy_missing, "missing-service branch"),
+        ):
+            if data.count(successor) != 1:
+                raise RuntimeError(f"SM NS2 missing-service {label} shape drift")
+            data = data.replace(successor, predecessor, 1)
+        if git_blob_sha1(data) != SM_HOS23_GIT_BLOB:
+            raise RuntimeError("SM NS2 missing-service successor modified unrelated source")
+        current_blob = SM_HOS23_GIT_BLOB
     if current_blob == SM_HOS23_GIT_BLOB:
         # 7fda6333 is a one-line successor: keep the 64-session runtime owner,
         # but reverse it only on this audit copy before replaying the older
@@ -185,8 +278,8 @@ def stage_selected_sm_source(destination: Path, *, check: bool) -> bool:
     if not maintained.is_file():
         raise RuntimeError("Missing reviewed SM source owner")
     maintained_bytes = maintained.read_bytes()
-    if git_blob_sha1(maintained_bytes) != SM_HOS23_GIT_BLOB:
-        raise RuntimeError("Maintained SM HOS23/shutdown owner drift")
+    if git_blob_sha1(maintained_bytes) != SM_RUNTIME_GIT_BLOB:
+        raise RuntimeError("Maintained SM NS2/HOS23/shutdown owner drift")
     historical = normalize_sm_factory_retirement(maintained_bytes)
     # The current SM factory-retirement owner is an exact successor of the
     # reviewed close/wait implementation. Seal its unchanged predecessor too.
@@ -204,7 +297,7 @@ def stage_selected_sm_source(destination: Path, *, check: bool) -> bool:
     if check:
         raise RuntimeError(
             f"Active SM source check found predecessor: current={git_blob_sha1(current)} "
-            f"active={SM_HOS23_GIT_BLOB}"
+            f"active={SM_RUNTIME_GIT_BLOB}"
         )
     if git_blob_sha1(current) not in (
             SM_SHIPPING_GIT_BLOB, SM_SHUTDOWN_PREVIOUS_GIT_BLOB,

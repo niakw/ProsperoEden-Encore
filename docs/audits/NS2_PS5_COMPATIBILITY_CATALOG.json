@@ -43,7 +43,9 @@
       "implemented": true,
       "owners": {
         "vendor/encore-active/eden/src/core/hle/kernel/k_process.cpp": [
-          "if (metadata.IsSwitch2())",
+          "const bool is_switch2 = metadata.IsSwitch2();",
+          "m_is_switch2 = is_switch2;",
+          "if (m_is_switch2)",
           "GetHeapRegionSize() + m_page_table.GetAliasRegionSize()"
         ]
       }

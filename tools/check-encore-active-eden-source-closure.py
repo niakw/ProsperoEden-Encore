@@ -95,6 +95,17 @@ def inside(path: Path, root: Path) -> bool:
     except ValueError:
         return False
 
+def is_external_staged_dependency(relative: Path) -> bool:
+    """Return true only for build-fetched dependencies, never Eden source owners."""
+    parts = relative.parts
+    return len(parts) >= 2 and parts[0] == ".cache" and parts[1] == "cpm"
+
+# Keep the exception narrower than the staged tree itself: CPM dependencies are
+# external build inputs, while every logical Eden source remains fail-closed.
+assert is_external_staged_dependency(Path(".cache/cpm/fmt/12.1.0/src/format.cc"))
+assert not is_external_staged_dependency(Path("src/core/core.cpp"))
+assert not is_external_staged_dependency(Path(".cache/eden/core.cpp"))
+
 def assert_compile_graph(compile_commands: Path, staged: Path) -> None:
     rows = json.loads(compile_commands.read_text(encoding="utf-8"))
     frozen_real = FROZEN.resolve()
@@ -125,8 +136,14 @@ def assert_compile_graph(compile_commands: Path, staged: Path) -> None:
             bad.append(("compiled-frozen", str(source)))
             continue
         if inside(source, staged_real):
-            staged_sources += 1
             relative = source.relative_to(staged_real)
+            if is_external_staged_dependency(relative):
+                # CPM sources are third-party dependencies materialized under
+                # the staged checkout after encore-active is copied. They are
+                # not logical Eden owners and therefore have no counterpart
+                # under vendor/encore-active/eden.
+                continue
+            staged_sources += 1
             logical_owner_roots.setdefault(relative, set()).add("staged")
             canonical = active_real / relative
             if not canonical.is_file():

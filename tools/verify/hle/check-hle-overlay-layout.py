@@ -19,9 +19,24 @@ assert not any(
     for line in module.splitlines()
 )
 assert module.count("function(encore_replace_core_source pinned relative)") == 1
-assert module.count("get_target_property(sources core SOURCES)") == 1
-assert module.count("list(REMOVE_ITEM sources") == 1
-assert module.count("list(APPEND sources") == 1
+assert module.count("function(encore_replace_video_source pinned relative)") == 1
+
+def function_body(name: str) -> str:
+    start = f"function({name} pinned relative)"
+    assert module.count(start) == 1, name
+    body = module.split(start, 1)[1].split("endfunction()", 1)[0]
+    return body
+
+core_replace = function_body("encore_replace_core_source")
+video_replace = function_body("encore_replace_video_source")
+for body, target in ((core_replace, "core"), (video_replace, "video_core")):
+    assert body.count(f"get_target_property(sources {target} SOURCES)") == 1
+    assert body.count("list(FIND sources") == 1
+    assert body.count("list(REMOVE_ITEM sources") == 1
+    assert body.count("list(APPEND sources") == 1
+    assert body.index("list(FIND sources") < body.index("list(REMOVE_ITEM sources")
+    assert body.index("list(REMOVE_ITEM sources") < body.index("list(APPEND sources")
+    assert 'message(FATAL_ERROR "Pinned ' in body
 assert "if(EDEN_BLOCKING_GUEST_CONTEXT_LOCKS)" in module
 assert "if(PS5_NATIVE)" in module
 assert 'target_include_directories(core BEFORE PUBLIC "${_encore_sync_root}")' in module

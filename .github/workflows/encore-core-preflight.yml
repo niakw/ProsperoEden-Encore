@@ -22,6 +22,8 @@ on:
       - 'src/jit*.cpp'
       - 'src/*_performance.cpp'
       - 'tools/**'
+      # Active-only Eden ownership is a release-critical source contract.
+      - 'tools/check-encore-active-eden-source-closure.py'
       - '!tools/launcher/launcher.pot'
       - '!tools/launcher/strings.py'
       - '!tools/check-language-runtime.py'

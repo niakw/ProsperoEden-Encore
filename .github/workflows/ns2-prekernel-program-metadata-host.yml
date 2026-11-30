@@ -5,6 +5,12 @@ on:
       - 'vendor'
       - 'tools/ns2/test_program_metadata.cpp'
       - '.github/workflows/ns2-prekernel-program-metadata-host.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'vendor'
+      - 'tools/ns2/test_program_metadata.cpp'
+      - '.github/workflows/ns2-prekernel-program-metadata-host.yml'
   workflow_dispatch:
 permissions:
   contents: read

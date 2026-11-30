@@ -32,6 +32,9 @@ public:
     Mount& operator=(const Mount&) = delete;
 
     const std::vector<Eden::NupV1::Package>& Packages() const;
+    // Metadata was already bounds/integrity checked by Archive::Mount.
+    // Expose indexed package metadata without reparsing or changing trust.
+    const Eden::NupV1::PackageMetadata* MetadataOf(std::size_t package_index) const;
     const Eden::NupV1::PackageMetadata* ApplicationMetadata() const;
     // ExeFS/RomFS views. Addons are NEVER merged into Effective().
     FileSys::VirtualDir Effective(ContentView view) const;

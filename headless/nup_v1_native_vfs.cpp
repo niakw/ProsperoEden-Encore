@@ -220,6 +220,10 @@ const std::vector<Eden::NupV1::Package>& Mount::Packages() const {
     return state_->archive->Packages();
 }
 
+const Eden::NupV1::PackageMetadata* Mount::MetadataOf(std::size_t package_index) const {
+    return state_->archive->MetadataOf(package_index);
+}
+
 const Eden::NupV1::PackageMetadata* Mount::ApplicationMetadata() const {
     return state_->archive->ApplicationMetadata();
 }

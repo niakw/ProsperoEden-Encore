@@ -18,21 +18,13 @@ cache_record = root / '.local/headless-cache'
 active=root/'vendor/encore-active/eden'
 touched=[
     Path(match.group(1))
-    for match in re.finditer(r'^\+\+\+ b/(.+)for needle in (
-    '#include "core/arm/debug.h"',
-    'Core::InvalidateInstructionCacheRange',
-    'InvalidateAllToPoUInnerSharable',
-    'm_cb->last_code_addr = u64(-1);',
-):
-    assert needle in combined, needle
-print(f'Dynarmic I-cache coherence active owners: PASS files={len(touched)}')
-, text, re.MULTILINE)
+    for match in re.finditer(r'^\+\+\+ b/(.+)$', text, re.MULTILINE)
 ]
 assert touched, 'I-cache patch has no source owners'
 for relative in touched:
     assert (active/relative).is_file(), ('active I-cache owner missing', relative)
 
-# The canonical active tree is always testable.  Native staging adds a second
+# The canonical active tree is always testable. Native staging adds a second
 # byte-for-byte assertion instead of postponing the source check until a full
 # build has already paid the dependency preparation cost.
 owner_root=active

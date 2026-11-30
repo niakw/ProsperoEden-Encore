@@ -129,9 +129,13 @@ if CAND_VIC.exists():
     assert "out_chroma_height < (static_cast<u64>(surface_height) + 1) / 2" in vic_text
     assert "for (; x + 1 < surface_width; x += 2)" in vic_text
     assert "if (x < surface_width) {" in vic_text
-    assert "out_chroma_width, out_chroma_height, 1, block_height, 0, 3" in vic_text
-    assert "out_luma_width, out_luma_height, 1, block_height, 0, 4" in vic_text
-    assert "out_luma_width, out_luma_height, 1, block_height, 0, 2" in vic_text
+    assert "Texture::SwizzleTexture(out_chroma, chroma_scratch, BytesPerPixel * 2," in vic_text
+    assert "out_chroma_width, out_chroma_height, 1, block_height, 0, 3);" in vic_text
+    assert "Texture::SwizzleTexture(out_luma, luma_scratch, BytesPerPixel," in vic_text
+    assert "out_luma_height, 1, block_height, 0, 4);" in vic_text
+    assert "out_luma_height, 1, block_height, 0, 2);" in vic_text
+    assert "ResizeCleared(swizzle_scratch, swizzle_cleared, out_luma_swizzle_size);" in vic_text
+    assert "ResizeCleared(chroma_swizzle_scratch, chroma_swizzle_cleared, out_chroma_swizzle_size);" in vic_text
     assert "block_height == 1 && (out_luma_height & 1) == 0" in vic_text
 
 # Exercise the actual CMake source-list branch in a no-compiler fixture.

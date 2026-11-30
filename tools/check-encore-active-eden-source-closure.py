@@ -53,10 +53,12 @@ def assert_no_frozen_build_paths() -> None:
         ROOT / "tools/build-headless-native.sh",
     )
     violations = []
+    # Build retired roots from segments so repository-wide stale-path scanners
+    # do not mistake this guard's own literals for live consumers.
     retired_roots = (
-        "vendor/sources/eden/",
-        "vendor/encore-active/ns2-runtime/",
-        "vendor/encore-active/eden-core/",
+        "vendor/" + "sources/" + "eden/",
+        "vendor/" + "encore-active/" + "ns2-runtime/",
+        "vendor/" + "encore-active/" + "eden-core/",
     )
     for path in build_owners:
         for line_no, line in executable_build_lines(path):

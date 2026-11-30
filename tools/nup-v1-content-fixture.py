@@ -422,12 +422,13 @@ def large_raw_fixture() -> bytes:
     ])
 
 
-def embedded_edition_fixture() -> bytes:
+def embedded_edition_fixture(*, wrapped: bool = False) -> bytes:
     """Standalone NS1 update with BOTH legacy ExeFS and verified NS2 program1.
 
     Exercises the exact Lichii SelectProgram precedence; neither a title
     suffix nor an unverified NPDM can enable the native Switch 2 route.
     """
+    program1 = "program/program1" if wrapped else "program1"
     return build([{
         "title_id": 0x0100123400000800,
         "version": 7,
@@ -435,12 +436,12 @@ def embedded_edition_fixture() -> bytes:
         "files": {
             "exefs/main": b"legacy-main",
             "exefs/main.npdm": b"latest-npdm",
-            "program1/exefs/main": b"native-main",
-            "program1/exefs/main.npdm": b"switch2-npdm",
+            f"{program1}/exefs/main": b"native-main",
+            f"{program1}/exefs/main.npdm": b"switch2-npdm",
             "romfs/state.bin": b"legacy-state",
             "romfs/assets/shared.bin": b"shared-assets",
-            "program1/romfs/state.bin": b"native-state",
-            "program1/romfs/assets/native.bin": b"native-assets",
+            f"{program1}/romfs/state.bin": b"native-state",
+            f"{program1}/romfs/assets/native.bin": b"native-assets",
         },
     }, {
         "title_id": 0x0100123400001000,

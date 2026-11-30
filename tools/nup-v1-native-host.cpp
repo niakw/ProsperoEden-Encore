@@ -107,7 +107,7 @@ std::unique_ptr<AppLoader> GetLoader(
 } // namespace Loader
 
 int main(int argc, char** argv) {
-    assert(argc >= 21 && argc <= 26);
+    assert(argc >= 21 && argc <= 27);
     auto input = std::make_shared<MemoryFile>(Load(argv[1]));
     // File recognition must be based on the superblock, not .nup extension.
     // This cheap probe does not replace the full archive validation.
@@ -234,6 +234,19 @@ int main(int argc, char** argv) {
                Loader::ResultStatus::Success);
         assert(update_control.IsValidForHostTest());
         assert(update_control.GetDLCBaseTitleId() == 0x0100123400003000ULL);
+    }
+
+    if (argc >= 27) {
+        // Wrapped Edition topology is accepted only after the same NPDM proof.
+        auto wrapped_loader = Eden::NupV1::Native::NupAppLoader::Open(
+            std::make_shared<MemoryFile>(Load(argv[26])), &error);
+        assert(wrapped_loader && error.empty());
+        u64 wrapped_id{};
+        assert(wrapped_loader->ReadProgramId(wrapped_id) == Loader::ResultStatus::Success);
+        assert(wrapped_id == 0x0400123400000001ULL);
+        FileSys::VirtualFile wrapped_romfs;
+        assert(wrapped_loader->ReadRomFS(wrapped_romfs) == Loader::ResultStatus::Success);
+        assert(wrapped_romfs);
     }
 
     // A standalone NS1 update can contain an ordinary, valid NS1 ExeFS and

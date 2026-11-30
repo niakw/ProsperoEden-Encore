@@ -95,6 +95,8 @@ def main():
         large_raw.write_bytes(content_module.large_raw_fixture())
         edition = temp / "embedded-edition.nup"
         edition.write_bytes(content_module.embedded_edition_fixture())
+        wrapped_edition = temp / "wrapped-embedded-edition.nup"
+        wrapped_edition.write_bytes(content_module.embedded_edition_fixture(wrapped=True))
         paired_edition = temp / "paired-edition.nup"
         paired_edition.write_bytes(content_module.build([
             {"title_id": 0x0100123400000000, "version": 0, "kind": 0,
@@ -164,7 +166,8 @@ def main():
              str(short_nacp), str(valid_compressed),
              str(overlong_compressed), str(partial_compressed),
              str(oversized_icon), str(large_raw), str(edition), str(paired_edition), str(native_only_edition), str(mixed_edition),
-             str(native_base_legacy_update), str(update_nacp)],
+             str(native_base_legacy_update), str(update_nacp),
+             str(wrapped_edition)],
             check=False, capture_output=True, text=True)
         # Preserve the fail-closed exit but expose the C++ assertion that
         # selected the aborting fixture; CalledProcessError previously hid it.

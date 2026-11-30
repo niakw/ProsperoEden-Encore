@@ -60,6 +60,10 @@ def main() -> None:
     assert "if (!newest || (packages[*newest].title_id >> 56) != 0x01)" in embedded
     assert "metadata.IsSwitch2()" in embedded
     assert "metadata.GetTitleID() != expected_id" in embedded
+    assert 'root->GetSubdirectory("program1")' in embedded
+    assert 'root->GetSubdirectory("program")' in embedded
+    assert 'program->GetSubdirectory("program1")' in embedded
+    assert embedded.index('root->GetSubdirectory("program1")') < embedded.index(\n        'root->GetSubdirectory("program")')
     assert "standalone_update" not in embedded
     loader = (ROOT / "headless/nup_v1_native_loader.cpp").read_text()
     identity = loader.split("const bool matching_embedded_edition =", 1)[1].split("if ((declared->kind == 0", 1)[0]

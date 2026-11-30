@@ -16,8 +16,13 @@ assert module and module.loader
 app=importlib.util.module_from_spec(module)
 module.loader.exec_module(app)
 assert "--repair-owned-cache" in script.read_text()
-assert "tools/install-vendored-eden-backports.py --repair-owned-cache" in (
-    root/"tools/prepare-build.sh").read_text()
+prepare=(root/"tools/prepare-build.sh").read_text()
+# The rebase installer remains a hostile-cache regression fixture only.
+# Shipping preparation now replaces Eden-owned scratch bytes from the
+# source-complete encore-active tree and must not invoke this legacy mutator.
+assert 'active_eden="$root/vendor/encore-active/eden"' in prepare
+assert 'cp -a "$active_eden/." "$eden/"' in prepare
+assert "tools/install-vendored-eden-backports.py --repair-owned-cache" not in prepare
 rel="src/video_core/texture_cache/texture_cache.h"
 added="src/core/added.cpp"
 with tempfile.TemporaryDirectory(prefix="eden-owned-cache-replay-") as tmp:

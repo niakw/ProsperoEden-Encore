@@ -10,10 +10,16 @@ prepare = (root / "tools/prepare-build.sh").read_text()
 installer = (root / "tools/install-vendored-eden-backports.py").read_text()
 assert "EXCLUDED_PATCHES={'eden-dummy-thread-waits.patch'}" in installer
 assert "backports/manifest.json" not in installer
-assert 'python3 -B tools/install-active-core-backports.py "$eden" --repair-owned-cache' in prepare
+# Production no longer mutates a frozen scratch tree. The complete reviewed
+# active tree is copied verbatim and then byte-checked against its canonical
+# vendor owner. Historical installers remain provenance/replay oracles only.
+assert 'active_eden="$root/vendor/encore-active/eden"' in prepare
+assert 'cp -a "$active_eden/." "$eden/"' in prepare
+assert 'tools/check-encore-active-eden-source-closure.py --staged "$eden"' in prepare
+assert 'install-active-core-backports.py "$eden"' not in prepare
+assert 'install-vendored-eden-backports.py --repair-owned-cache "$eden"' not in prepare
 assert 'KNOWN_STALE_A64_SHA256 = "08ae577aa069b589faaa8cc6659baa66c80661d78abc15381907d63b343c17b0"' in active
 assert "preserve_known_owned_cache_source(destination, target, sha(current))" in active
-assert 'python3 -B tools/install-active-core-backports.py "$eden" --check' in prepare
 for patch in ("eden-dynarmic-icache-coherence.patch", "eden-sm-host-wait.patch"):
     assert patch in active
     assert 'apply_one "$root/headless/backports/' + patch + '"' not in script

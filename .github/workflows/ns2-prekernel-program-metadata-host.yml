@@ -37,8 +37,8 @@ jobs:
             -Ibuild-ns2-prekernel/fmt/include \
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             tools/ns2/test_program_metadata.cpp \
             vendor/encore-active/eden/src/core/file_sys/program_metadata.cpp \
             -o build-ns2-prekernel/npdm-real-test

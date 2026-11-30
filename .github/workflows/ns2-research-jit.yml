@@ -43,7 +43,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          baseline=vendor/sources/eden/src/dynarmic
+          baseline=vendor/encore-active/eden/src/dynarmic
           stage=build-ns2-jit/dynarmic
           overlay=vendor/encore-active/eden/src/dynarmic/src/dynarmic
           rm -rf "$stage"
@@ -76,7 +76,7 @@ jobs:
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -Ibuild-ns2-jit/prefix/include \
             -Ivendor/encore-active/eden/src -Ivendor/encore-active/ns2-experimental/src -Iheadless/ns2 \
-            -Ivendor/sources/eden/src/dynarmic/src -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src -Ivendor/encore-active/eden/src \
             tools/ns2/test_program_metadata.cpp \
             vendor/encore-active/ns2-experimental/src/core/file_sys/program_metadata.cpp \
             -o build-ns2-jit/public-nso/exefs-pair-test

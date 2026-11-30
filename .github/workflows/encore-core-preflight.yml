@@ -176,10 +176,10 @@ jobs:
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/externals/nxformat \
-              -Ivendor/sources/eden/externals/stb \
+              -Ivendor/encore-active/eden/externals/stb \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src/dynarmic/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src/dynarmic/src \
+              -Ivendor/encore-active/eden/src \
               "${source}"
           done
           python3 -B tools/check-ns2-gpu-access-svc-host.py

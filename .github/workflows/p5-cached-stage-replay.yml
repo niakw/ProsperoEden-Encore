@@ -113,7 +113,7 @@ jobs:
               "vendor/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_atomic.cpp",
               "vendor/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_memory.cpp",
               "vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/atomic_operations_shared_memory.cpp",
-              "vendor/sources/eden/src/shader_recompiler/frontend/maxwell/translate/impl/atomic_operations_global_memory.cpp",
+              "vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/atomic_operations_global_memory.cpp",
               "headless/main.cpp",
           )
           for relative in expected:

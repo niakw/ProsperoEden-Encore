@@ -32,7 +32,7 @@ jobs:
           for cxx in clang++ g++; do
             "${cxx}" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_lichii_nx2_generic_shader_regressions.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_bridge.cpp \
@@ -156,8 +156,8 @@ jobs:
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src/dynarmic/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src/dynarmic/src \
+              -Ivendor/encore-active/eden/src \
               -Iheadless \
               tools/ns2/test_native_vulkan_texture_binding_header.cpp
           done
@@ -186,8 +186,8 @@ jobs:
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src/dynarmic/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src/dynarmic/src \
+              -Ivendor/encore-active/eden/src \
               -Iheadless \
               tools/ns2/test_native_vulkan_texture_binding_header.cpp
           done
@@ -203,7 +203,7 @@ jobs:
                 -Ibuild-ns2-a64/fmt/include \
                 -Ivendor/encore-active/eden/src \
                 -Ivendor/encore-active/eden/src \
-                -Ivendor/sources/eden/src \
+                -Ivendor/encore-active/eden/src \
                 tools/ns2/test_native_texture_gpu_owners.cpp -o "$output"
               UBSAN_OPTIONS=halt_on_error=1 "$output"
             done
@@ -228,8 +228,8 @@ jobs:
             -DEDEN_NS2_A64_EXPERIMENTAL=1 \
             -Ibuild-ns2-a64/fmt/include \
             -Ibuild-ns2-a64/include \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/a64_translate.cpp
       - name: Exercise real NS2 ExeFS NSO0 preflight with GCC and Clang
         shell: bash
@@ -260,7 +260,7 @@ jobs:
         run: |
           set -euo pipefail
           grep -Fq 'code_num_pages = static_cast<s32>(code_size / PageSize)' \
-            vendor/sources/eden/src/core/hle/kernel/k_process.cpp
+            vendor/encore-active/eden/src/core/hle/kernel/k_process.cpp
           for compiler in clang++ g++; do
             "${compiler}" -std=c++20 -O2 -Wall -Wextra -Werror \
               -fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -285,8 +285,8 @@ jobs:
             -DEDEN_NS2_SVC_TRACE=1 \
             -Ibuild-ns2-a64/fmt/include \
             -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/core/hle/kernel/svc.cpp
       - name: Syntax-check actual unified NPDM and ExeFS loader owners
         shell: bash
@@ -306,8 +306,8 @@ jobs:
               -Iheadless \
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src/dynarmic/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src/dynarmic/src \
+              -Ivendor/encore-active/eden/src \
               "${source}"
           done
 
@@ -319,8 +319,8 @@ jobs:
             -Ibuild-ns2-a64/fmt/include \
             -Ivendor/encore-active/eden/include \
             -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/core/hle/service/am/service/application_functions.cpp
       - name: Ensure unverified NS2 AM graphics scaling prototype stays retired
         run: python3 -B tools/ns2/check_retired_am_graphics_scale.py
@@ -334,8 +334,8 @@ jobs:
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/core/hle/service/am/service/gpu_session.cpp
           clang++ -std=c++20 -fsyntax-only -Wno-unused-parameter \
             -Ibuild-ns2-a64/fmt/include \
@@ -343,8 +343,8 @@ jobs:
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/core/hle/service/am/service/gpu_worker.cpp
           clang++ -std=c++20 -fsyntax-only -Wno-unused-parameter \
             -Ibuild-ns2-a64/fmt/include \
@@ -352,8 +352,8 @@ jobs:
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/core/hle/service/am/service/gpu_worker_shared.cpp
       - name: Syntax-check real NS2 SelfController and GraphicsSupervisor IPC services
         shell: bash
@@ -376,8 +376,8 @@ jobs:
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src/dynarmic/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src/dynarmic/src \
+              -Ivendor/encore-active/eden/src \
               "${source}"
           done
       - name: Syntax-check native NVDRV GPU ioctl source owner (GCC)
@@ -391,8 +391,8 @@ jobs:
             -Ibuild-ns2-a64/fmt/include \
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_ctrl_gpu.cpp
       - name: Verify unmodified upstream Eden pin and two warning-free active headers
         run: python3 -B tools/install-eden-header-hygiene.py --verify
@@ -408,8 +408,8 @@ jobs:
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_gpu.cpp
       - name: Syntax-check research Ampere DMA GPU puller owner (Clang and GCC)
         shell: bash
@@ -423,8 +423,8 @@ jobs:
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src/dynarmic/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src/dynarmic/src \
+              -Ivendor/encore-active/eden/src \
               vendor/encore-active/eden/src/video_core/engines/puller.cpp
             # The ordinary host translation omits this conditional branch.
             # Prove the actual PS5 QMD3 -> mapped Ampere capture callback
@@ -438,8 +438,8 @@ jobs:
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src/dynarmic/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src/dynarmic/src \
+              -Ivendor/encore-active/eden/src \
               vendor/encore-active/eden/src/video_core/engines/puller.cpp
           done
       - name: Execute actual native Turing MME 96-bit methods (Clang/GCC UBSan)
@@ -460,7 +460,7 @@ jobs:
           for cxx in clang++ g++; do
             "$cxx" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=undefined \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_native_shader_texture_semantics.cpp \
               -o "build-ns2-a64/native-texture-shaders-${cxx//+/}"
             "build-ns2-a64/native-texture-shaders-${cxx//+/}"
@@ -473,7 +473,7 @@ jobs:
             "$cxx" -std=c++20 -O2 -Wall -Wextra -Werror -DFMT_HEADER_ONLY \
               -Ibuild-ns2-a64/fmt/include \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_shader_generic31.cpp \
               -o "build-ns2-a64/generic31-${cxx//+/}"
             "build-ns2-a64/generic31-${cxx//+/}"
@@ -506,7 +506,7 @@ jobs:
               -Ibuild-ns2-a64/fmt/include \
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_native_qmd_compute_environment.cpp \
               -o "build-ns2-a64/native-qmd3-environment-${cxx//+/}"
             UBSAN_OPTIONS=halt_on_error=1 \
@@ -550,8 +550,8 @@ jobs:
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp
       - name: Compile/run native GPU characteristics IOCTL host fixtures
         run: python3 tools/check-ns2-native-gpu-ioctl-host.py
@@ -579,7 +579,7 @@ jobs:
           for cxx in clang++ g++; do
             "$cxx" -std=c++20 -O2 -Wall -Wextra -Werror \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_isa_probe.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               -o "build-ns2-a64/ampere-isa-${cxx//+/}"
@@ -592,7 +592,7 @@ jobs:
           for cxx in clang++ g++; do
             "$cxx" -std=c++20 -O1 -Wall -Werror -Wno-unused-parameter \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_lower_bridge.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_bridge.cpp \
@@ -608,7 +608,7 @@ jobs:
           for cxx in clang++ g++; do
             "${cxx}" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_native_register_shadow.cpp \
               -o "build-ns2-a64/ampere-register-shadow-${cxx//+/}"
             UBSAN_OPTIONS=halt_on_error=1 "build-ns2-a64/ampere-register-shadow-${cxx//+/}"
@@ -621,7 +621,7 @@ jobs:
           for cxx in clang++ g++; do
             "$cxx" -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_warp_redux.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               -o "build-ns2-a64/ampere-warp-redux-$cxx"
@@ -638,7 +638,7 @@ jobs:
               -o "build-ns2-a64/egl-view-${cxx//+/}"
             "build-ns2-a64/egl-view-${cxx//+/}"
             "${cxx}" -std=c++20 -O1 -Wall -Wno-unused-parameter \
-              -Ivendor/encore-active/eden/src -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src -Ivendor/encore-active/eden/src \
               tools/ns2/test_egl_ampere_ret.cpp \
               -o "build-ns2-a64/egl-ret-${cxx//+/}"
             "build-ns2-a64/egl-ret-${cxx//+/}"
@@ -694,8 +694,8 @@ jobs:
             -DEDEN_NS2_PROCESS_RUN_GUARD=1 \
             -Ivendor/encore-active/eden/src \
             -Ivendor/encore-active/eden/src -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src \
-            -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src \
+            -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/core/hle/service/os/process.cpp
       - name: NS2 N51 native GPU PTE batching source parity and host oracle
         shell: bash
@@ -727,7 +727,7 @@ jobs:
           for cxx in clang++ g++; do
             "$cxx" -std=c++20 -O1 -Wall -Wextra -Werror -Wno-unused-parameter \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_maxwell_image.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_bridge.cpp \
@@ -742,7 +742,7 @@ jobs:
           for cxx in clang++ g++; do
             "$cxx" -std=c++20 -O1 -Wall -Wextra -Wno-unused-parameter \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_gpu_capture.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_bridge.cpp \
@@ -759,7 +759,7 @@ jobs:
           for cxx in clang++ g++; do
             "$cxx" -std=c++20 -O1 -Wall -Wextra -Wno-unused-parameter \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_translation_cache.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_bridge.cpp \
@@ -777,7 +777,7 @@ jobs:
           for cxx in clang++ g++; do
             "$cxx" -std=c++20 -O1 -Wall -Wextra -Werror -Wno-unused-parameter -fsanitize=undefined -fno-sanitize-recover=all \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_native_lepc_capture.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_bridge.cpp \
@@ -794,7 +794,7 @@ jobs:
           for cxx in clang++ g++; do
             "$cxx" -std=c++20 -O1 -Wall -Wextra -Werror -pthread \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_cache_invalidation.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/translation_cache.cpp \
               -o "build-ns2-a64/ampere-invalidate-${cxx//+/}"
@@ -808,7 +808,7 @@ jobs:
             "$cxx" -std=c++20 -O1 -Wall -Wextra -Wno-unused-parameter \
               -Ibuild-ns2-a64/fmt/include \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_maxwell_environment.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/maxwell_environment.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
@@ -825,7 +825,7 @@ jobs:
             "$cxx" -std=c++20 -fsyntax-only -Wall -Wextra -Wno-unused-parameter \
               -Ibuild-ns2-a64/fmt/include \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/ir_bridge.cpp
           done
       - name: Run NS2 standalone graphics stage admission (Clang and GCC)
@@ -835,7 +835,7 @@ jobs:
           for cxx in clang++ g++; do
             "$cxx" -std=c++20 -O2 -Wall -Wextra -Werror -pedantic \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_native_graphics_stage_policy.cpp \
               -o "build-ns2-a64/ns2-graphics-stage-${cxx//+/}"
             "build-ns2-a64/ns2-graphics-stage-${cxx//+/}"
@@ -852,7 +852,7 @@ jobs:
             "${cxx}" -std=c++20 -fsyntax-only -Wall -Wextra -Wno-unused-parameter \
               -Ibuild-ns2-a64/fmt/include \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/renderer_spirv_bridge.cpp
           done
       - name: Test native GPU session generation tickets under contention
@@ -878,7 +878,7 @@ jobs:
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               vendor/encore-active/eden/src/video_core/ns2_shader_spirv_compile.cpp
           done
       - name: Execute actual Maxwell CFG and IR handoff spy (Clang and GCC)
@@ -890,18 +890,18 @@ jobs:
               -Werror -Wno-unused-parameter -pthread \
               -Ibuild-ns2-a64/fmt/include \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_maxwell_cfg.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/ir_bridge.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_bridge.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/maxwell_image.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/maxwell_environment.cpp \
-              vendor/sources/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp \
-              vendor/sources/eden/src/shader_recompiler/frontend/maxwell/decode.cpp \
-              vendor/sources/eden/src/shader_recompiler/frontend/maxwell/opcodes.cpp \
-              vendor/sources/eden/src/shader_recompiler/frontend/maxwell/indirect_branch_table_track.cpp \
-              vendor/sources/eden/src/shader_recompiler/frontend/ir/condition.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/decode.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/opcodes.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/indirect_branch_table_track.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/condition.cpp \
               -o "build-ns2-a64/ampere-cfg-${cxx//+/}"
             "build-ns2-a64/ampere-cfg-${cxx//+/}"
           done
@@ -919,8 +919,8 @@ jobs:
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
-              -Ivendor/sources/eden/src/dynarmic/src \
-              -Ivendor/sources/eden/src \
+              -Ivendor/encore-active/eden/src/dynarmic/src \
+              -Ivendor/encore-active/eden/src \
               vendor/encore-active/eden/src/video_core/native_shader_capture.cpp
           done
       - name: Compile and run Switch 1/2 content-format recognition fixtures
@@ -955,7 +955,7 @@ jobs:
             -ffunction-sections -fdata-sections -Wl,--gc-sections \
             -Ibuild-ns2-a64/fmt/include \
             -Ivendor/encore-active/eden/src -Ivendor/encore-active/eden/src -Ivendor/encore-active/eden/src \
-            -Ivendor/sources/eden/src/dynarmic/src -Ivendor/sources/eden/src \
+            -Ivendor/encore-active/eden/src/dynarmic/src -Ivendor/encore-active/eden/src \
             tools/ns2/test_program_metadata.cpp \
             vendor/encore-active/eden/src/core/file_sys/program_metadata.cpp \
             -o build-ns2-a64/npdm-real-test

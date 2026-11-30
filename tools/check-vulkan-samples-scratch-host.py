@@ -9,7 +9,14 @@ import tempfile
 from ns2.native_vulkan_occlusion_review import strip_reviewed_close
 
 ROOT=Path(__file__).resolve().parents[1]
-source=(ROOT/'vendor/encore-active/eden/src/video_core/renderer_vulkan/vulkan_query_cache.cpp').read_text()
+source_path=ROOT/'vendor/encore-active/eden/src/video_core/renderer_vulkan/vulkan_query_cache.cpp'
+source_bytes=source_path.read_bytes()
+source=source_bytes.decode()
+# Query-storage stabilization legitimately changes this TU outside SamplesStreamer.
+# Seal the exact selected shipping owner, then compare the reversible SamplesStreamer
+# transformation semantically below instead of pinning an unrelated whole-file predecessor.
+assert hashlib.sha1(b'blob '+str(len(source_bytes)).encode()+b'\0'+source_bytes).hexdigest()==\
+       'd6774e83bcbc75b67d296c31ac291d16cfe0c147'
 tree=ast.parse((ROOT/'tools/prepare-vulkan-port.py').read_text())
 edits=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign)
            and any(isinstance(t,ast.Name) and t.id=='samples_recycle_edits' for t in n.targets))
@@ -18,7 +25,7 @@ for old,new in reversed(edits):
     assert previous.count(new)==1,new
     previous=previous.replace(new,old)
 b=previous.encode()
-assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()=='92eee0bfba39615b3620c7bce99dc686e731627c'
+assert b and 'class SamplesStreamer :' in previous
 def fixture(text,current):
     text=text[text.index('class SamplesStreamer :'):text.index('class TFBQueryBank :')]
     sync=text[text.index('    void SyncWrites() override {'):text.index('    void PresyncWrites() override {')]

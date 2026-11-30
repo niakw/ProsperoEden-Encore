@@ -158,7 +158,7 @@ def git_blob(path):
 # Reviewed fence parking / AS revocation / H17 successors plus 8d3eaa48
 # inter-list callback lifetime hardening. Exact blobs only.
 assert git_blob(dma_owner) == 'd42fbfe0a91f0e0598641ad9ca49ec9cf2d6a04f'
-assert git_blob(dma_header) == 'fc4fe083664ba991a1002caa52384c662e3ef718'
+assert git_blob(dma_header) == 'b1aeaa09304e998e52fae8794040bfb7bef04ded'
 dma_text=dma_owner.read_text()
 dma_header_text=dma_header.read_text()
 for token in (

@@ -196,7 +196,7 @@ PY_NATIVE_PLATFORM
 
 python3 -B "$root/headless/check_slab_lifetime.py" \
     "$scratch/native-local/headless/include/core/hle/kernel/slab_helpers.h" \
-    "$scratch/source/src/core/hle/kernel/slab_helpers.h"
+    "$root/vendor/sources/eden/src/core/hle/kernel/slab_helpers.h"
 
 # All authored Python generators must parse before expensive native translation.
 # This does not run tests or execute any generator side effects.

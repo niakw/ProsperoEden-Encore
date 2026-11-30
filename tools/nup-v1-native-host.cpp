@@ -218,6 +218,24 @@ int main(int argc, char** argv) {
         assert(selected_id == 0x0400123400000001ULL);
     }
 
+    if (argc >= 26) {
+        // Same-ID Switch 2 Editions can ship authored Ounce control in the
+        // update while retaining the legacy/base ApplicationId. The update
+        // NACP must win without changing NPDM program identity or display art.
+        auto update_control_loader = Eden::NupV1::Native::NupAppLoader::Open(
+            std::make_shared<MemoryFile>(Load(argv[25])), &error);
+        assert(update_control_loader && error.empty());
+        u64 update_control_id{};
+        assert(update_control_loader->ReadProgramId(update_control_id) ==
+               Loader::ResultStatus::Success);
+        assert(update_control_id == 0x0100123400000000ULL);
+        FileSys::NACP update_control;
+        assert(update_control_loader->ReadControlData(update_control) ==
+               Loader::ResultStatus::Success);
+        assert(update_control.IsValidForHostTest());
+        assert(update_control.GetDLCBaseTitleId() == 0x0100123400003000ULL);
+    }
+
     // A standalone NS1 update can contain an ordinary, valid NS1 ExeFS and
     // a separate NPDM-verified Switch 2 program1. Prefer the latter, then
     // overlay program1 resources without losing shared update assets.

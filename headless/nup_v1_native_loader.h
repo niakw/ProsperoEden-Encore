@@ -53,6 +53,10 @@ public:
 private:
     // Use the actual common NPDM parser before exposing a program ID or boot.
     Loader::ResultStatus ValidateProgramIdentity(u64& program_id) const;
+    // A same-ID application update may carry the authored Switch 2 Edition
+    // NACP while title/icon display metadata still comes from the base.
+    // Select control bytes independently; NPDM remains program identity.
+    const PackageMetadata* SelectControlMetadata(u64 program_id) const;
     explicit NupAppLoader(FileSys::VirtualFile source);
     std::shared_ptr<Mount> mount_;
     std::optional<std::uint64_t> nacp_aoc_base_id_;

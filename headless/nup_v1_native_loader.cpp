@@ -70,6 +70,31 @@ NupAppLoader::~NupAppLoader() {
     ForgetActiveAddOns(this);
 }
 
+const PackageMetadata* NupAppLoader::SelectControlMetadata(u64 program_id) const {
+    if (!mount_) return nullptr;
+
+    // Lichii #2329: same-ID Switch 2 Editions can keep the base ApplicationId
+    // while the booted update carries the authored Ounce NACP. Do not replace
+    // title/icon metadata globally: only the control blob follows the newest
+    // exact-program update. Cross-platform 01/04 selection remains NPDM-owned.
+    const auto& packages = mount_->Packages();
+    std::optional<std::size_t> newest_update;
+    for (std::size_t i = 0; i < packages.size(); ++i) {
+        const auto& package = packages[i];
+        if (package.kind == 1 && package.title_id == program_id &&
+            (!newest_update || package.version > packages[*newest_update].version)) {
+            newest_update = i;
+        }
+    }
+    if (newest_update) {
+        if (const auto* metadata = mount_->MetadataOf(*newest_update);
+            metadata && metadata->control_nacp.size() == sizeof(FileSys::RawNACP)) {
+            return metadata;
+        }
+    }
+    return mount_->ApplicationMetadata();
+}
+
 std::unique_ptr<NupAppLoader> NupAppLoader::Open(FileSys::VirtualFile source,
                                                  std::string* error) {
     if (error) error->clear();
@@ -104,9 +129,11 @@ std::unique_ptr<NupAppLoader> NupAppLoader::Open(FileSys::VirtualFile source,
     static_assert(aoc_offset + sizeof(std::uint64_t) <= sizeof(FileSys::RawNACP));
 
     const std::vector<std::uint8_t>* nacp_data = nullptr;
-    if (const auto* metadata = loader->mount_->ApplicationMetadata();
+    if (const auto* metadata = loader->SelectControlMetadata(validated_program_id);
         metadata && metadata->control_nacp.size() == sizeof(FileSys::RawNACP)) {
-        nacp_data = &metadata->control_nacp; // TLV wins over extracted tree
+        // The newest exact-program update control wins over base control.
+        // Title/icon display metadata remains independently base-preferred.
+        nacp_data = &metadata->control_nacp;
     }
     std::vector<std::uint8_t> extracted_nacp;
     // Validate the ExeFS NACP even when a TLV overrides it. The *vendor*
@@ -350,7 +377,7 @@ Loader::ResultStatus NupAppLoader::ReadControlData(FileSys::NACP& out_control) {
     const auto status = ValidateProgramIdentity(program_id);
     if (status != Loader::ResultStatus::Success) return status;
     std::vector<u8> bytes;
-    if (const auto* metadata = mount_->ApplicationMetadata();
+    if (const auto* metadata = SelectControlMetadata(program_id);
         metadata && metadata->control_nacp.size() == sizeof(FileSys::RawNACP)) {
         bytes = metadata->control_nacp;
     } else {

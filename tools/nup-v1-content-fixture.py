@@ -312,6 +312,31 @@ def nacp_aoc_fixture(*, extracted: bool = False) -> bytes:
     ])
 
 
+def update_nacp_precedence_fixture() -> bytes:
+    """Same-ID application update control must override legacy base control."""
+    title = 0x0100123400000000
+    base_nacp = bytearray(0x4000)
+    update_nacp = bytearray(0x4000)
+    struct.pack_into("<Q", base_nacp, 0x3070, title + 0x1000)
+    struct.pack_into("<Q", update_nacp, 0x3070, title + 0x3000)
+    return build([
+        {"title_id": title, "version": 0, "kind": 0,
+         "metadata": {0x0002: bytes(base_nacp), 0x0005: b"Base display title"},
+         "files": {
+             "exefs/main": b"base-main",
+             "exefs/main.npdm": b"base-npdm",
+             "romfs/state.bin": b"base",
+         }},
+        {"title_id": title, "version": 393216, "kind": 1,
+         "metadata": {0x0002: bytes(update_nacp), 0x0005: b"Update display title"},
+         "files": {
+             "exefs/main": b"latest-main",
+             "exefs/main.npdm": b"latest-npdm",
+             "romfs/state.bin": b"update",
+         }},
+    ])
+
+
 def corrupt_extracted_nacp_fixture() -> bytes:
     """Correct TOC/UUID, but the SHA-256 of extracted control.nacp fails."""
     blob = bytearray(nacp_aoc_fixture(extracted=True))

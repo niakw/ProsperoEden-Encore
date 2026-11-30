@@ -77,6 +77,8 @@ def main():
         nacp_aoc.write_bytes(content_module.nacp_aoc_fixture())
         nacp_extracted = temp / "nacp-extracted.nup"
         nacp_extracted.write_bytes(content_module.nacp_aoc_fixture(extracted=True))
+        update_nacp = temp / "nacp-update-precedence.nup"
+        update_nacp.write_bytes(content_module.update_nacp_precedence_fixture())
         corrupt_nacp = temp / "nacp-corrupt.nup"
         corrupt_nacp.write_bytes(content_module.corrupt_extracted_nacp_fixture())
         short_nacp = temp / "nacp-short.nup"
@@ -162,7 +164,7 @@ def main():
              str(short_nacp), str(valid_compressed),
              str(overlong_compressed), str(partial_compressed),
              str(oversized_icon), str(large_raw), str(edition), str(paired_edition), str(native_only_edition), str(mixed_edition),
-             str(native_base_legacy_update)],
+             str(native_base_legacy_update), str(update_nacp)],
             check=False, capture_output=True, text=True)
         # Preserve the fail-closed exit but expose the C++ assertion that
         # selected the aborting fixture; CalledProcessError previously hid it.

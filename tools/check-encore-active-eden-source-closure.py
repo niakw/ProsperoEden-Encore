@@ -103,6 +103,12 @@ def assert_compile_graph(compile_commands: Path, staged: Path) -> None:
     bad = []
     staged_sources = 0
     verified = {}
+    # A logical Eden TU may be selected either from the staged source-complete
+    # tree or directly from vendor/encore-active, but never from both.  The
+    # latter is still used by a few specialized PS5 selectors.  Mixing the two
+    # roots for one relative path compiles the same logical owner twice and can
+    # survive source-only checks until link/runtime.
+    logical_owner_roots: dict[Path, set[str]] = {}
     forbidden_pattern = re.compile(r"(?:^|[/=])vendor/sources/eden/")
     for row in rows:
         directory = Path(row.get("directory") or compile_commands.parent)
@@ -121,6 +127,7 @@ def assert_compile_graph(compile_commands: Path, staged: Path) -> None:
         if inside(source, staged_real):
             staged_sources += 1
             relative = source.relative_to(staged_real)
+            logical_owner_roots.setdefault(relative, set()).add("staged")
             canonical = active_real / relative
             if not canonical.is_file():
                 bad.append(("staged-path-not-active", str(relative)))
@@ -134,16 +141,28 @@ def assert_compile_graph(compile_commands: Path, staged: Path) -> None:
             if not verified[key]:
                 bad.append(("staged-byte-drift", str(relative)))
         elif inside(source, active_real):
-            # Direct maintained owners are valid; they already originate from
-            # the canonical active tree.
-            pass
+            # Direct maintained owners are valid only when the same logical TU
+            # is not also compiled from the source-complete staged tree.
+            relative = source.relative_to(active_real)
+            logical_owner_roots.setdefault(relative, set()).add("direct-active")
         if len(bad) >= 50:
             break
+    duplicate_logical_owners = sorted(
+        (str(relative), sorted(roots))
+        for relative, roots in logical_owner_roots.items()
+        if len(roots) > 1
+    )
+    if duplicate_logical_owners:
+        bad.extend(
+            ("logical-owner-multi-root", f"{relative}: {','.join(roots)}")
+            for relative, roots in duplicate_logical_owners[:50]
+        )
     assert staged_sources > 0, "compile_commands contains no staged Eden sources"
     assert not bad, ("native compile graph escaped encore-active Eden", bad)
     print(
         f"ENCORE_ACTIVE_EDEN_COMPILE_GRAPH_PASS rows={len(rows)} "
-        f"staged_sources={staged_sources} direct_active_allowed=1 frozen=0"
+        f"staged_sources={staged_sources} direct_active_allowed=1 "
+        f"logical_multi_root=0 frozen=0"
     )
 
 def main() -> int:

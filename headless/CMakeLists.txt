@@ -5198,64 +5198,14 @@ if(PS5_NATIVE)
     target_link_libraries(core PRIVATE libzstd_static)
 endif()
 
-# Canonical same-path owner finalizer.
-#
-# vendor/encore-active/README.md requires that when the frozen Eden tree and
-# encore-active contain the same logical source path, the maintained
-# encore-active translation unit is the one compiled.  Headers already use
-# the maintained root first; leaving the matching upstream .cpp/.c selected
-# creates a mixed ABI and was proven by the native build (BTM/FSP/VI/etc.).
-# Run this only after all narrower reviewed replacements so it cannot pre-empt
-# their setup, and fail on duplicate owners instead of silently de-duplicating.
-if(PS5_NATIVE)
-    function(eden_finalize_same_path_overrides target logical_root)
-        if(NOT TARGET ${target})
-            return()
-        endif()
-        get_target_property(eden_owner_sources ${target} SOURCES)
-        if(NOT eden_owner_sources)
-            return()
-        endif()
-        set(eden_owner_final "")
-        set(eden_owner_replaced 0)
-        foreach(eden_owner_source IN LISTS eden_owner_sources)
-            set(eden_owner_selected "${eden_owner_source}")
-            if(NOT IS_ABSOLUTE "${eden_owner_source}"
-               AND NOT "${eden_owner_source}" MATCHES "^\\$<")
-                set(eden_owner_candidate
-                    "${PORT_ROOT}/vendor/encore-active/eden/src/${logical_root}/${eden_owner_source}")
-                if(EXISTS "${eden_owner_candidate}")
-                    set(eden_owner_selected "${eden_owner_candidate}")
-                    math(EXPR eden_owner_replaced "${eden_owner_replaced} + 1")
-                endif()
-            endif()
-            list(APPEND eden_owner_final "${eden_owner_selected}")
-        endforeach()
-
-        set(eden_owner_unique "${eden_owner_final}")
-        list(REMOVE_DUPLICATES eden_owner_unique)
-        list(LENGTH eden_owner_final eden_owner_final_count)
-        list(LENGTH eden_owner_unique eden_owner_unique_count)
-        if(NOT eden_owner_final_count EQUAL eden_owner_unique_count)
-            message(FATAL_ERROR
-                "Duplicate Encore/upstream owner after canonical selection: ${target}")
-        endif()
-
-        set_property(TARGET ${target} PROPERTY SOURCES "${eden_owner_final}")
-        message(STATUS
-            "Encore canonical same-path owners: ${target} replaced ${eden_owner_replaced}")
-    endfunction()
-
-    eden_finalize_same_path_overrides(common "common")
-    eden_finalize_same_path_overrides(core "core")
-    eden_finalize_same_path_overrides(audio_core "audio_core")
-    eden_finalize_same_path_overrides(hid_core "hid_core")
-    eden_finalize_same_path_overrides(input_common "input_common")
-    eden_finalize_same_path_overrides(network "network")
-    eden_finalize_same_path_overrides(shader_recompiler "shader_recompiler")
-    eden_finalize_same_path_overrides(video_core "video_core")
-    eden_finalize_same_path_overrides(dynarmic "dynarmic/src/dynarmic")
-endif()
+# Same-path Encore files are NOT activated by presence alone.
+# Native HLE/core overrides are selected explicitly by
+# vendor/encore-active/eden/native-hle-overrides.cmake and the reviewed
+# specialized selectors above. This preserves the canonical active tree while
+# avoiding the broad source sweep removed by vendor 9e30408d after FC27
+# regression. The configuration-only HLE owner gate proves native/non-native
+# ownership for the declaration/definition mismatches exposed by run
+# 46329077745.
 
 # Final shipping owner check: run AFTER every encore-active replacement.
 # The launcher uses GL even when the guest uses RADV; G21 is a shared owner.

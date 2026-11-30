@@ -12,6 +12,9 @@ import tempfile
 root = Path(__file__).resolve().parents[3]
 module = root / "vendor/encore-active/eden/native-hle-overrides.cmake"
 assert module.is_file()
+engine_cmake = (root / "headless/CMakeLists.txt").read_text()
+assert "eden_finalize_same_path_overrides" not in engine_cmake
+assert "encore_select_active_existing_sources" not in module.read_text()
 cmake = shutil.which("cmake")
 assert cmake, "CMake must be installed on the host CI runner"
 
@@ -30,6 +33,25 @@ pinned = (
     "hle/service/nvdrv/devices/nvhost_vic.cpp",
     "hle/service/friend/friend.cpp",
     "hle/service/friend/friend_interface.cpp",
+    "hle/service/btm/btm_system_core.cpp",
+    "hle/service/filesystem/fsp/fs_i_file.cpp",
+    "hle/service/filesystem/fsp/fs_i_filesystem.cpp",
+    "hle/service/filesystem/fsp/fs_i_save_data_info_reader.cpp",
+    "hle/service/glue/notif.cpp",
+    "hle/service/hid/hid.cpp",
+    "hle/service/hid/irs.cpp",
+    "hle/service/ldn/system_local_communication_service.cpp",
+    "hle/service/ns/content_management_interface.cpp",
+    "hle/service/ns/query_service.cpp",
+    "hle/service/psc/ovln/receiver_service.cpp",
+    "hle/service/psc/ovln/receiver.cpp",
+    "hle/service/psc/ovln/sender_service.cpp",
+    "hle/service/psc/ovln/sender.cpp",
+    "hle/service/psc/psc.cpp",
+    "hle/service/ptm/psm.cpp",
+    "hle/service/set/system_settings_server.cpp",
+    "hle/service/vi/application_display_service.cpp",
+    "hle/service/vi/service_creator.cpp",
 )
 
 fixture = r"""
@@ -129,6 +151,45 @@ foreach(friend_file IN ITEMS friend.cpp friend_interface.cpp)
     else()
         if(friend_pinned_pos EQUAL -1 OR NOT friend_native_pos EQUAL -1)
             message(FATAL_ERROR "Non-native Friend owner wrong: ${friend_file} pinned=${friend_pinned_pos} active=${friend_native_pos}")
+        endif()
+    endif()
+endforeach()
+
+# These 19 declaration/definition pairs failed the real native compile when
+# active headers were paired with upstream translation units (run 46329077745).
+# They are explicit native overrides only; non-native keeps the pinned source.
+set(proven_native_hle
+    "hle/service/btm/btm_system_core.cpp"
+    "hle/service/filesystem/fsp/fs_i_file.cpp"
+    "hle/service/filesystem/fsp/fs_i_filesystem.cpp"
+    "hle/service/filesystem/fsp/fs_i_save_data_info_reader.cpp"
+    "hle/service/glue/notif.cpp"
+    "hle/service/hid/hid.cpp"
+    "hle/service/hid/irs.cpp"
+    "hle/service/ldn/system_local_communication_service.cpp"
+    "hle/service/ns/content_management_interface.cpp"
+    "hle/service/ns/query_service.cpp"
+    "hle/service/psc/ovln/receiver_service.cpp"
+    "hle/service/psc/ovln/receiver.cpp"
+    "hle/service/psc/ovln/sender_service.cpp"
+    "hle/service/psc/ovln/sender.cpp"
+    "hle/service/psc/psc.cpp"
+    "hle/service/ptm/psm.cpp"
+    "hle/service/set/system_settings_server.cpp"
+    "hle/service/vi/application_display_service.cpp"
+    "hle/service/vi/service_creator.cpp"
+)
+foreach(proven IN LISTS proven_native_hle)
+    set(proven_active "${PORT_ROOT}/vendor/encore-active/eden/src/core/${proven}")
+    list(FIND selected "${proven}" proven_pinned_pos)
+    list(FIND selected "${proven_active}" proven_active_pos)
+    if(PS5_NATIVE)
+        if(NOT proven_pinned_pos EQUAL -1 OR proven_active_pos EQUAL -1)
+            message(FATAL_ERROR "Proven native HLE owner wrong: ${proven} pinned=${proven_pinned_pos} active=${proven_active_pos}")
+        endif()
+    else()
+        if(proven_pinned_pos EQUAL -1 OR NOT proven_active_pos EQUAL -1)
+            message(FATAL_ERROR "Non-native proven HLE owner wrong: ${proven} pinned=${proven_pinned_pos} active=${proven_active_pos}")
         endif()
     endif()
 endforeach()

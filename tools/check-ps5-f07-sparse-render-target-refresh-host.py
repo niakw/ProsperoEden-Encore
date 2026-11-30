@@ -21,10 +21,13 @@ invocation="python3 -B tools/check-ps5-f07-sparse-render-target-refresh-host.py"
 assert invocation in fast and invocation in pre
 ast.parse(generator)
 assert "F07 sparse clean render-target refresh using active attachment mask" in generator
-start="void TextureCache<P>::UpdateRenderTargets(bool is_clear) {"
+legacy_start="void TextureCache<P>::UpdateRenderTargets(bool is_clear) {"
+canonical_start="void TextureCache<P>::UpdateRenderTargets(bool is_clear, u32 clear_layers) {"
 end="\n    const VideoCommon::RenderTargets previous_render_targets = render_targets;"
 def clean(source):
-    assert source.count(start)==source.count(end)==1
+    starts=[s for s in (legacy_start,canonical_start) if source.count(s)==1]
+    assert len(starts)==1 and source.count(end)==1
+    start=starts[0]
     section=source[source.index(start):source.index(end,source.index(start))]
     return section[section.index("    if (!flags[Dirty::RenderTargets]) {"):]
 original=clean(pinned)
@@ -35,8 +38,8 @@ assert updated == shadow, "selected native sparse render-target owner drift"
 assert "#include <bit>" in selected
 assert "std::countr_zero(active_colors)" in updated
 assert "std::countr_zero(active_colors)" not in original
-assert updated.count("PrepareImageView(color_buffer_id, true, is_clear && IsFullClear(color_buffer_id));")==2
-assert updated.count("PrepareImageView(depth_buffer_id, true, is_clear && IsFullClear(depth_buffer_id));")==2
+assert updated.count("PrepareImageView(color_buffer_id, true, is_clear && IsFullClear(color_buffer_id, static_cast<u32>(index)));")==2
+assert updated.count("PrepareImageView(depth_buffer_id, true, is_clear && IsFullClear(depth_buffer_id, ClearDepthSlot));")==2
 assert updated.count("if (!flags[Dirty::RenderTargets])")==1
 assert updated.count("return;")==1
 assert "const VideoCommon::RenderTargets previous_render_targets = render_targets;" in native
@@ -53,6 +56,7 @@ cpp=r"""
 using u32=std::uint32_t;
 using ImageViewId=std::uint32_t;
 constexpr std::size_t NUM_RT=8;
+constexpr u32 ClearDepthSlot=static_cast<u32>(NUM_RT);
 namespace Dirty { enum {RenderTargets=0}; }
 struct RenderTargets {
  std::array<ImageViewId,NUM_RT> color_buffer_ids{};
@@ -71,7 +75,7 @@ struct Fixture {
  std::vector<ImageViewId> cleared{};
  unsigned full_clear_calls{};
  unsigned dirty_passes{};
- bool IsFullClear(ImageViewId id){++full_clear_calls;return id==25 || id==71;}
+ bool IsFullClear(ImageViewId id,u32 slot){assert(slot<=ClearDepthSlot);++full_clear_calls;return id==25 || id==71;}
  void PrepareImageView(ImageViewId id,bool modified,bool clear) {
   assert(modified);
   attempts.push_back(id);

@@ -89,7 +89,7 @@ print("NVDEC_EAGAIN_NATIVE_SELECTED_SOURCE_RECEIPT_PASS",
 assert blob(ORIG_VIC)=="1a89f3de06981f95be9e5dc743a7c36b8ab6c4cf"
 if CAND_VIC.exists():
     assert CAND_SOURCE.is_file() and CAND_HEADER.is_file()
-    assert blob(CAND_VIC)=="178d361bc3b5e9a0bf6ca9fa579d49df7ab72935"
+    assert blob(CAND_VIC)=="247aa48bc83295c41ecd9a573a9f5f4df1bab132"
     vic_text=CAND_VIC.read_text()
     ff_text=CAND_SOURCE.read_text()
     assert vic_text.count("EDEN_NVDEC_STAGE stage=vic_input")==2
@@ -125,7 +125,7 @@ if CAND_VIC.exists():
     assert vic_text.count("_mm_loadu_si128(") == 21
     assert vic_text.count("_mm_storeu_si128(") == 18
     assert vic_text.count("CheckedVicPlane(") == 4
-    assert "out_chroma_stride < (static_cast<u64>(surface_width) + 1) / 2 * 2" in vic_text
+    # Reviewed successor fbb83ba0 keeps borrowed guest-plane backing stable by\n    # clearing scratch growth without resizing it while a scoped span can borrow it.\n    assert vic_text.count("ResizeCleared(") == 3\n    assert "out_chroma_stride < (static_cast<u64>(surface_width) + 1) / 2 * 2" in vic_text
     assert "out_chroma_height < (static_cast<u64>(surface_height) + 1) / 2" in vic_text
     assert "for (; x + 1 < surface_width; x += 2)" in vic_text
     assert "if (x < surface_width) {" in vic_text

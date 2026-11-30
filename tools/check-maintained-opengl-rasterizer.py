@@ -38,6 +38,14 @@ unmap_body = unmap_body.replace(unmap_before, unmap_after, 1)
 baseline = unmap_prefix + unmap_sig + unmap_body + unmap_next + unmap_suffix
 assert baseline.split(unmap_sig, 1)[1].split(unmap_next, 1)[0].count(unmap_after) == 1
 
+# Lichii #2719 / Encore clear-target correctness: the clear call already knows
+# layer_count and must pass it to TextureCache so only actually-written layers
+# can suppress their pending upload.
+clear_before = "    texture_cache.UpdateRenderTargets(true);\n"
+clear_after = "    texture_cache.UpdateRenderTargets(true, layer_count);\n"
+assert baseline.count(clear_before) == 1
+baseline = baseline.replace(clear_before, clear_after, 1)
+
 assert (maintained / "gl_rasterizer.cpp").read_text() == baseline
 dev = "#include \"dev_render_passes.inc\"\n#include \"performance.h\"\n" + baseline
 assert dev.count("        static unsigned traced_draws{};") == 1

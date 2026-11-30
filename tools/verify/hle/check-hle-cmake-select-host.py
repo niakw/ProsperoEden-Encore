@@ -31,6 +31,7 @@ pinned = (
     "hle/service/nvdrv/core/syncpoint_manager.cpp",
     "hle/service/nvdrv/devices/nvhost_nvdec.cpp",
     "hle/service/nvdrv/devices/nvhost_vic.cpp",
+    "hle/service/nvdrv/devices/nvhost_ctrl.cpp",
     "hle/service/friend/friend.cpp",
     "hle/service/friend/friend_interface.cpp",
     "hle/service/btm/btm_system_core.cpp",
@@ -54,6 +55,10 @@ pinned = (
     "hle/service/vi/service_creator.cpp",
 )
 
+video_pinned = (
+    "host1x/codecs/h264.cpp",
+)
+
 fixture = r"""
 cmake_minimum_required(VERSION 3.20)
 project(HleSelection LANGUAGES CXX)
@@ -62,8 +67,12 @@ set(PORT_BUILD_DIR "${CMAKE_BINARY_DIR}/headless")
 add_library(core STATIC
 @PINNED@
 )
+add_library(video_core STATIC
+@VIDEO_PINNED@
+)
 include("${PORT_ROOT}/vendor/encore-active/eden/native-hle-overrides.cmake")
 get_target_property(selected core SOURCES)
+get_target_property(video_selected video_core SOURCES)
 # A native-only NVDRV pool replaces the pinned owner when PS5_NATIVE is ON.
 set(sync_pinned "hle/service/nvdrv/core/syncpoint_manager.cpp")
 set(sync_native "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/nvdrv/core/syncpoint_manager.cpp")
@@ -120,7 +129,7 @@ endforeach()
 # core list aligned with the explicit production selectors and verify both
 # directions so this fixture cannot fail merely because a reviewed owner was
 # added to native-hle-overrides.cmake.
-foreach(device_file IN ITEMS nvhost_nvdec.cpp nvhost_vic.cpp)
+foreach(device_file IN ITEMS nvhost_nvdec.cpp nvhost_vic.cpp nvhost_ctrl.cpp)
     set(device_pinned "hle/service/nvdrv/devices/${device_file}")
     set(device_native "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/${device_file}")
     list(FIND selected "${device_pinned}" device_pinned_pos)
@@ -135,6 +144,22 @@ foreach(device_file IN ITEMS nvhost_nvdec.cpp nvhost_vic.cpp)
         endif()
     endif()
 endforeach()
+
+# H264 is a video_core native-only safety owner. Exercise the exact logical
+# path so a renamed/retired codec source fails instead of being silently skipped.
+set(h264_pinned "host1x/codecs/h264.cpp")
+set(h264_native "${PORT_ROOT}/vendor/encore-active/eden/src/video_core/host1x/codecs/h264.cpp")
+list(FIND video_selected "${h264_pinned}" h264_pinned_pos)
+list(FIND video_selected "${h264_native}" h264_native_pos)
+if(PS5_NATIVE)
+    if(NOT h264_pinned_pos EQUAL -1 OR h264_native_pos EQUAL -1)
+        message(FATAL_ERROR "Native H264 owner wrong: pinned=${h264_pinned_pos} active=${h264_native_pos}")
+    endif()
+else()
+    if(h264_pinned_pos EQUAL -1 OR NOT h264_native_pos EQUAL -1)
+        message(FATAL_ERROR "Non-native H264 owner wrong: pinned=${h264_pinned_pos} active=${h264_native_pos}")
+    endif()
+endif()
 
 # The unified Friend/GameChat owner is native-only as well. Exercise both
 # complete translation units so native-hle-overrides.cmake cannot silently
@@ -223,13 +248,16 @@ message(STATUS "ENCORE_HLE_CMAKE_SELECTION_PASS native=${PS5_NATIVE} blocking=${
 
 with tempfile.TemporaryDirectory(prefix="encore-hle-cmake-") as td:
     project = Path(td)
-    for file in pinned:
+    for file in (*pinned, *video_pinned):
         dest = project / file
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text("int encore_stub() { return 0; }\n")
     members = "\n".join(f"    {relative}" for relative in pinned)
+    video_members = "\n".join(f"    {relative}" for relative in video_pinned)
     (project / "CMakeLists.txt").write_text(
-        fixture.replace("@ROOT@", root.as_posix()).replace("@PINNED@", members)
+        fixture.replace("@ROOT@", root.as_posix())
+               .replace("@PINNED@", members)
+               .replace("@VIDEO_PINNED@", video_members)
     )
     for native in ("OFF", "ON"):
         for blocking in ("OFF", "ON"):

@@ -23,7 +23,10 @@ assert active == original.replace(old, new), "active native CMake has unreviewed
 assert '("src/CMakeLists.txt",b"-Wno-error-all>",b"-Wno-error=all>")' in installer
 assert '("src/common/scm_rev.cpp.in"' in installer
 assert 'assert current==old' in installer
-assert 'python3 -B tools/install-vendored-eden-build-flags.py "$eden"' in stager
+assert 'python3 -B tools/install-vendored-eden-build-flags.py "$eden"' not in stager
+assert 'active_eden="$root/vendor/encore-active/eden"' in stager
+assert 'cp -a "$active_eden/." "$eden/"' in stager
+assert 'python3 -B tools/check-encore-active-eden-source-closure.py --staged "$eden"' in stager
 assert 'CMAKE_PROJECT_yuzu_INCLUDE="$root/headless/inject.cmake"' in builder
 # Native platform identity is inherited before target creation. Host builds
 # do not load the PS5 toolchain; never define PS5_NATIVE=0 because #ifdef
@@ -45,4 +48,4 @@ if clang:
     assert run.returncode == 0, run.stderr
     assert "unknown" not in run.stderr.casefold(), run.stderr
 print("PASS: complete tracked native CMake fork matches upstream except one supported Clang flag")
-print("PASS: existing native stage installs tracked CMake and SCM forks with drift rejection")
+print("PASS: source-complete active Eden stages tracked CMake directly; retired installer stays oracle-only")

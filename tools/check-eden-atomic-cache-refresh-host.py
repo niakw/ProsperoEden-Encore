@@ -14,9 +14,10 @@ spec = importlib.util.spec_from_file_location("atomic_cache", script)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 prep = (root / "tools/prepare-build.sh").read_text()
-assert 'python3 -B "$root/tools/refresh-eden-atomic-source-cache.py" "$scratch"' in prep
-assert prep.index("refresh-eden-atomic-source-cache.py") < prep.index(
-    'if [[ ! -f $eden/CMakeLists.txt ]]; then')
+assert 'python3 -B "$root/tools/refresh-eden-atomic-source-cache.py" "$scratch"' not in prep
+assert 'active_eden="$root/vendor/encore-active/eden"' in prep
+assert 'cp -a "$active_eden/." "$eden/"' in prep
+assert 'python3 -B tools/check-encore-active-eden-source-closure.py --staged "$eden"' in prep
 def invoke(scratch, archive, owner, expect_success=True):
     cp = subprocess.run([sys.executable, "-B", str(script), str(scratch),
                          str(archive), str(owner)], capture_output=True, text=True, timeout=30)

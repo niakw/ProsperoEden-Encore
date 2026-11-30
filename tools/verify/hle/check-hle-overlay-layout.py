@@ -31,12 +31,17 @@ core_replace = function_body("encore_replace_core_source")
 video_replace = function_body("encore_replace_video_source")
 for body, target in ((core_replace, "core"), (video_replace, "video_core")):
     assert body.count(f"get_target_property(sources {target} SOURCES)") == 1
-    assert body.count("list(FIND sources") == 1
+    assert body.count("list(FIND sources") == 2
+    assert 'list(FIND sources "${pinned}" pinned_index)' in body
+    assert 'list(FIND sources "${maintained}" active_index)' in body
     assert body.count("list(REMOVE_ITEM sources") == 1
     assert body.count("list(APPEND sources") == 1
-    assert body.index("list(FIND sources") < body.index("list(REMOVE_ITEM sources")
+    assert "Duplicate " in body
+    assert "source owner moved or missing:" in body
+    assert "pinned_index EQUAL -1 AND active_index EQUAL -1" in body
+    assert "NOT pinned_index EQUAL -1 AND NOT active_index EQUAL -1" in body
+    assert body.index('list(FIND sources "${pinned}" pinned_index)') < body.index("list(REMOVE_ITEM sources")
     assert body.index("list(REMOVE_ITEM sources") < body.index("list(APPEND sources")
-    assert 'message(FATAL_ERROR "Pinned ' in body
 assert "if(EDEN_BLOCKING_GUEST_CONTEXT_LOCKS)" in module
 assert "if(PS5_NATIVE)" in module
 assert 'target_include_directories(core BEFORE PUBLIC "${_encore_sync_root}")' in module

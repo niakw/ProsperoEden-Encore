@@ -36,13 +36,13 @@ native_version="$(python3 -B "$root/tools/ci/native-content-version.py" "$build_
 bash tools/build-core-fixture.sh
 scratch=$(cat .local/headless-cache)
 [[ "$scratch" == "${XDG_CACHE_HOME:-$HOME/.cache}"/ps5-eden-headless.* && "$(cd -- "$(cat "$scratch/owner")" && pwd -P)" == "$root" ]]
-# Static release preflight has no extracted Eden source yet. At this later
-# native stage, enforce patch applicability to the actual pinned upstream.
+# Static release preflight can run before the active Eden tree is staged.
+# At the native stage, verify the exact source-complete encore-active owners.
 if [[ ${EDEN_SKIP_SOURCE_CHECKS:-0} != 1 && ${EDEN_SKIP_PREBUILD_SOURCE_CHECKS:-0} != 1 ]]; then
-    python3 -B "$root/tools/check-dummy-thread-waits.py" --require-pinned-source
-    python3 -B "$root/tools/check-dynarmic-icache.py" --require-pinned-source
+    python3 -B "$root/tools/check-dummy-thread-waits.py" --require-active-source
+    python3 -B "$root/tools/check-dynarmic-icache.py" --require-active-source
 fi
-# Cache the read-only native dependency trees beside the upstream sources.
+# Cache the read-only native dependency trees beside the active Eden sources.
 # Repeated header checks across /mnt/c took minutes before compilation began.
 if [[ ! -f "$scratch/sdk/.complete" ]]; then
     mkdir -p "$scratch/sdk"

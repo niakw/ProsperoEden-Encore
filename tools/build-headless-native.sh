@@ -195,8 +195,7 @@ print(f"ENCORE_NATIVE_PLATFORM_GRAPH_PASS targets={len(seen)}")
 PY_NATIVE_PLATFORM
 
 python3 -B "$root/headless/check_slab_lifetime.py" \
-    "$scratch/native-local/headless/include/core/hle/kernel/slab_helpers.h" \
-    "$root/vendor/sources/eden/src/core/hle/kernel/slab_helpers.h"
+    "$scratch/native-local/headless/include/core/hle/kernel/slab_helpers.h"
 
 # All authored Python generators must parse before expensive native translation.
 # This does not run tests or execute any generator side effects.
@@ -211,7 +210,7 @@ fi
 # expensive native compile. A stale source extraction should fail in minutes, not after a 40-minute
 # build. Development builds intentionally skip these release-shape checks.
 if [[ ${EDEN_SKIP_SOURCE_CHECKS:-0} != 1 && ${EDEN_SKIP_PREBUILD_SOURCE_CHECKS:-0} != 1 ]]; then
-    python3 -B "$root/headless/check_audio_shutdown.py" "$scratch/native-local/headless/core.cpp" "$root/vendor/sources/eden/src/core/core.cpp"
+    python3 -B "$root/headless/check_audio_shutdown.py" "$scratch/native-local/headless/core.cpp"
     python3 -B "$root/tools/check-load-failure.py"
     python3 -B "$root/tools/check-legacy-migration.py"
     python3 -B "$root/tools/check-storage-contract.py"

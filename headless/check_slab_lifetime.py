@@ -6,7 +6,9 @@ import resource
 import sys
 import tempfile
 
+root = Path(__file__).resolve().parents[1]
 source = Path(sys.argv[1]).read_text()
+historical = (root / 'vendor/sources/eden/src/core/hle/kernel/slab_helpers.h').read_text()
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 with tempfile.TemporaryDirectory(prefix='eden-slab-lifetime-') as temp:
     folder = Path(temp)
@@ -83,11 +85,10 @@ int main() {
     subprocess.run(['clang++-18', '-std=c++20', '-I', str(folder),
                     str(folder / 'check.cpp'), '-o', str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
-    if len(sys.argv) == 3:
-        (headers / 'slab_helpers.h').write_text(Path(sys.argv[2]).read_text())
-        subprocess.run(['clang++-18', '-std=c++20', '-I', str(folder),
-                        str(folder / 'check.cpp'), '-o', str(binary)], check=True)
-        old = subprocess.run([str(binary)], capture_output=True, text=True)
-        assert old.returncode == -6 and 'state.post == initialized' in old.stderr, old
-        print('Original cleanup order rejected by lifetime check PASS')
+    (headers / 'slab_helpers.h').write_text(historical)
+    subprocess.run(['clang++-18', '-std=c++20', '-I', str(folder),
+                    str(folder / 'check.cpp'), '-o', str(binary)], check=True)
+    old = subprocess.run([str(binary)], capture_output=True, text=True)
+    assert old.returncode == -6 and 'state.post == initialized' in old.stderr, old
+    print('Original cleanup order rejected by lifetime check PASS')
 print('Both slab helpers preserve host lifetime through cleanup PASS')

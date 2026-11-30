@@ -15,7 +15,9 @@ def check(text):
     assert offsets == sorted(offsets), 'Audio callbacks outlive service owners'
 
 if __name__ == '__main__':
-    fixed, original = (Path(name).read_text() for name in sys.argv[1:])
+    root = Path(__file__).resolve().parents[1]
+    fixed = Path(sys.argv[1]).read_text()
+    original = (root / 'vendor/sources/eden/src/core/core.cpp').read_text()
     check(fixed)
     for bad in (original, fixed.replace('GameSettings::LoadOverrides(params.program_id,',
             'GameSettings::LoadOverrides(program_id,'), fixed.replace('if (audio_core) audio_core->Shutdown();', '').replace(

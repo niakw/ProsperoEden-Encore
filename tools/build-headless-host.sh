@@ -79,8 +79,7 @@ cmake -S "$eden" -B "$scratch/build" -G Ninja \
     -DSDL_UNIX_CONSOLE_BUILD=ON -DSDL_X11=OFF -DSDL_WAYLAND=OFF \
     -DSDL_OPENGL=OFF -DSDL_OPENGLES=OFF -DSDL_RENDER=OFF -DSDL_GPU=OFF
 python3 -B "$root/headless/check_slab_lifetime.py" \
-    "$scratch/build/headless/include/core/hle/kernel/slab_helpers.h" \
-    "$root/vendor/sources/eden/src/core/hle/kernel/slab_helpers.h"
+    "$scratch/build/headless/include/core/hle/kernel/slab_helpers.h"
 cmake --build "$scratch/build" --target eden-headless eden-romfs-check eden-devices-check eden-scalar-check eden-memory-check eden-ryujinx-check eden-shader-cache-check eden-mods-check eden-settings-check -j 6
 python3 -B "$root/tools/check-sparse-header.py" "$scratch/build"
 python3 -B "$root/tools/check-heap-growth.py"
@@ -89,7 +88,7 @@ python3 -B "$root/tools/check-encore-ncz-sources.py"
 python3 -B "$root/tools/check-ncz.py"
 "$scratch/build/bin/eden-scalar-check"
 "$scratch/build/bin/eden-memory-check"
-python3 -B "$root/headless/check_audio_shutdown.py" "$scratch/build/headless/core.cpp" "$root/vendor/sources/eden/src/core/core.cpp"
+python3 -B "$root/headless/check_audio_shutdown.py" "$scratch/build/headless/core.cpp"
 "$scratch/build/bin/eden-romfs-check"
 "$scratch/build/bin/eden-ryujinx-check"
 "$scratch/build/bin/eden-shader-cache-check"

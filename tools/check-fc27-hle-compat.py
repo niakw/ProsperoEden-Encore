@@ -18,9 +18,13 @@ ROOT = Path(__file__).resolve().parents[1]
 PIN = (ROOT / '.local/headless-cache').read_text().strip() if (ROOT / '.local/headless-cache').exists() else ''
 PATCH = ROOT / 'headless/backports/eden-fc27-hle-compat.patch'
 assert PATCH.is_file()
-source = Path(PIN) / 'source' if PIN else None
-if source is None or not (source / 'GIT-COMMIT').exists():
-    print('Universal HLE patch static markers only (no local pinned Eden source)')
+# The native scratch/source tree is now the source-complete Encore tree.
+# Historical patch replay must stay on the immutable upstream namespace;
+# the native cache remains useful only for the real compile database.
+source = ROOT / 'vendor/sources/eden'
+origin = source / 'VENDOR-ORIGIN.json'
+if not source.is_dir() or not origin.is_file():
+    print('Universal HLE patch static markers only (frozen Eden source unavailable)')
     s = PATCH.read_text()
     for term in ('LoadOpenContext', 'Ioctl', 'guest_addrin.len', 'Errno::INVAL'):
         assert term in s, term
@@ -29,7 +33,9 @@ if source is None or not (source / 'GIT-COMMIT').exists():
     # two existing handlers. Earlier CI incorrectly required this absent marker.
     print('Universal account/BSD/sockaddr patch markers: PASS')
     sys.exit(0)
-assert (source / 'GIT-COMMIT').read_text().strip() == '5f142c7926d0c7fcbbd0ce30794d72f638a43b2a'
+origin_data = json.loads(origin.read_text())
+assert origin_data['upstream_url'].endswith(
+    '/5f142c7926d0c7fcbbd0ce30794d72f638a43b2a.tar.gz')
 need = ('src/core/hle/service/acc/acc.h', 'src/core/hle/service/acc/acc.cpp',
         'src/core/hle/service/sockets/bsd.h', 'src/core/hle/service/sockets/bsd.cpp')
 with TemporaryDirectory(prefix='encore-fc27-hle-') as temp:
@@ -50,6 +56,7 @@ with TemporaryDirectory(prefix='encore-fc27-hle-') as temp:
     print('FC27 HLE pinned-source patch dry-run: 4/4 files PASS')
     if '--syntax' not in sys.argv:
         sys.exit(0)
+    assert PIN, 'Native cache unavailable for --syntax'
     db = Path(PIN) / 'native-local/compile_commands.json'
     assert db.is_file(), f'Native compile DB unavailable: {db}'
     entries = json.loads(db.read_text())

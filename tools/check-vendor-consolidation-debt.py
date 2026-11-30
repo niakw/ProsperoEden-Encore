@@ -2750,7 +2750,25 @@ for relative in (
     assert (root / relative).is_file(), ("untracked script entrypoint", relative)
     assert "`" + relative + "`" in inventory, ("script override not catalogued", relative)
 staging = (root / "tools/prepare-build.sh").read_text()
-assert 'python3 -B tools/install-active-core-backports.py "$eden"' in staging
+# Eden preparation is now a pure materialization of the source-complete active
+# tree.  Legacy installers below remain independent provenance/replay oracles;
+# none may mutate the production scratch source after the copy.
+for marker in (
+    'active_eden="$root/vendor/encore-active/eden"',
+    'cp -a "$active_eden/." "$eden/"',
+    'tools/check-encore-active-eden-source-closure.py --staged "$eden"',
+):
+    assert marker in staging, marker
+for obsolete in (
+    'install-active-core-backports.py "$eden"',
+    'install-vendored-eden-backports.py --repair-owned-cache "$eden"',
+    'install-vendored-eden-build-flags.py "$eden"',
+    'install-vendored-surface-lifecycle.py "$eden"',
+    'install-eden-header-hygiene.py "$eden"',
+    'stage-ps5-graphics-enums.py "$eden"',
+):
+    assert obsolete not in staging, ("legacy Eden scratch mutator still shipping", obsolete)
+
 active_core_installer = (root / "tools/install-active-core-backports.py").read_text()
 assert 'ACTIVE = ROOT / "vendor/encore-active/eden"' in active_core_installer
 assert "shutil.copyfile(maintained, tmp)" in active_core_installer
@@ -2758,7 +2776,6 @@ assert "maintained_bytes != new:" in active_core_installer
 assert "maintained_bytes.replace(header, b\"\").replace(" in active_core_installer
 assert "guest_counter, original_counter) != new" in active_core_installer
 assert "N76 modified unrelated native A64 source" in active_core_installer
-assert 'python3 -B tools/install-vendored-eden-backports.py --repair-owned-cache "$eden"' in staging
 cache_installer = (root / "tools/install-vendored-eden-backports.py").read_text()
 assert 'def is_owned_cached_source(destination:Path)->bool:' in cache_installer
 assert 'if current!=contract[\'upstream\'] and (' in cache_installer
@@ -2766,8 +2783,6 @@ assert 'saved_stale.get(rel)!=current' in cache_installer
 assert 'EDEN_STALE_SOURCE_PRESERVED' in cache_installer
 assert 'python3 -B tools/check-vendored-eden-cache-rebase-host.py' in (
     root / ".github/workflows/encore-core-preflight.yml").read_text()
-assert 'python3 -B tools/install-vendored-eden-build-flags.py "$eden"' in staging
-assert 'python3 -B tools/install-vendored-surface-lifecycle.py "$eden"' in staging
 assert 'tools/prepare-vulkan-port.py' not in vulkan
 radv_legacy = (root / "tools/patch-radv-wsi.py").read_text()
 assert "if not oracle:" in radv_legacy and "Legacy RADV source rewrite disabled" in radv_legacy

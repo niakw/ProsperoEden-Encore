@@ -24,6 +24,34 @@ for old,new in reversed(recycle_edits):
 for old,new in reversed(edits):
     assert previous.count(new)==1
     previous=previous.replace(new,old)
+
+# d4045653 changed only BankPool storage/lambda typing in this TU while
+# preserving TFBCounterStreamer::SyncWrites. Undo those two independent,
+# reviewed StableSlots call-site adaptations before checking the older
+# full-file oracle, then continue extracting the current SyncWrites below.
+stable_bank_successors = [
+    (
+        """        current_bank_id = bank_pool.ReserveBank(
+            [this](auto& queue, size_t index) { queue.emplace_back(device, scheduler, index); });""",
+        """        current_bank_id =
+            bank_pool.ReserveBank([this](std::deque<SamplesQueryBank>& queue, size_t index) {
+                queue.emplace_back(device, scheduler, index);
+            });""",
+    ),
+    (
+        """            current_bank_id = bank_pool.ReserveBank([this](auto& queue, size_t index) {
+                queue.emplace_back(scheduler, memory_allocator, index);
+            });""",
+        """            current_bank_id =
+                bank_pool.ReserveBank([this](std::deque<TFBQueryBank>& queue, size_t index) {
+                    queue.emplace_back(scheduler, memory_allocator, index);
+                });""",
+    ),
+]
+for successor, predecessor in stable_bank_successors:
+    assert previous.count(successor)==1
+    previous=previous.replace(successor,predecessor)
+
 blob=previous.encode()
 assert hashlib.sha1(b'blob '+str(len(blob)).encode()+b'\0'+blob).hexdigest()=='7a1857c575b5d197c94c533086f9e8a2c73ac731'
 def method(source):

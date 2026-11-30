@@ -44,6 +44,14 @@ thread=(staged/'src/core/hle/kernel/k_thread.cpp').read_text()
 # from KLightLock.
 assert 'cur_thread->RequestDummyThreadWait(m_kernel);' not in light
 assert 'cur_thread->ClearWaitQueue();' not in light
-assert 'if (m_wait_queue != nullptr)' in thread
+for method, end in (
+    ('void KThread::EndWait(', 'void KThread::CancelWait('),
+    ('void KThread::CancelWait(', 'void KThread::SetState('),
+):
+    assert thread.count(method) == 1 and thread.count(end) == 1, method
+    body = thread.split(method, 1)[1].split(end, 1)[0]
+    assert 'if (m_wait_queue == nullptr)' in body
+    assert 'ASSERT_MSG(false, "wait_queue is nullptr!");' in body
+    assert body.index('return;') < body.index('m_wait_queue->')
 assert 'this->SetState(kernel, ThreadState::Runnable);' in thread
-print('Dummy host-thread wait quarantine: PASS active_owner=1 unsafe_k_light_lock=absent')
+print('Dummy host-thread wait quarantine: PASS active_owner=1 null_guard=2 unsafe_k_light_lock=absent')

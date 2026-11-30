@@ -36,8 +36,14 @@ for relative in (
 
 light=(staged/'src/core/hle/kernel/k_light_lock.cpp').read_text()
 thread=(staged/'src/core/hle/kernel/k_thread.cpp').read_text()
-assert 'cur_thread->RequestDummyThreadWait(m_kernel);' in light
-assert 'cur_thread->ClearWaitQueue();' in light
+
+# The historical dummy-thread KLightLock workaround is deliberately quarantined:
+# install-active-core-backports.py never installs it into production.  The active
+# source may retain the independently reviewed null-wait-queue recovery in
+# KThread::EndWait, but it must not request/clear a stack-local dummy wait queue
+# from KLightLock.
+assert 'cur_thread->RequestDummyThreadWait(m_kernel);' not in light
+assert 'cur_thread->ClearWaitQueue();' not in light
 assert 'if (m_wait_queue != nullptr)' in thread
 assert 'this->SetState(kernel, ThreadState::Runnable);' in thread
-print('Dummy host-thread kernel wait active owner: PASS')
+print('Dummy host-thread wait quarantine: PASS active_owner=1 unsafe_k_light_lock=absent')

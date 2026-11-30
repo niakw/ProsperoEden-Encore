@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Audit the single vendor source-of-truth contract used by main.
 
-Unmodified upstream inputs stay under vendor/sources. Every maintained Encore
-override lives under vendor/encore-active and CMake selects those tracked bytes
-directly; build-time C++ fabrication/patching is forbidden. The vendor checkout
+Frozen upstream provenance stays under vendor/sources. For Eden, the maintained
+vendor/encore-active/eden tree is source-complete and is the only build source.
+CMake selects those tracked bytes directly; build-time C++ fabrication/patching
+is forbidden. The vendor checkout
 must match the engine gitlink, with no historical revision allowlist.
 """
 from pathlib import Path
@@ -32,6 +33,10 @@ assert not subprocess.check_output(
 # One layout contract, no per-revision SHA catalogue. sources/ is the frozen
 # dependency mirror; encore-active/ is the only maintained override tree.
 subprocess.check_call(["python3", "-B", "tools/check-source-tree-layout.py"], cwd=VENDOR)
+subprocess.check_call(
+    ["python3", "-B", "tools/check-encore-active-eden-source-closure.py"],
+    cwd=ROOT,
+)
 # The vendor's source-layout checker is the single owner of README/layout
 # wording. Do not duplicate prose markers here: this engine gate only verifies
 # that the selected build graph obeys that canonical contract.
@@ -80,11 +85,28 @@ assert 'write_derived("${PORT_BUILD_DIR}/gpu.cpp"' not in root_cmake
 
 # Discover modules recursively so a newly introduced indirect CMake owner
 # cannot hide outside today's documented top-level module list.
+active_eden_root = ROOT/"vendor/encore-active/eden"
+frozen_eden_root = ROOT/"vendor/sources/eden"
+active_modules = {
+    *(ROOT/"vendor/encore-active").rglob("*.cmake"),
+    *(ROOT/"vendor/encore-active").rglob("CMakeLists.txt"),
+}
+# encore-active/eden is source-complete, so mirrored upstream CMake files are
+# not Encore mutation owners. Audit only files that differ from the frozen
+# counterpart (or are Encore-only); other active dependency roots keep their
+# existing full audit.
+audited_active_modules = set()
+for path in active_modules:
+    if active_eden_root in path.parents:
+        relative = path.relative_to(active_eden_root)
+        frozen = frozen_eden_root / relative
+        if frozen.is_file() and frozen.read_bytes() == path.read_bytes():
+            continue
+    audited_active_modules.add(path)
 module_paths = {
     ROOT/"tools/ps5.cmake",
     *(ROOT/"headless").rglob("*.cmake"),
-    *(ROOT/"vendor/encore-active").rglob("*.cmake"),
-    *(ROOT/"vendor/encore-active").rglob("CMakeLists.txt"),
+    *audited_active_modules,
 }
 module_paths.discard(ROOT/"headless/CMakeLists.txt")
 

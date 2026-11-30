@@ -23,37 +23,20 @@ scratch=$(cat .local/headless-cache)
 [[ "$(cd -- "$(cat "$scratch/owner")" && pwd -P)" == "$root" ]] || { echo "Build cache $scratch belongs to another checkout" >&2; exit 1; }
 
 eden="$scratch/source"
-# R289: safely refresh the precise old C++20 atomic Eden source cache; retain
-# the pinned CPM downloads, SDK, RADV, ccache and native-object caches.
-python3 -B "$root/tools/refresh-eden-atomic-source-cache.py" "$scratch" \
-    "$root/.deps/eden-5f142c79.tar.gz" "$root"
-if [[ ! -f $eden/CMakeLists.txt ]]; then
-    step "Eden source"
-    mkdir -p "$eden"
-    tar -xzf .deps/eden-5f142c79.tar.gz --strip-components=1 -C "$eden"
-fi
+active_eden="$root/vendor/encore-active/eden"
+[[ -f "$active_eden/CMakeLists.txt" && -f "$active_eden/src/CMakeLists.txt" ]] || {
+    echo "Source-complete encore-active Eden tree missing" >&2
+    exit 1
+}
+step "Canonical source-complete Encore Eden tree"
+mkdir -p "$eden"
+# Preserve only the expensive third-party CPM cache. Every Eden-owned file is
+# replaced from encore-active so a stale upstream/cache owner can never survive.
+find "$eden" -mindepth 1 -maxdepth 1 ! -name '.cache' -exec rm -rf -- {} +
+cp -a "$active_eden/." "$eden/"
 printf '%s\n' '5f142c7926d0c7fcbbd0ce30794d72f638a43b2a' > "$eden/GIT-COMMIT"
-printf '%s\n' 'ps5-headless' > "$eden/GIT-REFSPEC"
-step "Versioned Encore Eden fork (43 audited shipping patches, 83 full sources)"
-python3 -B tools/install-vendored-eden-backports.py --repair-owned-cache "$eden"
-# Native build recipe is a fully versioned translation unit, not a string
-# replacement performed during CMake configure. Original Eden is immutable.
-python3 -B tools/install-vendored-eden-build-flags.py "$eden"
-# The tested I-cache and service-manager host-wait implementations are
-# always installed into the ACTIVE native core. This is source materialization,
-# not an environment-variable runtime opt-in or a debug-only wrapper.
-step "Always-on guest I-cache and host-service wait backports"
-python3 -B tools/install-active-core-backports.py "$eden" --repair-owned-cache
-python3 -B tools/install-active-core-backports.py "$eden" --check
-step "Two audited, warning-free shared Eden headers (original pin unchanged)"
-python3 -B tools/install-eden-header-hygiene.py "$eden"
-python3 -B tools/install-eden-header-hygiene.py "$eden" --check
-step "R352 fence-safe NVNflinger layer/display cleanup (versioned complete source)"
-python3 -B tools/install-vendored-surface-lifecycle.py "$eden"
-python3 -B tools/check-nvnflinger-dequeue-wakeup.py "$eden"
-step "Canonical PS5 graphics settings owners on owned build-cache copy"
-python3 -B tools/stage-ps5-graphics-enums.py "$eden"
-python3 -B tools/stage-ps5-graphics-enums.py "$eden" --check
+printf '%s\n' 'ps5-headless-encore-active' > "$eden/GIT-REFSPEC"
+python3 -B tools/check-encore-active-eden-source-closure.py --staged "$eden"
 
 # Optional: seed Eden's package cache from another checkout's (CI reuses a development cache).
 if [[ -n ${EDEN_CPM_CACHE_SEED:-} && ! -d $eden/.cache/cpm ]]; then

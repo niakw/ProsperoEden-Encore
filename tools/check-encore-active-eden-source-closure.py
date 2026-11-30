@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Fail-closed contract for the source-complete encore-active Eden tree."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import shlex
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+FROZEN = ROOT / "vendor/sources/eden"
+ACTIVE = ROOT / "vendor/encore-active/eden"
+
+def digest(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def relative_files(root: Path) -> set[Path]:
+    return {p.relative_to(root) for p in root.rglob("*") if p.is_file()}
+
+def source_complete() -> tuple[set[Path], set[Path]]:
+    assert FROZEN.is_dir() and ACTIVE.is_dir(), "Eden vendor roots missing"
+    frozen = relative_files(FROZEN)
+    active = relative_files(ACTIVE)
+    missing = sorted(frozen - active)
+    assert not missing, ("encore-active Eden mirror incomplete", missing[:50])
+    for required in (Path("CMakeLists.txt"), Path("src/CMakeLists.txt"), Path("cpmfile.json")):
+        assert required in active, ("required active Eden path missing", str(required))
+    return frozen, active
+
+def executable_build_lines(path: Path) -> list[tuple[int, str]]:
+    result = []
+    for line_no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        stripped = line.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        result.append((line_no, line))
+    return result
+
+def assert_no_frozen_build_paths() -> None:
+    build_owners = (
+        ROOT / "headless/CMakeLists.txt",
+        ROOT / "headless/vulkan.cmake",
+        ROOT / "headless/gpu_native_observability.cmake",
+        ROOT / "headless/ns2_cpu6_source_bridge.cmake",
+        ROOT / "tools/prepare-build.sh",
+        ROOT / "tools/build-headless-native.sh",
+    )
+    violations = []
+    for path in build_owners:
+        for line_no, line in executable_build_lines(path):
+            if "vendor/sources/eden/" in line:
+                violations.append((str(path.relative_to(ROOT)), line_no, line.strip()))
+    assert not violations, ("frozen Eden path used by build orchestration", violations[:50])
+
+def assert_staged(staged: Path, active_files: set[Path]) -> None:
+    staged = staged.resolve()
+    assert staged.is_dir(), ("staged Eden source missing", str(staged))
+    mismatches = []
+    for relative in sorted(active_files):
+        source = ACTIVE / relative
+        target = staged / relative
+        if not target.is_file():
+            mismatches.append((str(relative), "missing"))
+            continue
+        if source.stat().st_size != target.stat().st_size or digest(source) != digest(target):
+            mismatches.append((str(relative), "content"))
+        if len(mismatches) >= 50:
+            break
+    assert not mismatches, ("staged Eden differs from encore-active", mismatches)
+
+def inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+def assert_compile_graph(compile_commands: Path, staged: Path) -> None:
+    rows = json.loads(compile_commands.read_text(encoding="utf-8"))
+    frozen_real = FROZEN.resolve()
+    active_real = ACTIVE.resolve()
+    staged_real = staged.resolve()
+    bad = []
+    staged_sources = 0
+    verified = {}
+    forbidden_pattern = re.compile(r"(?:^|[/=])vendor/sources/eden/")
+    for row in rows:
+        directory = Path(row.get("directory") or compile_commands.parent)
+        argv = row.get("arguments") or shlex.split(row["command"])
+        for arg in argv:
+            normalized = str(arg).replace("\\", "/")
+            if forbidden_pattern.search(normalized):
+                bad.append(("argument", normalized))
+                break
+        raw_file = Path(row["file"])
+        source = raw_file if raw_file.is_absolute() else directory / raw_file
+        source = source.resolve()
+        if inside(source, frozen_real):
+            bad.append(("compiled-frozen", str(source)))
+            continue
+        if inside(source, staged_real):
+            staged_sources += 1
+            relative = source.relative_to(staged_real)
+            canonical = active_real / relative
+            if not canonical.is_file():
+                bad.append(("staged-path-not-active", str(relative)))
+                continue
+            key = (source, canonical)
+            if key not in verified:
+                verified[key] = (
+                    source.stat().st_size == canonical.stat().st_size
+                    and digest(source) == digest(canonical)
+                )
+            if not verified[key]:
+                bad.append(("staged-byte-drift", str(relative)))
+        elif inside(source, active_real):
+            # Direct maintained owners are valid; they already originate from
+            # the canonical active tree.
+            pass
+        if len(bad) >= 50:
+            break
+    assert staged_sources > 0, "compile_commands contains no staged Eden sources"
+    assert not bad, ("native compile graph escaped encore-active Eden", bad)
+    print(
+        f"ENCORE_ACTIVE_EDEN_COMPILE_GRAPH_PASS rows={len(rows)} "
+        f"staged_sources={staged_sources} direct_active_allowed=1 frozen=0"
+    )
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--staged", type=Path)
+    parser.add_argument("--compile-commands", type=Path)
+    args = parser.parse_args()
+    frozen, active = source_complete()
+    assert_no_frozen_build_paths()
+    if args.staged:
+        assert_staged(args.staged, active)
+    if args.compile_commands:
+        assert args.staged, "--compile-commands requires --staged"
+        assert_compile_graph(args.compile_commands, args.staged)
+    print(
+        f"ENCORE_ACTIVE_EDEN_SOURCE_CLOSURE_PASS frozen_files={len(frozen)} "
+        f"active_files={len(active)} missing=0"
+    )
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

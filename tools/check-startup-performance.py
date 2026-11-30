@@ -10,7 +10,7 @@ root = Path(__file__).resolve().parents[1]
 assert not re.search(r'\b(?:__syscall|syscall)\s*\(', (root / 'headless/performance.cpp').read_text()), 'Native titles reject direct syscalls; use imported APIs'
 cache = Path((root / '.local/headless-cache').read_text().strip())
 source = cache / 'source/src'
-original = (source / 'common/thread.cpp').read_text()
+original = (root / 'vendor/sources/eden/src/common/thread.cpp').read_text()
 derived = (root / 'vendor/encore-active/eden/src' / 'common/thread.cpp').read_text()
 include_line, derived_body = derived.split('\n', 1)
 assert include_line.startswith('#include "') and include_line.endswith('"')

@@ -16,7 +16,7 @@ def check(source):
                        'GL_RGB_INTEGER', 'GL_RGBA_INTEGER')), call
     return len(calls)
 
-original = (cache / 'source/src/video_core/renderer_opengl/gl_buffer_cache.cpp').read_text()
+original = (root / 'vendor/sources/eden/src/video_core/renderer_opengl/gl_buffer_cache.cpp').read_text()
 fixed = (root / 'vendor/encore-active/eden/src' / 'video_core/renderer_opengl/gl_buffer_cache.cpp').read_text()
 assert fixed == original.replace('static_cast<GLsizeiptr>(size), GL_RED, GL_UNSIGNED_INT, &value);',
                                 'static_cast<GLsizeiptr>(size), GL_RED_INTEGER, GL_UNSIGNED_INT, &value);')

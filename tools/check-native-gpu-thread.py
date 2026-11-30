@@ -74,8 +74,9 @@ if sys.argv[1:] == ['--source-only']:
     raise SystemExit(0)
 
 cache = Path((root / '.local/headless-cache').read_text().strip())
-upstream = cache / 'source/src'
-source = (upstream / 'video_core/gpu_thread.cpp').read_text()
+staged = cache / 'source/src'
+pinned = root / 'vendor/sources/eden/src'
+source = (pinned / 'video_core/gpu_thread.cpp').read_text()
 maintained_worker = root / 'vendor/encore-active/eden/src/video_core/gpu_thread.cpp'
 worker = maintained_worker.read_text()
 
@@ -377,7 +378,7 @@ with tempfile.TemporaryDirectory(prefix='eden-gpu-thread-') as folder:
     temp = Path(folder)
     (temp / 'check.cpp').write_text(code)
     subprocess.run(['c++', '-std=c++20', '-pthread', '-Wall', '-Wextra', '-Werror',
-                    '-I', str(upstream), '-I', str(root / 'headless'), str(temp / 'check.cpp'),
+                    '-I', str(staged), '-I', str(root / 'headless'), str(temp / 'check.cpp'),
                     '-o', str(temp / 'check')], check=True)
     subprocess.run([str(temp / 'check')], check=True, timeout=15)
     failed = subprocess.run([str(temp / 'check'), 'throw'], capture_output=True, text=True, timeout=15)

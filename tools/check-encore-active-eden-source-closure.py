@@ -53,11 +53,22 @@ def assert_no_frozen_build_paths() -> None:
         ROOT / "tools/build-headless-native.sh",
     )
     violations = []
+    retired_roots = (
+        "vendor/sources/eden/",
+        "vendor/encore-active/ns2-runtime/",
+        "vendor/encore-active/eden-core/",
+    )
     for path in build_owners:
         for line_no, line in executable_build_lines(path):
-            if "vendor/sources/eden/" in line:
-                violations.append((str(path.relative_to(ROOT)), line_no, line.strip()))
-    assert not violations, ("frozen Eden path used by build orchestration", violations[:50])
+            for retired in retired_roots:
+                if retired in line:
+                    violations.append(
+                        (str(path.relative_to(ROOT)), line_no, retired, line.strip())
+                    )
+                    break
+    assert not violations, (
+        "retired Eden owner path used by build orchestration", violations[:50]
+    )
 
 def assert_staged(staged: Path, active_files: set[Path]) -> None:
     staged = staged.resolve()

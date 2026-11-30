@@ -26,12 +26,15 @@ jobs:
               'list(FIND eden_r23_subgroup_units "${eden_r23_taskmesh_owner}"',
               'list(REMOVE_ITEM eden_r23_subgroup_units "${eden_r23_subgroup_relative}")',
               'list(APPEND eden_r23_subgroup_units "${eden_r23_subgroup_full}")',
-              'list(APPEND eden_r23_subgroup_units "${eden_r23_geometry_source}")',
+              'set(eden_r23_geometry_relative "ir_opt/geometry_compaction_pass.cpp")',
+              'if(NOT eden_r23_geometry_owner_count EQUAL 1)',
+              'source-complete geometry owner not selected by canonical CMake',
               'if(PS5_NATIVE)'):
               assert needle in block, needle
           assert block.count('list(APPEND eden_r23_subgroup_units "${eden_r23_subgroup_full}")') == 1
           assert block.count('backend/spirv/emit_spirv.cpp') == 1
           assert block.count('frontend/maxwell/translate_program.cpp') == 1
           assert 'geometry_compaction_pass.cpp' in block
-          print('R23_SUBGROUP_REAL_SELECTED_GRAPH_PASS preselected=2 new=3')
+          assert 'list(APPEND eden_r23_subgroup_units "${eden_r23_geometry_source}")' not in block
+          print('R23_SUBGROUP_REAL_SELECTED_GRAPH_PASS preselected=3 replaced=2 duplicate_geometry=0')
           PY

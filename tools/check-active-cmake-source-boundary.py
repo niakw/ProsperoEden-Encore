@@ -53,6 +53,21 @@ for legacy in retired_eden_roots:
     assert not (ACTIVE / legacy).exists(), ("retired Encore root reintroduced", legacy)
 
 root_cmake = (ROOT/"headless/CMakeLists.txt").read_text(encoding="utf-8")
+# Source-complete shader CMake owns GeometryCompactionPass directly.  The
+# pre-migration native selector must therefore validate that relative owner,
+# never append a second absolute encore-active copy.
+active_shader_cmake = (
+    ROOT/"vendor/encore-active/eden/src/shader_recompiler/CMakeLists.txt"
+).read_text(encoding="utf-8")
+geometry_relative = "ir_opt/geometry_compaction_pass.cpp"
+assert active_shader_cmake.count(geometry_relative) == 1
+geometry_block = root_cmake.split("# R23 #72 subgroup/geometry:", 1)[1].split(
+    "# PS5 native NS2 self-controller #240:", 1
+)[0]
+assert 'set(eden_r23_geometry_relative "ir_opt/geometry_compaction_pass.cpp")' in geometry_block
+assert 'list(APPEND eden_r23_subgroup_units "${eden_r23_geometry_source}")' not in geometry_block
+assert 'if(NOT eden_r23_geometry_owner_count EQUAL 1)' in geometry_block
+assert 'source-complete geometry owner not selected by canonical CMake' in geometry_block
 assert "vendor/encore-active" in root_cmake
 # P5: CMake defers only target wiring, never creating a subdirectory.
 # The actual project(yuzu) hook registers the immutable source before DEFER.

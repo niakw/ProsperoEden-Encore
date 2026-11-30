@@ -4731,17 +4731,39 @@ if(PS5_NATIVE)
         list(REMOVE_ITEM eden_r23_subgroup_units "${eden_r23_subgroup_relative}")
         list(APPEND eden_r23_subgroup_units "${eden_r23_subgroup_full}")
     endforeach()
+    # Source-complete encore-active already lists GeometryCompactionPass in
+    # shader_recompiler/CMakeLists.txt.  The historical PS5 selector used to
+    # append the same TU as an absolute vendor path; retaining that append
+    # after the source-complete migration would compile one logical owner twice.
+    set(eden_r23_geometry_relative "ir_opt/geometry_compaction_pass.cpp")
     set(eden_r23_geometry_source
-        "${EDEN_R23_SUBGROUP_ROOT}/ir_opt/geometry_compaction_pass.cpp")
+        "${EDEN_R23_SUBGROUP_ROOT}/${eden_r23_geometry_relative}")
     if(NOT EXISTS "${eden_r23_geometry_source}")
         message(FATAL_ERROR "R23 #72 geometry compaction implementation missing")
     endif()
-    list(FIND eden_r23_subgroup_units "${eden_r23_geometry_source}"
-         eden_r23_existing_geometry)
-    if(NOT eden_r23_existing_geometry LESS 0)
-        message(FATAL_ERROR "R23 #72 geometry compaction TU duplicated")
+    set(eden_r23_geometry_owner_count 0)
+    foreach(eden_r23_geometry_candidate IN LISTS eden_r23_subgroup_units)
+        if(eden_r23_geometry_candidate STREQUAL "${eden_r23_geometry_relative}" OR
+           eden_r23_geometry_candidate STREQUAL "${eden_r23_geometry_source}")
+            math(EXPR eden_r23_geometry_owner_count
+                "${eden_r23_geometry_owner_count} + 1")
+        endif()
+    endforeach()
+    if(NOT eden_r23_geometry_owner_count EQUAL 1)
+        message(FATAL_ERROR
+            "R23 #72 geometry compaction owner count: ${eden_r23_geometry_owner_count}")
     endif()
-    list(APPEND eden_r23_subgroup_units "${eden_r23_geometry_source}")
+    list(FIND eden_r23_subgroup_units "${eden_r23_geometry_relative}"
+         eden_r23_geometry_relative_selected)
+    if(eden_r23_geometry_relative_selected LESS 0)
+        message(FATAL_ERROR
+            "R23 #72 source-complete geometry owner not selected by canonical CMake")
+    endif()
+    list(FIND eden_r23_subgroup_units "${eden_r23_geometry_source}"
+         eden_r23_geometry_absolute_selected)
+    if(NOT eden_r23_geometry_absolute_selected LESS 0)
+        message(FATAL_ERROR "R23 #72 duplicate absolute geometry owner selected")
+    endif()
     set_property(TARGET shader_recompiler PROPERTY SOURCES "${eden_r23_subgroup_units}")
     target_include_directories(video_core BEFORE PRIVATE
         "${EDEN_NATIVE_TASK_MESH_ROOT}")

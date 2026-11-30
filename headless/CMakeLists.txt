@@ -3020,7 +3020,11 @@ if(PS5_NATIVE)
     if(NOT EXISTS "${EDEN_MAINTAINED_NATIVE_CPU_FEATURES}")
         message(FATAL_ERROR "Missing maintained native CPU frequency source")
     endif()
-    list(REMOVE_ITEM common_sources cpu_features.cpp)
+    # R23 #114 may already have selected this exact canonical owner.
+    # Remove both possible identities so this later native block is idempotent
+    # and the target contains the maintained TU exactly once.
+    list(REMOVE_ITEM common_sources
+        cpu_features.cpp "${EDEN_MAINTAINED_NATIVE_CPU_FEATURES}")
     list(APPEND common_sources "${EDEN_MAINTAINED_NATIVE_CPU_FEATURES}")
     # Native directory enumeration retains the prior helper verbatim.
     set(EDEN_MAINTAINED_NATIVE_FS

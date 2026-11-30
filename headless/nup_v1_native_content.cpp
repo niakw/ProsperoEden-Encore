@@ -75,7 +75,9 @@ std::optional<EmbeddedSwitch2Program> FindEmbeddedSwitch2Program(const Mount& mo
     if (!newest || (packages[*newest].title_id >> 56) != 0x01)
         return std::nullopt;
     const auto root = mount.PackageRoot(*newest);
-    // Edition dumps use either program1/... or program/program1/....\n    // Prefer the direct form; NPDM identity below remains the authority.\n    auto program1 = root ? root->GetSubdirectory("program1") : FileSys::VirtualDir{};
+    // Edition dumps use either program1/... or program/program1/....
+    // Prefer the direct form; NPDM identity below remains the authority.
+    auto program1 = root ? root->GetSubdirectory("program1") : FileSys::VirtualDir{};
     if (!program1 && root) {
         const auto program = root->GetSubdirectory("program");
         program1 = program ? program->GetSubdirectory("program1") : FileSys::VirtualDir{};

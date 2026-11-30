@@ -41,7 +41,8 @@ for token in (
     'void SetGuestMirror(GuestMirror mirror);',
     'void WithGuestValuesStable(Func&& func)',
     'u64 last_action_id{};',
-    'struct DueActions {',
+    'struct DueActions : Common::IntrusiveListBaseNode<DueActions> {',
+    'Common::IntrusiveListBaseTraits<DueActions>::ListType due_actions;',
     'std::condition_variable action_done_cv;',
 ):
     assert token in HDR, token
@@ -72,6 +73,50 @@ with tempfile.TemporaryDirectory(prefix="encore-host1x-native-abi-") as d:
         "using u32=std::uint32_t; using u64=std::uint64_t;\n")
     (sdk/"common/logging.h").write_text(
         "#pragma once\n#define LOG_ERROR(...) ((void)0)\n")
+    (sdk/"common/intrusive_list.h").write_text(r"""#pragma once
+#include <array>
+#include <cassert>
+#include <cstddef>
+namespace Common {
+template<class T> struct IntrusiveListBaseNode {};
+template<class T> struct IntrusiveListBaseTraits {
+  class ListType {
+    std::array<T*,64> items{};
+    std::size_t count{};
+  public:
+    struct iterator {
+      ListType* owner{}; std::size_t index{};
+      T& operator*() const { return *owner->items[index]; }
+      T* operator->() const { return owner->items[index]; }
+      iterator& operator++(){ ++index; return *this; }
+      bool operator==(const iterator& rhs) const { return owner==rhs.owner && index==rhs.index; }
+      bool operator!=(const iterator& rhs) const { return !(*this==rhs); }
+    };
+    iterator begin(){ return {this,0}; } iterator end(){ return {this,count}; }
+    void push_back(T& value){ assert(count<items.size()); items[count++]=&value; }
+    iterator iterator_to(T& value){
+      for(std::size_t i=0;i<count;++i) if(items[i]==&value) return {this,i};
+      assert(false); return end();
+    }
+    iterator erase(iterator pos){
+      for(std::size_t i=pos.index+1;i<count;++i) items[i-1]=items[i];
+      --count; return {this,pos.index};
+    }
+  };
+};
+}
+""")
+    (sdk/"common/scope_exit.h").write_text(r"""#pragma once
+#include <utility>
+namespace detail {
+template<class F> struct ScopeGuard { F f; ScopeGuard(F x):f(std::move(x)){} ~ScopeGuard(){f();} };
+struct ScopeGuardOnExit {};
+template<class F> ScopeGuard<F> operator+(ScopeGuardOnExit,F&& f){ return {std::forward<F>(f)}; }
+}
+#define TEST_CONCAT_INNER(a,b) a##b
+#define TEST_CONCAT(a,b) TEST_CONCAT_INNER(a,b)
+#define SCOPE_EXIT auto TEST_CONCAT(scope_exit_,__LINE__)=detail::ScopeGuardOnExit{} + [&]()
+""")
     main=base/"main.cpp"
     main.write_text(r'''
 #include <type_traits>

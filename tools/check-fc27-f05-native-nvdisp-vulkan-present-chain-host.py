@@ -70,7 +70,9 @@ gpumethods="\n".join(native(GPU,signature) for signature in (
     "    void RequestComposite(",
     "    void WaitForComposite(",
 ))
-assert "due.pending.splice(" in SYNC
+assert "due->pending.splice(" in SYNC
+assert "due_actions.push_back(*due);" in SYNC
+assert SYNC.index("due.emplace();") < SYNC.index("syncpoint.fetch_add(")
 assert "action_done_cv.notify_all();" in SYNC
 syncmethods="\n".join(native(SYNC,signature) for signature in (
     "SyncpointManager::ActionHandle SyncpointManager::RegisterAction(",

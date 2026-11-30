@@ -26,10 +26,16 @@ assert 'list(REMOVE_ITEM video_sources host1x/syncpoint_manager.cpp)' in CM
 assert "using ActionHandle = u64;" in HDR
 assert "struct DueActions" in HDR and "action_done_cv" in HDR
 assert "std::list<RegisteredAction>::iterator" not in HDR
-for token in ("due.pending.splice(", "due.running = due.pending.front().id;",
+for token in ("due->pending.splice(", "due->running = due->pending.front().id;",
+              "due_actions.push_back(*due);",
+              "due_actions.erase(due_actions.iterator_to(*due));",
               "action_done_cv.notify_all();", "wait_cv.notify_all();"):
     assert token in ACT, token
-assert ACT.index("wait_cv.notify_all();") < ACT.index("due.pending.splice(")
+assert "Common::IntrusiveListBaseNode<DueActions>" in SELECTED_HDR
+assert "Common::IntrusiveListBaseTraits<DueActions>::ListType due_actions;" in SELECTED_HDR
+assert ACT.index("due.emplace();") < ACT.index("syncpoint.fetch_add(")
+assert ACT.index("syncpoint.fetch_add(") < ACT.index("wait_cv.notify_all();")
+assert ACT.index("wait_cv.notify_all();") < ACT.index("due->pending.splice(")
 assert "DueActions" not in PIN and "using ActionHandle = u64;" not in PIN
 assert "void WaitHost(u32 syncpoint_id, u32 expected_value, std::stop_token stop);" in SELECTED_HDR
 assert "EDEN_HOST1X_SYNCPOINT_ABI_ROOT" in CM
@@ -148,6 +154,63 @@ with tempfile.TemporaryDirectory(prefix="encore-host1x-current-") as d:
     (t/"common/common_types.h").write_text(
         "#pragma once\n#include <cstdint>\nusing u32=std::uint32_t; using u64=std::uint64_t;\n")
     (t/"common/logging.h").write_text("#pragma once\n#define LOG_ERROR(...) ((void)0)\n")
+    (t/"common/intrusive_list.h").write_text(r"""#pragma once
+#include <array>
+#include <cassert>
+#include <cstddef>
+namespace Common {
+template<class T> struct IntrusiveListBaseNode {};
+template<class T> struct IntrusiveListBaseTraits {
+  class ListType {
+    std::array<T*,64> items{};
+    std::size_t count{};
+  public:
+    struct iterator {
+      ListType* owner{};
+      std::size_t index{};
+      T& operator*() const { return *owner->items[index]; }
+      T* operator->() const { return owner->items[index]; }
+      iterator& operator++(){ ++index; return *this; }
+      bool operator==(const iterator& rhs) const {
+        return owner==rhs.owner && index==rhs.index;
+      }
+      bool operator!=(const iterator& rhs) const { return !(*this==rhs); }
+    };
+    iterator begin(){ return {this,0}; }
+    iterator end(){ return {this,count}; }
+    void push_back(T& value){ assert(count<items.size()); items[count++]=&value; }
+    iterator iterator_to(T& value){
+      for(std::size_t i=0;i<count;++i) if(items[i]==&value) return {this,i};
+      assert(false); return end();
+    }
+    iterator erase(iterator pos){
+      assert(pos.owner==this && pos.index<count);
+      for(std::size_t i=pos.index+1;i<count;++i) items[i-1]=items[i];
+      --count;
+      return {this,pos.index};
+    }
+  };
+};
+}
+""")
+    (t/"common/scope_exit.h").write_text(r"""#pragma once
+#include <utility>
+namespace detail {
+template<class F> struct ScopeGuard {
+  F f;
+  ScopeGuard(F f_) : f(std::move(f_)) {}
+  ~ScopeGuard(){ f(); }
+  ScopeGuard(const ScopeGuard&)=delete;
+};
+struct ScopeGuardOnExit {};
+template<class F> ScopeGuard<F> operator+(ScopeGuardOnExit,F&& f){
+  return ScopeGuard<F>{std::forward<F>(f)};
+}
+}
+#define TEST_CONCAT_INNER(a,b) a##b
+#define TEST_CONCAT(a,b) TEST_CONCAT_INNER(a,b)
+#define SCOPE_EXIT auto TEST_CONCAT(scope_exit_,__LINE__)=detail::ScopeGuardOnExit{} + [&]()
+""")
     (t/"test.cpp").write_text(HARNESS)
     for opt in ("-O0","-O2"):
         exe=t/("run"+opt)

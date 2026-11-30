@@ -47,10 +47,13 @@ gpu_methods = "\n".join(extract(GPU, marker) for marker in (
 ))
 assert "using ActionHandle = u64;" in SYNC_HDR
 assert "struct DueActions" in SYNC_HDR and "action_done_cv" in SYNC_HDR
-assert "due.pending.splice(" in SYNC
-assert "due.running = due.pending.front().id;" in SYNC
+assert "due->pending.splice(" in SYNC
+assert "due->running = due->pending.front().id;" in SYNC
+assert "due_actions.push_back(*due);" in SYNC
+assert "due_actions.erase(due_actions.iterator_to(*due));" in SYNC
 assert "action_done_cv.notify_all();" in SYNC
-assert SYNC.index("wait_cv.notify_all();") < SYNC.index("due.pending.splice(")
+assert SYNC.index("due.emplace();") < SYNC.index("syncpoint.fetch_add(")
+assert SYNC.index("wait_cv.notify_all();") < SYNC.index("due->pending.splice(")
 
 sync_methods = "\n".join(extract(SYNC, marker) for marker in (
     "SyncpointManager::ActionHandle SyncpointManager::RegisterAction(",
@@ -62,7 +65,7 @@ assert "pending_composite_fence = RequestSyncOperation(" in gpu_methods
 assert "syncpoint_manager.RegisterGuestAction(" in gpu_methods
 assert "renderer->Composite(composite_layers);" in gpu_methods
 assert "WaitForSyncOperation(fence);" in gpu_methods
-assert "action();" in sync_methods and "due.pending.splice(" in sync_methods
+assert "action();" in sync_methods and "due->pending.splice(" in sync_methods
 
 cpp = r"""
 #include <algorithm>
@@ -86,6 +89,46 @@ cpp = r"""
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 #define LOG_ERROR(...) ((void)0)
+namespace Common {
+template<class T> struct IntrusiveListBaseNode {};
+template<class T> struct IntrusiveListBaseTraits {
+  class ListType {
+    std::array<T*,64> items{};
+    std::size_t count{};
+  public:
+    struct iterator {
+      ListType* owner{}; std::size_t index{};
+      T& operator*() const { return *owner->items[index]; }
+      T* operator->() const { return owner->items[index]; }
+      iterator& operator++(){ ++index; return *this; }
+      bool operator==(const iterator& rhs) const { return owner==rhs.owner && index==rhs.index; }
+      bool operator!=(const iterator& rhs) const { return !(*this==rhs); }
+    };
+    iterator begin(){ return {this,0}; } iterator end(){ return {this,count}; }
+    void push_back(T& value){ assert(count<items.size()); items[count++]=&value; }
+    iterator iterator_to(T& value){
+      for(std::size_t i=0;i<count;++i) if(items[i]==&value) return {this,i};
+      assert(false); return end();
+    }
+    iterator erase(iterator pos){
+      for(std::size_t i=pos.index+1;i<count;++i) items[i-1]=items[i];
+      --count; return {this,pos.index};
+    }
+  };
+};
+}
+namespace detail {
+template<class F> struct ScopeGuard {
+    F f; explicit ScopeGuard(F x):f(std::move(x)){} ~ScopeGuard(){f();}
+};
+struct ScopeGuardOnExit {};
+template<class F> ScopeGuard<F> operator+(ScopeGuardOnExit,F&& f){
+    return ScopeGuard<F>{std::forward<F>(f)};
+}
+}
+#define TEST_CONCAT_INNER(a,b) a##b
+#define TEST_CONCAT(a,b) TEST_CONCAT_INNER(a,b)
+#define SCOPE_EXIT auto TEST_CONCAT(scope_exit_,__LINE__)=detail::ScopeGuardOnExit{} + [&]()
 namespace Service::Nvidia {
 struct NvFence { int id{-1}; u32 value{}; };
 }
@@ -134,7 +177,7 @@ private:
     void Increment(std::atomic<u32>&,std::condition_variable&,
                    std::list<RegisteredAction>&,std::optional<u32> = std::nullopt,
                    std::list<RegisteredAction>* = nullptr);
-    struct DueActions {
+    struct DueActions : Common::IntrusiveListBaseNode<DueActions> {
         std::list<RegisteredAction> pending;
         ActionHandle running{};
         std::thread::id thread{std::this_thread::get_id()};
@@ -147,7 +190,7 @@ private:
     std::mutex guard;
     u64 last_action_id{};
     GuestMirror guest_mirror;
-    std::vector<DueActions*> due_actions;
+    Common::IntrusiveListBaseTraits<DueActions>::ListType due_actions;
     std::condition_variable wait_guest_cv;
     std::condition_variable action_done_cv;
 };

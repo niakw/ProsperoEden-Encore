@@ -26,6 +26,8 @@ pinned = (
     "hle/kernel/svc/svc_synchronization.cpp",
     "hle/kernel/svc/svc_thread.cpp",
     "hle/service/nvdrv/core/syncpoint_manager.cpp",
+    "hle/service/nvdrv/devices/nvhost_nvdec.cpp",
+    "hle/service/nvdrv/devices/nvhost_vic.cpp",
     "hle/service/friend/friend.cpp",
     "hle/service/friend/friend_interface.cpp",
 )
@@ -88,6 +90,26 @@ foreach(file IN ITEMS k_thread.cpp k_server_session.cpp k_scheduler.cpp k_condit
     else()
         if(pinned_pos EQUAL -1 OR NOT active_pos EQUAL -1)
             message(FATAL_ERROR "Pinned source wrong: ${file} pinned=${pinned_pos} active=${active_pos}")
+        endif()
+    endif()
+endforeach()
+
+# NVDEC/VIC retirement owners are native-only. Keep the synthetic pinned
+# core list aligned with the explicit production selectors and verify both
+# directions so this fixture cannot fail merely because a reviewed owner was
+# added to native-hle-overrides.cmake.
+foreach(device_file IN ITEMS nvhost_nvdec.cpp nvhost_vic.cpp)
+    set(device_pinned "hle/service/nvdrv/devices/${device_file}")
+    set(device_native "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/${device_file}")
+    list(FIND selected "${device_pinned}" device_pinned_pos)
+    list(FIND selected "${device_native}" device_native_pos)
+    if(PS5_NATIVE)
+        if(NOT device_pinned_pos EQUAL -1 OR device_native_pos EQUAL -1)
+            message(FATAL_ERROR "Native NVDEC/VIC owner wrong: ${device_file} pinned=${device_pinned_pos} active=${device_native_pos}")
+        endif()
+    else()
+        if(device_pinned_pos EQUAL -1 OR NOT device_native_pos EQUAL -1)
+            message(FATAL_ERROR "Non-native NVDEC/VIC owner wrong: ${device_file} pinned=${device_pinned_pos} active=${device_native_pos}")
         endif()
     endif()
 endforeach()

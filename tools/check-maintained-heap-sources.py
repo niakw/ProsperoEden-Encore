@@ -18,15 +18,14 @@ guard = (active / "heap_guard.h").read_bytes()
 cmake = (root / "headless/CMakeLists.txt").read_text()
 aligned = (root / "src/aligned_alloc.c").read_text()
 
-# aligned_alloc is a separate final-link wrapper.  It must preserve the
-# original caller before delegating to posix_memalign; otherwise the nested
-# wrapper sees this application's shim as its caller and foreign libc/pthread
-# allocations can re-enter Eden's private mspaces.
-assert "EDEN_ALIGNED_ALLOC_APPLICATION_CALLER()" in aligned
-assert "int __real_posix_memalign(" in aligned
-assert "int __wrap_posix_memalign(" in aligned
-assert "? __wrap_posix_memalign(&address, effective_alignment, size)" in aligned
-assert ": __real_posix_memalign(&address, effective_alignment, size)" in aligned
+# aligned_alloc is a separate final-link wrapper. Keep its allocation on the
+# same wrapped posix_memalign path as malloc/calloc. Routing by return address
+# pushed normal launcher/libc++ traffic into the PS5 system heap and exhausted
+# ScePthread internal memory while the Eden heap still had ample capacity.
+assert "EDEN_ALIGNED_ALLOC_APPLICATION_CALLER()" not in aligned
+assert "int __real_posix_memalign(" not in aligned
+assert "int __wrap_posix_memalign(" not in aligned
+assert "posix_memalign(&address, alignment < sizeof(void *) ? sizeof(void *) : alignment, size)" in aligned
 assert not (root / "headless/heap_arenas.inc").exists()
 assert not (root / "headless/heap_guard.h").exists()
 
@@ -52,23 +51,19 @@ pinned = pinned.replace(
 )
 assert flat == pinned, "flat source differs from former CMake output"
 
-# The shipping arenas allocator has one PS5-only caller-origin fence before
-# the former arena fragment. It is intentionally absent from the inactive
-# flat oracle: validate the fence itself by exact blob, remove exactly that
-# block, then keep the historical prefix/suffix and arena-fragment checks.
-fence_start = arenas.index("#ifdef PS5_NATIVE\n/* libpthread/libc may allocate")
-fence_end = arenas.index("void *sceLibcMspaceCreate", fence_start)
-caller_fence = arenas[fence_start:fence_end]
-assert git_blob(caller_fence.encode()) == "63a7ec44838637b26543ce7fcee7ba6793f5910b", "system allocator caller fence drift"
-arena_baseline = arenas[:fence_start] + arenas[fence_end:]
+# The shipping arenas allocator must keep wrapped allocation traffic on Eden's
+# growable mspaces. A caller-origin fence was console-regressed: the PS5 system
+# allocator exhausted its pthread internal memory during launcher startup while
+# Eden reported only ~13 MiB peak use and zero allocator failures.
+arena_baseline = arenas
 start = pinned.index("static int ps5_heap_ready(void) {")
 end = pinned.index("void ps5_opengl_heap_stats_print(unsigned iteration) {", start)
 assert arena_baseline.startswith(pinned[:start]) and arena_baseline.endswith(pinned[end:])
 historical = arena_baseline[len(pinned[:start]):len(arena_baseline)-len(pinned[end:])]
 assert git_blob(historical.encode()) == "86b2fa464382d365908039a4613de8a2d204cab7", "arena fragment drift"
-assert arenas.count("EDEN_HEAP_APPLICATION_CALLER()") >= 4
-assert "if (!EDEN_HEAP_APPLICATION_CALLER() || !ps5_heap_ready())" in arenas
-assert "return EDEN_HEAP_APPLICATION_CALLER() ? __wrap_malloc(size)" in arenas
+assert "EDEN_HEAP_APPLICATION_CALLER()" not in arenas
+assert "if (!ps5_heap_ready())" in arenas
+assert "if (address == NULL)\n    return __wrap_malloc(size);" in arenas
 assert 'write_derived("${PORT_BUILD_DIR}/app_heap.c"' not in cmake
 assert 'set(EDEN_ACTIVE_HEAP_DIR "${PORT_ROOT}/vendor/encore-active/eden/tooling/native")' in cmake
 assert 'set(EDEN_HEAP_UNIT "app_heap_arenas.c")' in cmake

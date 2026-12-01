@@ -84,12 +84,20 @@ def main()->int:
         'IPC::ResponseBuilder rb{ctx, 2, 0, 1};')
     syncpt_event=text.split('void GetSlotEvent(HLERequestContext& ctx) {',1)[1].split(
         'void RequestSlotEvent(HLERequestContext& ctx) {',1)[0]
-    assert 'ctx.AddCopyObject(readable);' in syncpt_event
-    assert 'ctx.AddMoveObject(readable);' not in syncpt_event
-    assert 'readable->Open(system.Kernel())' not in syncpt_event
-    assert 'IPC::ResponseBuilder rb{ctx, 2, 1, 0};' in syncpt_event
-    assert syncpt_event.index('ctx.AddCopyObject(readable);') < syncpt_event.index(
-        'IPC::ResponseBuilder rb{ctx, 2, 1, 0};')
+    for needle in (
+        'readable->Open(system.Kernel())',
+        'ctx.AddMoveObject(readable);',
+        'readable->Close(system.Kernel());',
+        'IPC::ResponseBuilder rb{ctx, 2, 0, 1};',
+        'catch (const std::bad_alloc&)',
+        'Kernel::ResultOutOfResource.raw',
+    ):
+        assert needle in syncpt_event, needle
+    assert 'ctx.AddCopyObject(readable);' not in syncpt_event
+    assert 'IPC::ResponseBuilder rb{ctx, 2, 1, 0};' not in syncpt_event
+    assert syncpt_event.index('readable->Open(system.Kernel())') < syncpt_event.index(
+        'ctx.AddMoveObject(readable);') < syncpt_event.index(
+        'IPC::ResponseBuilder rb{ctx, 2, 0, 1};')
     # NX2 VI2 has an empty request-group acknowledgement only for 51.
     # Queries 103/104/105 must fill their full SDK payload, not return
     # success with stale input buffer words (HDR 104 can black out graphics).

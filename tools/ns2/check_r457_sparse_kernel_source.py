@@ -77,16 +77,22 @@ for relative, markers in owners.items():
     for marker in markers:
         assert marker in text, (relative, marker)
 
-# Sparse backing does not depend on the withdrawn FC27 deferred-untrack
-# optimization. Keep active device memory on the synchronous publication path.
+# Sparse backing is independent of FC27 page-untrack scheduling. The active
+# owner may defer only protection decrements, but it must keep an epoch that
+# prevents Unmap from recycling backing before those decrements land.
 device_owner = (ACTIVE / "eden/src/core/device_memory_manager.h").read_text()
 device_impl = (ACTIVE / "eden/src/core/device_memory_manager.inc").read_text()
-for forbidden in (
+for marker in (
     "BeginDeferredCachedUpdates",
     "EndDeferredCachedUpdates",
-    "deferred_cached_updates",
+    "std::atomic<u32> deferred_cached_updates{};",
 ):
-    assert forbidden not in device_owner + device_impl, forbidden
+    assert marker in device_owner, marker
+for marker in (
+    "deferred_cached_updates.load(std::memory_order_acquire)",
+    "std::this_thread::yield()",
+):
+    assert marker in device_impl, marker
 
 # Frozen dependencies are read-only inputs to this qualification.
 subprocess.run(["git", "diff", "--quiet", "--", "sources"], cwd=VENDOR, check=True)

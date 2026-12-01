@@ -88,7 +88,7 @@ assert 'if (!recent.cover.empty()) recent.tile_icon = recent.cover;' in native_h
 # No generic package metadata extraction may run for an ExeFS /main.
 assert 'if (cover.empty()) cover = EnsureCover(home.last_file, &title);' not in native_home
 assert 'if (!nlib.icon.empty() && recent.tile_icon.empty()' in native_home
-native_icon = svc.split("pe::ui::Game EdenServices::enrich_home_icon(", 1)[1].split("pe::ui::Game EdenServices::enrich_game_media(", 1)[0]
+native_icon = svc.split("pe::ui::Game EdenServices::enrich_home_icon(", 1)[1].split("pe::ui::Game EdenServices::enrich_library_cover(", 1)[0]
 assert "NlibTitleMutex(game.title_id), std::try_to_lock" in native_icon
 assert '"/icon/512"' in native_icon and "CachedNlibIcon(game.title_id)" in native_icon
 assert "EnsureRetailCase" not in native_icon and "EnsureNlibEnrichment" not in native_icon

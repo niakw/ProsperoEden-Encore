@@ -58,7 +58,8 @@ def verified_opengl_sdk_files():
 def expected_native_libraries(frontend):
     """Explicit, exact import contract; do not learn it from the candidate binary."""
     expected = ['libSceAudioOut.sprx', 'libSceLibcInternal.sprx', 'libSceNet.sprx',
-                'libScePad.sprx', 'libSceUserService.sprx', 'libkernel.sprx']
+                'libSceNetCtl.sprx', 'libScePad.sprx', 'libSceUserService.sprx',
+                'libkernel.sprx']
     if frontend['renderer'] == 'opengl-4.6-compatibility':
         expected += ['libSceAgc.prx', 'libSceAgcDriver.prx', 'libSceSystemService.sprx',
                      'libSceVideoOut.sprx']
@@ -70,6 +71,7 @@ def expected_native_libraries(frontend):
         expected.append('libSceRandom.sprx')
     if frontend.get('gpu_probe'):
         expected.remove('libSceNet.sprx')  # Historical probe import contract.
+        expected.remove('libSceNetCtl.sprx')
     return sorted(expected)
 
 

@@ -100,6 +100,7 @@ extern "C" void ps5_opengl_heap_snapshot(const char*, unsigned);
 extern "C" std::size_t eden_heap_release_current_tcache(void);
 extern "C" void eden_heap_report_roots(const char* phase);
 extern "C" std::int64_t sceKernelGetDirectMemorySize();
+extern "C" int sceNetCtlInit();
 extern "C" int sceNetInit();
 #else
 #include <malloc.h>
@@ -646,9 +647,14 @@ int main(int argc, char** argv) {
             Eden::Report("network", "The packaged network hosts policy is missing or invalid");
             return 2;
         }
-        // Host-side HTTPS (Nlib, remote override manifests) uses BSD sockets and the
-        // Payload SDK resolver. Native titles must initialise libSceNet before those calls.
-        // Network failure is non-fatal: the launcher remains fully usable from local caches.
+        // Host-side HTTPS (Nlib, remote override manifests) uses BSD sockets and
+        // sceNetResolver. PS5 network users initialise NetCtl before libSceNet;
+        // without NetCtl the resolver can remain unavailable even after sceNetInit.
+        // Both failures stay non-fatal: local launcher/cache use must still work.
+        const int host_netctl_result = sceNetCtlInit();
+        Eden::BootTrace::Line("host network controller init result=%d", host_netctl_result);
+        if (host_netctl_result != 0)
+            Eden::Report("network", "Native network controller initialization returned an error; online metadata may be unavailable");
         const int host_net_result = sceNetInit();
         Eden::BootTrace::Line("host network init result=%d", host_net_result);
         if (host_net_result != 0)

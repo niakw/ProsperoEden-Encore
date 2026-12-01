@@ -28,7 +28,7 @@ def guarded(symbol: str) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, timeout=5)
 
 for symbol in ("sceKernelUsleep", "sceSystemServiceParamGetInt",
-               "sceVideoOutSubmitFlip", "sceAudioOutOutput", "sceNetInit",
+               "sceVideoOutSubmitFlip", "sceAudioOutOutput", "sceNetCtlInit", "sceNetInit",
                "pthread_create", "pthread_join", "__cxa_throw",
                "__cxa_allocate_exception"):
     test = guarded(symbol)

@@ -32,6 +32,8 @@ fi
 # The SDK's dlfcn wrappers explicitly return unavailable when these optional
 # weak hooks are null. This static frontend supplies no dynamic-loader hooks.
 lld="$template/.deps/native/ps5-payload-sdk/bin/prospero-lld"
+netctl="$sdk/target/lib/libSceNetCtl.so"
+[[ -s "$netctl" ]] || { echo "Missing required PS5 NetCtl import stub: $netctl" >&2; exit 2; }
 nm_tool=$(command -v llvm-nm-18 || command -v llvm-nm || command -v nm)
 
 link_native() {
@@ -50,7 +52,7 @@ link_native() {
         -o "$target" --start-group "${libraries[@]}" "${radv_link_inputs[@]}" \
         "$sdk/target/lib/libc++.a" "$sdk/target/lib/libc++abi.a" "$sdk/target/lib/libunwind.a" \
         --end-group --as-needed "$sdk/target/lib/libSceLibcInternal.so" "$sdk/target/lib/libkernel.so" \
-        "$sdk/target/lib/libc.a" "$sdk/target/lib/libSceNet.so"
+        "$sdk/target/lib/libc.a" "$netctl" "$sdk/target/lib/libSceNet.so"
 }
 
 # No -z nodynamic-undefined-weak: the native linker ignores this unknown option.

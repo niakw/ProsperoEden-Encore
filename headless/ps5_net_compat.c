@@ -46,19 +46,27 @@ static int eden_ps5_lookup(const char *name, struct in_addr *address)
     }
     const int pool = sceNetPoolCreate("encore_dns", 16 * 1024, 0);
     if (pool < 0)
+    {
+        eden_network_audit_event("launcher", "dns-error", name, 0, pool);
         return EAI_MEMORY;
+    }
     int result = EAI_FAIL;
+    int native_result = 0;
     const int resolver = sceNetResolverCreate("encore_dns", pool, 0);
     if (resolver >= 0)
     {
-        result = sceNetResolverStartNtoa(resolver, name, address, 5000000, 2, 0) < 0 ?
-                     EAI_NONAME : 0;
+        native_result = sceNetResolverStartNtoa(resolver, name, address, 5000000, 2, 0);
+        result = native_result < 0 ? EAI_NONAME : 0;
         (void)sceNetResolverDestroy(resolver);
+    }
+    else
+    {
+        native_result = resolver;
     }
     (void)sceNetPoolDestroy(pool);
     eden_network_audit_event("launcher",
                              result == 0 ? "dns-resolved" : "dns-error",
-                             name, 0, result);
+                             name, 0, result == 0 ? 0 : native_result);
     return result;
 }
 

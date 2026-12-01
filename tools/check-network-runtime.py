@@ -49,7 +49,15 @@ assert "httplib::to_string(result.error())" in patch
 fast_http = (root / "headless/backports/eden-ps5-launcher-fast-http.patch").read_text()
 assert 'url == "https://api.nlib.cc" ? 3 : 5' in fast_http
 assert "eden-ps5-launcher-fast-http.patch" in apply
+assert 'extern "C" int sceNetCtlInit();' in main
 assert 'extern "C" int sceNetInit();' in main
+assert 'const int host_netctl_result = sceNetCtlInit();' in main
 assert 'const int host_net_result = sceNetInit();' in main
+assert main.index('sceNetCtlInit();') < main.index('sceNetInit();')
+assert 'host network controller init result=%d' in main
 assert 'host network init result=%d' in main
-print("Encore PS5 HTTPS/Nlib CA + DNS/socket/native-network contract PASS")
+assert 'libSceNetCtl.so' in native_link
+assert 'Missing required PS5 NetCtl import stub' in native_link
+assert 'native_result = sceNetResolverStartNtoa' in compat
+assert 'result == 0 ? 0 : native_result' in compat
+print("Encore PS5 HTTPS/Nlib CA + NetCtl/DNS/socket/native-network contract PASS")

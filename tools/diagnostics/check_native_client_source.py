@@ -46,15 +46,15 @@ sys.path.insert(0, str(root / "headless"))
 expected_native_libraries = runpy.run_path(str(root / "headless/check_package.py"))["expected_native_libraries"]
 profile = {"renderer": "opengl-4.6-compatibility", "vulkan": True, "gpu_probe": False}
 observed = sorted(["libSceAgc.prx", "libSceAgcDriver.prx", "libSceAudioOut.sprx",
-                   "libSceLibcInternal.sprx", "libSceNet.sprx", "libScePad.sprx",
-                   "libSceRandom.sprx", "libSceSysmodule.sprx",
+                   "libSceLibcInternal.sprx", "libSceNet.sprx", "libSceNetCtl.sprx",
+                   "libScePad.sprx", "libSceRandom.sprx", "libSceSysmodule.sprx",
                    "libSceSystemService.sprx", "libSceUserService.sprx",
                    "libSceVideoOut.sprx", "libkernel.sprx"])
 expected = expected_native_libraries(profile)
 assert expected == observed
 assert expected != [module for module in observed if module != "libSceRandom.sprx"]
 assert expected != sorted(observed + ["libUnexpected.sprx"])
-print("DIAGNOSTICS_PACKAGE_IMPORT_CONTRACT_PASS production_exact=12")
+print("DIAGNOSTICS_PACKAGE_IMPORT_CONTRACT_PASS production_exact=13")
 
 # Explicit versioned consent, queue bounds, idle-only lifecycle and nonblocking detached transfer.
 assert "sharing_consent_version" in settings

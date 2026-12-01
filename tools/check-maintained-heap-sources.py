@@ -40,11 +40,24 @@ pinned = pinned.replace(
     '#ifdef EDEN_HEAP_GUARD\n#include "heap_guard.h"\n#endif\nstatic atomic_int ps5_heap_state;',
 )
 assert flat == pinned, "flat source differs from former CMake output"
+
+# The shipping arenas allocator has one PS5-only caller-origin fence before
+# the former arena fragment. It is intentionally absent from the inactive
+# flat oracle: validate the fence itself by exact blob, remove exactly that
+# block, then keep the historical prefix/suffix and arena-fragment checks.
+fence_start = arenas.index("#ifdef PS5_NATIVE\n/* libpthread/libc may allocate")
+fence_end = arenas.index("void *sceLibcMspaceCreate", fence_start)
+caller_fence = arenas[fence_start:fence_end]
+assert git_blob(caller_fence.encode()) == "63a7ec44838637b26543ce7fcee7ba6793f5910b", "system allocator caller fence drift"
+arena_baseline = arenas[:fence_start] + arenas[fence_end:]
 start = pinned.index("static int ps5_heap_ready(void) {")
 end = pinned.index("void ps5_opengl_heap_stats_print(unsigned iteration) {", start)
-assert arenas.startswith(pinned[:start]) and arenas.endswith(pinned[end:])
-historical = arenas[len(pinned[:start]):len(arenas)-len(pinned[end:])]
-assert git_blob(historical.encode()) == "939cba30d8838ffea10d307f27ca67b098d168cc", "arena fragment drift"
+assert arena_baseline.startswith(pinned[:start]) and arena_baseline.endswith(pinned[end:])
+historical = arena_baseline[len(pinned[:start]):len(arena_baseline)-len(pinned[end:])]
+assert git_blob(historical.encode()) == "a1d92178035c2019cb9dca8fff1199fa6c5a8b20", "arena fragment drift"
+assert arenas.count("EDEN_HEAP_APPLICATION_CALLER()") >= 4
+assert "if (!EDEN_HEAP_APPLICATION_CALLER() || !ps5_heap_ready())" in arenas
+assert "return EDEN_HEAP_APPLICATION_CALLER() ? __wrap_malloc(size)" in arenas
 assert 'write_derived("${PORT_BUILD_DIR}/app_heap.c"' not in cmake
 assert 'set(EDEN_ACTIVE_HEAP_DIR "${PORT_ROOT}/vendor/encore-active/eden/tooling/native")' in cmake
 assert 'set(EDEN_HEAP_UNIT "app_heap_arenas.c")' in cmake

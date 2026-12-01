@@ -64,9 +64,17 @@ set(EDEN_MAINTAINED_SLOT_VECTOR_ROOT
 if(NOT EXISTS "${EDEN_MAINTAINED_SLOT_VECTOR_ROOT}/common/slot_vector.h")
     message(FATAL_ERROR "Missing maintained native SlotVector header")
 endif()
-file(REMOVE "${PORT_BUILD_DIR}/include/common/slot_vector.h")
-target_include_directories(common BEFORE PUBLIC "${EDEN_MAINTAINED_SLOT_VECTOR_ROOT}")
-target_include_directories(video_core BEFORE PRIVATE "${EDEN_MAINTAINED_SLOT_VECTOR_ROOT}")
+if(PS5_NATIVE)
+    file(REMOVE "${PORT_BUILD_DIR}/include/common/slot_vector.h")
+    target_include_directories(common BEFORE PUBLIC "${EDEN_MAINTAINED_SLOT_VECTOR_ROOT}")
+    target_include_directories(video_core BEFORE PRIVATE "${EDEN_MAINTAINED_SLOT_VECTOR_ROOT}")
+else()
+    # Host uses the same maintained header without importing unrelated native ABIs.
+    configure_file("${EDEN_MAINTAINED_SLOT_VECTOR_ROOT}/common/slot_vector.h"
+        "${PORT_BUILD_DIR}/include/common/slot_vector.h" COPYONLY)
+    target_include_directories(common BEFORE PUBLIC "${PORT_BUILD_DIR}/include")
+    target_include_directories(video_core BEFORE PRIVATE "${PORT_BUILD_DIR}/include")
+endif()
 
 # Lichii #290 / PS5 patch 0081: publish StatefulThreadWorker termination under
 # the same mutex used by WaitForRequests' condition predicate. Keep pinned Eden
@@ -226,7 +234,13 @@ set(EDEN_SMALL_VECTOR_ROOT "${PORT_ROOT}/vendor/encore-active/eden/src")
 if(NOT EXISTS "${EDEN_SMALL_VECTOR_ROOT}/video_core/texture_cache/util.h")
     message(FATAL_ERROR "Missing maintained texture-cache type header")
 endif()
-target_include_directories(video_core BEFORE PRIVATE "${EDEN_SMALL_VECTOR_ROOT}")
+if(PS5_NATIVE)
+    target_include_directories(video_core BEFORE PRIVATE "${EDEN_SMALL_VECTOR_ROOT}")
+else()
+    configure_file("${EDEN_SMALL_VECTOR_ROOT}/video_core/texture_cache/util.h"
+        "${PORT_BUILD_DIR}/host-texture-types/video_core/texture_cache/util.h" COPYONLY)
+    target_include_directories(video_core BEFORE PRIVATE "${PORT_BUILD_DIR}/host-texture-types")
+endif()
 # R428: upstream d7f2764 — repeated guest faults must not force a
 # synchronous PS5 storage flush for every error line. Keep regular buffer
 # flushes and the explicit Flush() API; only coalesce bursts to 100 ms.
@@ -278,7 +292,13 @@ set(EDEN_JIT_ASSERT_ROOT "${PORT_ROOT}/vendor/encore-active/eden/src")
 if(NOT EXISTS "${EDEN_JIT_ASSERT_ROOT}/common/assert.h")
     message(FATAL_ERROR "Missing maintained JIT assertions")
 endif()
-target_include_directories(dynarmic BEFORE PRIVATE "${EDEN_JIT_ASSERT_ROOT}")
+if(PS5_NATIVE)
+    target_include_directories(dynarmic BEFORE PRIVATE "${EDEN_JIT_ASSERT_ROOT}")
+else()
+    configure_file("${EDEN_JIT_ASSERT_ROOT}/common/assert.h"
+        "${PORT_BUILD_DIR}/host-jit-assert/common/assert.h" COPYONLY)
+    target_include_directories(dynarmic BEFORE PRIVATE "${PORT_BUILD_DIR}/host-jit-assert")
+endif()
 # Let the existing compiler inline across the JIT's translation units. Keep the
 # rest of the native application on its qualified non-LTO build path.
 target_compile_options(dynarmic PRIVATE -flto=thin)

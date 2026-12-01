@@ -56,10 +56,10 @@ def main()->int:
     ):
         assert source in text, "Missing real GSV NVMap lifetime owner: " + source
     assert 'm_native_memory.Create(size)' not in text, "Synthetic GSV native memory ID in runtime"
-    # VI2 and Syncpt events are COPY descriptors. GPU-session TIPC 12 is
-    # versioned: firmware-19 ABI v2 transfers an explicitly opened MOVE
-    # reference, while ABI v4 uses the later COPY contract observed by
-    # Lichii/Eglantine. In both cases the service retains its original event.
+    # VI2 keeps its COPY descriptor contract. GPU-session slot events use
+    # HipcMove on both firmware-19 protocol v2 and protocol v4 (libounce);
+    # the service retains its original event and transfers one opened readable
+    # reference to the guest handle table.
     vi_notify=text.split('void Event(HLERequestContext& ctx) {',1)[1].split('void VsyncEvent(',1)[0]
     assert 'IPC::ResponseBuilder rb{ctx,2,1,0};' in vi_notify
     assert 'rb.PushCopyObjects(ctx,m_event->GetReadableEvent());' in vi_notify
@@ -68,21 +68,20 @@ def main()->int:
     gpu_session=(ROOT/"vendor/encore-active/eden/src/core/hle/service/am/service/gpu_session.cpp").read_text()
     gpu_notify=gpu_session.split('void IGpuSession::GetNotificationEvent(HLERequestContext& ctx) {',1)[1].split('IGpuSession::ResolveOpenedAddressSpace',1)[0]
     for needle in (
-        'm_protocol_version == 2',
         'readable->Open(kernel)',
         'ctx.AddMoveObject(readable);',
-        'ctx.AddCopyObject(readable);',
         'readable->Close(kernel);',
         'IPC::ResponseBuilder rb{ctx, 2, 0, 1};',
-        'IPC::ResponseBuilder rb{ctx, 2, 1, 0};',
         'catch (const std::bad_alloc&)',
         'result = Kernel::ResultOutOfResource;',
     ):
         assert needle in gpu_notify, needle
+    assert 'ctx.AddCopyObject(readable);' not in gpu_notify
+    assert 'IPC::ResponseBuilder rb{ctx, 2, 1, 0};' not in gpu_notify
+    assert 'm_protocol_version == 2' not in gpu_notify
     assert gpu_notify.index('readable->Open(kernel)') < gpu_notify.index(
-        'ctx.AddMoveObject(readable);')
-    assert gpu_notify.index('ctx.AddCopyObject(readable);') < gpu_notify.index(
-        'IPC::ResponseBuilder rb{ctx, 2, 1, 0};')
+        'ctx.AddMoveObject(readable);') < gpu_notify.index(
+        'IPC::ResponseBuilder rb{ctx, 2, 0, 1};')
     syncpt_event=text.split('void GetSlotEvent(HLERequestContext& ctx) {',1)[1].split(
         'void RequestSlotEvent(HLERequestContext& ctx) {',1)[0]
     assert 'ctx.AddCopyObject(readable);' in syncpt_event

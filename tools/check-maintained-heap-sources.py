@@ -32,6 +32,10 @@ assert not (root / "headless/heap_guard.h").exists()
 def git_blob(content: bytes) -> str:
     return hashlib.sha1(b"blob " + str(len(content)).encode() + b"\0" + content).hexdigest()
 
+# Console regression 2026-12-01: keep aligned_alloc on the exact pre-caller-fence
+# source. The caller-origin route exhausted ScePthread system memory before Home.
+assert git_blob(aligned.encode()) == "fca535072fdb6087814af775eacd27640a0fd6a1"
+
 assert git_blob(guard) == "56e4b920c93878d15c05a920f0119c1a23934a80"
 for old, new in (
     ("128 MiB", "3072 MiB"),

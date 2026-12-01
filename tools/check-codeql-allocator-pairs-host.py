@@ -14,6 +14,10 @@ paths = {
     "fca": B / "unordered/include/boost/unordered/detail/fca.hpp",
     "impl": B / "unordered/include/boost/unordered/detail/implementation.hpp",
     "foa": B / "unordered/include/boost/unordered/detail/foa/core.hpp",
+    "regex_perl": B / "regex/include/boost/regex/v5/perl_matcher_non_recursive.hpp",
+    "regex_raw": B / "regex/include/boost/regex/v5/regex_raw_buffer.hpp",
+    "heap_fib": B / "heap/include/boost/heap/fibonacci_heap.hpp",
+    "deque": B / "container/include/boost/container/deque.hpp",
 }
 sources = {}
 for name, path in paths.items():
@@ -58,6 +62,26 @@ checks = {
         "storage_traits::deallocate(",
         "sal,arrays.elements_,buffer_size(arrays.groups_size_mask+1)",
     ),
+    "#99 regex block-cache ownership": (
+        "regex_perl",
+        "get_mem_block()",
+        "put_mem_block(",
+    ),
+    "#98/#97 regex raw storage": (
+        "regex_raw",
+        "::operator new(newsize)",
+        "::operator delete(start);",
+    ),
+    "#96 fibonacci heap allocator": (
+        "heap_fib",
+        "alloc.allocate( 1 )",
+        "alloc.deallocate( erased_node, 1 );",
+    ),
+    "#95/#94 deque map allocator": (
+        "deque",
+        "return this->ptr_alloc().allocate(n);",
+        "this->ptr_alloc().deallocate(p, n);",
+    ),
 }
 for desc, (name, *tokens) in checks.items():
     source = sources[name]
@@ -76,4 +100,4 @@ assert not any(line.strip().startswith("- ") and "vendor/encore-active" in line
                for line in excluded.splitlines()), "active renderer excluded"
 assert "config-file: ./.github/codeql/codeql-config.yml" in workflow
 assert "build-mode: none" in workflow
-print("ENCORE_CODEQL_ALLOCATOR_PAIR_AUDIT_PASS: alerts #18-#23, active scope retained")
+print("ENCORE_CODEQL_ALLOCATOR_PAIR_AUDIT_PASS: alerts #18-#23 and #94-#99, active scope retained")

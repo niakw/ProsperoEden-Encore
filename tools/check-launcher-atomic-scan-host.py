@@ -130,12 +130,18 @@ public:
     Textures textures_;
     std::future<Game> media_scan_;
     std::future<Game> home_media_scan_;
+    std::future<Game> library_cover_scan_;
+    std::future<Game> library_cover_scan_extra_;
     std::future<std::string> selected_size_scan_;
     Screen screen_ = Screen::library;
     std::atomic<bool> selected_media_cancel_{false}, selected_size_cancel_{false}, media_cancel_{false};
+    std::atomic<bool> library_cover_cancel_{false};
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> media_next_retry_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> library_cover_next_retry_;
     std::uint64_t media_scan_title_id_ = 0, home_media_scan_title_id_ = 0;
+    std::uint64_t library_cover_scan_title_id_ = 0, library_cover_scan_extra_title_id_ = 0;
     std::string media_scan_file_, home_media_scan_file_;
+    std::string library_cover_scan_file_, library_cover_scan_extra_file_;
     std::uint64_t selected_size_scan_title_id_ = 0;
     std::uint64_t selected_size_failed_title_id_ = 0;
     std::string selected_size_scan_file_, selected_size_failed_file_, selected_game_;
@@ -144,6 +150,12 @@ public:
         std::string exact_game_size(const std::string& file, const std::atomic<bool>* cancel) {
             if (cancel && cancel->load(std::memory_order_acquire)) return {};
             return file.empty() ? std::string{} : std::string{"9.2 GB"};
+        }
+        Game enrich_library_cover(Game game, const std::atomic<bool>* cancel) {
+            if (cancel && cancel->load(std::memory_order_acquire)) return game;
+            game.box_front = game.file + "-front.webp";
+            game.case_artwork_changed = 1u;
+            return game;
         }
     } services_;
     int home_syncs = 0, home_media_started = 0;
@@ -173,6 +185,8 @@ public:
     int refreshed = 0, named = 0, media = 0, started = 0, errors = 0;
     void apply_games(std::vector<Game> games);
     void finish_scan(bool wait);
+    void start_library_covers();
+    void finish_library_covers();
     void finish_selected_media();
     void start_selected_size();
     void finish_selected_size();
@@ -301,6 +315,40 @@ int main() {
         assert(home.games_[2].cover.empty());
         assert(home.home_.last_cover == "icon.webp");
     }
+    // The real visible-Library front worker is bounded to two concurrent
+    // requests and publishes only to the exact installed file, even when
+    // several packages reuse one TitleID.
+    {
+        Launcher jackets;
+        jackets.games_loaded_ = true;
+        Game a{"MKW A", true}; a.title_id = 0x777;
+        Game b{"MKW B", true}; b.title_id = 0x777;
+        Game c{"Other", true}; c.title_id = 0x888;
+        jackets.games_ = {a, b, c};
+        jackets.library_.selected = 1;
+        jackets.library_.count = 3;
+        jackets.start_library_covers();
+        assert(jackets.library_cover_scan_.valid());
+        assert(jackets.library_cover_scan_extra_.valid());
+        jackets.library_cover_scan_.wait();
+        jackets.library_cover_scan_extra_.wait();
+        jackets.finish_library_covers();
+        int loaded = 0;
+        for (const Game& game : jackets.games_) {
+            if (!game.box_front.empty()) {
+                ++loaded;
+                assert(game.box_front == game.file + "-front.webp");
+            }
+        }
+        assert(loaded == 2);
+        jackets.start_library_covers();
+        if (jackets.library_cover_scan_.valid()) jackets.library_cover_scan_.wait();
+        if (jackets.library_cover_scan_extra_.valid()) jackets.library_cover_scan_extra_.wait();
+        jackets.finish_library_covers();
+        for (const Game& game : jackets.games_)
+            assert(game.box_front == game.file + "-front.webp");
+    }
+
     // Duplicate installations of the same TitleID must not share artwork
     // across files. Never distribute an invalid zero ID to unrelated ROMs.
     {

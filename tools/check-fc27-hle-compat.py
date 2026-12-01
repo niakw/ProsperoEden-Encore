@@ -18,6 +18,19 @@ ROOT = Path(__file__).resolve().parents[1]
 PIN = (ROOT / '.local/headless-cache').read_text().strip() if (ROOT / '.local/headless-cache').exists() else ''
 PATCH = ROOT / 'headless/backports/eden-fc27-hle-compat.patch'
 assert PATCH.is_file()
+# Check the actual unified PS5 ACC owner, not just the frozen patch replay.
+# The NS1 convergence accidentally removed both application service ports
+# while retaining their typed handlers. SM defers absent NS1 ports forever.
+active_acc = ROOT / 'vendor/encore-active/eden/src/core/hle/service/acc/acc.cpp'
+if active_acc.is_file():
+    owner = active_acc.read_text()
+    registration = owner.split('void LoopProcess(Core::System& system) {', 1)[1]
+    for suffix in ('u0', 'u1'):
+        handler = 'ACC_' + suffix.upper()
+        assert f'class {handler} final' in owner
+        expected = f'RegisterNamedService("acc:{suffix}", std::make_shared<{handler}>(module, profile_manager, system))'
+        assert registration.count(expected) == 1, (suffix, 'missing or duplicated typed ACC port')
+    print('Active ACC application ports: 2/2 PASS')
 # The native scratch/source tree is now the source-complete Encore tree.
 # Historical patch replay must stay on the immutable upstream namespace;
 # the native cache remains useful only for the real compile database.

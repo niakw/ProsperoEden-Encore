@@ -63,7 +63,8 @@ historical = arena_baseline[len(pinned[:start]):len(arena_baseline)-len(pinned[e
 assert git_blob(historical.encode()) == "86b2fa464382d365908039a4613de8a2d204cab7", "arena fragment drift"
 assert "EDEN_HEAP_APPLICATION_CALLER()" not in arenas
 assert "if (!ps5_heap_ready())" in arenas
-assert "if (address == NULL)\n    return __wrap_malloc(size);" in arenas
+assert "return __wrap_malloc(size);" in arenas
+assert "__real_realloc(NULL, size)" not in arenas
 assert 'write_derived("${PORT_BUILD_DIR}/app_heap.c"' not in cmake
 assert 'set(EDEN_ACTIVE_HEAP_DIR "${PORT_ROOT}/vendor/encore-active/eden/tooling/native")' in cmake
 assert 'set(EDEN_HEAP_UNIT "app_heap_arenas.c")' in cmake

@@ -63,7 +63,9 @@ if target.read_text() != text:
     target.write_text(text)
     (pathlib.Path(sys.argv[2]) / '_deps/ffmpeg-build/Makefile').unlink(missing_ok=True)
 PY
+build_label="$(python3 -B "$root/tools/ci/derive-encore-build-label.py")"
 cmake -S "$eden" -B "$scratch/build" -G Ninja \
+    -DEDEN_LAUNCHER_BUILD_LABEL="$build_label" -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     ${darwin_zlib_include:+"$darwin_zlib_include"} \
     ${darwin_zlib_library:+"$darwin_zlib_library"} \
     ${darwin_icu_root:+"$darwin_icu_root"} \

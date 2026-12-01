@@ -87,24 +87,38 @@ for relative, markers in owners.items():
     for marker in markers:
         assert marker in source, (relative, marker)
 
-# FC27 rollback 2026-11-19/28: active production owners must remain on the
-# synchronous page-protection contract. The developer-only M07 replay source
-# is qualified separately and is not part of this production graph.
-for relative in (
-    "eden/src/video_core/buffer_cache/word_manager.h",
-    "eden/src/core/device_memory_manager.h",
-    "eden/src/core/device_memory_manager.inc",
-    "eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp",
+# FC27 2026-11-28 regression recovery: restore only the guarded Lichii #1518
+# page-untrack path that was present in the last PS5 build reaching guest GPU
+# submission. Tracking (+1) remains synchronous, GPU-worker writes never defer,
+# and Unmap waits for every deferred decrement before recycling backing.
+word = (ACTIVE / "eden/src/video_core/buffer_cache/word_manager.h").read_text()
+device_h = (ACTIVE / "eden/src/core/device_memory_manager.h").read_text()
+device_inc = (ACTIVE / "eden/src/core/device_memory_manager.inc").read_text()
+raster = (ACTIVE / "eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp").read_text()
+gpu_thread = (ACTIVE / "eden/src/video_core/gpu_thread.h").read_text()
+for marker in (
+    "class DeferredPageCaching",
+    "t_deferred_page_caching",
+    'ASSERT_MSG(delta < 0,',
 ):
-    source = (ACTIVE / relative).read_text()
-    for forbidden in (
-        "DeferredPageCaching",
-        "t_deferred_page_caching",
-        "BeginDeferredCachedUpdates",
-        "EndDeferredCachedUpdates",
-        "deferred_cached_updates",
-    ):
-        assert forbidden not in source, (relative, "deferred page-protection regression", forbidden)
+    assert marker in word, ("guarded deferred untrack missing", marker)
+for marker in (
+    "BeginDeferredCachedUpdates",
+    "EndDeferredCachedUpdates",
+    "std::atomic<u32> deferred_cached_updates{};",
+):
+    assert marker in device_h, ("deferred epoch missing", marker)
+assert "deferred_cached_updates.load(std::memory_order_acquire)" in device_inc
+assert "std::this_thread::yield()" in device_inc
+for marker in (
+    "static thread_local VideoCommon::DeferredPageCaching deferred;",
+    "!VideoCommon::GPUThread::IsWorkerThread()",
+    "device_memory.BeginDeferredCachedUpdates();",
+    "deferred.ApplyAll();",
+    "device_memory.EndDeferredCachedUpdates();",
+):
+    assert marker in raster, ("guarded deferred publication missing", marker)
+assert "bool IsWorkerThread() noexcept" in gpu_thread
 
 gsv = (ACTIVE / "eden/src/core/hle/service/am/service/graphics_supervisor.cpp").read_text()
 for forbidden in (

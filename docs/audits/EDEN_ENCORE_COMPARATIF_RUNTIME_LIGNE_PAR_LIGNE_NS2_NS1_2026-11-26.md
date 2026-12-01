@@ -19413,3 +19413,96 @@ Les liens de fichier sont relatifs aux racines des trois dépôts aux révisions
 - [ ] P0-SH01–08, P1-01/02, P1-T01–09, P1-P01–03 : shaders, BufferCache/TextureCache, pipelines ; diff des changements depuis la référence jouable FC27.
 - [ ] P0 MKW/Pokopia : rattacher LR à la véritable instruction NSO et vérifier le contrat IPC/CPU ; aucune cause commune prouvée.
 - [ ] Tests hôtes sur correctifs causaux, qualification CI, puis éventuel build unique après autorisation. **Aucun correctif C++ ni gain console attribué à ce lot documentaire.**
+
+
+---
+
+## Recontrôle post-console du 01/12/2026 — lot 02, ouvert (aucun build)
+
+Moteur de travail `0ce7f95525cac926dca0b2b87ff85774c4292cf7` (lot 01 documentaire uniquement), binaire testé `a1001033be80fceaa013a26e38369acbadd46007`, gitlink/HEAD vendor `1ca19871569205db18e1e1424ce98f680e30f44d`, overrides `cfb46f7307e3d1f1c4daa70acaf540cfed78082a`. Upstream inchangés depuis lot 01 : Lichii `30f4b72fdaab04f070c483b65262ae9c6ed2e745`, EglantinePS5 `75a552ff945521eb31adf34f34ccb73a003809dc`. Aucun nouveau résultat console. Les sources sont lues à ces révisions, pas depuis un nom de branche flottant.
+
+Méthode identique au lot 01 : corps complets, LCS après trim (commentaires et blancs inclus). Les colonnes Lichii/Eglantine indiquent plage et nombre de lignes alignées, pas équivalence fonctionnelle. Les chemins Encore sont relatifs à `encore-active/eden/src/`, les chemins homologues Lichii à `src/`, Eglantine à `Eglantine/src/`, sauf précision. Vérification statique des sélecteurs du moteur : CMake L2091–2101 (NVMap), L2167–2176 (page-table), L2585–2593/4040–4046 (DMA/Puller), L3844–3870 (heap/SVC commun), L4005–4016 (AS), L4198–4230 (GSV), L5184–5216 (NX), L763–772 (BufferQueue). Le bridge CPU6 copie exclusivement trois propriétaires statiques (global_scheduler_context, A32, A64), il ne réécrit pas KScheduler::SwitchThread. Pas de nouveau graphe Ninja ou ELF natif.
+
+### Annexe de suivi — mémoire GMMU, NVMap et heap (12 blocs)
+
+| ID / symbole | Encore — plage (longueur) | Lichii — plage, alignées | Eglantine — plage, alignées | Conclusion du lot |
+|---|---|---|---|---|
+| P0-M01 AllocateSpace | core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp 1493–1749 (257) | 554–605, 48 | 483–534, 52 | Réservations sparse 4 KiB, poison/ownership supplémentaires ; pas de suppression des validations. |
+| P0-M02 FreeSpace | nvhost_as_gpu.cpp 1813–1892 (80) | 631–658, 21 | 560–587, 25 | Retraite avant mutex et registre sparse partagé ; vérifier attente de la retraite, pas de libération prématurée. |
+| P0-M03 Remap | nvhost_as_gpu.cpp 1894–1982 (89) | 660–704, 38 | 589–633, 38 | Transaction native A:14/GSV avec limite et rollback ; divergence architecturale. |
+| P0-M04 MapBufferEx | nvhost_as_gpu.cpp 1984–2365 (382) | 706–797, 64 | 635–716, 71 | Validation native et retraite avant remap ; dépendances GMMU/époque restent à contrôler. |
+| P0-M05 UnmapBuffer | nvhost_as_gpu.cpp 2367–2481 (115) | 799–804, 4 | 718–747, 29 | Dépendances d'invalidation/unpin et retraite ; pas de succès fictif sur AS invalide. |
+| P0-M06 IocAlloc | core/hle/service/nvdrv/devices/nvmap.cpp 100–184 (85) | 99–142, 40 | 100–143, 42 | Contrôles de taille/alignement/backing supplémentaires ; pas de causalité démontrée. |
+| P0-M07 IocFromId | nvmap.cpp 206–231 (26) | 164–189, 26 | 165–190, 26 | Corps identique après trim aux deux forks. |
+| P0-M08 IocFree | nvmap.cpp 278–310 (33) | 236–260, 24 | 237–261, 24 | Références/libération plus défensives ; ownership réel à vérifier. |
+| P0-K01 SetHeapSize | core/hle/kernel/k_page_table_base.cpp 2150–2299 (150) | 2181–2330, 150 | 2249–2398, 150 | Corps identique aux deux forks. Aucun motif de réécrire cet algorithme. |
+| P0-K02 SetHeapSize SVC | core/hle/kernel/svc/svc_physical_memory.cpp 16–36 (21) | 17–36, 19 | 19–45, 19 | Limite max(MainMemorySizeMax, intended memory) ; contrôle du layout effectif, pas de réallocation arbitraire. |
+| P0-K03 MapPhysicalMemory | svc_physical_memory.cpp 39–85 (47) | 39–85, 45 | 48–95, 47 | Alignement, overflow, resource size, Contains/AliasRegion ; contrat principal conservé. |
+| P0-K04 UnmapPhysicalMemory | svc_physical_memory.cpp 88–134 (47) | 88–134, 45 | 98–145, 47 | Même contrat ; dépendance page-table non certifiée par cette lecture. |
+
+### Loader NX / NUP / NPDM (6 blocs historiques)
+
+| ID / symbole | Encore core/loader/nx.cpp | Lichii | Eglantine | Conclusion |
+|---|---|---|---|---|
+| P0-L01 OpenNative | 613–642 (30) | 635–664, 30 | 632–659, 28 | Identique Lichii ; variante Eglantine. |
+| P0-L02 Open | 644–713 (70) | 666–735, 69 | 661–730, 69 | Sélection application/program/snapshot presque identique. |
+| P0-L03 AppLoader_NX::Load | 837–860 (24) | 854–877, 24 | 819–847, 23 | Corps identique Lichii. |
+| P0-L04 ReadRomFS | 878–892 (15) | 895–909, 15 | 865–879, 15 | Identique aux deux. |
+| P0-L05 ReadPatchedRomFS | 894–919 (26) | 911–936, 26 | pas d'homologue extrait | Parité Lichii ; ne pas supposer la parité Eglantine. |
+| P0-L06 ReadNSOModules | 1029–1035 (7) | 1046–1052, 7 | 974–980, 7 | Identique aux deux. |
+
+**Correction de périmètre Z-A :** NUP n'est pas NX. `headless/nup_v1_runtime.cmake` L1–33 sélectionne le wrapper GetLoader et `headless/nup_v1_native_loader.cpp`, pas une hypothétique source vendor `core/loader/nup.cpp` (absente). `nup_v1_loader_route.cpp` valide le format et l'identité, puis le loader natif L220–282 lit `main.npdm` ; L284–337 délègue à extracted_loader_->Load. `core/loader/deconstructed_rom_directory.cpp` L444–489 charge puis recharge le NPDM après PatchExeFS ; `core/file_sys/program_metadata.cpp` L23–65 et `npdm_layout.h` déterminent IsSwitch2 à partir du préfixe ACID (0x200/0x300). Le log Z-A `npdm=0100F43008C44000, classified=0, native=0` ne prouve pas une mauvaise classification : l'ExeFS sélectionné peut être NS1. Aucun forçage par TitleID ou par suffixe NUP. La provenance des entrées effectives du package et des octets NPDM du test n'est pas disponible dans ce lot ; ce point reste ouvert.
+
+### Sémaphores (3 homologues et 3 propriétaires Encore-only)
+
+| ID / symbole | Encore | Lichii | Eglantine | Conclusion |
+|---|---|---|---|---|
+| P0-SY01 ProcessSemaphoreTriggerMethod | video_core/engines/puller.cpp 391–437 (47) | 430–587, 34 | 403–553, 34 | Chemin historique distinct de SEM_EXECUTE natif ; branche fence mono-mot spécifique. |
+| P0-SY02 ProcessSemaphoreRelease | puller.cpp 439–443 (5) | 589–598, 4 | 555–564, 4 | Différences de bookkeeping upstream ; vérifier publication réelle. |
+| P0-SY03 ProcessSemaphoreAcquire | puller.cpp 805–828 (24) | 600–615, 11 | 566–585, 12 | Attente Maxwell bornée par shutdown ; ne pas confondre avec acquire native parquée. |
+| Encore-only Puller::ResumeNativeAcquire | puller.cpp 523–593 (71) | pas d'homologue | pas d'homologue | Ticket/époque/backing, latch de release et lecture cohérente ; attente non satisfaite reste parquée. |
+| Encore-only ProcessNativeSemaphoreExecute | puller.cpp 612–803 (192) | ProcessSemaphoreExecute 619–653 | ProcessSemaphoreExecute 589–623 | Homologue sémantique, pas même symbole ; les deux forks continuent explicitement après ACQUIRE non satisfaite ; Encore attend. |
+| Encore-only DmaPusher::ResumeNativeAcquire | video_core/dma_pusher.cpp 60–92 (33) | pas d'homologue | pas d'homologue | Vérifie lease et compteur Host après ReleaseFences(false) ; dépendance non satisfaite conserve l'entrée. |
+
+DKB : `ReadCoherentNativeSemaphore` (puller.cpp L453–491) peut appeler FlushRegion lorsqu'une écriture BufferCache n'est pas visible. `Scheduler::ResumePendingNative` (scheduler.cpp L64–97) maintient gpu_submit_guard puis pending_guard pendant la reprise ; le producteur attendu, la valeur et l'entrée du worker ne figurent pas dans les traces console. Examiner progression de fence et de worker sous ces verrous, sans lever les gardes d'époque ni continuer après une acquire non satisfaite. Pas de causalité exclusive établie.
+
+### GSV/VI2 (7 blocs)
+
+Encore : `core/hle/service/am/service/graphics_supervisor.cpp`; upstream : `core/hle/service/nx2_gsv.h`.
+
+| ID / symbole | Encore — plage (longueur) | Lichii — plage, alignées | Eglantine — plage, alignées | Conclusion |
+|---|---|---|---|---|
+| P0-01 GSV 429 CreateNativeImage | 3723–3782 (60) | 4829–4846, 1 | 3958–3972, 1 | Encore alloue/duplique un backing réel, vérifie layout/capacité. |
+| P0-02 GSV 314/315 ConfigureNativeWindowImagePool | 3784–3800 (17) | ConfigureWindowImagePool 5124–5133, 3 | 4250–4259, 3 | Retour NotFound/InvalidState possible ; forks répondent succès même sans image. Contrat réel à vérifier, pas de bypass NVMap. |
+| P0-03 GSV 430 DestroyNativeImage | 3802–3819 (18) | 5101–5121, 3 | 4227–4247, 3 | Encore exige backing et absence de window_pool avant destruction ; forks effacent/retirent mapping si présent. |
+| P0-V01 VI2 229 Present | 1384–1562 (179) | PresentClientBuffer 2085–2274, 21 | 1822–1961, 14 | Décodeur strict, fence courante/précédente, producer transactionnel, QueueBuffer réel et rollback. Aucun Present invité réussi établi par les logs. |
+| P0-V02 QueryRefreshRate | 870–877 (8) | QueryDisplayRefreshRate 3075–3077, 1 | 2374–2376, 1 | 60 Hz + bool, garde ValidateDisplayStatus. |
+| P0-V03 QueryHdrStatus | 909–917 (9) | QueryDisplayHdrStatus 3150–3153, 1 | 2392–2394, 1 | Format SDR/peak fixe, validation ; Lichii dispose d'un HDR hôte dynamique. |
+| P0-V04 QueryPaperWhite | 918–924 (7) | QueryDisplayHdrPaperWhite 3144–3146, 1 | 2380–2382, 1 | SDR fixe + validation. |
+
+GSV 315 : les traces MKW montrent 435/111/423/429/315 répétées avant le crash PC=0x4, mais elles ne fournissent pas les résultats de ces commandes. Le contraste de gestion d'erreur est réel ; un succès upstream ne justifie pas d'accepter un objet inexistant. Contrôler le résultat 429 et le contrat du ledger d'images, puis le retour IPC correspondant à l'instruction avant LR. L'anomalie reste ouverte.
+
+### BufferQueue / composition (8 blocs)
+
+| ID / symbole | Encore core/hle/service/nvnflinger/ | Lichii — plage, alignées | Eglantine — plage, alignées | Conclusion |
+|---|---|---|---|---|
+| P0-V05 RequestBuffer | buffer_queue_producer.cpp 115–138 (24) | 40–63, 24 | 46–69, 24 | Identique aux deux. |
+| P0-V06 DequeueBuffer | buffer_queue_producer.cpp 316–418 (103) | 229–321, 92 | 235–335, 92 | Divergences de gestion de slots ; pas de blocage prouvé. |
+| P0-V07 QueueBuffer | buffer_queue_producer.cpp 540–668 (129) | 434–551, 113 | 448–566, 113 | Publication slot/fence/transform, adaptations Encore. |
+| P0-V08 CancelBuffer | buffer_queue_producer.cpp 670–697 (28) | 553–579, 26 | 568–594, 26 | Retour slot et fence conservé. |
+| P0-V09 AcquireBuffer | buffer_queue_consumer.cpp 25–139 (115) | 24–116, 90 | 25–117, 90 | Garde acquisition différente ; vérifier conditions de fraîcheur et disponibilité. |
+| P0-V10 ReleaseBuffer | buffer_queue_consumer.cpp 141–200 (60) | 118–177, 60 | 119–178, 60 | Identique aux deux. |
+| P0-V11 TryAcquireFramebufferLocked | hardware_composer.cpp 209–223 (15) | 224–238, 15 | 215–229, 15 | Identique aux deux. |
+| P0-V12 ReleaseFramebuffersLocked | hardware_composer.cpp 172–190 (19) | 187–205, 19 | 178–196, 19 | Identique aux deux. |
+
+### FC27 — différentiel exact Core::System depuis la référence jouable
+
+Le CMake moteur historique `68122b0b` L1267–1270 sélectionnait `encore-active/ns2-runtime/process/core/core.cpp` (vendor `806252e9`, blob `0f854ca3eab4dd0435d6ac58d401f8359301c168`). Le moteur du lot sélectionne `encore-active/eden/src/core/core.cpp` L1273 (blob `b9cf51414004b284eab9bce162d668e7f456ee4e`). Comparaison **du fichier entier** : 1294 lignes dans chacun, 1287 alignées après trim, 7 suppressions + 7 ajouts. Toutes les différences sont confinées à L503–516 : après le chargement, le gate de trace SVC et le marqueur classified utilisent maintenant l'ABI du KProcess effectivement chargé (`loaded_is_ns2`) au lieu du probe pré-kernel `is_ns2_program`. Le reste du TU est textuellement identique. Ce changement de tracing ne constitue pas un candidat crédible de régression de boot FC27 en soi ; les dépendances (CPU6, NPDM/loader, JIT, mémoire, IPC, worker) restent ouvertes. Ne pas rollback Core::System au hasard.
+
+### État cumulatif (lots 01 + 02)
+
+- [x] Lot 02 : 36 blocs homologues historiques (12 mémoire, 6 loader, 3 sémaphores, 7 GSV/VI2, 8 BufferQueue), dont L05 avec un seul homologue extrait ; 3 extensions Encore-only historiques lues et comparées à leur contrat.
+- [x] 48/75 blocs homologues historiques recontrôlés au total (12 lot 01 + 36 lot 02, incluant les absences d'homologue explicitement signalées) ; 3/3 blocs Encore-only historiques relus. C'est une couverture source, **pas** 48 blocs conformes ni une qualification PS5.
+- [ ] Reste du comparatif historique : shutdown P0-X01/02/04/05/06/07/09, BufferCache P1-01/02, TextureCache P1-T01–09, pipeline P1-P01–03, lowering P0-SH01–08. Vérifier la réconciliation du compteur historique 75 avec les titres individuels (certains sans homologue direct/recouvrements).
+- [ ] Reprendre les dépendances pré-GPU réellement modifiées depuis 806252e9 (notamment CPU6/JIT, mémoire native, IPC), pas simplement recompter les sources identiques.
+- [ ] Aucun patch C++ ni nouveau test hôte ou natif déclenché. Aucun gain console revendiqué. Les 5 symptômes restent ouverts ; build natif gelé.

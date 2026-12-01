@@ -1130,3 +1130,38 @@ Upstream relu : Lichii `nx2@30f4b72fdaab04f070c483b65262ae9c6ed2e745`, Eglantine
 Les deux comparatifs doivent conserver les extraits et statuts historiques, et ajouter des lots datés sur les propriétaires actuels, pas réécrire la photographie du 26/11. Ce lot comporte 2 homologues R-01/R-04 alignés ligne par ligne et 14 dans le document principal ; les 8 zones ne sont pas déclarées clôturées. Aucune correction C++, aucun build ni test console demandé. Le prochain lot doit privilégier R-02/P0-SY, R-04/P0-K et le diff FC27 pré-GPU, puis compléter toutes les autres lignes avant toute déclaration de couverture.
 
 Lien : [lot 01 du comparatif principal](./EDEN_ENCORE_COMPARATIF_RUNTIME_LIGNE_PAR_LIGNE_NS2_NS1_2026-11-26.md#recontrôle-post-console-du-01122026--lot-01-ouvert-aucun-build).
+
+
+---
+
+## Recontrôle post-console du 01/12/2026 — lot 02, ouvert (aucun build)
+
+Moteur de travail `0ce7f95525cac926dca0b2b87ff85774c4292cf7` (lot 01 documentaire uniquement), binaire testé `a1001033be80fceaa013a26e38369acbadd46007`, gitlink/HEAD vendor `1ca19871569205db18e1e1424ce98f680e30f44d`, overrides `cfb46f7307e3d1f1c4daa70acaf540cfed78082a`. Upstream inchangés depuis lot 01 : Lichii `30f4b72fdaab04f070c483b65262ae9c6ed2e745`, EglantinePS5 `75a552ff945521eb31adf34f34ccb73a003809dc`. Aucun nouveau résultat console. Les sources sont lues à ces révisions, pas depuis un nom de branche flottant.
+
+Méthode identique au lot 01 : corps complets, LCS après trim (commentaires et blancs inclus). Les colonnes Lichii/Eglantine indiquent plage et nombre de lignes alignées, pas équivalence fonctionnelle. Les chemins Encore sont relatifs à `encore-active/eden/src/`, les chemins homologues Lichii à `src/`, Eglantine à `Eglantine/src/`, sauf précision. Vérification statique des sélecteurs du moteur : CMake L2091–2101 (NVMap), L2167–2176 (page-table), L2585–2593/4040–4046 (DMA/Puller), L3844–3870 (heap/SVC commun), L4005–4016 (AS), L4198–4230 (GSV), L5184–5216 (NX), L763–772 (BufferQueue). Le bridge CPU6 copie exclusivement trois propriétaires statiques (global_scheduler_context, A32, A64), il ne réécrit pas KScheduler::SwitchThread. Pas de nouveau graphe Ninja ou ELF natif.
+
+### R-01 / R-02 / R-04 : fonctions supplémentaires alignées
+
+| Zone / fonction | Encore — plage (longueur) | Lichii — plage, alignées | Eglantine — plage, alignées | Observation |
+|---|---|---|---|---|
+| R-01 CDmaPusher::ExecuteCommand | video_core/cdma_pusher.cpp 116–149 (34) | 116–142, 25 | 97–123, 26 | Garde NUM_REGS, stop_token du thread. Lichii actuel a lui aussi ajouté un stop_token : ancienne affirmation « upstream non annulable » à nuancer. |
+| R-01 Control::Execute | video_core/host1x/control.cpp 29–32 (4) | 28–33, 2 | 28–31, 2 | Encore et Lichii propagent l'annulation jusqu'à WaitHost ; Eglantine non. |
+| R-01 Nvdec::Execute | video_core/host1x/nvdec.cpp 78–94 (17) | 69–85, 17 | 69–85, 17 | Corps identique aux deux ; NVDEC classique seulement. |
+| R-01 Vic::Execute | video_core/host1x/vic.cpp 175–289 (115) | 105–185, 57 | 112–170, 55 | Gardes et conversion différentes, pas de signature VIC dans les éléments retenus. |
+| R-02 ProcessBindMethod | video_core/engines/puller.cpp 160–334 (175) | 355–408, 34 | 328–381, 34 | Identité Ampere conservée ; unbind 0 présent L271–288, ne pas retirer. |
+| R-02 CallEngineMethod | puller.cpp 1728–1781 (54) | 747–777, 27 | 717–747, 27 | Dispatch natif distinct C797/C7C0/C7B5, authentification ; ne pas recopier alias legacy. |
+| R-04 KScheduler::SwitchThread | core/hle/kernel/k_scheduler.cpp 332–388 (57) | 326–385, 57 | 327–386, 57 | Toutes les lignes Encore alignées, 3 lignes supplémentaires dans chaque fork ; pas de preuve concernant LoadContext/SaveContext. |
+| R-04 WaitSynchronization | core/hle/kernel/svc/svc_synchronization.cpp 56–105 (50) | 55–101, 42 | 56–102, 42 | Validation handles, wait et conversion SessionClosed conservées ; timeout saturé en cas d'overflow. |
+
+**Extensions R-02 lues en plus :** `CallNative3D` puller.cpp L926–1093 (168 lignes) ; `CallNativeCompute` L1097–1238 (142 lignes). Pas d'homologues directs : upstream route par le moteur legacy, Encore implémente MME/QMD/PCAS et refuse une séquence incohérente. Les méthodes QMD 0xae/0xaf/0xb0, report semaphore 0x6c3 et inline 0x107 sont visibles L1228–1234. DKB atteint les binds, pas la dernière méthode précise. Comparer les contrats d'une méthode exécutée avant toute substitution du lowering. Les trois extensions de sémaphore sont relues dans le document principal ; les deux upstream continuent après une ACQUIRE native non satisfaite (Lichii L619–653, Eglantine L589–623), ce qui n'est pas un correctif sûr à importer.
+
+### R-03 / R-08 et reste
+
+- R-03 : GSV 429/314/315/430 et Present recontrôlés dans document 1/2. Les fonctions TextureCache, layouts et Fermi2D ne sont pas encore requalifiées dans ce lot.
+- R-04 : les trois fonctions historiques FinishTermination (lot 01), SwitchThread et WaitSynchronization sont relues. La restauration du contexte et le PC=0x4 restent non résolus ; pas de certificat de scheduling général.
+- R-05, R-06, R-07 : vidéo native, audio et HLE secondaires non recontrôlés au niveau demandé.
+- R-08 : le fichier Core::System entier a été comparé depuis la baseline FC27 jouable (1287/1294 lignes alignées, différences de provenance SVC uniquement ; voir document principal). Ne pas traiter la régression FC27 comme un défaut de shader sans première soumission. Les pipelines/translation/cache proprement dits restent à relire.
+
+**Comptage lot 02 :** 8 fonctions supplémentaires homologues dans ce document, 2 extensions Ampere non homologues lues ; 36 homologues historiques + 3 extensions historiques dans le document principal. Les recouvrements entre documents ne sont pas comptés comme nouvelles fonctions. Aucun changement C++, aucune nouvelle CI ou validation PS5. R-01 est relu sur ses fonctions de référence, R-02 et R-04 restent ouverts quant à la causalité et aux dépendances ; les huit zones ne sont pas clôturées.
+
+Suite : P0-X (teardown), pré-GPU FC27 et R-04 contexte CPU/IPC, puis R-03/R-05–08 et blocs shaders/pipeline. Le gel du build reste en vigueur.

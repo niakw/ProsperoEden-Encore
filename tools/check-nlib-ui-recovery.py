@@ -130,7 +130,11 @@ assert "enrich_game_media" not in library_covers
 assert "library_cover_scan_extra_" in library_covers
 assert "media_scan_.valid()" in library_covers
 assert "finish_library_covers();" in nav and "start_library_covers();" in nav
-assert nav.count("library_cover_cancel_.store(true, std::memory_order_release);") == 2
+# Two cancellation owners are intentional but live in different translation
+# units: launcher teardown and the Library worker when its screen is left.
+cancel_store = "library_cover_cancel_.store(true, std::memory_order_release);"
+assert nav.count(cancel_store) == 1
+assert library_covers.count(cancel_store) == 1
 assert "library_cover_scan_.wait();" in nav
 assert "library_cover_scan_extra_.wait();" in nav
 assert "media_retry_timer_ >= 8.0f" in nav

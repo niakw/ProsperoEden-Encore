@@ -9,7 +9,6 @@ void *__wrap_aligned_alloc(size_t alignment, size_t size) {
         errno = EINVAL;
         return NULL;
     }
-
     void *address = NULL;
     int result = posix_memalign(&address, alignment < sizeof(void *) ? sizeof(void *) : alignment, size);
     if (result) {

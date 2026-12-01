@@ -487,10 +487,16 @@ assert case_worker.index("game.case_artwork_changed = EnsureRetailCase(") < case
 case_cache = native.split("unsigned EnsureRetailCase(", 1)[1].split("NlibEnrichment CachedNlibEnrichment(", 1)[0]
 assert 'if (LimitRetailCasePromotion(candidates, cached_source, path, side)) continue;' in case_cache
 promotion = "bool LimitRetailCasePromotion(" + native.split(
-    "bool LimitRetailCasePromotion(", 1)[1].split("unsigned EnsureRetailCase(", 1)[0]
+    "bool LimitRetailCasePromotion(", 1)[1].split("std::array<std::mutex, 64>& RetailCaseLocks()", 1)[0]
 assert 'ValidNlibWebP(path, &width, &height)' in promotion
 assert 'side == 2 && width >= 16 && height >= 250' in promotion
 assert 'candidates.erase(cached, candidates.end());' in promotion
+front_only = "unsigned EnsureRetailFront(" + native.split(
+    "unsigned EnsureRetailFront(", 1)[1].split("unsigned EnsureRetailCase(", 1)[0]
+assert "LimitRetailCasePromotion(candidates, cached_source, path, 0)" in front_only
+assert "FetchCaseFace(candidates, path, false, cancel)" in front_only
+assert 'CaseFacePath(title_id, "front", second_generation)' in front_only
+assert 'for (const char* side' not in front_only
 assert 'status=retained-fallback' in case_cache
 assert 'unsigned changed_faces = migrated_faces;' in case_cache
 assert 'stbi_info(path.c_str(), &width, &height, &channels)' not in case_cache

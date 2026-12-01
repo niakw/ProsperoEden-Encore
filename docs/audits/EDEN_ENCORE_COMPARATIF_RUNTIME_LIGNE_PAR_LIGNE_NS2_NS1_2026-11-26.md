@@ -19365,3 +19365,51 @@ Sources propriétaires croisées : [Khronos Vulkan — Profiling](https://docs.v
 Cette généralisation ne transforme pas le succès Lichii/Eglantine en preuve PS5. Elle évite le deadlock lorsque le GPU attend une valeur que le CPU invité ne peut publier qu'après le retour de Present, tout en empêchant le guest de réécrire prématurément les données de frame lorsque le producteur est déjà GPU. Les tests source `NS2_GENERIC_PRESENT_FENCE_SOURCE_PASS` et `NS2_GPU_IDENTITY_MAPPING_SOURCE_PASS` sont verts sur le successor vendor ; la première frame invitée réelle reste le critère console.
 
 **Lecture du comparatif après ce contrôle :** les zones « Host1x engines », méthodes Ampere et formats/copies restent déclenchées par signature de log. Pour les quatre titres testés, la prochaine preuve utile n'est plus un nouvel audit général mais la progression console du successor exact : classification NUP, premier SVC valide, premier GPFIFO natif, retirement des syncpoints puis première frame invitée.
+
+
+---
+
+## Recontrôle post-console du 01/12/2026 — lot 01, ouvert (aucun build)
+
+**Le bilan du 27/11 ne constitue plus une qualification de la livraison.** Console : moteur `a1001033be80fceaa013a26e38369acbadd46007`, gitlink vendor et HEAD vendor `1ca19871569205db18e1e1424ce98f680e30f44d`, overrides `cfb46f7307e3d1f1c4daa70acaf540cfed78082a`. Journaux privés du 01/12 (collecte 18:36), 0/5 jeux jouables, 0 complétion GPU enregistrée. DKB : deux admissions GPFIFO natives (3/4 entrées, flags 0x104), trois classes liées, boucle syncpt 201/202, arrêt watchdog ; MKW/Pokopia : PC=0x4, LR distincts ; Z-A et FC27 : chargement bloqué. Pas de nouveau test console demandé.
+
+Upstream relu : Lichii `nx2@30f4b72fdaab04f070c483b65262ae9c6ed2e745`, EglantinePS5 `main@75a552ff945521eb31adf34f34ccb73a003809dc`. Référence FC27 jouable 26/11 : moteur `68122b0bf143dd0a73562796f48cfdee179f9576`, vendor `806252e96253489c18d11551bf2dcfd668502719` (16 937 images, 27,89 FPS, pas une référence NS2 jouable). Les comparaisons GitHub 26/11→01/12 retournent 1743 commits moteur et 1299 vendor, avec 300 fichiers affichés chacun : listes potentiellement plafonnées, pas un inventaire exhaustif. Ne pas traiter les anciens chemins supprimés comme des pertes sans vérifier leur propriétaire migré.
+
+**Méthode :** extraction des corps complets depuis les sources aux SHAs indiqués ; alignement LCS (plus longue sous-séquence de lignes après trim), blancs/commentaires inclus. Une valeur N/M indique N lignes alignées sur M lignes du corps Encore, pas une mesure d'équivalence sémantique. Les plages upstream permettent de relire chaque divergence. Les fichiers ci-dessous sont sous `encore-active/eden/src/` ; CMake moteur L2546–2606 (worker/DMA/G21), L2673–2735 (Host1x), L4019–4082 (NVDRV/scheduler), L4198–4230 (GSV), L5247–5255 (unicité des propriétaires). Le rasterizer maintenu est `renderer_vulkan/vulkan_rasterizer.cpp` (CMake L1414–1423, vulkan.cmake L1209–1215), **pas** le `vk_rasterizer.cpp` écarté de la liste de sources. Le worker natif est `video_core/gpu_thread.cpp`, pas l'ancien `gpu_thread_quiet.cpp`. Graphe Ninja et ELF non reconstruits pendant ce lot.
+
+### Registre ligne par ligne — lot 01 (12 blocs historiques + 2 blocs complémentaires)
+
+Les liens de fichier sont relatifs aux racines des trois dépôts aux révisions ci-dessus : Lichii `src/`, Eglantine `Eglantine/src/`. Les colonnes L/E donnent plage et nombre de lignes alignées, dans cet ordre. Aucune case « validé console » n'est cochée.
+
+| ID / symbole | Encore — fichier, lignes | Lichii — lignes, alignées | Eglantine — lignes, alignées | Décision |
+|---|---|---|---|---|
+| P0-04 QueryCounter | core/hle/service/am/service/graphics_supervisor.cpp 312–331 (20) | core/hle/service/nx2_gsv.h 236–243, 3 | idem 220–227, 3 | 103 lit maintenant le compteur guest 32 bits ; invalidité UINT64_MAX conservée, upstream retourne 0. Ancienne conclusion 64 bits obsolète. |
+| P0-05 RequestSlotEvent | graphics_supervisor.cpp 361–407 (47) | nx2_gsv.h 271–312, 12 | 255–296, 12 | Encore sépare mode 0 wrapping guest et mode 1 native retired ; upstream RegisterGuestAction sur seuil u32. Vérifier mode/seuil réellement demandé, pas de signal anticipé. |
+| P0-06 CancelSlotEvent | graphics_supervisor.cpp 408–424 (17) | nx2_gsv.h 314–332, 6 | 298–316, 6 | Signal après annulation conservé ; validation slot et join callback différents. Ne pas attribuer la boucle 201/202 à une absence générale de signal 202. |
+| P0-07 SubmitGPFIFOImpl | core/hle/service/nvdrv/devices/nvhost_gpu.cpp 1013–1341 (329) | même chemin 450–606, 48 | 413–569, 48 | Snapshot CPU non nul désormais présent (ancienne conclusion live-only obsolète), validation stricte AS/epoch et native completion. 0x104 demande un incrément ; WFI aussi chez Lichii. Flags retour Encore conservés vs Lichii remis à zéro ; ne pas changer sans oracle ABI. |
+| P0-08 Scheduler::Push | video_core/control/scheduler.cpp 29–62 (34) | même chemin 38–60, 6 | 42–79, 7 | Gestion des canaux parqués et verrouillage propres à Encore ; auditer reprise et progression réelle. |
+| P0-09 Scheduler::DeclareChannel | scheduler.cpp 99–118 (20) | 99–103, 2 | 110–114, 2 | Identité bind/epoch et recyclage doivent rester cohérents. |
+| P0/P1-04 ReleaseFences | video_core/renderer_vulkan/vulkan_rasterizer.cpp 2755–2762 (8) | renderer_vulkan/vk_rasterizer.cpp 4863–4880, 3 | 3108–3115, 7 | Identique 8/8 à la baseline FC27 (2705–2712). Ne pas réécrire le wrapper ; vérifier fence_manager. |
+| P0/P1-05 WaitForIdle | vulkan_rasterizer.cpp 2772–2802 (31) | vk_rasterizer.cpp 4930–4996, 27 | 3146–3178, 27 | Identique 31/31 à la baseline (2722–2752), barrière mémoire + SignalOrdering. Pas de retrait arbitraire. |
+| P1-03 GetFlushArea | vulkan_rasterizer.cpp 2436–2473 (38) | vk_rasterizer.cpp 4356–4405, 12 | 2776–2836, 14 | Identique 38/38 à la baseline (2427–2464). Les domaines Cache/Memory sous-jacents restent à comparer. |
+| P0-X03 NotifyShutdown | video_core/gpu_gl_native.cpp 309–322 (14) | video_core/gpu.cpp 341–359, 6 | 321–337, 6 | Identique 14/14 à la baseline active GL native. Ancienne référence gpu_vulkan.cpp ne correspond plus au TU sélectionné. Stop joint avant abandon des sync_requests ; inspecter dépendances du join. |
+| P0-X08 ThreadManager::Stop | video_core/gpu_thread.cpp 237–250 (14) | pas d'homologue extrait | 476–482, 7 | Identique 14/14 à l'ancien gpu_thread_quiet.cpp 235–248. Le watchdog ne démontre pas à lui seul un défaut de ce corps. |
+| P0-SY04 DispatchCalls | video_core/dma_pusher.cpp 95–125 (31) | 359–381, 12 | 359–391, 13 | Reprise native préservée distincte de NS1 ; vérifier suspension/réactivation et OnCommandListEnd. |
+| complément IncrementGuest | video_core/host1x/syncpoint_manager.cpp 103–115 (13) | 84–91, 3 | 60–66, 3 | Incrément guest déclenche wrapping actions, pas le miroir native. |
+| complément IncrementHost | syncpoint_manager.cpp 120–126 (7) | 98–103, 1 | 68–73, 1 | Incrément host met à jour native 64 bits et miroir GSV. |
+
+**Correction de périmètre :** tableau ci-dessus = 12 blocs historiques et 2 complémentaires (14), pas l'intégralité des 75 blocs historiques + 3 propriétaires Encore-only. Deux autres blocs sont suivis dans le document 2/2. VI2 PresentClientBuffer : extraction du symbole homonyme Encore non obtenue dans ce lot ; **non compté**. Les lignes actuelles des autres sections restent à remapper et comparer, sans héritage du statut vert du 26/11.
+
+### Constat transversal P0-04/05/07 — à résoudre avant build
+
+`graphics_supervisor.cpp` L312–331 et L361–407 observent le compteur guest pour 103/mode 0 ; `NativeSyncptState::UpdateValues` L552–571 et Install L593–612 publient le compteur native 64 bits issu du retirement host ; `syncpoint_manager.cpp` L103–125 et L153–254 confirment les deux chemins. C'est une divergence observable du contrat de synchronisation, pas la preuve que DKB attend ce compteur précis : les traces ne contiennent ni le slot/seuil/mode ni la valeur de fence en sortie. Vérifier ensemble lecture, miroir, événement, producteur et ordre mémoire ; ne pas fusionner les timelines ni fabriquer une complétion sans démonstration. La présence de 2 admissions et des binds de classes exclut la théorie « aucune commande GPU admise », mais ne prouve pas une soumission Vulkan invitée complétée.
+
+### Statut / reste à faire
+
+- [x] Lot 01 : remappage et alignement des 14 blocs listés ; 5 fonctions comparées en plus à la référence FC27 jouable, identiques dans leur corps après trim.
+- [ ] P0-01–03, P0-M01–08, P0-K01–04 : GSV images, AS/NVMap, page-table et SVC mémoire.
+- [ ] P0-V01–12 et P0-L01–06 : VI2/BufferQueue, NUP/NX/NPDM et sélection effective, dont Z-A.
+- [ ] P0-X01–02/04–07/09 : fermeture, dépendances du worker, kernel/IPC ; P0-SY01–03 et propriétaires Encore-only.
+- [ ] P0-SH01–08, P1-01/02, P1-T01–09, P1-P01–03 : shaders, BufferCache/TextureCache, pipelines ; diff des changements depuis la référence jouable FC27.
+- [ ] P0 MKW/Pokopia : rattacher LR à la véritable instruction NSO et vérifier le contrat IPC/CPU ; aucune cause commune prouvée.
+- [ ] Tests hôtes sur correctifs causaux, qualification CI, puis éventuel build unique après autorisation. **Aucun correctif C++ ni gain console attribué à ce lot documentaire.**

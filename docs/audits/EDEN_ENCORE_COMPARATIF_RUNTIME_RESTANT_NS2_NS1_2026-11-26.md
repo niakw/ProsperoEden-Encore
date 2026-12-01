@@ -1100,3 +1100,33 @@ Ce comportement est la traduction directe de **R-02** : identifier le producteur
 🟢 **2026-11-27 — séparation testée / non testée contrôlée.** La campagne console de référence utilisait moteur `e9a910cc2eb527859905484dfdcb1dfd87daa5b9` + vendor `57be62ed6bcc872a850676f92f55de92ace7a290`. Elle ne contient donc ni la généralisation de Present, ni `334915ab` (GSV mode 0), ni la série de handoff premier SVC, ni le correctif NUP `c42ef6a`. Le résultat Bananza figé, le `PC=0x4` MKW et les chargements infinis ne peuvent pas être utilisés pour invalider ou valider ces successors.
 
 **Statut :** source/contrat et QA hôte contrôlés ; build PS5 et console du nouveau couple non validés au moment de cette note. Aucun titre n'est déclaré jouable sur cette base documentaire.
+
+
+---
+
+## Recontrôle post-console du 01/12/2026 — lot 01, ouvert (aucun build)
+
+**Le bilan du 27/11 ne constitue plus une qualification de la livraison.** Console : moteur `a1001033be80fceaa013a26e38369acbadd46007`, gitlink vendor et HEAD vendor `1ca19871569205db18e1e1424ce98f680e30f44d`, overrides `cfb46f7307e3d1f1c4daa70acaf540cfed78082a`. Journaux privés du 01/12 (collecte 18:36), 0/5 jeux jouables, 0 complétion GPU enregistrée. DKB : deux admissions GPFIFO natives (3/4 entrées, flags 0x104), trois classes liées, boucle syncpt 201/202, arrêt watchdog ; MKW/Pokopia : PC=0x4, LR distincts ; Z-A et FC27 : chargement bloqué. Pas de nouveau test console demandé.
+
+Upstream relu : Lichii `nx2@30f4b72fdaab04f070c483b65262ae9c6ed2e745`, EglantinePS5 `main@75a552ff945521eb31adf34f34ccb73a003809dc`. Référence FC27 jouable 26/11 : moteur `68122b0bf143dd0a73562796f48cfdee179f9576`, vendor `806252e96253489c18d11551bf2dcfd668502719` (16 937 images, 27,89 FPS, pas une référence NS2 jouable). Les comparaisons GitHub 26/11→01/12 retournent 1743 commits moteur et 1299 vendor, avec 300 fichiers affichés chacun : listes potentiellement plafonnées, pas un inventaire exhaustif. Ne pas traiter les anciens chemins supprimés comme des pertes sans vérifier leur propriétaire migré.
+
+**Méthode :** extraction des corps complets depuis les sources aux SHAs indiqués ; alignement LCS (plus longue sous-séquence de lignes après trim), blancs/commentaires inclus. Une valeur N/M indique N lignes alignées sur M lignes du corps Encore, pas une mesure d'équivalence sémantique. Les plages upstream permettent de relire chaque divergence. Les fichiers ci-dessous sont sous `encore-active/eden/src/` ; CMake moteur L2546–2606 (worker/DMA/G21), L2673–2735 (Host1x), L4019–4082 (NVDRV/scheduler), L4198–4230 (GSV), L5247–5255 (unicité des propriétaires). Le rasterizer maintenu est `renderer_vulkan/vulkan_rasterizer.cpp` (CMake L1414–1423, vulkan.cmake L1209–1215), **pas** le `vk_rasterizer.cpp` écarté de la liste de sources. Le worker natif est `video_core/gpu_thread.cpp`, pas l'ancien `gpu_thread_quiet.cpp`. Graphe Ninja et ELF non reconstruits pendant ce lot.
+
+### Suivi des huit zones — complément du lot 01
+
+| Zone | Contrôle du 01/12 | Statut |
+|---|---|---|
+| R-01 Host1x | Control::ProcessMethod : Encore `video_core/host1x/control.cpp` L13–27 (15 lignes), Lichii même chemin L12–26 (13 alignées), Eglantine L13–26 (12 alignées). Encore transmet le stop_token à Execute ; cela ne prouve pas que toutes les attentes d'arrêt sont annulables. | Partiel : CDMA/NVDEC/VIC et Execute restent à relire. |
+| R-02 Ampere | DKB lie réellement C797/C7C0/C7B5 après la première admission ; le lot principal recontrôle GPFIFO, Scheduler et DispatchCalls. Aucun compteur de retirement atteint. | Partiel : CallNative3D/Compute/DMA et sémaphores par méthode non requalifiés. |
+| R-03 formats/tiling | Aucun signal d'un format fautif dans les extraits considérés ; l'absence de signal n'est pas une preuve de parité. | Non recontrôlé. |
+| R-04 KThread/SVC | KThread::FinishTermination : Encore `core/hle/kernel/k_thread.cpp` L435–454 (20), Lichii L435–457 (19 alignées), Eglantine L437–456 (20 alignées). Corps proche, mais ne couvre ni IPC, ni restauration de contexte, ni ordonnanceur. | Partiel : PC=0x4 toujours ouvert, instruction avant LR manquante. |
+| R-05 vidéo | Aucun nouveau contrôle du contrat 991/911/912 dans ce lot. | Non recontrôlé. |
+| R-06 audio | Aucun nouveau contrôle audio dans ce lot. | Non recontrôlé. |
+| R-07 services secondaires | Le diagnostic PC=0x4 ne désigne pas encore un service précis. | Non recontrôlé. |
+| R-08 FC27 | GetFlushArea, ReleaseFences, WaitForIdle, NotifyShutdown et Stop sont textuellement identiques (après trim) à la référence jouable 26/11 ; cf. lot 01 du comparatif principal. | Partiel : regression pre-GPU ouverte ; shader/pipeline/BufferCache non requalifiés. |
+
+### Périmètre et suite de qualification
+
+Les deux comparatifs doivent conserver les extraits et statuts historiques, et ajouter des lots datés sur les propriétaires actuels, pas réécrire la photographie du 26/11. Ce lot comporte 2 homologues R-01/R-04 alignés ligne par ligne et 14 dans le document principal ; les 8 zones ne sont pas déclarées clôturées. Aucune correction C++, aucun build ni test console demandé. Le prochain lot doit privilégier R-02/P0-SY, R-04/P0-K et le diff FC27 pré-GPU, puis compléter toutes les autres lignes avant toute déclaration de couverture.
+
+Lien : [lot 01 du comparatif principal](./EDEN_ENCORE_COMPARATIF_RUNTIME_LIGNE_PAR_LIGNE_NS2_NS1_2026-11-26.md#recontrôle-post-console-du-01122026--lot-01-ouvert-aucun-build).

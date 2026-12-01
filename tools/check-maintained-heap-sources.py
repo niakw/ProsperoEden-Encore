@@ -54,7 +54,7 @@ start = pinned.index("static int ps5_heap_ready(void) {")
 end = pinned.index("void ps5_opengl_heap_stats_print(unsigned iteration) {", start)
 assert arena_baseline.startswith(pinned[:start]) and arena_baseline.endswith(pinned[end:])
 historical = arena_baseline[len(pinned[:start]):len(arena_baseline)-len(pinned[end:])]
-assert git_blob(historical.encode()) == "a1d92178035c2019cb9dca8fff1199fa6c5a8b20", "arena fragment drift"
+assert git_blob(historical.encode()) == "86b2fa464382d365908039a4613de8a2d204cab7", "arena fragment drift"
 assert arenas.count("EDEN_HEAP_APPLICATION_CALLER()") >= 4
 assert "if (!EDEN_HEAP_APPLICATION_CALLER() || !ps5_heap_ready())" in arenas
 assert "return EDEN_HEAP_APPLICATION_CALLER() ? __wrap_malloc(size)" in arenas

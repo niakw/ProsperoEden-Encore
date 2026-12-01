@@ -138,8 +138,12 @@ std::unique_ptr<NupAppLoader> NupAppLoader::Open(FileSys::VirtualFile source,
     std::vector<std::uint8_t> extracted_nacp;
     // Validate the ExeFS NACP even when a TLV overrides it. The *vendor*
     // extracted-loader constructor also reads that file automatically.
-    const auto exefs = loader->content_->ExeFS();
-    const auto control = exefs ? exefs->GetFile("control.nacp") : nullptr;
+    // Control metadata is application-wide, not owned by whichever ExeFS
+    // provides the executable. Prefer the update member when present, then
+    // fall back to the base package through the verified effective view.
+    const auto control_exefs = loader->mount_->Effective(ContentView::ExeFS);
+    const auto control =
+        control_exefs ? control_exefs->GetFile("control.nacp") : nullptr;
     if (control) {
         if (control->GetSize() != sizeof(FileSys::RawNACP)) {
             if (error) *error = "NUP control.nacp has invalid size";
@@ -381,8 +385,12 @@ Loader::ResultStatus NupAppLoader::ReadControlData(FileSys::NACP& out_control) {
         metadata && metadata->control_nacp.size() == sizeof(FileSys::RawNACP)) {
         bytes = metadata->control_nacp;
     } else {
-        const auto exefs = content_->ExeFS();
-        const auto nacp = exefs ? exefs->GetFile("control.nacp") : nullptr;
+        // The selected executable may come from an update that carries no
+        // control.nacp. NUP control remains base-owned unless an update
+        // explicitly replaces it, so use the verified update->base view.
+        const auto control_exefs = mount_->Effective(ContentView::ExeFS);
+        const auto nacp =
+            control_exefs ? control_exefs->GetFile("control.nacp") : nullptr;
         if (!nacp) return Loader::ResultStatus::ErrorNoControl;
         if (nacp->GetSize() != sizeof(FileSys::RawNACP))
             return Loader::ResultStatus::ErrorNoControl;

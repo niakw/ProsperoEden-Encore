@@ -300,7 +300,7 @@ def nacp_aoc_fixture(*, extracted: bool = False) -> bytes:
     }
     if extracted:
         files["exefs/control.nacp"] = bytes(nacp)
-    return build([
+    packages = [
         {"title_id": title, "version": 1, "kind": 0,
          "metadata": {0x0005: b"NACP-AoC"} if extracted else
                      {0x0002: bytes(nacp), 0x0005: b"NACP-AoC"},
@@ -309,7 +309,20 @@ def nacp_aoc_fixture(*, extracted: bool = False) -> bytes:
          "files": {"romfs/addon.dat": b"nacp-declared"}},
         {"title_id": title + 0x1000, "version": 3, "kind": 2,
          "files": {"romfs/addon.dat": b"default-family-not-selected"}},
-    ])
+    ]
+    if extracted:
+        # A normal application update can replace the executable without
+        # carrying control.nacp. The loader must keep the base control while
+        # booting the update ExeFS; append it so DLC package indices stay fixed.
+        packages.append({
+            "title_id": title, "version": 393216, "kind": 1,
+            "files": {
+                "exefs/main": b"updated-main",
+                "exefs/main.npdm": b"latest-npdm",
+                "romfs/state.bin": b"update",
+            },
+        })
+    return build(packages)
 
 
 def update_nacp_precedence_fixture() -> bytes:

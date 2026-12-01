@@ -106,7 +106,8 @@ SM_HOS23_GIT_BLOB = "7dcef506262120194a8c62caff7dcf289156fc03"
 # fa174ebf adds the generic NS2 missing-service session on top of the reviewed
 # HOS23/shutdown owner. Keep the exact predecessor independently sealed below.
 SM_PRE_BOOT_DEFERRAL_GIT_BLOB = "673840cb128aa164cd75e00ae1ca8cc00ea69132"
-SM_RUNTIME_GIT_BLOB = "6c2a94c7e09dbad41d87d2bea87d32295e49635d"
+SM_INITIAL_BOOT_DEFERRAL_GIT_BLOB = "6c2a94c7e09dbad41d87d2bea87d32295e49635d"
+SM_RUNTIME_GIT_BLOB = "0c79b961215e61558dea10057fc4c8cf051457ae"
 SM_SHUTDOWN_PREVIOUS_GIT_BLOB = "494ee50d2880a491b07c2b981193df1a686c696a"
 SM_FACTORY_RETIREMENT_GIT_BLOB = "34c7c85f1476a3ba819ad20b8a4f8150cca86e16"
 SM_SHUTDOWN_GIT_BLOB = "2ef914e3f1b24442e1fa0130d5f8175111e7d316"
@@ -152,6 +153,18 @@ def normalize_sm_factory_retirement(data: bytes) -> bytes:
     """Replay exact NS2-missing-service, HOS23 and NVDRV-last successors for provenance."""
     current_blob = git_blob_sha1(data)
     if current_blob == SM_RUNTIME_GIT_BLOB:
+        expanded = (
+            b'        "acc:u0", "acc:u1", "appletOE", "appletAE", "fsp-srv", "hid",\n'
+            b'        "apm", "apm:am", "apm:p", "apm:sys", "arp:r", "arp:w",\n'
+        )
+        initial = b'        "acc:u0", "acc:u1", "appletOE", "fsp-srv", "hid",\n'
+        if data.count(expanded) != 1:
+            raise RuntimeError("SM extended boot service deferral shape drift")
+        data = data.replace(expanded, initial, 1)
+        if git_blob_sha1(data) != SM_INITIAL_BOOT_DEFERRAL_GIT_BLOB:
+            raise RuntimeError("SM extended boot service deferral modified unrelated source")
+        current_blob = SM_INITIAL_BOOT_DEFERRAL_GIT_BLOB
+    if current_blob == SM_INITIAL_BOOT_DEFERRAL_GIT_BLOB:
         boot_policy = b'''// The boot service threads register ports asynchronously. A missing port for
 // these application-facing services is not evidence that the implementation is
 // absent. Keep the existing SM deferral/retry path until its real owner registers.

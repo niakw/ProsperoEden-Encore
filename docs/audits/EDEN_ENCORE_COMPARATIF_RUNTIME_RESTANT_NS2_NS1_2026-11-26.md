@@ -1190,3 +1190,14 @@ Voir [lot 04 du comparatif principal](EDEN_ENCORE_COMPARATIF_RUNTIME_LIGNE_PAR_L
 - **R-07 — contrôle partiel élargi :** 18 autres fichiers d'enregistrements, 97→98 occurrences littérales, aucune perte ; pctl/parental_control_service.cpp ne contient pas le registre. 18 fichiers de dispatch (AM/ACC/FSP/HID/NIFM/NS) comparés par ID/libellé ; ne pas confondre changement de nom, ancien nullptr, rejet explicite et perte d'implémentation. Autres propriétaires/corps IPC à relire.
 - **R-04 / R-08 — exclusion de fausse piste :** G19 kernel_standard.cpp actif conserve le correctif de fermeture Lichii #1417 et son blob est identique au 27/11 jouable. Le kernel.cpp non sélectionné ne doit pas être patché pour ce défaut.
 - **Validation :** test C++20 isolé de la règle SM sur deux configurations réussi ; inversion exacte de la modification pour le matérialiseur vérifiée, registre ACC 8/8. Pas d'IPC intégral, pas de compilation PS5, aucun résultat console nouveau. FC27 et Z-A restent à requalifier ; PC=4 MKW/Pokopia et retraite GPU DKB restent ouverts. 48/75 fonctions upstream et 3/3 extensions demeurent le compteur du lot 02. Build natif gelé.
+
+
+---
+
+## Lot 05 — 01/12/2026 : complément APM/AM/ARP au correctif SM (R-07/R-08)
+
+Voir le [lot 05 du comparatif principal](EDEN_ENCORE_COMPARATIF_RUNTIME_LIGNE_PAR_LIGNE_NS2_NS1_2026-11-26.md). Source active : vendor `a97832052f0c9aec83b98ac1f5d62d29b0d83bfe`. Les preuves historiques des lots précédents restent intactes.
+
+- **R-07, SM : omission confirmée et corrigée.** libnx ouvre apm avant appletOE ; les propriétaires AM/APM/Glue actifs publient les sept ports supplémentaires (apm, apm:am, apm:p, apm:sys, appletAE, arp:r, arp:w). Les ports réels doivent attendre leur enregistrement, pas être remplacés par des stubs NS2. 35 noms au total (30 communs et 5 natifs conditionnels) ; NS1 et noms inconnus inchangés. Matérialiseur : vérification exacte du prédécesseur du lot 04. Deux tests C++20 isolés passés ; pas de staging complet, pas de test IPC intégré, pas de build ni test console.
+- **R-08, AM :** PopLaunchParameter, EnsureSaveData, GetDesiredLanguage, CreateManagedDisplaySeparableLayer inchangés depuis ffb1c046 ; NotifyRunning reste true et le signal GetLibraryAppletLaunchableEvent précède toujours la création. Cache storage et limites de sauvegarde dépendent désormais du NACP enregistré par ARP ; vérification dynamique à compléter. Le nouvel état HDCP et les changements de visibilité ne sont pas prouvés responsables du blocage. ARP sans mutex : AM/ACC/Glue partagent le cœur invité 3, aucune course effective démontrée ; pas de correctif spéculatif.
+- **Statut :** 48/75 fonctions upstream et 3/3 extensions inchangées ; aucun nouveau jeu qualifié. Les 27 homologues restants, le PC=4 MKW/Pokopia, la retraite GPU DKB et le blocage FC27/Z-A restent ouverts. CI vendor précédente 46731595846 success ; couple nouveau non qualifié. Gel natif et console maintenu.

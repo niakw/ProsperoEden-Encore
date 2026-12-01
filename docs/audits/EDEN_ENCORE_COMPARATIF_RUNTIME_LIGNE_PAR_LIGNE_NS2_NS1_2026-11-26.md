@@ -19617,3 +19617,88 @@ Les nombres alignés sont des correspondances normalisées, pas des certificats 
 - application_functions.cpp : GetApplicationMetadata 93–114 apporte le fallback NACP du loader actif ; préserver. EnsureSaveData 194–208→246–260, GetDesiredLanguage 210–256→262–308, GetDisplayVersion 285–314→337–366 : corps identiques au 27, dépendances modifiées.
 
 **Décision P0 :** priorité aux 70 blobs core modifiés par convergence A→B, à la restauration des propriétaires effectivement sélectionnés, et à la durée de vie intersession (#281). Ne pas restaurer des stubs qui renvoient un faux succès ; comparer contrats et chemins d'erreur, notamment AM/FSP/ACC et waits. Les jalons intermédiaires ne possèdent pas de preuve console permettant d'attribuer la panne à un commit précis. Le lot 03 historique transversal ne modifie pas le compteur 48/75 du comparatif upstream (ni 3/3 extensions). Les cinq anomalies restent ouvertes ; aucun build natif déclenché. Aucun résultat de test hôte nouveau revendiqué.
+
+---
+
+## Lot 04 — 01/12/2026 : régression des ports ACC et admission SM au démarrage (gel du build maintenu)
+
+Référence console inchangée : moteur `a1001033be80fceaa013a26e38369acbadd46007`, vendor `1ca19871569205db18e1e1424ce98f680e30f44d` ; 0/5 jeux jouables. Référence historique A `ffb1c046164b0a35100562e7872079a10e661af7`, B `d83917609e69fd6a817081e7caadb2a5771aa021`. Ne pas confondre régression source et cause console établie.
+
+### 04.1 — P0 ACC : perte confirmée entre A et B, restaurée
+
+`core/hle/service/acc/acc.cpp` : blob A `bda184c54aa81a037f7ff064554fe9557fff47bb` ; B `00deb68451d0667fa8f0cffac14815550d70eb44` ; E `ca310e77ef1506bf59b35528ced9b3ef8918b502`. Les classes ACC_U0/U1 subsistent mais deux enregistrements LoopProcess ont disparu. Le fichier actif est sélectionné par le moteur CMake L5115 et suivantes, propriétaire unique.
+
+| Port | A | B et E | Après correctif |
+|---|---|---|---|
+| acc:u0 | ACC_U0 | absent | ACC_U0 |
+| acc:u1 | ACC_U1 | absent | ACC_U1 |
+| Six autres ports ACC | présents | présents | inchangés |
+
+Vendor [7b428e19](https://github.com/niakw/Prospero.Eden-Encore-vendor/commit/7b428e191d0fedcf57c92f02db9e9422650796b2), moteur [018d6867](https://github.com/niakw/ProsperoEden-Encore/commit/018d6867a83e9282c9ada466e2093014cda3176b). Blob ACC restauré `d4bd2ff8d8b12ad3ff43cb357d39be4ff97f77cf` ; lignes 2008–2009. Retirer ces deux lignes redonne exactement le blob E, et le registre redonne les huit noms d'A. Le test HLE existant vérifie les deux enregistrements typés dans le fichier actif, et non uniquement les anciens patches. Un appel NS1 vers un port absent est différé par SM ; un appel NS2 pouvait obtenir un stub. Causalité FC27/MKW/Pokopia non démontrée par les journaux fournis.
+
+### 04.2 — Inventaire complémentaire des enregistrements (A → après restauration ACC)
+
+Extraction des noms littéraux dans RegisterNamedService/ManageNamedPort, pas preuve d'enregistrement effectif ni de comportement du handler. Les 18 fichiers suivants étaient parmi les fichiers HLE modifiés lors de la convergence.
+
+| Fichier relatif à core/hle/service | A | Actuel | Perte de nom |
+|---|---:|---:|---:|
+| aoc/addon_content_manager.cpp | 1 | 1 | 0 |
+| bpc/bpc.cpp | 6 | 6 | 0 |
+| friend/friend.cpp | 8 | 8 | 0 |
+| glue/glue.cpp | 12 | 12 | 0 |
+| grc/grc.cpp | 2 | 2 | 0 |
+| ldr/ldr.cpp | 3 | 3 | 0 |
+| lm/lm.cpp | 2 | 2 | 0 |
+| mii/mii.cpp | 3 | 3 | 0 |
+| nfp/nfp.cpp | 3 | 3 | 0 |
+| ngc/ngc.cpp | 5 | 5 | 0 |
+| nifm/nifm.cpp | 3 | 3 | 0 |
+| ns/ns.cpp | 13 | 13 | 0 |
+| pctl/parental_control_service.cpp | 0 | 0 | 0 (pas le registre du serveur) |
+| pm/pm.cpp | 4 | 4 | 0 |
+| ro/ro.cpp | 3 | 3 | 0 |
+| sockets/sockets.cpp | 13 | 13 | 0 |
+| usb/usb.cpp | 8 | 8 | 0 |
+| wlan/wlan.cpp | 8 | 9 | 0 |
+| Total occurrences littérales | 97 | 98 | 0 |
+
+L'ajout est wlan. STPL demeure conditionné par son propriétaire audio unique ; aucune revendication de couverture exhaustive des 51 CPP HLE modifiés.
+
+### 04.3 — Tables IPC, distinction renommage / perte / changement de contrat
+
+Comparaison des lignes de dispatch `{id, handler, "name"}` par ID et libellé, A contre vendor 7b428e19. Ce sont des occurrences, pas des commandes uniques par interface ni des corps vérifiés intégralement.
+
+| Propriétaire (core/hle/service) | A → actuel | Observation |
+|---|---|---|
+| am/service/application_accessor.cpp | 26→26 | aucune perte ID/libellé |
+| am/service/application_creator.cpp | 4→4 | idem |
+| am/service/application_functions.cpp | 74→74 | 220/310/330 renommées ; 330 réponse u8=0 conservée (actuel L984–988) ; 180/181 renvoient ResultUnknown tant que payload HOS23 non décodé |
+| am/service/audio_controller.cpp | 6→6 | 5 ancien stub, désormais rejet |
+| am/service/common_state_getter.cpp | 69→69 | contrats 2/3/4/110/910 à vérifier, pas de rétablissement de succès fictif |
+| am/service/display_controller.cpp | 29→29 | capture legacy : plusieurs faux succès/événements remplacés par rejet ou implémentation |
+| am/service/library_applet_accessor.cpp | 24→24 | six anciens stubs devenus handlers typés |
+| am/service/library_applet_creator.cpp | 7→7 | 1/2 handlers typés |
+| am/service/self_controller.cpp | 66→66 | contrats 45/46/1000 rejet explicite ; autres handlers typés |
+| am/service/window_controller.cpp | 8→8 | 0 ancien stub, désormais rejet |
+| acc/acc.cpp | 490→508 | aucune entrée ID/libellé perdue ; registre restauré séparément |
+| filesystem/fsp/fsp_srv.cpp | 128→134 | 8/9/35/66/68/204 anciens nullptr remplacés/renommés ; 210 ancien alias SetCurrentProcess → OpenDataStorageByCurrentProcessForBatchRead (L334), 1 SetCurrentProcess conservé (L267) ; conformité ABI à vérifier, ne pas rétablir l'alias aveuglément |
+| hid/hid_server.cpp | 235→235 | 14 anciens StubReplyZeroed → nullptr (73–78, 308–309, 401–406) ; pas de perte de handler fonctionnel prouvée |
+| hid/hid_system_server.cpp | 240→250 | 230 libellé corrigé/à relire, ancien nullptr |
+| nifm/nifm.cpp | 86→86 | aucune perte ID/libellé |
+| ns/application_manager_interface.cpp | 459→484 | nombreuses entrées auparavant nullptr renommées ou déplacées ; aucune transition non-null → nullptr détectée par comparaison ID/libellé |
+| ns/platform_service_manager.cpp | 22→22 | aucune perte ID/libellé |
+| ns/read_only_application_control_data_interface.cpp | 14→14 | idem |
+
+### 04.4 — P0 SM : préserver les vrais services pendant l'enregistrement concurrent
+
+Upstream : Lichii `30f4b72fdaab04f070c483b65262ae9c6ed2e745`, `src/core/hle/service/sm/sm.cpp` L242 et suivantes ; Eglantine `75a552ff945521eb31adf34f34ccb73a003809dc`, `Eglantine/src/core/hle/service/sm/sm.cpp` L210 et suivantes. Les deux remplacent un port absent pour un appelant NS2 par une interface fictive, même quand un propriétaire réel est sur le point de le publier. Encore précédent `673840cb128aa164cd75e00ae1ca8cc00ea69132`, L274–315, a repris cette politique. Le démarrage de Services (L91–158) utilise des workers hôte et invité distincts ; VI (L17–31) attend dispdrv et nvdrv:s, puis publie ses ports. Le véritable propriétaire audio natif est moteur `headless/r23_audren_debug_ps5.cpp` L270–307, sélection finale CMake L4796–4840, qui publie aud:u/auddmg:u/audsmx:u/stpl:u et les services audio communs. Friend L1191–1205 publie chat:u. NVDRV module sélectionné CMake L4262–4281. ACC et SM réels sous encore-active ; le staging SM est scellé par empreinte exacte.
+
+Correctif vendor [367a551c](https://github.com/niakw/Prospero.Eden-Encore-vendor/commit/367a551cc23b8d7c2b0addbe088a1db29e918e63), moteur [11e8b97e](https://github.com/niakw/ProsperoEden-Encore/commit/11e8b97e8e02de053f677b3124a45c33c4ac5597). `sm.cpp` blob `6c2a94c7e09dbad41d87d2bea87d32295e49635d`, helper L252–269, condition L319. 23 noms communs et 5 noms du chemin natif (macro existante EDEN_NATIVE_SHARED_NS2_STPL_OWNER), pas un inventaire exhaustif. Un port réel non encore publié reste différé ; RegisterService signale deferral_event (L147), ServerManager::OnDeferralEvent L428–447 relance CompleteSyncRequest (L388–426). Le chemin d'un port déjà présent, d'un appelant NS1 et des autres services absents n'est pas modifié. Pas de nouveau flag, pas de Title ID, pas de nouveau faux succès, pas de modification des contrôles d'accès.
+
+Le matérialiseur `tools/install-active-core-backports.py` conserve le blob précédent, inverse exactement les trois ajouts/changements avant la chaîne historique, admet l'ancien cache connu sans accepter un blob arbitraire. Blob script `cc376ce8c1b8c513c21f173b31c234a8d12e19cc`. Test local isolé g++ C++20 -Wall -Wextra -Werror du helper : 23 noms communs, 5 natifs, 4 noms non reconnus, deux configurations OK. Inversion exacte des octets vérifiée via blobs GitHub. Ni test IPC complet, ni staging intégral, ni compilation native exécutés.
+
+### 04.5 — Limites et statut
+
+G19 : le propriétaire effectif kernel_standard.cpp (CMake L2208–2218) conserve le correctif Lichii #1417, blob identique `6ca8f7a848a2c39cba906374049b55badf418d46` à la référence jouable 27/11 ; kernel.cpp non sélectionné ne doit pas servir de base à un rollback. Aucune preuve que l'attente AM à SetWindowSystem explique le défaut console ; ne pas la modifier sur cette seule base.
+
+48/75 homologues historiques et 3/3 extensions restent le compteur upstream des lots 01–02. Lot 04 transversal HLE : deux enregistrements rétablis, protection de 28 noms de services au démarrage, 18 fichiers d'enregistrements et 18 tables de dispatch comparés. La liste SM est bornée aux noms vérifiés ; les autres ports, corps IPC et dépendances restent à examiner. Aucune première frame console, aucun build natif déclenché. Les cinq jeux restent ouverts. Priorité suivante : R-04 contexte CPU/IPC, R-02/03 blocage DKB, puis fonctions historiques encore non relues, et autres pertes liées à la convergence.

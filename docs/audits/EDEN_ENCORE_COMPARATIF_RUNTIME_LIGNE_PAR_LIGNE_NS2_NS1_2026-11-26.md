@@ -19506,3 +19506,114 @@ Le CMake moteur historique `68122b0b` L1267–1270 sélectionnait `encore-active
 - [ ] Reste du comparatif historique : shutdown P0-X01/02/04/05/06/07/09, BufferCache P1-01/02, TextureCache P1-T01–09, pipeline P1-P01–03, lowering P0-SH01–08. Vérifier la réconciliation du compteur historique 75 avec les titres individuels (certains sans homologue direct/recouvrements).
 - [ ] Reprendre les dépendances pré-GPU réellement modifiées depuis 806252e9 (notamment CPU6/JIT, mémoire native, IPC), pas simplement recompter les sources identiques.
 - [ ] Aucun patch C++ ni nouveau test hôte ou natif déclenché. Aucun gain console revendiqué. Les 5 symptômes restent ouverts ; build natif gelé.
+
+
+## Lot 03 — 01/12/2026 : régression NS1, convergence dev et deux migrations encore-active
+
+Contrôle demandé après les cinq échecs du binaire console moteur `a1001033be80fceaa013a26e38369acbadd46007`. Moteur relu `2646a7bafedb098d3c852a0dcd10b58d98263558` (suivi documentaire), vendor `1ca19871569205db18e1e1424ce98f680e30f44d`, overrides `cfb46f7307e3d1f1c4daa70acaf540cfed78082a`. **Aucun build, aucun test console ni patch C++ dans ce lot.** Ne pas assimiler un arbre identique à un graphe de compilation identique.
+
+### 03.1 — Incidents historiques et frontière runtime réellement atteinte
+
+- [17 novembre, écran noir](PS5_R457_2026-11-17_BLACK_SCREEN.md) : moteur défaillant `42eb93692779a0e7a50c5dbdb8bad1e3d815c1da`, vendor `ffa519db` ; avant core_loaded/guest_run_begin. Régression associée au shader HUD Unicode de 641640 mots. PR #264, moteur `b4e99818ae53a95f7c3597771e7ed52750287261` : séparation HUD de boot/menu Unicode et retour du gameplay FC27 observé.
+- [Issue #281](https://github.com/niakw/ProsperoEden-Encore/issues/281) : 18 novembre, moteur `5245de8a08245475cdad617bb9be32d751f72864`, vendor `2ccc4b0a714ca621ac2879768f87118a64ed65f6`. Relance FC27 dans le même processus après changement logging : Cannot allocate memory ou chargement infini, fermeture bloquée ; redémarrage de l'application permettant de rejouer. Cause non démontrée, incident ouvert.
+- [Registre NS1 du 21 novembre](EDEN_ENCORE_NS1_SWITCHBREW_FUNCTION_COVERAGE_REGISTER_2026-11-21.md), mise à jour moteur `a1a0e62c7ad3e9abe5c948de0b35303fb7b51325` du 26 : libnx attend cmd9 GetLibraryAppletLaunchableEvent avant CreateLibraryApplet. Vendor `152a9f11` avait déplacé le signal après création (dépendance circulaire) ; `02f6a897e100eadc1849cdacd3510ff450a6bab2` restaure le signal avant retour du handle. Actuellement self_controller.cpp:274–283, Signal ligne 279 : correctif préservé.
+- Nouvelle référence jouable plus récente : [FC27 tracker](../FC27_F07_MASTER_TRACKER.md), moteur `e9a910cc2eb527859905484dfdcb1dfd87daa5b9`, vendor `57be62ed6bcc872a850676f92f55de92ace7a290`, 27 novembre : 29,35 FPS, 11191 images, 27 frames >100 ms, 7 >200 ms, aucune >500 ms, pire 460,007 ms. Conserver aussi la référence du 26 (27,89 FPS, 16937 images).
+- Logs 01/12 stderr: FC27 classified=0/active=0, NSO rtld/main/sdk chargés, device/swapchain/renderer prêts, hud_pipeline_begin words=7499 puis ready, loading_present_returned, core_loaded, gpu_started, guest_run_begin, pile et contexte initial valides. À 10 et 30 s : 600 puis 1800 présentations de chargement, guest_frame_handoff=0, gpu_submit_sample=0, worker counters=0. Le teardown FC27 finit et retourne au launcher. La panne du 17/11 avant core_loaded ne se reproduit donc pas à l'identique.
+- Session-boundaries du 01/12 : FC27 attempt=4 après MKW/Pokopia/Z-A dans la même séquence, system_run_returned après 2252 ms, gpu_completed=0, plus grand bloc libre 9997123584 octets inchangé de title_resolved à title_destroyed. Ce n'est pas une preuve de démarrage à froid défaillant ni d'absence de fuite/pression mémoire. Les heartbeats et présentations hôtes ne prouvent pas le progrès invité ; SVC NS2 non tracé pour classified=0. #281 demeure une piste de rétention d'état intersession, distincte du blocage shader ancien. Aucun échec IPC précis identifié pour FC27 dans cette trace.
+
+### 03.2 — Jalons, gitlinks et ordre historique
+
+| Jalon | Moteur | Vendor | Statut |
+|---|---|---|---|
+| Référence jouable 27/11 | e9a910cc2eb527859905484dfdcb1dfd87daa5b9 | 57be62ed6bcc872a850676f92f55de92ace7a290 | Console FC27 jouable |
+| Première consolidation canonique, 27/11 18:09:52Z | 220065051faa7d351ec20238957299119d65ab8e | Voir gitlink du commit | Sélection canonique, pas une preuve console |
+| Premier arbre consolidé avant fusion NS1, 28/11 | c39d6f3b34a51ff490091b1f96683041d9c34a19 | ffb1c046164b0a35100562e7872079a10e661af7 | A : main avant convergence, pas qualifié gameplay |
+| Convergence NS1, 28/11 10:02:49Z | 05fb7ee4ba68d5697635c7385410290ffd002ad9 | d83917609e69fd6a817081e7caadb2a5771aa021 | B : parents moteur b3171fadb2bf2b251bd8247e4acf8bb68c4743e8 et c39d6f3b… |
+| Avant arbre source-complet, 30/11 | 8f4bdac5f81cc39d775d6c45a77ca3bce88cd796 | 0ebdde697e1d53dfd0edf3519d464ed5a83f43a5 | C |
+| Deuxième migration, 30/11 13:03:31Z | 7dfd588ef12a4c6dd2eb87beb14d47ff382b022a | 9b2407497fc29e55dd5961975421191d0fb7d117 | D : vendor 209d1ea65ec99d311fbd618412be990db81a6463 puis 9b240749 |
+| Console en échec 01/12 | a1001033be80fceaa013a26e38369acbadd46007 | 1ca19871569205db18e1e1424ce98f680e30f44d | E : 5 échecs, pas une version jouable |
+
+Vendor B parents : `2318129b39900aa96686da299796f9f6f5977f1a` (NS1) et `15b22442532e9eeef9ffad9dc8c189b261c08c5f` (main rétabli avant convergence). Ce second parent porte les mêmes arbres canoniques core/audio/common/video/Dynarmic que A. La fusion indique 38 collisions HLE/runtime et privilégie la version NS1 plus riche. Le sous-arbre core de B `cb968e4c561a1d161916c4543c70d9082e2bbd5e` est exactement celui du parent NS1, de même que audio ; ceci ne prouve pas une intégration sémantique complète des branches. A core : `59845db5eee6eeb194fe9c7a3e959c7fb8d1496c`. Ces commits sont ancêtres de main actuel ; ne pas confondre ancien build vert et validation console.
+
+### 03.3 — Inventaire exhaustif des blobs des trois sous-arbres canoniques (Git trees récursifs non tronqués)
+
+Chaque cellule est ajout/modification/suppression de chemins blob par rapport au jalon immédiatement précédent ; les ajouts incluent des sources figées recopiées, pas nécessairement du runtime nouveau.
+
+| Sous-arbre encore-active/eden/src | A blobs | B blobs | C blobs | D blobs | E blobs | A→B | B→C | C→D | D→E |
+|---|---:|---:|---:|---:|---:|---|---|---|---|
+| core | 275 | 463 | 495 | 1283 | 1283 | 188/70/0 | 32/63/0 | 788/0/0 | 0/102/0 |
+| video_core | 401 | 401 | 410 | 738 | 738 | 0/0/0 | 9/21/0 | 328/0/0 | 0/8/0 |
+| dynarmic | 57 | 57 | 57 | 465 | 465 | 0/0/0 | 0/0/0 | 408/0/0 | 0/0/0 |
+
+La seconde migration C→D n'a changé aucun blob déjà présent dans ces trois sous-arbres (1524 ajouts). Elle a cependant changé la sélection CMake et les propriétaires possibles. Les restaurations ultérieures `1b1eebb0ff805cd4717e7c2d10d5fca519f6ebc5`, `5ac25674d8c674d031ba410dac0396260a8aa4e6`, `e412595b733de11d26fb41ecd88c48f4a4768b63` prouvent des omissions/retours de propriétaires à traiter ; ne pas présumer que toutes les omissions ont été corrigées. Dynarmic callback/emit_x64_data_processing/reg_alloc déjà présents : blobs stables sur A–E ; vérifier includes, générateurs et sélection effective des autres TU avant de conclure.
+
+### 03.4 — Matrice des propriétaires canoniques ciblés (préfixes Git blob, chemins relatifs à encore-active/eden/src)
+
+| Chemin | A | B | C | D | E |
+|---|---|---|---|---|---|
+| core/core.cpp | 0f854ca3eab4 | idem | b9cf51414004 | idem | idem |
+| core/memory.cpp | 72f87246925a | idem | idem | idem | idem |
+| core/file_sys/program_metadata.cpp | 47ead1cc4066 | idem | idem | idem | idem |
+| core/loader/deconstructed_rom_directory.cpp | bb99dccad282 | idem | idem | idem | idem |
+| core/arm/dynarmic/arm_dynarmic_64.cpp | 90ef34cf1ce0 | idem | idem | idem | idem |
+| core/hle/kernel/global_scheduler_context.cpp | 3ded7c03d19b | idem | idem | idem | idem |
+| core/hle/kernel/k_server_session.cpp | 5bd8cd81c2bf | idem | cf892ca9938d | idem | idem |
+| core/hle/kernel/svc/svc_thread.cpp | 0345f69ac0a2 | 0d384fe09062 | idem | idem | idem |
+| core/hle/service/am/service/application_functions.cpp | 9bfaa2666436 | fad4e08ef42e | 9a29dcf1775c | idem | 73bf6a5ea9bf |
+| core/hle/service/am/service/self_controller.cpp | 01d0f8a05faa | 0c342d764c4f | 600f4e6eee79 | idem | idem |
+| core/hle/service/am/service/common_state_getter.cpp | 2c5e5364146b | 5ec8d5b48184 | idem | idem | idem |
+| core/hle/service/am/window_system.cpp | bbacbc9b8dde | 33ae5f0e4ac7 | idem | idem | idem |
+| core/hle/service/am/event_observer.cpp | absent | absent | 4a132abde4b6 | idem | idem |
+| core/hle/service/am/display_layer_manager.cpp | cd9e26e8999b | 6fad6da0d26c | 1c75992e9f39 | idem | idem |
+| core/hle/service/vi/application_display_service.cpp | absent | c4b94fcd07e0 | a425a9cd78ea | idem | 462cf2bc0c30 |
+| core/hle/service/filesystem/fsp/fsp_srv.cpp | 58303a0bd663 | 8cd837e11a04 | ac35d3bdd123 | idem | idem |
+| core/hle/service/acc/acc.cpp | bda184c54aa8 | 00deb68451d0 | ca310e77ef15 | idem | idem |
+| core/hle/service/service.cpp | e388765fb2cf | idem | bc293c4f0b40 | idem | idem |
+| video_core/gpu_thread.cpp | bc1209a5a867 | idem | idem | idem | idem |
+| video_core/gpu_gl_native.cpp | 490f6f08991e | idem | idem | idem | idem |
+| video_core/dma_pusher.cpp | d42fbfe0a91f | idem | idem | idem | idem |
+| video_core/engines/puller.cpp | 60bf69e1c81a | idem | 4698b1e657ee | idem | idem |
+| video_core/renderer_vulkan/vulkan_rasterizer.cpp | 6f3378f1bb61 | idem | 7f413c7ad168 | idem | f3233c23dc14 |
+| video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp | 61450e8b8c5e | idem | 301b8e50d6b2 | idem | idem |
+| video_core/buffer_cache/buffer_cache.h | 30e7c389851a | idem | a16901e5ac17 | idem | idem |
+| video_core/buffer_cache/buffer_cache_base.h | fd9708571ef6 | idem | idem | idem | idem |
+| video_core/host1x/syncpoint_manager.cpp | abe89b570a18 | idem | c57be885565f | idem | 31c52fea2eeb |
+
+Idem = même blob qu'à gauche ; absent = absent dans ce sous-arbre canonique à ce jalon, pas nécessairement absent du build (anciens overlays et sources).
+
+### 03.5 — Contrôle des propriétaires réellement sélectionnés, référence jouable du 27 contre E
+
+Ancien CMake sélectionnait metadata/loader via EDEN_NS2_METADATA_OVERLAY, CPU6 via bridge, mémoire via eden-core, GPU worker quiet. Le CMake actuel sélectionne les homologues canoniques ; contrôle de contenu des fichiers complets :
+
+| Propriétaire du 27/11 → actuel | Résultat |
+|---|---|
+| ns2-runtime/metadata/core/file_sys/program_metadata.cpp → core/file_sys/program_metadata.cpp | Git blob identique 47ead1cc4066cf28fbd45a0a8f091de44c9e437b, 276 lignes |
+| ns2-runtime/metadata/core/loader/deconstructed_rom_directory.cpp → core/loader/deconstructed_rom_directory.cpp | identique bb99dccad28234f246395d4d010211a41d928763, 796 lignes |
+| ns2-runtime/cpu6/maintained/core/arm/dynarmic/arm_dynarmic_64.cpp → core/arm/dynarmic/arm_dynarmic_64.cpp | identique 90ef34cf1ce04ea2a199622beb4ac0a8c89cb128, 545 lignes |
+| ns2-runtime/cpu6/maintained/core/hle/kernel/global_scheduler_context.cpp → core/hle/kernel/global_scheduler_context.cpp | identique 3ded7c03d19bdfd5ba7f3b579e868e5879a252c6, 81 lignes |
+| eden-core/src/core/memory.cpp → core/memory.cpp | identique 72f87246925a4af8f2f7a83e8d029ebd16c997ee, 1104 lignes |
+| eden-gpu/gpu_thread_quiet.cpp → video_core/gpu_thread.cpp | 250→252 lignes, 250 alignées ; ajout flag thread-local worker et scope_exit, lignes 34–35 |
+| eden-core/src/video_core/gpu_gl_native.cpp → video_core/gpu_gl_native.cpp | 680→684, 680 alignées ; wrapper HasCpuBlockedNativeChannels, 624–627 |
+| headless/vulkan_hud.frag (moteur) | identique 9fde027ac8dbbd9bca6bfd133e7415bab014e7f8, 170 lignes |
+| tools/graphics/build-vulkan-hud-shaders.py (moteur) | identique 7e79613338916c609daa3290a9a33b9a9cdd1c40, 91 lignes |
+| headless/vulkan_window_adapt_r08.cpp (moteur) | identique 1f73fe18d2c1536127290e3d3216cca5e201b176, 572 lignes |
+| src/host_memory.cpp (moteur) | identique 2ac696f8f2eb4312e178eb4587a87dcc7bbcd75e, 692 lignes |
+| src/memory_pages.cpp (moteur) | identique e90dd13badd48257c25db6317cc523f97b92e1e6, 1313 lignes |
+| headless/vulkan_master_semaphore_ps5.cpp (moteur) | identique bf6016b68299fb0f494e725aacca2deae5c6a309, 397 lignes |
+| headless/main.cpp (moteur) | 3036→3042, 3033 alignées ; init sceNetCtlInit et message d'erreur non fatal |
+| ns2-runtime/am/core/hle/service/am/service/application_functions.cpp → core/hle/service/am/service/application_functions.cpp | 670→1037, 603 alignées ; gros delta HLE à auditer fonctionnellement |
+
+Les nombres alignés sont des correspondances normalisées, pas des certificats d'équivalence. Le HUD de boot et son générateur sont identiques à la version jouable ; la trace réelle prouve hud_pipeline_ready, pas un retour du blocage shader historique. Le bridge CPU6 conserve les fichiers statiques canoniques. Les headers, options, ABI et compilation effective restent à comparer. Core.cpp : le lot 02 a déjà établi les seules différences du corps entre 806252e9 et E, gate de trace/génération après load ; ne pas rollback de manière globale.
+
+### 03.6 — Régressions HLE à isoler, sans succès artificiel
+
+- AM self_controller : signal launchable préservé, NotifyRunning (27:425–429 → E:556–560) identique, CreateManagedDisplaySeparableLayer (383–390 → 426–433) identique. Correction AM lifetime/display `f20d50fe550fe719f42e1788f6cf4254b76e4605` déjà présente.
+- STPL : correction du double enregistrement conservée : ngc.cpp:308–311, macro EDEN_NATIVE_SHARED_NS2_STPL_OWNER (CMake:3904), audio.cpp:204 propriétaire partagé.
+- A→E common_state_getter.cpp 442→650 lignes, 409 alignées : cmds 2/3/4 ancien StubReplyZeroed (27–29) → RejectUnsupportedLegacyCommand (38–40) ; cmd110 (66→77) et cmd910 (85→96) ancien stub → RejectUnavailableFeature ; handler 113–117 ResultUnknown. Changements de contrat réels, appels/résultats de FC27 non prouvés.
+- display_layer_manager.cpp 239→240, 237 alignées : ZIndex ancien ligne 89 → condition application/Foreground 89–91, suppression ancienne ligne 137 shared-layer ZIndex. Peut modifier l'affichage, ne prouve pas un arrêt avant soumission.
+- window_system.cpp 537→539, 537 alignées, filtre capture button 224–225. svc_thread.cpp 452→454, 450 alignées, rejet debug handle 258–261 ; voie current-process préservée.
+- service.cpp 322→322, 319 alignées ; k_server_session.cpp 1583→1583, 1580 alignées : gate Title ID → IsSwitch2, pas de régression NS1 démontrée.
+- fsp_srv.cpp 656→1716, 493 alignées : appels CreateSaveData et nouvelles écritures extra data (601,612,630,639), erreurs explicites possibles. ACC 1724→2018, 1310 alignées, rejets de fonctionnalités de compte/réseau indisponibles. application_accessor.cpp 231→323, 214 alignées ; library_applet_creator.cpp 288→314, 286 alignées.
+- application_functions.cpp : GetApplicationMetadata 93–114 apporte le fallback NACP du loader actif ; préserver. EnsureSaveData 194–208→246–260, GetDesiredLanguage 210–256→262–308, GetDisplayVersion 285–314→337–366 : corps identiques au 27, dépendances modifiées.
+
+**Décision P0 :** priorité aux 70 blobs core modifiés par convergence A→B, à la restauration des propriétaires effectivement sélectionnés, et à la durée de vie intersession (#281). Ne pas restaurer des stubs qui renvoient un faux succès ; comparer contrats et chemins d'erreur, notamment AM/FSP/ACC et waits. Les jalons intermédiaires ne possèdent pas de preuve console permettant d'attribuer la panne à un commit précis. Le lot 03 historique transversal ne modifie pas le compteur 48/75 du comparatif upstream (ni 3/3 extensions). Les cinq anomalies restent ouvertes ; aucun build natif déclenché. Aucun résultat de test hôte nouveau revendiqué.

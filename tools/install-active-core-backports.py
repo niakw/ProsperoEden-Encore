@@ -105,7 +105,8 @@ SM_SHIPPING_GIT_BLOB = "c75c5437dfae5176d25a9994ff8aa7164d8b6713"
 SM_HOS23_GIT_BLOB = "7dcef506262120194a8c62caff7dcf289156fc03"
 # fa174ebf adds the generic NS2 missing-service session on top of the reviewed
 # HOS23/shutdown owner. Keep the exact predecessor independently sealed below.
-SM_RUNTIME_GIT_BLOB = "673840cb128aa164cd75e00ae1ca8cc00ea69132"
+SM_PRE_BOOT_DEFERRAL_GIT_BLOB = "673840cb128aa164cd75e00ae1ca8cc00ea69132"
+SM_RUNTIME_GIT_BLOB = "6c2a94c7e09dbad41d87d2bea87d32295e49635d"
 SM_SHUTDOWN_PREVIOUS_GIT_BLOB = "494ee50d2880a491b07c2b981193df1a686c696a"
 SM_FACTORY_RETIREMENT_GIT_BLOB = "34c7c85f1476a3ba819ad20b8a4f8150cca86e16"
 SM_SHUTDOWN_GIT_BLOB = "2ef914e3f1b24442e1fa0130d5f8175111e7d316"
@@ -151,6 +152,42 @@ def normalize_sm_factory_retirement(data: bytes) -> bytes:
     """Replay exact NS2-missing-service, HOS23 and NVDRV-last successors for provenance."""
     current_blob = git_blob_sha1(data)
     if current_blob == SM_RUNTIME_GIT_BLOB:
+        boot_policy = b'''// The boot service threads register ports asynchronously. A missing port for
+// these application-facing services is not evidence that the implementation is
+// absent. Keep the existing SM deferral/retry path until its real owner registers.
+// Only include names whose selected startup owners register unconditionally.
+constexpr bool IsExpectedBootService(std::string_view name) {
+    constexpr std::string_view services[] = {
+        "acc:u0", "acc:u1", "appletOE", "fsp-srv", "hid",
+        "dispdrv", "nvdrv", "nvdrv:a", "nvdrv:s", "vi:u", "vi:s", "vi:m",
+        "set", "set:sys", "audin:u", "audout:u", "audren:u", "hwopus",
+        "nifm:u", "ns:am2", "lm", "time:u", "bsd:u",
+#if defined(EDEN_NATIVE_SHARED_NS2_STPL_OWNER)
+        // The native audio and Friend owners publish these during startup.
+        "aud:u", "auddmg:u", "audsmx:u", "stpl:u", "chat:u",
+#endif
+    };
+    for (const auto service : services) {
+        if (service == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+'''
+        for successor, predecessor in (
+            (b"#include <string_view>\n", b""),
+            (boot_policy, b""),
+            (b"        if (caller != nullptr && caller->IsSwitch2() && !IsExpectedBootService(name)) {\n", b"        if (caller != nullptr && caller->IsSwitch2()) {\n"),
+        ):
+            if data.count(successor) != 1:
+                raise RuntimeError("SM real boot service deferral shape drift")
+            data = data.replace(successor, predecessor, 1)
+        if git_blob_sha1(data) != SM_PRE_BOOT_DEFERRAL_GIT_BLOB:
+            raise RuntimeError("SM boot service deferral modified unrelated source")
+        current_blob = SM_PRE_BOOT_DEFERRAL_GIT_BLOB
+    if current_blob == SM_PRE_BOOT_DEFERRAL_GIT_BLOB:
         include_successor = (
             b'#include "core/hle/kernel/k_port.h"\n'
             b'#include "core/hle/kernel/kernel.h"\n'
@@ -300,7 +337,8 @@ def stage_selected_sm_source(destination: Path, *, check: bool) -> bool:
         )
     if git_blob_sha1(current) not in (
             SM_SHIPPING_GIT_BLOB, SM_SHUTDOWN_PREVIOUS_GIT_BLOB,
-            SM_FACTORY_RETIREMENT_GIT_BLOB, SM_SHUTDOWN_GIT_BLOB):
+            SM_FACTORY_RETIREMENT_GIT_BLOB, SM_SHUTDOWN_GIT_BLOB,
+            SM_HOS23_GIT_BLOB, SM_PRE_BOOT_DEFERRAL_GIT_BLOB):
         raise RuntimeError(
             f"Refusing unknown staged SM source: current={git_blob_sha1(current)} "
             f"active={SM_HOS23_GIT_BLOB}"

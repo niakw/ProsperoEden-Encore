@@ -32,6 +32,26 @@ def source_complete() -> tuple[set[Path], set[Path]]:
     assert not missing, ("encore-active Eden mirror incomplete", missing[:50])
     for required in (Path("CMakeLists.txt"), Path("src/CMakeLists.txt"), Path("cpmfile.json")):
         assert required in active, ("required active Eden path missing", str(required))
+
+    # A logical Eden header must have one ABI even when historical native
+    # selectors expose both src/ and include/ roots. Divergent duplicate
+    # headers are order-dependent and the real PS5 compiler can select the
+    # stale side despite a narrower BEFORE include overlay.
+    duplicate_headers = []
+    src_root = ACTIVE / "src"
+    include_root = ACTIVE / "include"
+    if include_root.is_dir():
+        for include_path in sorted(p for p in include_root.rglob("*") if p.is_file()):
+            relative = include_path.relative_to(include_root)
+            src_path = src_root / relative
+            if src_path.is_file() and (
+                src_path.stat().st_size != include_path.stat().st_size
+                or digest(src_path) != digest(include_path)
+            ):
+                duplicate_headers.append(str(relative))
+    assert not duplicate_headers, (
+        "encore-active duplicate header ABI drift", duplicate_headers[:50]
+    )
     return frozen, active
 
 def executable_build_lines(path: Path) -> list[tuple[int, str]]:

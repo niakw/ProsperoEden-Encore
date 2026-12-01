@@ -18,11 +18,15 @@ patterns = re.findall(r"^\s+- '([^']+)'", config, flags=re.M)
 expected = {
     "tools/fixtures/**",  # Immutable regression snapshots are not shipped runtime sources.
     # These exact read-only upstream Boost headers are independently checked
-    # by check-codeql-allocator-pairs-host.py (#18–#23); active forks stay scanned.
+    # by check-codeql-allocator-pairs-host.py (#18–#23, #94–#99); active forks stay scanned.
     "vendor/sources/eden-cpm/boost/boost-1.90.0/libs/container/include/boost/container/vector.hpp",
     "vendor/sources/eden-cpm/boost/boost-1.90.0/libs/unordered/include/boost/unordered/detail/fca.hpp",
     "vendor/sources/eden-cpm/boost/boost-1.90.0/libs/unordered/include/boost/unordered/detail/implementation.hpp",
     "vendor/sources/eden-cpm/boost/boost-1.90.0/libs/unordered/include/boost/unordered/detail/foa/core.hpp",
+    "vendor/sources/eden-cpm/boost/boost-1.90.0/libs/regex/include/boost/regex/v5/perl_matcher_non_recursive.hpp",
+    "vendor/sources/eden-cpm/boost/boost-1.90.0/libs/regex/include/boost/regex/v5/regex_raw_buffer.hpp",
+    "vendor/sources/eden-cpm/boost/boost-1.90.0/libs/heap/include/boost/heap/fibonacci_heap.hpp",
+    "vendor/sources/eden-cpm/boost/boost-1.90.0/libs/container/include/boost/container/deque.hpp",
     "vendor/sources/**/libs/mpl/preprocessed/pp.py",
     "vendor/sources/**/tools/litre/cplusplus.py",
     "vendor/sources/**/bin/nir-test-runner.py",

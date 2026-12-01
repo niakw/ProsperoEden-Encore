@@ -113,6 +113,26 @@ assert "textures_.invalidate(enriched.hero)" in lib
 assert "void Textures::invalidate(" in src("headless/prosperoeden/pe/ui/textures.cpp")
 assert "EDEN_NLIB_ASSETS title_id=" in svc
 assert "home_media_next_retry_" in hdr and "media_next_retry_" in hdr
+# Library shelf regression: five visible portrait jackets have a bounded
+# front-only worker. Never restore the old all-installed full-media queue.
+assert "virtual Game enrich_library_cover(Game game, const std::atomic<bool>* cancel)" in svc_base
+assert "enrich_library_cover(pe::ui::Game game, const std::atomic<bool>* cancel) override;" in svc_h
+assert "pe::ui::Game EdenServices::enrich_library_cover(" in svc
+assert "unsigned EnsureRetailFront(" in svc
+assert "auto& locks = RetailCaseLocks();" in svc
+assert "void Launcher::start_library_covers()" in lib
+assert "void Launcher::finish_library_covers()" in lib
+library_covers = lib.split("void Launcher::start_library_covers()", 1)[1].split(
+    "void Launcher::start_selected_media()", 1)[0]
+assert "constexpr int slots = 5;" in library_covers
+assert "enrich_library_cover(std::move(request), &library_cover_cancel_)" in library_covers
+assert "enrich_game_media" not in library_covers
+assert "library_cover_scan_extra_" in library_covers
+assert "media_scan_.valid()" in library_covers
+assert "finish_library_covers();" in nav and "start_library_covers();" in nav
+assert nav.count("library_cover_cancel_.store(true, std::memory_order_release);") == 2
+assert "library_cover_scan_.wait();" in nav
+assert "library_cover_scan_extra_.wait();" in nav
 assert "media_retry_timer_ >= 8.0f" in nav
 # The physical sleeve prefers an original box scan; the fallback still
 # permits a game to render with only its older cover/hero artwork.

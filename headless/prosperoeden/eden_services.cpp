@@ -1613,6 +1613,55 @@ bool LimitRetailCasePromotion(std::vector<std::string>& candidates,
     return false;
 }
 
+std::array<std::mutex, 64>& RetailCaseLocks() {
+    static std::array<std::mutex, 64> locks;
+    return locks;
+}
+
+// Library shelves need the authentic front immediately, but fetching the
+// complete case here would redo the old all-installed media queue. Keep this
+// path to one region-ranked front face; the selected-title worker remains the
+// sole owner of back/spine/scenes/Nlib enrichment.
+unsigned EnsureRetailFront(std::uint64_t title_id, const std::string& name,
+                           const std::string& alternate_name, int language_choice,
+                           const std::atomic<bool>* cancel, bool second_generation) {
+    if (title_id == 0 || (cancel && cancel->load(std::memory_order_acquire))) return 0;
+    const auto& native_index = RetailCaseIndex();
+    BoxIndex fallback;
+    if (FindCaseEntry(native_index, second_generation, name, alternate_name) == native_index.end())
+        fallback = FindGlobalCaseMedia(second_generation, name, alternate_name);
+    const auto& index = fallback.empty() ? native_index : fallback;
+    const auto selected = FindCaseEntry(index, second_generation, name, alternate_name);
+    if (selected == index.end()) return 0;
+
+    const std::uint64_t artwork_key =
+        title_id ^ (second_generation ? 0x8000000000000000ULL : 0ULL);
+    auto& locks = RetailCaseLocks();
+    std::unique_lock guard(locks[ArtworkLockBucket(artwork_key, locks.size())],
+                           std::defer_lock);
+    if (!LockArtworkUnlessCancelled(guard, cancel)) return 0;
+
+    const std::string path = CaseFacePath(title_id, "front", second_generation);
+    unsigned changed = MigrateGeneratedTga(path, true) ? 1u : 0u;
+    if (cancel && cancel->load(std::memory_order_acquire)) return changed;
+
+    // User-supplied flat scans always win and never receive a .source receipt.
+    const std::string base = path.substr(0, path.size() - 5);
+    if (IsFile(base + ".png") || IsFile(base + ".jpg") || IsFile(base + ".jpeg"))
+        return changed;
+
+    auto candidates = LocaleCaseCandidates(selected->second[0], language_choice, 0);
+    if (candidates.empty()) return changed;
+    std::ifstream receipt(path + ".source");
+    std::string cached_source;
+    if (receipt) std::getline(receipt, cached_source);
+    if (LimitRetailCasePromotion(candidates, cached_source, path, 0))
+        return changed;
+    if (FetchCaseFace(candidates, path, false, cancel))
+        changed |= 1u;
+    return changed;
+}
+
 unsigned EnsureRetailCase(std::uint64_t title_id, const std::string& name,
                           const std::string& alternate_name, int language_choice,
                           const std::atomic<bool>* cancel, bool second_generation) {
@@ -1643,7 +1692,7 @@ unsigned EnsureRetailCase(std::uint64_t title_id, const std::string& name,
     // background fetches so the second worker reads the first worker's
     // finished cache, but never hold launcher teardown hostage to this wait.
     // No socket request or mutex sleep runs on the UI/render thread.
-    static std::array<std::mutex, 64> locks;
+    auto& locks = RetailCaseLocks();
     const std::uint64_t artwork_key =
         title_id ^ (second_generation ? 0x8000000000000000ULL : 0ULL);
     std::unique_lock guard(locks[ArtworkLockBucket(artwork_key, locks.size())], std::defer_lock);
@@ -2947,6 +2996,30 @@ pe::ui::Game EdenServices::enrich_home_icon(pe::ui::Game game,
             game.artwork_changed = changed;
         }
     }
+    return game;
+}
+
+pe::ui::Game EdenServices::enrich_library_cover(pe::ui::Game game,
+                                                const std::atomic<bool>* cancel) {
+    if (!game.title_id || (cancel && cancel->load(std::memory_order_acquire)))
+        return game;
+    game.artwork_changed = false;
+    game.case_artwork_changed = 0;
+    const int language_choice = Eden::LoadPreferences().language;
+    const std::string scanned_name = game.name;
+    const bool second_generation = UseNs2CaseIndex(game);
+
+    if (const auto* ns2 = FindOfflineTitle(game.title_id)) {
+        game.case_artwork_changed = EnsureRetailFront(
+            game.title_id, std::string(ns2->name), scanned_name,
+            language_choice, cancel, true);
+    } else {
+        game.case_artwork_changed = EnsureRetailFront(
+            game.title_id, scanned_name, CleanTitle(game.file),
+            language_choice, cancel, second_generation);
+    }
+    const auto cached = box_art(game.title_id, second_generation);
+    if (!cached.front.empty()) game.box_front = cached.front;
     return game;
 }
 

@@ -144,6 +144,7 @@ Launcher::~Launcher()
     home_cancel_.store(true, std::memory_order_release);
     scan_cancel_.store(true, std::memory_order_release);
     media_cancel_.store(true, std::memory_order_release);
+    library_cover_cancel_.store(true, std::memory_order_release);
     selected_media_cancel_.store(true, std::memory_order_release);
     selected_size_cancel_.store(true, std::memory_order_release);
     diagnostics_cancel_.store(true, std::memory_order_release);
@@ -159,6 +160,10 @@ Launcher::~Launcher()
         home_icon_scan_extra_.wait();
     if (home_media_scan_.valid())
         home_media_scan_.wait();
+    if (library_cover_scan_.valid())
+        library_cover_scan_.wait();
+    if (library_cover_scan_extra_.valid())
+        library_cover_scan_extra_.wait();
     if (media_scan_.valid())
         media_scan_.wait();
     if (selected_size_scan_.valid())
@@ -924,6 +929,8 @@ void Launcher::update(float dt)
     }
     finish_home_icons();
     start_home_icons();
+    finish_library_covers();
+    start_library_covers();
     finish_home_media();
     finish_selected_media();
     finish_selected_size();

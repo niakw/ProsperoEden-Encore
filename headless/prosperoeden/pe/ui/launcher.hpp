@@ -196,6 +196,8 @@ class Launcher
     void finish_scan(bool wait);
     void start_home_icons();
     void finish_home_icons();
+    void start_library_covers();
+    void finish_library_covers();
     void start_home_media();
     void finish_home_media();
     void start_selected_media();
@@ -425,6 +427,14 @@ class Launcher
     // Multiple NS1/NS2 editions can advertise the same TitleID; failures and
     // successes belong to the exact installed input instead.
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> home_icon_next_retry_;
+    std::atomic<bool> library_cover_cancel_{false}; // leaving Library stops further front-face work
+    std::future<Game> library_cover_scan_;
+    std::uint64_t library_cover_scan_title_id_ = 0;
+    std::string library_cover_scan_file_;
+    std::future<Game> library_cover_scan_extra_;
+    std::uint64_t library_cover_scan_extra_title_id_ = 0;
+    std::string library_cover_scan_extra_file_;
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> library_cover_next_retry_;
     std::future<Game> home_media_scan_;
     std::uint64_t home_media_scan_title_id_ = 0;
     std::string home_media_scan_file_;

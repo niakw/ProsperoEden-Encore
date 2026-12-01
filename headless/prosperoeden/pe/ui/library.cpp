@@ -815,6 +815,101 @@ void Launcher::finish_home_media()
     start_home_media();
 }
 
+void Launcher::start_library_covers()
+{
+    if (screen_ != Screen::library || media_cancel_.load(std::memory_order_acquire) ||
+        !games_loaded_ || games_.empty()) {
+        library_cover_cancel_.store(true, std::memory_order_release);
+        return;
+    }
+    if (library_cover_cancel_.load(std::memory_order_acquire)) {
+        if (library_cover_scan_.valid() || library_cover_scan_extra_.valid())
+            return;
+        library_cover_cancel_.store(false, std::memory_order_release);
+    }
+    if (library_cover_scan_.valid() && library_cover_scan_extra_.valid()) return;
+
+    const int count = static_cast<int>(games_.size());
+    if (library_.selected < 0 || library_.selected >= count) return;
+    constexpr int slots = 5;
+    const int first = std::clamp(library_.selected - slots / 2, 0, std::max(0, count - slots));
+    const int last = std::min(count, first + slots);
+
+    std::vector<int> order;
+    order.reserve(static_cast<std::size_t>(last - first));
+    order.push_back(library_.selected); // selected jacket first unless full media already owns it
+    for (int index = first; index < last; ++index)
+        if (index != library_.selected) order.push_back(index);
+
+    const auto now = std::chrono::steady_clock::now();
+    for (const int index : order) {
+        Game& game = games_[static_cast<std::size_t>(index)];
+        if (!game.title_id || !game.box_front.empty()) continue;
+        if (media_scan_.valid() && media_scan_title_id_ == game.title_id &&
+            media_scan_file_ == game.file) continue;
+        if ((library_cover_scan_.valid() && library_cover_scan_file_ == game.file) ||
+            (library_cover_scan_extra_.valid() && library_cover_scan_extra_file_ == game.file))
+            continue;
+        const auto due = library_cover_next_retry_.find(game.file);
+        if (due != library_cover_next_retry_.end() && now < due->second) continue;
+
+        Game request = game;
+        auto job = std::async(std::launch::async, [this, request = std::move(request)]() mutable {
+            return services_.enrich_library_cover(std::move(request), &library_cover_cancel_);
+        });
+        library_cover_next_retry_[game.file] = now + std::chrono::minutes(2);
+        if (!library_cover_scan_.valid()) {
+            library_cover_scan_title_id_ = game.title_id;
+            library_cover_scan_file_ = game.file;
+            library_cover_scan_ = std::move(job);
+        } else {
+            library_cover_scan_extra_title_id_ = game.title_id;
+            library_cover_scan_extra_file_ = game.file;
+            library_cover_scan_extra_ = std::move(job);
+        }
+        if (library_cover_scan_.valid() && library_cover_scan_extra_.valid()) break;
+    }
+}
+
+void Launcher::finish_library_covers()
+{
+    const auto finish = [this](std::future<Game>& job, std::uint64_t& requested_id,
+                               std::string& requested_file) {
+        if (!job.valid() ||
+            job.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        try {
+            Game result = job.get();
+            if (result.title_id && result.title_id == requested_id &&
+                result.file == requested_file) {
+                if ((result.case_artwork_changed & 1u) && !result.box_front.empty())
+                    textures_.invalidate(result.box_front);
+                bool published = false;
+                for (Game& game : games_) {
+                    if (game.title_id != result.title_id || game.file != result.file) continue;
+                    if (!result.box_front.empty()) {
+                        game.box_front = result.box_front;
+                        published = true;
+                    }
+                    break;
+                }
+                if (published)
+                    library_cover_next_retry_.erase(result.file);
+                else if (!media_cancel_.load(std::memory_order_acquire) &&
+                         !library_cover_cancel_.load(std::memory_order_acquire))
+                    library_cover_next_retry_[result.file] =
+                        std::chrono::steady_clock::now() + std::chrono::minutes(2);
+            }
+        } catch (const std::exception& error) {
+            sys::log("Library cover: %s", error.what());
+        }
+        requested_id = 0;
+        requested_file.clear();
+    };
+    finish(library_cover_scan_, library_cover_scan_title_id_, library_cover_scan_file_);
+    finish(library_cover_scan_extra_, library_cover_scan_extra_title_id_,
+           library_cover_scan_extra_file_);
+}
+
 void Launcher::start_selected_media()
 {
     if (media_cancel_.load(std::memory_order_acquire) ||

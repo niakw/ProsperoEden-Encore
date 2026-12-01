@@ -327,6 +327,12 @@ class Services
     virtual Game cached_game_media(Game game) { return game; }
     // Visible Home icons only; no retail scan, banner or screenshot request.
     virtual Game enrich_home_icon(Game game, const std::atomic<bool>*) { return game; }
+    // Visible Library jackets only: fetch/cache the authentic front face.
+    // No Nlib metadata, back/spine, screenshots, addon scan or size walk.
+    virtual Game enrich_library_cover(Game game, const std::atomic<bool>* cancel) {
+        if (cancel && cancel->load(std::memory_order_acquire)) return game;
+        return game;
+    }
     // Cancel Nlib work that has not started by the time a title launches;
     // in-flight HTTPS requests still complete naturally before teardown.
     virtual Game enrich_game_media(Game game, const std::atomic<bool>* cancel) {

@@ -62,7 +62,7 @@ owners = {
     ),
     "eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp": (
         "GuestCacheLock(buffer_cache.mutex, false)",
-        "if (buffer_cache.OnCPUWrite(addr, size))",
+        "gpu_modified = buffer_cache.OnCPUWrite(addr, size);",
         "BufferWriteAhead::MarkFollowingPages",
     ),
     "eden/src/core/hle/service/am/service/graphics_supervisor.cpp": (

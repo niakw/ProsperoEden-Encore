@@ -16,6 +16,17 @@ flat = (active / "app_heap_flat.c").read_text()
 arenas = (active / "app_heap_arenas.c").read_text()
 guard = (active / "heap_guard.h").read_bytes()
 cmake = (root / "headless/CMakeLists.txt").read_text()
+aligned = (root / "src/aligned_alloc.c").read_text()
+
+# aligned_alloc is a separate final-link wrapper.  It must preserve the
+# original caller before delegating to posix_memalign; otherwise the nested
+# wrapper sees this application's shim as its caller and foreign libc/pthread
+# allocations can re-enter Eden's private mspaces.
+assert "EDEN_ALIGNED_ALLOC_APPLICATION_CALLER()" in aligned
+assert "int __real_posix_memalign(" in aligned
+assert "int __wrap_posix_memalign(" in aligned
+assert "? __wrap_posix_memalign(&address, effective_alignment, size)" in aligned
+assert ": __real_posix_memalign(&address, effective_alignment, size)" in aligned
 assert not (root / "headless/heap_arenas.inc").exists()
 assert not (root / "headless/heap_guard.h").exists()
 

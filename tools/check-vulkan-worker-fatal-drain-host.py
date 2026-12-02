@@ -626,3 +626,146 @@ assert retire.index("if ((force_wait || entry.strict || ShouldWait())") < retire
     "WaitFence(current_fence);") < retire.index("PopAsyncFlushes();") < retire.index("operation();")
 assert retire.index("return;") < retire.index("PopAsyncFlushes();")
 print("ENCORE_FORCED_FENCE_RETIREMENT_POLICY_SOURCE_PASS")
+
+
+# Compile the complete selected FenceManager with minimal backend contracts.
+# Faults before QueueFence must latch the same fatal state as queue failures.
+publish_cpp = r"""
+#include <cassert>
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <stdexcept>
+#include <thread>
+#include <vector>
+#include <memory>
+#include <mutex>
+#include <functional>
+using u32=unsigned;
+namespace Settings {
+bool IsGPUFenceBehaviorDefault(){return true;}
+bool IsGPULevelHigh(){return true;}
+bool IsGPUFenceBehaviorBalanced(){return false;}
+bool IsGPUFenceBehaviorAccurate(){return false;}
+}
+namespace Common {
+enum class ThreadPriority { High };
+void SetCurrentThreadName(const char*) {}
+void SetCurrentThreadPriority(ThreadPriority) {}
+void SetCurrentThreadToPerformanceCores() {}
+}
+namespace VideoCore {
+struct RasterizerInterface {
+    unsigned flushes{},invalidates{};
+    void FlushCommands(){++flushes;}
+    void InvalidateGPUCache(){++invalidates;}
+};
+}
+namespace Tegra {
+namespace Host1x {
+struct SyncpointManager {
+    std::atomic<unsigned> guest{},host{};
+    void IncrementGuest(u32){++guest;}
+    void IncrementHost(u32){++host;}
+};
+struct Host {SyncpointManager sync;SyncpointManager& GetSyncpointManager(){return sync;}};
+}
+struct GPU {Host1x::Host h;Host1x::Host& Host1x(){return h;}};
+}
+namespace VideoCommon {
+template<class T,unsigned N>struct DelayedDestructionRing {void Tick(){}void Push(T&&){}};
+}
+#include "fence_manager_ps5.h"
+struct Cache {
+    std::mutex mutex;
+    unsigned commits{},pops{};
+    bool fail_commit{},fail_pop{};
+    bool HasUncommittedFlushes() const{return true;}
+    bool ShouldWaitAsyncFlushes() const{return true;}
+    void AccumulateFlushes(){}
+    void CommitAsyncFlushes(){++commits;if(fail_commit)throw std::runtime_error("cache commit");}
+    void PopAsyncFlushes(){++pops;if(fail_pop)throw std::runtime_error("cache pop");}
+};
+struct Fence : VideoCommon::FenceBase {explicit Fence(bool stub):FenceBase(stub){}};
+template<bool Async>struct Traits {
+    using FenceType=std::shared_ptr<Fence>;
+    using TextureCacheType=Cache;using BufferCacheType=Cache;using QueryCacheType=Cache;
+    static constexpr bool HAS_ASYNC_CHECK=Async;
+};
+template<bool Async>struct Manager final:VideoCommon::FenceManager<Traits<Async>>{
+    using Base=VideoCommon::FenceManager<Traits<Async>>;
+    using F=std::shared_ptr<Fence>;
+    unsigned creates{},queues{};
+    bool fail_create{},fail_queue{};
+    Manager(VideoCore::RasterizerInterface& r,Tegra::GPU& g,Cache& t,Cache& b,Cache& q):Base(r,g,t,b,q){}
+    ~Manager() override {this->StopFenceThread();}
+    F CreateFence(bool stub) override {++creates;if(fail_create)throw std::runtime_error("create");return std::make_shared<Fence>(stub);}
+    void QueueFence(F&) override {++queues;if(fail_queue)throw std::runtime_error("queue");}
+    bool IsFenceSignaled(F&) const override{return true;}
+    void WaitFence(F&) override{}
+};
+template<class F>void expect_failure(F&& f){bool caught=false;try{f();}catch(const std::runtime_error&){caught=true;}assert(caught);}
+template<bool Async>void run() {
+    for(int kind=0;kind<3;++kind)for(int stage=0;stage<5;++stage){
+        Eden::ResetGpuFailureForTitle();
+        VideoCore::RasterizerInterface r;Tegra::GPU g;Cache t,b,q;
+        Manager<Async> m(r,g,t,b,q);
+        std::atomic<unsigned> calls{};
+        auto signal=[&]{if(kind==0)m.SignalFence([&]{++calls;},true);else if(kind==1)m.SignalNativeFence([&]{++calls;});else m.SignalNativeSyncPoint(3);};
+        t.fail_commit=stage==0;b.fail_commit=stage==1;q.fail_commit=stage==2;
+        m.fail_create=stage==3;m.fail_queue=stage==4;
+        expect_failure(signal);
+        assert(Eden::PeekGpuFailure()&&Eden::TakeGpuFailure());
+        assert(g.h.sync.guest==0&&g.h.sync.host==0&&calls==0);
+        const auto commits=t.commits,creates=m.creates,queues=m.queues;
+        t.fail_commit=b.fail_commit=q.fail_commit=m.fail_create=m.fail_queue=false;
+        expect_failure(signal);
+        assert(t.commits==commits&&m.creates==creates&&m.queues==queues);
+        assert(!Eden::TakeGpuFailure()); // rethrow is not a new UI event
+        assert(Eden::PeekGpuFailure());
+    }
+    for(int stage=0;stage<3;++stage){
+        Eden::ResetGpuFailureForTitle();
+        VideoCore::RasterizerInterface r;Tegra::GPU g;Cache t,b,q;
+        std::atomic<unsigned> calls{};
+        Manager<Async> m(r,g,t,b,q);
+        t.fail_pop=stage==0;b.fail_pop=stage==1;q.fail_pop=stage==2;
+        m.SignalNativeFence([&]{++calls;});
+        expect_failure([&]{m.WaitPendingFences(true);});
+        assert(Eden::PeekGpuFailure()&&Eden::TakeGpuFailure()&&calls==0);
+        expect_failure([&]{m.SignalNativeSyncPoint(3);});
+        assert(g.h.sync.guest==0&&g.h.sync.host==0);
+        assert(!Eden::TakeGpuFailure());
+    }
+    Eden::ResetGpuFailureForTitle();
+    {
+        VideoCore::RasterizerInterface r;Tegra::GPU g;Cache t,b,q;
+        Manager<Async> m(r,g,t,b,q);
+        std::atomic<unsigned> calls{};
+        m.SignalNativeFence([&]{++calls;});
+        m.SignalNativeSyncPoint(3);
+        m.WaitPendingFences(true);
+        assert(calls==1&&g.h.sync.guest==1&&g.h.sync.host==1);
+        assert(t.commits==t.pops&&b.commits==b.pops&&q.commits==q.pops);
+        assert(!Eden::PeekGpuFailure());
+    }
+    Eden::ResetGpuFailureForTitle();
+}
+int main(){run<false>();run<true>();}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-fence-publication-") as tmp:
+    d=Path(tmp)
+    # The test provides only the external type contracts. The header and
+    # fatal-state implementation themselves are the production files.
+    import re
+    for include in re.findall(r'#include "([^"]+)"',fences):
+        if include=="gpu_failure.h": continue
+        stub=d/include;stub.parent.mkdir(parents=True,exist_ok=True);stub.write_text("#pragma once\n")
+    src=d/"publish.cpp";src.write_text(publish_cpp)
+    for opt in ("-O0","-O2"):
+        exe=d/"publish"
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror","-pthread",
+            "-fsanitize=address,undefined","-fno-sanitize-recover=all",
+            "-I",str(d),"-I",str(ROOT/"headless"),str(src),"-o",str(exe)],check=True,timeout=70)
+        subprocess.run([str(exe)],check=True,timeout=20)
+print("ENCORE_FENCE_PUBLICATION_FATAL_PASS stages=5 signals=3 pop_stages=3 sync_async=2 O0_O2=2")

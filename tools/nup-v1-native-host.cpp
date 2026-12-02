@@ -107,7 +107,7 @@ std::unique_ptr<AppLoader> GetLoader(
 } // namespace Loader
 
 int main(int argc, char** argv) {
-    assert(argc >= 21 && argc <= 27);
+    assert(argc >= 21 && argc <= 30);
     auto input = std::make_shared<MemoryFile>(Load(argv[1]));
     // File recognition must be based on the superblock, not .nup extension.
     // This cheap probe does not replace the full archive validation.
@@ -247,6 +247,27 @@ int main(int argc, char** argv) {
         FileSys::VirtualFile wrapped_romfs;
         assert(wrapped_loader->ReadRomFS(wrapped_romfs) == Loader::ResultStatus::Success);
         assert(wrapped_romfs);
+    }
+
+    if (argc >= 30) {
+        auto inverse_mount = Eden::NupV1::Native::Mount::Open(
+            std::make_shared<MemoryFile>(Load(argv[27])), &error);
+        assert(inverse_mount && error.empty());
+        auto inverse_loader = Eden::NupV1::Native::NupAppLoader::Open(
+            std::make_shared<MemoryFile>(Load(argv[27])), &error);
+        assert(inverse_loader && error.empty());
+        u64 inverse_id{};
+        assert(inverse_loader->ReadProgramId(inverse_id) == Loader::ResultStatus::Success);
+        assert(inverse_id == 0x0400123400000001ULL);
+        Eden::NupV1::Native::ContentSet inverse{inverse_mount};
+        assert(Read(inverse.ExeFS()->GetFile("main")) == "native-base-main");
+        for (int i = 28; i <= 29; ++i) {
+            error.clear();
+            assert(!Eden::NupV1::Native::Mount::Open(
+                std::make_shared<MemoryFile>(Load(argv[i])), &error));
+            assert(error == "unrelated base/update title ID");
+        }
+        error.clear();
     }
 
     // A standalone NS1 update can contain an ordinary, valid NS1 ExeFS and

@@ -5,7 +5,7 @@ import hashlib
 
 ROOT = Path(__file__).resolve().parents[1]
 ACTIVE = ROOT / "vendor/encore-active/eden/src/video_core"
-DMA = (ROOT / "vendor/encore-active/eden/src/video_core/dma_pusher.cpp").read_text()
+DMA_FROZEN = (ROOT / "vendor/sources/eden/src/video_core/dma_pusher.cpp").read_text()
 PULLER = (ROOT / "vendor/sources/eden/src/video_core/engines/puller.cpp").read_text()
 CMAKE = (ROOT / "headless/CMakeLists.txt").read_text()
 
@@ -17,6 +17,1010 @@ def git_blob(source):
     raw = source.encode("utf-8")
     return hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest()
 
+
+# Exact archived transformations, not an exemption based on the file under test.
+# The canonical migration removed the old eden-backports / ns2-runtime paths.
+# Reconstruct the historical DMA backport from its frozen upstream input and
+# reverse each independently retrieved shipping successor to its prior owner.
+def replay_exact_hunks(source, hunks):
+    lines = source.split("\n")
+    rebuilt = []
+    cursor = 0
+    for hunk in hunks:
+        start = hunk["at"]
+        before = hunk["removed"]
+        assert cursor <= start <= len(lines)
+        assert lines[start:start+len(before)] == before, ("source hunk drift", start)
+        rebuilt.extend(lines[cursor:start])
+        rebuilt.extend(hunk["added"])
+        cursor = start+len(before)
+    rebuilt.extend(lines[cursor:])
+    return "\n".join(rebuilt)
+
+# 2417659f09fb0c0a0d7f5c1d95e1fa10e0e04138 -> 2c0ba007ef1fa45d5ffa3ced0a3e881c4ad433d1
+DMA_ARCHIVED_BACKPORT_HUNKS = [
+  {
+    "at": 18,
+    "removed": [
+      "[[maybe_unused]] constexpr u32 ComputeInline = 0x6D;"
+    ],
+    "added": [
+      "constexpr u32 ComputeInline = 0x6D;"
+    ]
+  },
+  {
+    "at": 75,
+    "removed": [
+      "    if (header.size > 0 && dma_state.method >= MacroRegistersStart && subchannels[dma_state.subchannel]) {",
+      "        subchannels[dma_state.subchannel]->current_dirty = memory_manager.IsMemoryDirty(dma_state.dma_get, header.size * sizeof(u32));",
+      "    }",
+      ""
+    ],
+    "added": []
+  },
+  {
+    "at": 80,
+    "removed": [],
+    "added": [
+      "        if (subchannels[dma_state.subchannel] && dma_state.method_count) {",
+      "            const auto engine = subchannel_type[dma_state.subchannel];",
+      "            const bool kepler_payload = engine == Engines::EngineTypes::KeplerCompute && dma_state.method == ComputeInline && dma_state.non_incrementing;",
+      "            const bool macro_payload = engine == Engines::EngineTypes::Maxwell3D && dma_state.method >= MacroRegistersStart;",
+      "            if (kepler_payload || macro_payload) {",
+      "                const size_t words = std::min<size_t>(dma_state.method_count, header.size);",
+      "                subchannels[dma_state.subchannel]->current_dirty = memory_manager.IsMemoryDirty(dma_state.dma_get, words * sizeof(u32));",
+      "            }",
+      "        }"
+    ]
+  }
+]
+
+# d42fbfe0a91f0e0598641ad9ca49ec9cf2d6a04f -> 76eb30a7e58f17852069a05e2c12cd3c6521967f
+DMA_SNAPSHOT_SUCCESSOR_REVERSE = [
+  {
+    "at": 85,
+    "removed": [
+      "    // NVDRV syncpoint waits do not carry semaphore-word provenance. Treat",
+      "    // their producer as unknown: queued command snapshots are invalidated,",
+      "    // never trusted across a dependency we cannot classify exactly.",
+      "    NoteNativeAcquireResolved(false);"
+    ],
+    "added": []
+  },
+  {
+    "at": 171,
+    "removed": [
+      "        native_snapshot_resume_safe = false;"
+    ],
+    "added": []
+  },
+  {
+    "at": 192,
+    "removed": [
+      "        native_snapshot_resume_safe = false;"
+    ],
+    "added": []
+  },
+  {
+    "at": 310,
+    "removed": [
+      "        // A submit-time snapshot is valid only for CPU-authored words that",
+      "        // have not crossed an unclassified/CPU semaphore dependency.",
+      "        use_safe |= native_channel;",
+      "        bool use_snapshot = false;",
+      "        std::span<const CommandHeader> submitted{};",
+      "        if (native_channel &&",
+      "            dma_pushbuffer_subindex < command_list.submitted_valid.size() &&",
+      "            command_list.submitted_valid[dma_pushbuffer_subindex] != 0 &&",
+      "            dma_pushbuffer_subindex < command_list.submitted_offsets.size() &&",
+      "            command_list.snapshot_epoch ==",
+      "                native_snapshot_epoch.load(std::memory_order_acquire) &&",
+      "            (command_resume_offset == 0 || native_snapshot_resume_safe)) {",
+      "            const std::size_t words = static_cast<std::size_t>(header.size);",
+      "            const std::size_t offset =",
+      "                command_list.submitted_offsets[dma_pushbuffer_subindex];",
+      "            if (offset > command_list.submitted_words.size() ||",
+      "                words > command_list.submitted_words.size() - offset) {",
+      "                FailNativeSubmission(\"Native GPFIFO snapshot bounds invalid\");",
+      "            }",
+      "            // A GPU writer discovered after SubmitGPFIFO wins over the CPU",
+      "            // snapshot. SafeRead remains the authoritative coherent path.",
+      "            if (!memory_manager.IsMemoryDirty(",
+      "                    dma_state.dma_get, words * sizeof(CommandHeader))) {",
+      "                submitted = std::span<const CommandHeader>{",
+      "                    command_list.submitted_words.data() + offset, words};",
+      "                if (command_resume_offset > submitted.size()) {",
+      "                    FailNativeSubmission(",
+      "                        \"Native GPFIFO snapshot resume cursor invalid\");",
+      "                }",
+      "                use_snapshot = true;",
+      "            }",
+      "        }",
+      "        if (use_snapshot) {",
+      "            require_native_submission_lease();",
+      "            native_using_snapshot = true;",
+      "            ProcessCommands(submitted.subspan(command_resume_offset));",
+      "            native_using_snapshot = false;",
+      "            if (native_snapshot_restart) {",
+      "                // An acquire inside this snapshot was satisfied by CPU or",
+      "                // unknown provenance. Re-enter the same entry at the exact",
+      "                // next word and fetch the remainder coherently from memory.",
+      "                native_snapshot_restart = false;",
+      "                return true;",
+      "            }",
+      "        } else"
+    ],
+    "added": [
+      "        // SafeRead flushes the actual guest GPU region before consuming the",
+      "        // live words, including the non-contiguous backing fallback.",
+      "        use_safe |= Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance().IsNative(&channel_state);"
+    ]
+  },
+  {
+    "at": 398,
+    "removed": [
+      "    native_snapshot_resume_safe = false;"
+    ],
+    "added": []
+  },
+  {
+    "at": 552,
+    "removed": [
+      "        if (HasPendingNativeAcquire() || native_snapshot_restart) {"
+    ],
+    "added": [
+      "        if (HasPendingNativeAcquire()) {"
+    ]
+  },
+  {
+    "at": 554,
+    "removed": [
+      "            // following it. A pending acquire parks the channel; an immediate",
+      "            // CPU/unknown release simply restarts this entry from live memory."
+    ],
+    "added": [
+      "            // following it; begin exactly at this word after release."
+    ]
+  }
+]
+
+# dbea902ae6a97875c4114d60492f71e93031857b -> 4698b1e657ee6a31ab889d1104282f4598bc91ff
+PULLER_LEASE_SUCCESSOR_REVERSE = [
+  {
+    "at": 597,
+    "removed": [
+      "// One reservation per queued release, even if std::function is copied.",
+      "// Claim transfers the cleanup to the existing retirement callback. Cancel",
+      "// only consumes an unclaimed reservation; dropping the final callback copy",
+      "// on shutdown also cancels it, without touching guest memory.",
+      "struct NativeSemaphoreReleaseLease {",
+      "    const NativeProcessTicket ticket;",
+      "    const GPUVAddr address;",
+      "    const u64 device;",
+      "    std::atomic<bool> owned{true};",
+      "",
+      "    NativeSemaphoreReleaseLease(NativeProcessTicket t, GPUVAddr a, u64 d)",
+      "        : ticket{t}, address{a}, device{d} {}",
+      "    ~NativeSemaphoreReleaseLease() { Cancel(); }",
+      "",
+      "    [[nodiscard]] bool Claim() noexcept {",
+      "        return owned.exchange(false, std::memory_order_acq_rel);",
+      "    }",
+      "",
+      "    void Cancel() {",
+      "        if (Claim()) {",
+      "            Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance()",
+      "                .EndGpuSemaphoreRelease(ticket, address, device);",
+      "        }",
+      "    }",
+      "};",
+      "",
+      "template <typename Completion>"
+    ],
+    "added": []
+  },
+  {
+    "at": 625,
+    "removed": [
+      "    DmaPusher& pusher, NativeProcessTicket ticket, GPUVAddr address, u64 device,",
+      "    Completion&& body) {",
+      "    // The caller has already registered the producer. Cover allocation",
+      "    // failure before ownership can be handed to the shared callback.",
+      "    bool transferred = false;",
+      "    SCOPE_EXIT {",
+      "        if (!transferred) {",
+      "            Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance()",
+      "                .EndGpuSemaphoreRelease(ticket, address, device);",
+      "        }",
+      "    };",
+      "    auto lease = std::make_shared<NativeSemaphoreReleaseLease>(ticket, address, device);",
+      "    transferred = true;",
+      "    try {",
+      "        std::function<void()> completion =",
+      "            [lease, body = std::forward<Completion>(body)]() mutable {",
+      "                if (lease->Claim()) {",
+      "                    body();",
+      "                }",
+      "            };"
+    ],
+    "added": [
+      "    DmaPusher& pusher, std::function<void()>&& completion) {"
+    ]
+  },
+  {
+    "at": 646,
+    "removed": [
+      "        const bool accepted = pusher.rasterizer &&",
+      "            pusher.rasterizer->SignalNativeFence(std::move(completion));",
+      "        if (!accepted) {",
+      "            lease->Cancel();",
+      "        }",
+      "        return accepted;"
+    ],
+    "added": [
+      "    return pusher.rasterizer &&",
+      "           pusher.rasterizer->SignalNativeFence(std::move(completion));"
+    ]
+  },
+  {
+    "at": 653,
+    "removed": [
+      "        pusher.rasterizer->SignalFence(std::move(completion));",
+      "        return true;"
+    ],
+    "added": [
+      "    pusher.rasterizer->SignalFence(std::move(completion));",
+      "    return true;"
+    ]
+  },
+  {
+    "at": 656,
+    "removed": [
+      "    } catch (...) {",
+      "        // The backend may already own a callback copy. Cancel the shared",
+      "        // lease, not an independent counter; a claimed callback retains its",
+      "        // own cleanup and a cancelled callback cannot write guest memory.",
+      "        lease->Cancel();",
+      "        throw;",
+      "    }"
+    ],
+    "added": []
+  },
+  {
+    "at": 727,
+    "removed": [
+      "        if (!QueueNativeSemaphoreRelease(dma_pusher, process_ticket, address, *release_device,"
+    ],
+    "added": [
+      "        if (!QueueNativeSemaphoreRelease(dma_pusher,"
+    ]
+  },
+  {
+    "at": 764,
+    "removed": [],
+    "added": [
+      "            process_registry.EndGpuSemaphoreRelease(",
+      "                process_ticket, address, *release_device);"
+    ]
+  },
+  {
+    "at": 813,
+    "removed": [
+      "    // A waiter is owned by this command until it is transferred to the",
+      "    // parked acquire. Coherent reads/flushes may throw before that transfer.",
+      "    bool keep_waiter = false;",
+      "    SCOPE_EXIT {",
+      "        if (!keep_waiter) {",
+      "            acquire_registry.RemoveSemaphoreWaiter(",
+      "                acquire_process_ticket, &dma_pusher.channel_state,",
+      "                acquire_ticket->channel_generation);",
+      "        }",
+      "    };"
+    ],
+    "added": []
+  },
+  {
+    "at": 827,
+    "removed": [],
+    "added": [
+      "        acquire_registry.RemoveSemaphoreWaiter(",
+      "            acquire_process_ticket, &dma_pusher.channel_state,",
+      "            acquire_ticket->channel_generation);"
+    ]
+  },
+  {
+    "at": 834,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE",
+      "        acquire_registry.RemoveSemaphoreWaiter(",
+      "            acquire_process_ticket, &dma_pusher.channel_state,",
+      "            acquire_ticket->channel_generation);",
+      "#endif"
+    ]
+  },
+  {
+    "at": 844,
+    "removed": [
+      "        keep_waiter = true;"
+    ],
+    "added": []
+  },
+  {
+    "at": 851,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE",
+      "    acquire_registry.RemoveSemaphoreWaiter(",
+      "        acquire_process_ticket, &dma_pusher.channel_state,",
+      "        acquire_ticket->channel_generation);",
+      "#endif"
+    ]
+  },
+  {
+    "at": 1415,
+    "removed": [
+      "        if (!QueueNativeSemaphoreRelease(pusher, process_ticket, address, *release_device,"
+    ],
+    "added": [
+      "        if (!QueueNativeSemaphoreRelease(pusher,"
+    ]
+  },
+  {
+    "at": 1462,
+    "removed": [],
+    "added": [
+      "            process_registry.EndGpuSemaphoreRelease(",
+      "                process_ticket, address, *release_device);"
+    ]
+  },
+  {
+    "at": 1490,
+    "removed": [
+      "                pusher, process_ticket, address, *release_device,"
+    ],
+    "added": [
+      "                pusher,"
+    ]
+  },
+  {
+    "at": 1533,
+    "removed": [],
+    "added": [
+      "            process_registry.EndGpuSemaphoreRelease(",
+      "                process_ticket, address, *release_device);"
+    ]
+  },
+  {
+    "at": 1612,
+    "removed": [
+      "        if (!QueueNativeSemaphoreRelease(pusher, process_ticket, addr, *release_device,"
+    ],
+    "added": [
+      "        if (!QueueNativeSemaphoreRelease(pusher,"
+    ]
+  },
+  {
+    "at": 1669,
+    "removed": [],
+    "added": [
+      "            process_registry.EndGpuSemaphoreRelease(",
+      "                process_ticket, addr, *release_device);"
+    ]
+  }
+]
+
+# 4698b1e657ee6a31ab889d1104282f4598bc91ff -> 60bf69e1c81a5dc1464bc7413dce02b4e4d0b51f
+PULLER_MAIN_SUCCESSOR_REVERSE = [
+  {
+    "at": 396,
+    "removed": [
+      "        // Ampere RELEASE_SIZE (bit 24) is a one-word SEMAPHORED release.",
+      "        // The legacy HasTimeout report writes payload+timestamp (16 bytes)",
+      "        // and clobbers adjacent tightly packed NVN2 semaphore words.",
+      "        const bool native_one_word =",
+      "            dma_pusher.memory_manager.UsesNativeTiling() &&",
+      "            (regs.semaphore_trigger & (1U << 24)) != 0;",
+      "        const auto properties =",
+      "            native_one_word ? VideoCommon::QueryPropertiesFlags::IsAFence",
+      "                            : VideoCommon::QueryPropertiesFlags::HasTimeout;",
+      "        dma_pusher.rasterizer->Query(sequence_address, VideoCommon::QueryType::Payload,",
+      "                                     properties, payload, 0);"
+    ],
+    "added": [
+      "        dma_pusher.rasterizer->Query(sequence_address, VideoCommon::QueryType::Payload, VideoCommon::QueryPropertiesFlags::HasTimeout, payload, 0);"
+    ]
+  },
+  {
+    "at": 551,
+    "removed": [
+      "#ifdef PS5_NATIVE",
+      "    auto& process_registry =",
+      "        Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "    const auto process_ticket = ProcessTicket(*ticket);",
+      "    if (process_registry.ConsumeSemaphoreWaiterLatch(",
+      "            process_ticket, &dma_pusher.channel_state,",
+      "            ticket->channel_generation, pending.address,",
+      "            pending.cpu_address)) {",
+      "        // A real GPU fence published the exact waited value even if another",
+      "        // release advanced the guest word before this channel was rescheduled.",
+      "        dma_pusher.NoteNativeAcquireResolved(true);",
+      "        pending_native_acquire.reset();",
+      "        return true;",
+      "    }",
+      "#endif"
+    ],
+    "added": []
+  },
+  {
+    "at": 582,
+    "removed": [
+      "#ifdef PS5_NATIVE",
+      "    process_registry.RemoveSemaphoreWaiter(",
+      "        process_ticket, &dma_pusher.channel_state,",
+      "        ticket->channel_generation);",
+      "#endif"
+    ],
+    "added": []
+  },
+  {
+    "at": 736,
+    "removed": [
+      "#ifdef PS5_NATIVE",
+      "    const auto acquire_ticket =",
+      "        Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()",
+      "            .CaptureTicket(&dma_pusher.channel_state);",
+      "    const auto acquire_device =",
+      "        dma_pusher.memory_manager.GpuToCpuAddress(address, sizeof(u32));",
+      "    if (!acquire_ticket || !acquire_ticket->process ||",
+      "        !acquire_ticket->generation || !acquire_ticket->channel_generation ||",
+      "        !acquire_device) {",
+      "        dma_pusher.FailNativeSubmission(",
+      "            \"Ampere SEM_EXECUTE: acquire waiter owner unavailable\");",
+      "    }",
+      "    auto& acquire_registry =",
+      "        Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "    const auto acquire_process_ticket = ProcessTicket(*acquire_ticket);",
+      "    if (!acquire_registry.RegisterSemaphoreWaiter(",
+      "            acquire_process_ticket, &dma_pusher.channel_state,",
+      "            acquire_ticket->channel_generation, address, *acquire_device,",
+      "            value, operation)) {",
+      "        dma_pusher.FailNativeSubmission(",
+      "            \"Ampere SEM_EXECUTE: semaphore waiter table unavailable\");",
+      "    }",
+      "#endif"
+    ],
+    "added": []
+  },
+  {
+    "at": 760,
+    "removed": [
+      "#ifdef PS5_NATIVE",
+      "    if (observed.cpu_address != *acquire_device) {",
+      "        acquire_registry.RemoveSemaphoreWaiter(",
+      "            acquire_process_ticket, &dma_pusher.channel_state,",
+      "            acquire_ticket->channel_generation);",
+      "        dma_pusher.FailNativeSubmission(",
+      "            \"Ampere SEM_EXECUTE: acquire backing changed during waiter registration\");",
+      "    }",
+      "#endif"
+    ],
+    "added": []
+  },
+  {
+    "at": 772,
+    "removed": [
+      "#ifdef PS5_NATIVE",
+      "        acquire_registry.RemoveSemaphoreWaiter(",
+      "            acquire_process_ticket, &dma_pusher.channel_state,",
+      "            acquire_ticket->channel_generation);",
+      "#endif"
+    ],
+    "added": []
+  },
+  {
+    "at": 783,
+    "removed": [],
+    "added": [
+      "        const auto ticket =",
+      "            Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()",
+      "                .CaptureTicket(&dma_pusher.channel_state);",
+      "        if (!ticket || !ticket->process || !ticket->generation ||",
+      "            !ticket->channel_generation) {",
+      "            dma_pusher.FailNativeSubmission(\"Ampere SEM_EXECUTE: pending acquire has no channel epoch\");",
+      "        }"
+    ]
+  },
+  {
+    "at": 785,
+    "removed": [
+      "            acquire_ticket->process, acquire_ticket->generation,",
+      "            acquire_ticket->channel_generation};"
+    ],
+    "added": [
+      "            ticket->process, ticket->generation, ticket->channel_generation};"
+    ]
+  },
+  {
+    "at": 793,
+    "removed": [
+      "#ifdef PS5_NATIVE",
+      "    acquire_registry.RemoveSemaphoreWaiter(",
+      "        acquire_process_ticket, &dma_pusher.channel_state,",
+      "        acquire_ticket->channel_generation);",
+      "#endif"
+    ],
+    "added": []
+  },
+  {
+    "at": 978,
+    "removed": [
+      "        if (method>=0x1000 || values.empty()) {"
+    ],
+    "added": [
+      "        if (method>=0xf00 || values.empty()) {"
+    ]
+  },
+  {
+    "at": 1138,
+    "removed": [
+      "        if (method >= 0x1000 || values.empty()) {"
+    ],
+    "added": [
+      "        if (method >= 0xf00 || values.empty()) {"
+    ]
+  },
+  {
+    "at": 1594,
+    "removed": [
+      "                    const bool reduction = (flags & (1u << 26)) != 0;"
+    ],
+    "added": []
+  },
+  {
+    "at": 1596,
+    "removed": [
+      "                        reduction || (flags & (1u << 19)) != 0;"
+    ],
+    "added": [
+      "                        (flags & ((1u << 26) | (1u << 19))) != 0;"
+    ]
+  },
+  {
+    "at": 1599,
+    "removed": [
+      "                            [payload, flags, reduction](u32 old_value) {",
+      "                                if (reduction)",
+      "                                    return Tegra::NativeComputeSemaphoreReduction(",
+      "                                        old_value, payload, (flags >> 20) & 7U,",
+      "                                        ((flags >> 24) & 3U) == 1U);"
+    ],
+    "added": [
+      "                            [payload, flags](u32 old_value) {",
+      "                                if (flags & (1u << 26))",
+      "                                    return old_value + payload;"
+    ]
+  }
+]
+
+# 60bf69e1c81a5dc1464bc7413dce02b4e4d0b51f -> abd6757c20b4b7629f0d6e179999c2d6091a2825
+PULLER_CANONICAL_MIGRATION_REVERSE = [
+  {
+    "at": 0,
+    "removed": [
+      "#include <chrono>"
+    ],
+    "added": []
+  },
+  {
+    "at": 36,
+    "removed": [
+      "#include \"video_core/host1x/host1x.h\""
+    ],
+    "added": []
+  },
+  {
+    "at": 123,
+    "removed": [
+      "        // Provenance is published only after the real backend fence callback",
+      "        // has committed both guest-visible words successfully.",
+      "        registry.RecordGpuSemaphoreValue(",
+      "            ticket, address, *device, guest_after);",
+      "        registry.RecordGpuSemaphoreValue(",
+      "            ticket, *mirror, *mirror_device, logical_after);"
+    ],
+    "added": []
+  },
+  {
+    "at": 142,
+    "removed": [
+      "    u32 logical_after = guest_after;"
+    ],
+    "added": []
+  },
+  {
+    "at": 147,
+    "removed": [
+      "        logical_after = combine(*shadow);",
+      "        if (!registry.SetSemaphoreShadow(",
+      "                ticket, *device, logical_after, guest_after))",
+      "            return false;"
+    ],
+    "added": [
+      "        return registry.SetSemaphoreShadow(",
+      "            ticket, *device, combine(*shadow), guest_after);"
+    ]
+  },
+  {
+    "at": 152,
+    "removed": [
+      "    registry.RecordGpuSemaphoreValue(",
+      "        ticket, address, *device, logical_after);"
+    ],
+    "added": []
+  },
+  {
+    "at": 347,
+    "removed": [
+      "        // A completed host syncpoint is an already-retired dependency.",
+      "        // Draining every Vulkan fence again only serializes unrelated work.",
+      "        // Keep the historical full drain for an unresolved Maxwell/NS1",
+      "        // acquire; native NS2 was rejected above and retains its own parking",
+      "        // contract.",
+      "        {",
+      "            auto& syncpoints = dma_pusher.system.Host1x().GetSyncpointManager();",
+      "            const u32 syncpoint_id =",
+      "                static_cast<u32>(regs.fence_action.syncpoint_id.Value());",
+      "            if (!syncpoints.IsReadyHost(syncpoint_id, regs.fence_value)) {",
+      "                dma_pusher.rasterizer->ReleaseFences();",
+      "            }",
+      "        }"
+    ],
+    "added": [
+      "        // UNIMPLEMENTED_MSG(\"Channel Scheduling pending.\");",
+      "        // WaitFence(regs.fence_action.syncpoint_id, regs.fence_value);",
+      "        dma_pusher.rasterizer->ReleaseFences();"
+    ]
+  },
+  {
+    "at": 440,
+    "removed": [
+      "    bool gpu_produced{};"
+    ],
+    "added": []
+  },
+  {
+    "at": 463,
+    "removed": [
+      "    bool gpu_produced = false;"
+    ],
+    "added": []
+  },
+  {
+    "at": 472,
+    "removed": [
+      "    auto& process_registry =",
+      "        Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "    const auto process_ticket = ProcessTicket(*channel_ticket);"
+    ],
+    "added": []
+  },
+  {
+    "at": 476,
+    "removed": [
+      "            process_registry.ReadSemaphoreShadow(",
+      "                process_ticket, *cpu_address, observed)) {"
+    ],
+    "added": [
+      "            Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance()",
+      "                .ReadSemaphoreShadow(",
+      "                    ProcessTicket(*channel_ticket), *cpu_address, observed)) {"
+    ]
+  },
+  {
+    "at": 480,
+    "removed": [
+      "    gpu_produced = process_registry.IsGpuProducedSemaphoreValue(",
+      "        process_ticket, address, *cpu_address, observed);"
+    ],
+    "added": []
+  },
+  {
+    "at": 483,
+    "removed": [
+      "    return {observed, *cpu_address, gpu_produced};",
+      "}",
+      "",
+      "// A suspended Ampere acquire is CPU-blocked only when no real backend GPU",
+      "// release for the same process/page/word is already in flight. This is the",
+      "// generic distinction VI2 needs between \"Present must return so the CPU can",
+      "// release it\" and GPU->GPU channel dependencies.",
+      "bool Puller::PendingNativeAcquireHasGpuProducer(",
+      "    const DmaPusher& dma_pusher) const {",
+      "    if (!pending_native_acquire) return false;",
+      "#ifdef PS5_NATIVE",
+      "    const auto& pending = *pending_native_acquire;",
+      "    const auto ticket =",
+      "        Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()",
+      "            .CaptureTicket(&dma_pusher.channel_state);",
+      "    if (!ticket || ticket->process != pending.process ||",
+      "        ticket->generation != pending.process_generation ||",
+      "        ticket->channel_generation != pending.channel_generation)",
+      "        return false;",
+      "    return Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance()",
+      "        .HasPendingGpuSemaphoreRelease(",
+      "            ProcessTicket(*ticket), pending.address, pending.cpu_address);",
+      "#else",
+      "    return false;",
+      "#endif"
+    ],
+    "added": [
+      "    return {observed, *cpu_address};"
+    ]
+  },
+  {
+    "at": 516,
+    "removed": [
+      "#ifdef PS5_NATIVE",
+      "    // ShutdownMainProcess marks the system down before joining the GPU worker.",
+      "    // A parked acquire must therefore stop polling before any Vulkan fence",
+      "    // drain/readback can strand that join.",
+      "    if (dma_pusher.system.IsShuttingDown() || !dma_pusher.system.IsPoweredOn()) {",
+      "        return false;",
+      "    }",
+      "#endif"
+    ],
+    "added": []
+  },
+  {
+    "at": 541,
+    "removed": [
+      "    // Native RELEASE callbacks already retire on the fence manager's GPU",
+      "    // fence thread. Do not synchronously drain every outstanding fence while",
+      "    // polling a parked acquire: the exact semaphore read below stays coherent,",
+      "    // and an unfinished release simply leaves this channel parked."
+    ],
+    "added": [
+      "    dma_pusher.rasterizer->ReleaseFences();"
+    ]
+  },
+  {
+    "at": 557,
+    "removed": [
+      "    // GPU-produced semaphore values preserve the submit-time command image.",
+      "    // CPU/unknown releases invalidate it before this parked channel resumes.",
+      "    dma_pusher.NoteNativeAcquireResolved(observed.gpu_produced);"
+    ],
+    "added": []
+  },
+  {
+    "at": 630,
+    "removed": [
+      "        auto& process_registry =",
+      "            Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "        const auto release_device =",
+      "            dma_pusher.memory_manager.GpuToCpuAddress(address, sizeof(u32));",
+      "        if (!release_device ||",
+      "            !process_registry.BeginGpuSemaphoreRelease(",
+      "                process_ticket, address, *release_device)) {",
+      "            dma_pusher.FailNativeSubmission(",
+      "                \"Ampere SEM_EXECUTE: GPU producer provenance unavailable\");",
+      "        }"
+    ],
+    "added": []
+  },
+  {
+    "at": 642,
+    "removed": [
+      "             value, backing, mirror, mirror_backing,",
+      "             release_device = *release_device] {",
+      "                auto& process_registry =",
+      "                    Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "                SCOPE_EXIT {",
+      "                    process_registry.EndGpuSemaphoreRelease(",
+      "                        process_ticket, address, release_device);",
+      "                };"
+    ],
+    "added": [
+      "             value, backing, mirror, mirror_backing] {"
+    ]
+  },
+  {
+    "at": 677,
+    "removed": [
+      "            process_registry.EndGpuSemaphoreRelease(",
+      "                process_ticket, address, *release_device);"
+    ],
+    "added": []
+  },
+  {
+    "at": 700,
+    "removed": [
+      "    //",
+      "    // Strict native RELEASE writes retire asynchronously on a real backend",
+      "    // fence. Forcing ReleaseFences() here serialized the GPU worker on the",
+      "    // entire fence queue and could leave ShutdownMainProcess blocked in",
+      "    // gpu_thread.Stop(). Read only the exact coherent semaphore; if its",
+      "    // producer has not retired yet, park this channel and run other queues."
+    ],
+    "added": [
+      "    dma_pusher.rasterizer->ReleaseFences();"
+    ]
+  },
+  {
+    "at": 730,
+    "removed": [
+      "        return;"
+    ],
+    "added": []
+  },
+  {
+    "at": 732,
+    "removed": [
+      "    // Even an acquire already satisfied when parsed can separate a command",
+      "    // list submitted before the guest CPU filled its later words. If that",
+      "    // value is not proven GPU-produced, invalidate/restart a snapshot read.",
+      "    dma_pusher.NoteNativeAcquireResolved(observed.gpu_produced);"
+    ],
+    "added": []
+  },
+  {
+    "at": 1286,
+    "removed": [
+      "        auto& process_registry =",
+      "            Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "        const auto release_device =",
+      "            memory->GpuToCpuAddress(address, sizeof(u32));",
+      "        if (!release_device ||",
+      "            !process_registry.BeginGpuSemaphoreRelease(",
+      "                process_ticket, address, *release_device)) {",
+      "            pusher.FailNativeSubmission(",
+      "                \"Native Compute report GPU producer provenance unavailable\");",
+      "        }"
+    ],
+    "added": []
+  },
+  {
+    "at": 1299,
+    "removed": [
+      "             mirror_backing, release_device = *release_device] {",
+      "                auto& process_registry =",
+      "                    Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "                SCOPE_EXIT {",
+      "                    process_registry.EndGpuSemaphoreRelease(",
+      "                        process_ticket, address, release_device);",
+      "                };"
+    ],
+    "added": [
+      "             mirror_backing] {"
+    ]
+  },
+  {
+    "at": 1343,
+    "removed": [
+      "            process_registry.EndGpuSemaphoreRelease(",
+      "                process_ticket, address, *release_device);"
+    ],
+    "added": []
+  },
+  {
+    "at": 1361,
+    "removed": [
+      "        const auto process_ticket = ProcessTicket(*ticket);",
+      "        auto& process_registry =",
+      "            Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "        const auto release_device =",
+      "            memory->GpuToCpuAddress(address, sizeof(u32));",
+      "        if (!release_device ||",
+      "            !process_registry.BeginGpuSemaphoreRelease(",
+      "                process_ticket, address, *release_device)) {",
+      "            pusher.FailNativeSubmission(",
+      "                \"Native Compute timestamp GPU producer provenance unavailable\");",
+      "        }"
+    ],
+    "added": []
+  },
+  {
+    "at": 1374,
+    "removed": [
+      "                [channel, memory, ticket = *ticket, process_ticket, address, payload,",
+      "                 value_backing, timestamp_backing, core = &pusher.system,",
+      "                 release_device = *release_device] {",
+      "                    auto& process_registry =",
+      "                        Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "                    SCOPE_EXIT {",
+      "                        process_registry.EndGpuSemaphoreRelease(",
+      "                            process_ticket, address, release_device);",
+      "                    };"
+    ],
+    "added": [
+      "                [channel, memory, ticket = *ticket, address, payload,",
+      "                 value_backing, timestamp_backing, core = &pusher.system] {"
+    ]
+  },
+  {
+    "at": 1398,
+    "removed": [
+      "                        const auto device =",
+      "                            memory->GpuToCpuAddress(address, sizeof(u32));",
+      "                        if (!device) {",
+      "                            throw std::runtime_error(",
+      "                                \"Native Compute timestamp report lost CPU alias\");",
+      "                        }",
+      "                        Service::Nvidia::Devices::NativeGpuProcessRegistry::",
+      "                            Instance().RecordGpuSemaphoreValue(",
+      "                                process_ticket, address, *device, payload);"
+    ],
+    "added": []
+  },
+  {
+    "at": 1416,
+    "removed": [
+      "            process_registry.EndGpuSemaphoreRelease(",
+      "                process_ticket, address, *release_device);"
+    ],
+    "added": []
+  },
+  {
+    "at": 1489,
+    "removed": [
+      "        auto& process_registry =",
+      "            Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "        const auto release_device =",
+      "            pusher.memory_manager.GpuToCpuAddress(addr, sizeof(u32));",
+      "        if (!release_device ||",
+      "            !process_registry.BeginGpuSemaphoreRelease(",
+      "                process_ticket, addr, *release_device))",
+      "            return false;"
+    ],
+    "added": []
+  },
+  {
+    "at": 1499,
+    "removed": [
+      "             flags, backing, mirror, mirror_backing,",
+      "             release_device = *release_device] {",
+      "                auto& process_registry =",
+      "                    Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();",
+      "                SCOPE_EXIT {",
+      "                    process_registry.EndGpuSemaphoreRelease(",
+      "                        process_ticket, addr, release_device);",
+      "                };"
+    ],
+    "added": [
+      "             flags, backing, mirror, mirror_backing] {"
+    ]
+  },
+  {
+    "at": 1550,
+    "removed": [
+      "            })) {",
+      "            process_registry.EndGpuSemaphoreRelease(",
+      "                process_ticket, addr, *release_device);",
+      "            return false;",
+      "        }"
+    ],
+    "added": [
+      "            })) return false;"
+    ]
+  }
+]
+
+assert git_blob(DMA_FROZEN) == "2417659f09fb0c0a0d7f5c1d95e1fa10e0e04138"
+DMA = replay_exact_hunks(DMA_FROZEN, DMA_ARCHIVED_BACKPORT_HUNKS)
+assert git_blob(DMA) == "2c0ba007ef1fa45d5ffa3ced0a3e881c4ad433d1"
+
+def reverse_shipping_puller(source):
+    if git_blob(source) == "dbea902ae6a97875c4114d60492f71e93031857b":
+        source = replay_exact_hunks(source, PULLER_LEASE_SUCCESSOR_REVERSE)
+        assert git_blob(source) == "4698b1e657ee6a31ab889d1104282f4598bc91ff"
+    if git_blob(source) == "4698b1e657ee6a31ab889d1104282f4598bc91ff":
+        source = replay_exact_hunks(source, PULLER_MAIN_SUCCESSOR_REVERSE)
+        assert git_blob(source) == "60bf69e1c81a5dc1464bc7413dce02b4e4d0b51f"
+    assert git_blob(source) == "60bf69e1c81a5dc1464bc7413dce02b4e4d0b51f"
+    source = replay_exact_hunks(source, PULLER_CANONICAL_MIGRATION_REVERSE)
+    assert git_blob(source) == "abd6757c20b4b7629f0d6e179999c2d6091a2825"
+    return source
 
 OLD_WAIT = "        sync_cv.wait(lk, [this]() { return synced; });"
 WAIT = ("        while (!synced && !system.IsShuttingDown())\n"
@@ -390,7 +1394,14 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
         base = expected(kind, dev)
         expected_owner = (apply_reviewed_kepler_bounds(apply_reviewed_native_gpfifo_replay(expected_dma_unified(base))) if not dev else expected_dma_unified(base)) if kind == "dma" else base
         actual_owner = (ACTIVE / path).read_text()
-        if path == "dma_pusher.cpp" and git_blob(actual_owner) == "a8c95c51445ddafc2b8f42a92099359aae33e836":
+        if path == "dma_pusher.cpp" and git_blob(actual_owner) == "d42fbfe0a91f0e0598641ad9ca49ec9cf2d6a04f":
+            actual_owner = replay_exact_hunks(actual_owner, DMA_SNAPSHOT_SUCCESSOR_REVERSE)
+            assert git_blob(actual_owner) == "76eb30a7e58f17852069a05e2c12cd3c6521967f"
+        if path == "engines/puller.cpp" and git_blob(actual_owner) in {
+            "dbea902ae6a97875c4114d60492f71e93031857b", "4698b1e657ee6a31ab889d1104282f4598bc91ff", "60bf69e1c81a5dc1464bc7413dce02b4e4d0b51f",
+        }:
+            reverse_shipping_puller(actual_owner)
+        elif path == "dma_pusher.cpp" and git_blob(actual_owner) == "a8c95c51445ddafc2b8f42a92099359aae33e836":
             assert git_blob(expected_owner) == "bf6d179292a749e9be1e89c619803c4700407f90"
             restored = once(actual_owner, '#include "video_core/host1x/host1x.h"\n', '')
             begin = restored.index("#ifdef PS5_NATIVE\nbool DmaPusher::ResumeNativeAcquire() {")

@@ -606,7 +606,9 @@ assert "m_shared->FindOwnedAddressSpace(*id)" in teardown_guard
 assert "as->IsNativeSparsePoisoned()" in teardown_guard
 for condition in (
     "if (!m_quarantined_nv_session)\n    for (const auto& [key, mapping]",
-    "if (!m_quarantined_nv_session)\n    for (const u32 memory_id",
+    "if (!m_quarantined_nv_session) {\n"
+    "        const std::scoped_lock lock{m_shared->mutex};\n"
+    "        for (const u32 memory_id : m_memory)",
     "if (!m_quarantined_nv_session)\n    while (!m_dense_regions.empty())",
     "if (!m_quarantined_nv_session)\n    for (const u32 id : m_memory)",
     "if (m_nv_session && !m_quarantined_nv_session)",

@@ -58,7 +58,13 @@ def main()->int:
     teardown=text.split('IGraphicsSupervisor::~IGraphicsSupervisor() {',1)[1].split('Result IGraphicsSupervisor::HandleSyncRequest(',1)[0]
     assert 'nvmap.FreeHandleIfUnpinned(id)' in teardown
     assert 'nvmap.FreeHandle(id, false)' not in teardown
-    assert teardown.index('if (m_native_memory_session && freed.size() == ids.size())') < teardown.index('m_native_module->GetContainer().CloseSession(')
+    assert teardown.index('if (m_native_memory_session && !m_native_memory_session_close_failed &&') < teardown.index('freed.size() == ids.size())') < teardown.index('m_native_module->GetContainer().CloseSession(')
+    context_destroy=text.split('void IGraphicsSupervisor::DestroyGpuContext(',1)[1].split('void IGraphicsSupervisor::RegisterGpuAddressSpace(',1)[0]
+    assert 'm_native_transfer_backings.empty()' in context_destroy
+    assert '!m_native_memory_session_close_failed' in context_destroy
+    assert '(!m_native_memory_session || m_native_module)' in context_destroy
+    assert context_destroy.index('m_bootstrap.CanDestroyGpuContext(') < context_destroy.index('CloseSession(') < context_destroy.index('m_native_memory_session.reset()') < context_destroy.index('m_bootstrap.DestroyGpuContext(packet, true)')
+    assert 'm_native_memory_session_close_failed = true;' in context_destroy
     destroy=text.split('void IGraphicsSupervisor::DestroyNativeMemory(',1)[1].split('void IGraphicsSupervisor::BindNativeTransferMemory(',1)[0]
     assert 'nvmap.FreeHandleIfUnpinned(packet[2])' in destroy
     assert 'nvmap.FreeHandle(packet[2], false)' not in destroy

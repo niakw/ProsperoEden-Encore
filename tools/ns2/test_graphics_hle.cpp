@@ -792,6 +792,10 @@ int main(){
             state.GpuContextReady(), "reject malformed GSV 403 without changing GPU state");
     require(state.DestroyGpuContext(destroyGpu,false)==GS::Status::InvalidState &&
             state.GpuContextReady(), "GSV 403 cannot retire live native GPU owners");
+    require(state.CanDestroyGpuContext(malformedDestroy,true)==GS::Status::InvalidPacket &&
+            state.CanDestroyGpuContext(destroyGpu,false)==GS::Status::InvalidState &&
+            state.CanDestroyGpuContext(destroyGpu,true)==GS::Status::Success &&
+            state.GpuContextReady(), "GSV 403 preflight never mutates context before NVDRV close");
     require(state.DestroyGpuContext(destroyGpu,true)==GS::Status::Success &&
             !state.GpuContextReady(), "GSV 403 retires only the quiescent GPU context");
     require(state.DestroyGpuContext(destroyGpu,true)==GS::Status::InvalidState,

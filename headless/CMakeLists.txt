@@ -2598,6 +2598,9 @@ endif() # EDEN_PS5_OPENGL renderer-specific owners
     file(MAKE_DIRECTORY "${PORT_BUILD_DIR}/include/video_core")
     configure_file("${EDEN_MAINTAINED_HOST_GPU_HEADER}"
         "${PORT_BUILD_DIR}/include/video_core/gpu_thread.h" COPYONLY)
+    # The canonical staged worker uses the same portable failure latch,
+    # completion breadcrumbs and diagnostics as the native worker.
+    target_include_directories(video_core PRIVATE "${EDEN_PORT_DIR}")
     endif()
     target_include_directories(video_core BEFORE PRIVATE "${PORT_BUILD_DIR}/include")
 if(PS5_NATIVE)

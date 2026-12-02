@@ -29,6 +29,7 @@ fixture=r"""
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 using u32=std::uint32_t;
 using u64=std::uint64_t;
 using GPUVAddr=u64;
@@ -70,6 +71,7 @@ struct Memory {
     }
 };
 template<class P>struct BufferCache {
+    static constexpr bool IS_OPENGL = !std::is_void_v<P>;
     GPUState* maxwell3d;
     Memory* gpu_memory;
     Channel* channel_state;
@@ -85,7 +87,39 @@ template<class P>struct BufferCache {
     void UpdateVertexBuffer(u32 index);
 };
 """ + body + r"""
+template<class P> void CheckDisabledStream() {
+    GPUState regs{};
+    Channel channel{};
+    Memory mem{};
+    BufferCache<P> cache{&regs,&mem,&channel};
+    auto& stream=regs.regs.vertex_streams[0];
+    stream.address=0x2000;
+    regs.regs.vertex_stream_limits[0].address=0x2fff;
+    cache.UpdateVertexBuffer(0);
+    assert(cache.finds==1 && channel.vertex_buffers[0].size==4096);
+    stream.enable=false;
+    regs.dirty.flags[0]=true;
+    const auto before=mem.lookups;
+    for (unsigned draw=0; draw<100; ++draw)
+        cache.UpdateVertexBuffer(0);
+    assert(channel.vertex_buffers[0].size==0 && cache.last.size==0);
+#ifdef PS5_NATIVE
+    if constexpr (!BufferCache<P>::IS_OPENGL) {
+        assert(mem.lookups==before && !regs.dirty.flags[0]);
+    } else
+#endif
+    {
+        assert(mem.lookups==before+100 && regs.dirty.flags[0]);
+    }
+    // Register writes rearm the dirty flag when enabling the stream.
+    stream.enable=true;
+    regs.dirty.flags[0]=true;
+    cache.UpdateVertexBuffer(0);
+    assert(cache.finds==2 && channel.vertex_buffers[0].size==4096);
+}
 int main() {
+    CheckDisabledStream<void>();
+    CheckDisabledStream<int>();
     GPUState regs{};
     Channel channel{};
     Memory mem{};
@@ -136,9 +170,10 @@ assert compiler
 with tempfile.TemporaryDirectory(prefix="encore-wide-vertex-range-") as d:
     src=Path(d)/"test.cpp";src.write_text(fixture)
     for opt in ("-O0","-O2"):
-        exe=Path(d)/("vertex"+opt)
-        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
-                        "-fsanitize=undefined",str(src),"-o",str(exe)],
-                        check=True,timeout=45)
-        subprocess.run([str(exe)],check=True,timeout=20)
-        print("NATIVE_WIDE_VERTEX_RANGE_PASS",opt)
+        for native_flag in ([],["-DPS5_NATIVE"]):
+            exe=Path(d)/("vertex"+opt)
+            subprocess.run([compiler,"-std=c++20",opt,*native_flag,"-Wall","-Wextra","-Werror",
+                            "-fsanitize=undefined",str(src),"-o",str(exe)],
+                            check=True,timeout=45)
+            subprocess.run([str(exe)],check=True,timeout=20)
+            print("NATIVE_WIDE_VERTEX_RANGE_PASS",opt,native_flag)

@@ -45,9 +45,9 @@ def main()->int:
     for source in (
         'nvmap.CreateHandle(size, handle)',
         'm_native_memory.Adopt(id, size)',
-        'auto handle = nvmap.GetHandle(packet[2])',
+        'auto handle = nvmap.GetHandle(id)',
         'handle.reset(); // FreeHandle',
-        'nvmap.FreeHandleIfUnpinned(packet[2])',
+        'nvmap.FreeHandleIfUnpinned(id)',
         'table.LockForMapDeviceAddressSpace(',
         'handle->Alloc(',
         'm_native_memory.Bind(id, address, size)',
@@ -56,9 +56,9 @@ def main()->int:
     ):
         assert source in text, "Missing real GSV NVMap lifetime owner: " + source
     teardown=text.split('IGraphicsSupervisor::~IGraphicsSupervisor() {',1)[1].split('Result IGraphicsSupervisor::HandleSyncRequest(',1)[0]
-    assert 'nvmap.FreeHandleIfUnpinned(id)' in teardown
+    assert '(void)ReleaseNativeMemory(id);' in teardown
     assert 'nvmap.FreeHandle(id, false)' not in teardown
-    assert teardown.index('if (m_native_memory_session && !m_native_memory_session_close_failed &&') < teardown.index('freed.size() == ids.size())') < teardown.index('m_native_module->GetContainer().CloseSession(')
+    assert teardown.index('if (m_native_memory_session && !m_native_memory_session_close_failed &&') < teardown.index('m_native_memory.Count() == 0 && m_pending_native_releases.empty()') < teardown.index('m_native_module->GetContainer().CloseSession(')
     context_destroy=text.split('void IGraphicsSupervisor::DestroyGpuContext(',1)[1].split('void IGraphicsSupervisor::RegisterGpuAddressSpace(',1)[0]
     assert 'm_native_transfer_backings.empty()' in context_destroy
     assert '!m_native_memory_session_close_failed' in context_destroy
@@ -66,9 +66,13 @@ def main()->int:
     assert context_destroy.index('m_bootstrap.CanDestroyGpuContext(') < context_destroy.index('CloseSession(') < context_destroy.index('m_native_memory_session.reset()') < context_destroy.index('m_bootstrap.DestroyGpuContext(packet, true)')
     assert 'm_native_memory_session_close_failed = true;' in context_destroy
     destroy=text.split('void IGraphicsSupervisor::DestroyNativeMemory(',1)[1].split('void IGraphicsSupervisor::BindNativeTransferMemory(',1)[0]
-    assert 'nvmap.FreeHandleIfUnpinned(packet[2])' in destroy
-    assert 'nvmap.FreeHandle(packet[2], false)' not in destroy
-    assert 'result = freed ? Kernel::ResultInvalidState : Kernel::ResultBusy;' in destroy
+    assert 'result = ReleaseNativeMemory(packet[2]);' in destroy
+    release=text.split('Result IGraphicsSupervisor::ReleaseNativeMemory(',1)[1].split('void IGraphicsSupervisor::DestroyNativeMemory(',1)[0]
+    assert release.count('nvmap.FreeHandleIfUnpinned(id)') == 1
+    assert release.index('m_pending_native_releases.try_emplace(') < release.index('nvmap.FreeHandleIfUnpinned(id)')
+    assert release.index('if (!pending->second.nvmap_freed)') < release.index('if (!pending->second.lifetime.expired())') < release.index('UnlockForDeviceAddressSpace(') < release.index('m_native_parents.find(id)') < release.index('m_native_memory.Destroy(id)')
+    assert 'if (result.IsError()) return result;' in release
+    assert 'm_pending_native_releases.empty()' in context_destroy
     assert 'm_native_memory.Create(size)' not in text, "Synthetic GSV native memory ID in runtime"
     # VI2 keeps its COPY descriptor contract. GPU-session slot events use
     # HipcMove on both firmware-19 protocol v2 and protocol v4 (libounce);
@@ -538,9 +542,9 @@ def main()->int:
         'nvmap.UnpinHandle(request->parent)',
         'nvmap.FreeHandle(request->parent, true)',
         'm_native_parents.try_emplace(',
-        'm_native_parents.find(packet[2])',
+        'm_native_parents.find(id)',
         'result = BindNativeMemoryBacking(',
-        'for (const auto& [child, parent] : m_native_parents)',
+        'nvmap.UnpinHandle(parent->second)',
     ):
         assert snippet in text, "Missing real parent GSV 423 lifecycle: " + snippet
     parent_bind = text.split('void IGraphicsSupervisor::BindNativeGpuMemory(', 1)[1].split(

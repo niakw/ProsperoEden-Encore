@@ -31,6 +31,8 @@ assert "ProcessTicket(" in helper
 fixture=r"""
 #include <vulkan/vulkan.h>
 #include <array>
+#include <atomic>
+#include <memory>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>

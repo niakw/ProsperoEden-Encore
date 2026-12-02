@@ -31,14 +31,16 @@ helper_start = "template <typename Memory, typename Combine>\n[[nodiscard]] bool
 assert source.count(helper_start) == 1
 begin = source.index(helper_start)
 helper = source[begin:source.index("\n} // Anonymous namespace", begin)]
-queue_start = "[[nodiscard]] static bool QueueNativeSemaphoreRelease("
+queue_start = "struct NativeSemaphoreReleaseLease {"
 assert source.count(queue_start) == 1
 begin = source.index(queue_start)
-queue = source[begin:source.index("\n}\n", begin)+3]
+queue = source[begin:source.index("// 0xC797 Ampere host SEM_EXECUTE", begin)]
 assert "SignalNativeFence(std::move(completion))" in queue
 
 fixture = r"""
 #include <algorithm>
+#include <atomic>
+#include <memory>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -123,11 +125,14 @@ struct Memory {
 };
 __HELPER__
 struct Rasterizer {
-    bool available{true};
+    bool available{true},throw_before_transfer{},throw_after_transfer{};
     std::function<void()> pending;
     bool SignalNativeFence(std::function<void()>&& f){
+        if(throw_before_transfer)throw std::runtime_error("fence rejected before transfer");
         if(!available)return false;
-        assert(!pending);pending=std::move(f);return true;
+        assert(!pending);pending=std::move(f);
+        if(throw_after_transfer)throw std::runtime_error("fence failed after transfer");
+        return true;
     }
     void Retire(){assert(pending);auto f=std::move(pending);pending={};f();}
 };
@@ -167,8 +172,8 @@ __RELEASE__
 __REDUCTION__
             };
         }
-        if(!QueueNativeSemaphoreRelease(pusher,std::move(callback))){
-            processes.EndGpuSemaphoreRelease(process_ticket,address,release_device);
+        if(!QueueNativeSemaphoreRelease(pusher,process_ticket,address,release_device,
+                                        std::move(callback))){
             return false;
         }
         assert(processes.pending==1);
@@ -222,6 +227,31 @@ __REDUCTION__
         assert(!rasterizer.pending && processes.pending==0 &&
                processes.begins==processes.ends && data.writes==writes+3);
         rasterizer.available=true;
+        for(bool after : {false,true}){
+            rasterizer.throw_before_transfer=!after;
+            rasterizer.throw_after_transfer=after;
+            bool failed=false;
+            try{(void)submit(qmd);}
+            catch(const std::runtime_error&){failed=true;}
+            assert(failed && processes.pending==0 && processes.begins==processes.ends);
+            assert(static_cast<bool>(rasterizer.pending)==after);
+            if(after)rasterizer.Retire(); // cancelled callback is inert
+            assert(data.writes==writes+3 && processes.publications==pubs+3);
+            rasterizer.throw_before_transfer=false;rasterizer.throw_after_transfer=false;
+        }
+        assert(submit(qmd));
+        auto retained=rasterizer.pending;
+        rasterizer.pending={};
+        assert(processes.pending==1); // a live backend copy still owns the lease
+        retained={};
+        assert(processes.pending==0 && processes.begins==processes.ends);
+        assert(data.writes==writes+3 && processes.publications==pubs+3);
+        assert(submit(qmd));
+        auto duplicate=rasterizer.pending;
+        retire();
+        duplicate(); // exactly one retirement even with copied callbacks
+        assert(data.writes==writes+4 && processes.publications==pubs+4);
+        assert(processes.pending==0 && processes.begins==processes.ends);
     }
     assert(data.mirror_word==26 && channels.faults==14);
     std::puts("P4_2_NATIVE_DEFERRED_FENCE_FAULT_HOST_PASS");

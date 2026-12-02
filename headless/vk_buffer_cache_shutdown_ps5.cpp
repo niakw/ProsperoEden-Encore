@@ -499,6 +499,11 @@ void BufferCacheRuntime::RetainDeletedBuffer(Buffer& deleted) {
 #endif
 
 void BufferCacheRuntime::TickFrame(Common::SlotVector<Buffer>& slot_buffers) noexcept {
+#ifdef PS5_NATIVE
+    // Drain completed aliases even if the next frame has no multi-range binds.
+    // This is a nonblocking completion snapshot, not an extra submission.
+    multi_range_buffers.DrainRetired(scheduler);
+#endif
 #if defined(PS5_NATIVE) && defined(EDEN_NS2_STAGE_BACKING)
     // Reclaim even with no resident buffers or with the final guest channel
     // already gone; this is *real* completion, not elapsed host frames.

@@ -52,6 +52,7 @@ cpp=r"""
 #include <utility>
 #include <vector>
 #include <boost/container/static_vector.hpp>
+#include <boost/container/small_vector.hpp>
 using u64=std::uint64_t;using VkBuffer=u64;
 constexpr VkBuffer VK_NULL_HANDLE=0;
 namespace Eden {
@@ -69,10 +70,12 @@ struct Handle {
 };
 struct Scheduler {
     u64 now=1,completed=0;
-    unsigned waits=0;
+    unsigned waits=0,flushes=0;
+    Scheduler& GetMasterSemaphore(){return *this;}
+    u64 KnownGpuTick() const{return completed;}
     u64 CurrentTick() const{return now;}
     bool IsFree(u64 tick) const{return tick<=completed;}
-    void Wait(u64 tick) {assert(tick<=now);completed=std::max(completed,tick);++waits;}
+    void Wait(u64 tick) {assert(tick<=now);if(tick>=now){++flushes;++now;}completed=std::max(completed,tick);++waits;}
 };
 class MultiRangeBufferCache {
 public:
@@ -84,7 +87,11 @@ public:
     };
     struct Retired {Handle handle,gathered;u64 tick{};};
     std::unordered_map<u64,Entry> entries;
+#ifdef PS5_NATIVE
+    boost::container::small_vector<Retired,MAX_RETIRED> retired;
+#else
     boost::container::static_vector<Retired,MAX_RETIRED> retired;
+#endif
     void Track(Entry& entry,std::span<const MultiRangeSource> sources) {
 INJECT_OWNERS
     }
@@ -151,6 +158,31 @@ int main() {
     sched.completed=sched.now;
     cache.DrainRetired(sched);
     assert(cache.retired.empty() && sched.waits>0);
+#ifdef PS5_NATIVE
+    // More than 256 aliases in ONE recording tick cannot force a flush.
+    // The original fixed queue called Wait(now) and released earlier owners
+    // before the current draw had necessarily recorded its descriptor usage.
+    sched.now=1000;
+    sched.completed=999;
+    sched.waits=sched.flushes=0;
+    std::vector<std::weak_ptr<int>> held;
+    for(u64 i=0;i<300;++i){
+        held.push_back(add(i+1000,2000+i,(i%2)==0,2000+int(i)));
+        cache.DropOwner(sched,2000+i);
+    }
+    assert(sched.waits==0 && sched.flushes==0 && cache.retired.size()==300);
+    cache.DrainRetired(sched);
+    for(const auto& w:held)assert(!w.expired());
+    ++sched.now;
+    auto newer=add(2000,3000,true,3000);
+    cache.DropOwner(sched,3000);
+    assert(sched.waits==1 && sched.flushes==0 && cache.retired.size()==1);
+    for(const auto& w:held)assert(w.expired());
+    assert(!newer.expired());
+    sched.completed=sched.now;
+    cache.DrainRetired(sched);
+    assert(cache.retired.empty() && newer.expired());
+#endif
     std::puts("ENCORE_MULTIRANGE_OWNER_RETIREMENT_PASS");
 }
 """.replace("INJECT_OWNERS",owners).replace("INJECT_RETIRE",retire).replace(
@@ -161,8 +193,9 @@ assert compiler,"C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="encore-vulkan-owner-lifetime-") as name:
     folder=Path(name);source=folder/"test.cpp";exe=folder/"test"
     source.write_text(cpp)
-    subprocess.run([compiler,"-std=c++20","-O1","-g","-Wall","-Wextra","-Werror",
-                    "-fsanitize=address,undefined","-fno-sanitize-recover=all",
-                    str(source),"-o",str(exe)],check=True,timeout=90)
-    subprocess.run([str(exe)],check=True,timeout=30)
+    for native_flags in ([],["-DPS5_NATIVE"]):
+        subprocess.run([compiler,"-std=c++20","-O1","-g","-Wall","-Wextra","-Werror",
+                        *native_flags,"-fsanitize=address,undefined","-fno-sanitize-recover=all",
+                        str(source),"-o",str(exe)],check=True,timeout=90)
+        subprocess.run([str(exe)],check=True,timeout=30)
 print("HOST_MULTIRANGE_OWNER_RETIREMENT_PASS native_fence_progress=unverified")

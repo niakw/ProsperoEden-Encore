@@ -73,6 +73,7 @@ replace_once("struct KProcess {\n    bool m_is_application=false;\n    bool m_is
     Result Run(KernelCore&,int,std::size_t);
     Result Terminate(KernelCore&);
     u64 GetProcessId()const{return m_process_id;}
+    bool IsSwitch2() const { return m_is_switch2; }
     bool m_is_application=false;
     bool m_is_switch2=false;""")
 kernel_addons=r"""
@@ -240,7 +241,7 @@ static void JoinedCase(const std::vector<u8>& npdm,
     auto* p=kernel.latest;
     Require(p && kernel.registers==__EXPECTED_REGISTERED__,
             "KProcess register-before-success lifetime regression");
-    if(mode==0 || mode==6) {
+    if(mode==0 || mode==6 || mode==7) {
         Require(initialized && status==Loader::ResultStatus::Success &&
                 service.m_process==p && p->references==1 &&
                 p->m_page_table.mapped_pages==4 && p->m_memory.writes==1 &&
@@ -248,7 +249,9 @@ static void JoinedCase(const std::vector<u8>& npdm,
                 kernel.appends==1 &&
                 sys.filesystem.owner==p->GetProcessId(),
                 "real joined KProcess not published with original guest NSO");
-        if(mode==6)p->fail_run=true;
+        Require(p->IsSwitch2(), "effective NPDM generation lost before Run");
+        if(mode==6 || mode==7)p->fail_run=true;
+        if(mode==7)Eden::NS2::SvcTrace::Unregister(p->GetProcessId());
         if(mode==0) {
             Require(service.Run() && !service.Run() && p->runs==1,
                     "real OS Process::Run changed successful NS2 lifecycle");
@@ -288,7 +291,7 @@ int main(int argc,char** argv) {
         auto npdm=Bytes(argv[1]),nso=Bytes(argv[2]);
         Require(CodeBytesFromKnownNso(nso)==0x4000,
                 "wrong independently built public NSO");
-        for(unsigned mode=0;mode<=6;++mode)JoinedCase(npdm,nso,mode);
+        for(unsigned mode=0;mode<=7;++mode)JoinedCase(npdm,nso,mode);
         std::puts("H01_JOINED_REAL_KPROCESS_OS_PROCESS_HANDOFF_PASS"
                   " KProcess_metadata=real KProcess_init=real"
                   " KProcess_LoadModule=real OS_Process_Initialize=real"
@@ -305,7 +308,7 @@ int main(int argc,char** argv) {
 }
 """
 os_tail=os_tail.replace("__EXPECTED_REGISTERED__",
-    "((mode==0 || mode==5 || mode==6) ? 1u : 0u)" if register_after_load else "1u")
+    "((mode==0 || mode==5 || mode==6 || mode==7) ? 1u : 0u)" if register_after_load else "1u")
 main_helpers=kernel_host.TEST.split("static void VerifyCase(",1)[0]
 assert "ParseKnownPublicFixture" in main_helpers and "PrepareGuestImage" in main_helpers
 with tempfile.TemporaryDirectory(prefix="eden-h01-joined-kernel-os-") as tmp:

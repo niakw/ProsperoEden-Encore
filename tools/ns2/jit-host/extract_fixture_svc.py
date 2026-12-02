@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract exact A64 ABI wrappers and selected dispatch cases, not HLE leaves."""
+"""Extract A64 ABI wrappers and four selected SVC implementations verbatim."""
 import re
 import sys
 from pathlib import Path
@@ -9,20 +9,20 @@ src = owner.read_text()
 hdr = header.read_text()
 names = ("OutputDebugString", "SleepThread", "GetSystemTick", "Break", "ExitProcess")
 
-def function(signature):
+def function(signature, source=src):
     marker = signature + " {"
-    if src.count(marker) != 1:
+    if source.count(marker) != 1:
         raise ValueError("SVC owner drift: " + signature)
-    start = src.index(marker)
+    start = source.index(marker)
     brace = start + len(signature) + 1
     depth = 0
-    for pos in range(brace, len(src)):
-        if src[pos] == "{":
+    for pos in range(brace, len(source)):
+        if source[pos] == "{":
             depth += 1
-        elif src[pos] == "}":
+        elif source[pos] == "}":
             depth -= 1
             if depth == 0:
-                return src[start:pos + 1]
+                return source[start:pos + 1]
     raise ValueError("unbalanced SVC owner: " + signature)
 
 start = "template <typename To, typename From>\n"
@@ -39,13 +39,31 @@ for name in names:
         raise ValueError("SVC dispatch owner drift: " + name)
     enums.extend(enum)
     cases.append(case)
+# Select exact active implementations from the same vendor tree as svc.cpp.
+leaf_signatures = {
+    "svc_debug_string.cpp": ("Result OutputDebugString(Core::System& system, u64 address, u64 len)",
+                             "Result OutputDebugString64(Core::System& system, uint64_t debug_str, uint64_t len)"),
+    "svc_thread.cpp": ("void SleepThread(Core::System& system, s64 ns)",
+                       "void SleepThread64(Core::System& system, int64_t ns)"),
+    "svc_tick.cpp": ("int64_t GetSystemTick(Core::System& system)",
+                     "int64_t GetSystemTick64(Core::System& system)"),
+    "svc_process.cpp": ("void ExitProcess(Core::System& system)",
+                        "void ExitProcess64(Core::System& system)"),
+}
+types = (owner.parent / "svc_types.h").read_text()
+leaves = [function("enum class YieldType : s64", types) + ";"]
+for path, signatures in leaf_signatures.items():
+    leaf = (owner.parent / "svc" / path).read_text()
+    leaves.extend(function(sig, leaf) for sig in signatures)
+
 parts = [
-    "// Generated from active Encore svc.cpp/svc.h; leaf implementations are host doubles.",
+    "// Generated active ABI and selected SVC implementations; kernel dependencies are host adapters.",
     "enum class SvcId : std::uint32_t {\n" + "\n".join(enums) + "\n};",
     function("static uint64_t GetArg64(std::span<uint64_t, 8> args, int n)"),
     function("static void SetArg64(std::span<uint64_t, 8> args, int n, uint64_t result)"),
     convert,
 ]
+parts.extend(leaves)
 for name in names:
     parts.append(function("static void SvcWrap_" + name + "64(Core::System& system, std::span<uint64_t, 8> args)"))
 parts.append("static void DispatchFixture64(Core::System& system, std::uint32_t imm, std::span<uint64_t, 8> args) {\n"

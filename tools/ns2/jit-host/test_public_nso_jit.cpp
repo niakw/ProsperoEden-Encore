@@ -2,9 +2,9 @@
 // N3r: execute independently published AArch64 HOS SVC code from a real NSO0
 // in the same maintained Dynarmic JIT already used by Encore's NS2 tests.
 //
-// The host test stages NSO text/rodata/data and zero-filled BSS, using a
-// five real A64 ABI wrappers and their dispatch cases, with deterministic
-// kernel leaf doubles, not the complete production HLE or PS5 hardware.
+// The host test stages NSO segments and executes five active A64 ABI wrappers
+// and four active SVC implementations, with explicit host kernel adapters.
+// This is not a complete production HLE or PS5 execution.
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <type_traits>
 #include <span>
@@ -49,47 +50,101 @@ struct SvcHost final : A64TestEnv {
         throw std::runtime_error("guest AArch64 exception in HOS hello");
     }
 };
-namespace Core {
-struct System {
+namespace Kernel {
+using s64 = std::int64_t;
+struct FixtureMemory {
     SvcHost& env;
     std::uint64_t guest_base;
     std::size_t text_bytes;
+    unsigned reads{};
     std::string output;
+    bool ReadBlock(std::uint64_t address, char* dest, std::uint64_t count) {
+        Require(address >= guest_base && address - guest_base <= text_bytes &&
+                    count <= text_bytes - (address - guest_base),
+                "AArch64 guest debug string outside loaded NSO0 text");
+        for (std::uint64_t i = 0; i < count; ++i)
+            dest[i] = static_cast<char>(env.MemoryRead8(address + i));
+        output.assign(dest, static_cast<std::size_t>(count));
+        ++reads;
+        return true;
+    }
+};
+struct FixtureHardwareTimer {
+    s64 tick{1234};
+    s64 GetTick() const { return tick; }
+};
+struct FixtureKernel;
+struct FixtureThread {
+    unsigned sleeps{};
+    s64 deadline{};
+    int Sleep(FixtureKernel&, s64 until) { ++sleeps; deadline = until; return 0; }
+};
+struct KProcess {
+    enum class State { Running, Exited };
+    State state{State::Running};
+    State GetState() const { return state; }
+    std::uint64_t GetProcessId() const { return 1; }
+};
+struct FixtureKernel {
+    FixtureMemory memory;
+    FixtureHardwareTimer timer{};
+    FixtureThread thread{};
+    KProcess process{};
+    std::array<unsigned, 3> yields{};
+    FixtureHardwareTimer& HardwareTimer() { return timer; }
+};
+static FixtureMemory& GetCurrentMemory(FixtureKernel& k) { return k.memory; }
+static FixtureThread& GetCurrentThread(FixtureKernel& k) { return k.thread; }
+static KProcess* GetCurrentProcessPointer(FixtureKernel& k) { return &k.process; }
+struct KScheduler {
+    static void YieldWithoutCoreMigration(FixtureKernel& k) { ++k.yields[0]; }
+    static void YieldWithCoreMigration(FixtureKernel& k) { ++k.yields[1]; }
+    static void YieldToAnyThread(FixtureKernel& k) { ++k.yields[2]; }
+};
+}
+namespace Core {
+struct FixtureTiming {
+    unsigned reads{};
+    std::uint64_t GetClockTicks() { return 0x12340000ULL + ++reads * 1000ULL; }
+};
+struct System {
+    Kernel::FixtureKernel kernel;
+    FixtureTiming timing{};
     unsigned notified_breaks{};
-    unsigned timer_reads{};
     bool exited{};
+    System(SvcHost& env, std::uint64_t base, std::size_t size)
+        : kernel{Kernel::FixtureMemory{env, base, size, 0, {}}} {}
+    Kernel::FixtureKernel& Kernel() { return kernel; }
+    FixtureTiming& CoreTiming() { return timing; }
+    void Exit() { exited = true; kernel.process.state = ::Kernel::KProcess::State::Exited; }
 };
 }
 namespace Kernel::Svc {
-// Explicit host doubles for the leaf calls; the ABI conversion and dispatch
-// case bodies below are extracted from the active production source.
 struct Result { std::uint32_t raw; };
 enum class BreakReason : std::uint32_t {};
 static_assert(sizeof(Result) == 4 && sizeof(BreakReason) == 4);
-static Result OutputDebugString64(Core::System& system, std::uint64_t address, std::uint64_t count) {
-    Require(count == 15 && address >= system.guest_base &&
-                address - system.guest_base <= system.text_bytes &&
-                count <= system.text_bytes - (address - system.guest_base),
-            "AArch64 guest debug string outside loaded NSO0 text");
-    for (std::uint64_t i = 0; i < count; ++i)
-        system.output.push_back(static_cast<char>(system.env.MemoryRead8(address + i)));
-    Require(system.output == "hello from HOS\n", "guest ADR or text read incorrect");
-    return {0};
-}
-static void SleepThread64(Core::System&, std::int64_t ns) {
-    Require(ns == 1'000'000, "guest A64 64-bit sleep argument mismatch");
-}
-static std::int64_t GetSystemTick64(Core::System& system) {
-    return 0x12340000 + ++system.timer_reads * 1'000;
-}
+// Break's reporting/debugger dependencies are deliberately still simulated.
 static void Break64(Core::System& system, BreakReason reason, std::uint64_t, std::uint64_t) {
     const auto raw = static_cast<std::uint32_t>(reason);
     Require((raw & 0x80000000U) != 0 && (raw & 0xffffU) == 2,
             "guest attempted panic: system tick did not advance");
     ++system.notified_breaks;
 }
-static void ExitProcess64(Core::System& system) { system.exited = true; }
+// These adapters provide only logging/assert/result conventions for the
+// unmodified selected functions; the service logic is generated from vendor.
+#define LOG_INFO(...) ((void)0)
+#define LOG_TRACE(...) ((void)0)
+#define ASSERT_MSG(cond, msg) Require((cond), msg)
+#define R_RETURN(value) return (value)
+#define R_SUCCEED() return Result{0}
+#define R_SUCCEED_IF(cond) do { if (cond) return Result{0}; } while (false)
 #include "fixture_svc64.inc"
+#undef R_SUCCEED_IF
+#undef R_SUCCEED
+#undef R_RETURN
+#undef ASSERT_MSG
+#undef LOG_TRACE
+#undef LOG_INFO
 }
 
 static std::vector<std::uint8_t> ReadFile(const char* path) {
@@ -170,7 +225,7 @@ int main(int argc, char** argv) {
         cpu.SetPC(guest_base);
         cpu.SetSP(0x90000000);
         std::vector<std::uint32_t> calls;
-        Core::System system{env, guest_base, text_bytes, {}};
+        Core::System system{env, guest_base, text_bytes};
         for (unsigned instruction = 0; instruction < 128 && !system.exited; ++instruction) {
             Require(cpu.GetPC() >= guest_base &&
                         cpu.GetPC() - guest_base < text_bytes &&
@@ -192,11 +247,40 @@ int main(int argc, char** argv) {
                 cpu.SetRegister(i, args[i]);
         }
         const std::vector<std::uint32_t> expected{0x27, 0x0B, 0x1E, 0x26, 0x1E, 0x07};
-        Require(system.exited && calls == expected && system.timer_reads == 2 && system.notified_breaks == 1,
+        Require(system.exited && calls == expected && system.timing.reads == 2 && system.notified_breaks == 1,
                 "real guest did not complete the expected HOS execution flow");
+        Require(system.kernel.memory.reads == 1 &&
+                    system.kernel.memory.output == "hello from HOS\n",
+                "active OutputDebugString did not read expected guest bytes");
+        Require(system.kernel.thread.sleeps == 1 &&
+                    system.kernel.thread.deadline == 1'001'236,
+                "active SleepThread did not calculate expected deadline");
+        Require(system.kernel.process.GetState() == Kernel::KProcess::State::Exited,
+                "active ExitProcess did not reach exit adapter");
+
+        // Exercise the same selected implementations at their ABI boundary.
+        // Zero-length output must not touch the guest memory adapter; sleep's
+        // three signed yield values and saturating deadline must be preserved.
+        Core::System edge{env, guest_base, text_bytes};
+        std::array<std::uint64_t, 8> args{};
+        Kernel::Svc::DispatchFixture64(edge, 0x27, args);
+        Require(args[0] == 0 && edge.kernel.memory.reads == 0,
+                "empty debug output touched memory");
+        for (std::int64_t value : {0, -1, -2, -3}) {
+            args[0] = static_cast<std::uint64_t>(value);
+            Kernel::Svc::DispatchFixture64(edge, 0x0b, args);
+        }
+        Require(edge.kernel.yields == std::array<unsigned, 3>{1,1,1} &&
+                    edge.kernel.thread.sleeps == 0, "sleep yield dispatch mismatch");
+        args[0] = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)());
+        Kernel::Svc::DispatchFixture64(edge, 0x0b, args);
+        Require(edge.kernel.thread.sleeps == 1 &&
+                    edge.kernel.thread.deadline == (std::numeric_limits<std::int64_t>::max)(),
+                "sleep deadline saturation mismatch");
         std::cout << "NS2 A64 real NSO0 text -> maintained Dynarmic JIT -> HOS SVC"
                   << " callbacks: PASS (" << calls.size() << " calls, three NSO segments + BSS, no panic)\n"
-                  << "Active SVC A64 ABI wrappers: PASS; kernel leaves simulated.\n"
+                  << "Active SVC A64 ABI wrappers: PASS; selected kernel implementations tested with host adapters.\n"
+                  << "Active SVC implementations: PASS (OutputDebugString, SleepThread, GetSystemTick, ExitProcess; Break simulated).\n"
                   << "No production AppLoader/NPDM/full HLE or native PS5 execution tested.\n";
         return 0;
     } catch (const std::exception& error) {

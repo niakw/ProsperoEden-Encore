@@ -45,6 +45,9 @@ add_custom_command(OUTPUT "${SVC_FIXTURE_HEADER}"
     COMMAND "${Python3_EXECUTABLE}" "${SVC_EXTRACTOR}"
         "${SVC_OWNER}/svc.cpp" "${SVC_OWNER}/svc.h" "${SVC_FIXTURE_HEADER}"
     DEPENDS "${SVC_EXTRACTOR}" "${SVC_OWNER}/svc.cpp" "${SVC_OWNER}/svc.h"
+        "${SVC_OWNER}/svc_types.h" "${SVC_OWNER}/svc/svc_debug_string.cpp"
+        "${SVC_OWNER}/svc/svc_thread.cpp" "${SVC_OWNER}/svc/svc_tick.cpp"
+        "${SVC_OWNER}/svc/svc_process.cpp"
     VERBATIM)
 add_executable(ns2_public_nso_jit_test
     "${CMAKE_CURRENT_LIST_DIR}/test_public_nso_jit.cpp" "${SVC_FIXTURE_HEADER}")

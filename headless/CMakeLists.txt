@@ -688,6 +688,8 @@ if(PS5_NATIVE)
     list(FILTER jit_sources EXCLUDE REGEX "(^|/)spin_lock_x64\\.cpp$")
     set_property(TARGET dynarmic PROPERTY SOURCES "${jit_sources}")
     target_sources(dynarmic PRIVATE "${EDEN_MAINTAINED_SPIN_LOCK}")
+    set_property(SOURCE "${EDEN_MAINTAINED_SPIN_LOCK}"
+        TARGET_DIRECTORY dynarmic APPEND PROPERTY COMPILE_DEFINITIONS "PS5_NATIVE=1")
 endif()
 
 # A64 runtime variants are complete maintained C++ units.
@@ -3784,6 +3786,10 @@ if(PS5_NATIVE AND EDEN_REVIEWED_DUAL_NPDM)
         "${EDEN_A64_V81_V85_ACTIVE_ROOT}")
     target_compile_definitions(dynarmic PRIVATE EDEN_NS2_A64_V81_V85=1)
     message(STATUS "Encore shared A64: canonical ARMv8.1-v8.5 owners selected directly")
+elseif(NOT PS5_NATIVE)
+    # The canonical decoder includes the reviewed opcodes on the host as well.
+    # Compile their matching implementations, not a second decoder or stub.
+    target_compile_definitions(dynarmic PRIVATE EDEN_NS2_A64_V81_V85=1)
 endif()
 
 # Unified NS2 six-core kernel owner; each process retains its physical

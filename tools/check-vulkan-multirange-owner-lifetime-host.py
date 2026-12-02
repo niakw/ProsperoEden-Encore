@@ -199,3 +199,82 @@ with tempfile.TemporaryDirectory(prefix="encore-vulkan-owner-lifetime-") as name
                         str(source),"-o",str(exe)],check=True,timeout=90)
         subprocess.run([str(exe)],check=True,timeout=30)
 print("HOST_MULTIRANGE_OWNER_RETIREMENT_PASS native_fence_progress=unverified")
+
+
+# Source-owner retirement must not submit the current draw under pressure.
+# Compile the actual selected native runtime method and exact vendor holder.
+owner_header_dir=ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan"
+def source_retention(text):
+    begin="void BufferCacheRuntime::RetainDeletedBuffer("
+    assert text.count(begin)==1
+    pos=text.index(begin)
+    return text[pos:text.index("\n#endif",pos)]
+native_owner=source_retention((ROOT/"headless/vk_buffer_cache_shutdown_ps5.cpp").read_text())
+assert native_owner==source_retention((owner_header_dir/"vk_buffer_cache_cost.cpp").read_text())
+owner_cpp=r"""
+#include <cassert>
+#include <memory>
+#include <algorithm>
+#include <stdexcept>
+#include <iostream>
+#include <utility>
+#include "ns2_gpu_retirement_hold.h"
+using u64=std::uint64_t;
+struct State {u64 completed{},alias_completed{}; unsigned destroyed{},premature{};};
+struct Buffer {
+    State* state; u64 tick;
+    Buffer(State& s,u64 t):state(&s),tick(t){}
+    Buffer(Buffer&& b) noexcept:state(std::exchange(b.state,nullptr)),tick(b.tick){}
+    ~Buffer(){if(state){++state->destroyed;if(state->completed<tick||state->alias_completed<tick)++state->premature;}}
+};
+struct Scheduler {
+    State* s; u64 now{1};unsigned waits{},flushes{}; bool no_progress{};
+    u64 CurrentTick() const {return now;}
+    Scheduler& GetMasterSemaphore(){return *this;}
+    u64 KnownGpuTick() const{return s->completed;}
+    void Wait(u64 t){++waits;if(t>=now){++flushes;++now;}if(!no_progress)s->completed=std::max(s->completed,t);}
+    void Finish(){Wait(now);}
+};
+struct AliasCache {
+    State* s;unsigned drains{};
+    void DrainRetired(Scheduler& scheduler){++drains;s->alias_completed=scheduler.KnownGpuTick();}
+};
+struct BufferCacheRuntime {
+    Scheduler scheduler;AliasCache multi_range_buffers;
+    Vulkan::NS2Research::GpuRetirementHold<std::unique_ptr<Buffer>,256> deleted_gpu_buffers;
+    explicit BufferCacheRuntime(State& s):scheduler{&s},multi_range_buffers{&s}{}
+    void RetainDeletedBuffer(Buffer&);
+};
+""" + native_owner + r"""
+int main(){
+    State s{};BufferCacheRuntime r(s);r.scheduler.now=100;
+    for(unsigned i=0;i<300;++i){Buffer b(s,100);r.RetainDeletedBuffer(b);assert(!b.state);}
+    assert(r.scheduler.flushes==0);assert(r.scheduler.waits==0);
+    assert(r.deleted_gpu_buffers.Outstanding()==300);assert(s.destroyed==0);
+    assert(r.multi_range_buffers.drains==0);
+    r.scheduler.now=101;Buffer b(s,101);r.RetainDeletedBuffer(b);
+    assert(r.scheduler.waits==1&&r.scheduler.flushes==0);
+    assert(r.deleted_gpu_buffers.Outstanding()==1);assert(s.destroyed==300&&s.premature==0);
+    s.completed=s.alias_completed=101;r.deleted_gpu_buffers.RetireCompleted(101);
+    assert(s.destroyed==301&&s.premature==0);
+    Vulkan::NS2Research::GpuRetirementHold<std::unique_ptr<int>,2> h;
+    auto p=std::make_unique<int>(1);
+    assert(!h.TryRetain(std::move(p),0)&&p);assert(h.TryRetain(std::move(p),4));
+    p=std::make_unique<int>(2);assert(h.TryRetain(std::move(p),5));
+    p=std::make_unique<int>(3);
+    assert(!h.TryRetain(std::move(p),5)&&p);assert(!h.TryRetain(std::move(p),3)&&p);
+    assert(h.RetireCompleted(4)==1);assert(h.TryRetain(std::move(p),5));
+    p=std::make_unique<int>(4);assert(h.TryRetain(std::move(p),5));
+    assert(h.RetireCompleted(4)==0);assert(h.RetireCompleted(5)==3);
+    std::cout<<"NATIVE_SOURCE_RETIREMENT_PASS\n";
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-native-source-retirement-") as directory:
+    src=Path(directory)/"retire-source.cpp"
+    src.write_text(owner_cpp)
+    for opt in ("-O0","-O2"):
+        exe=Path(directory)/("retire-source"+opt)
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror","-pedantic",
+                        "-fsanitize=undefined","-fno-sanitize-recover=all",
+                        "-I",str(owner_header_dir),str(src),"-o",str(exe)],check=True,timeout=60)
+        subprocess.run([str(exe)],check=True,timeout=20)

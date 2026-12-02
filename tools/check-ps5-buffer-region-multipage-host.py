@@ -153,7 +153,7 @@ struct Buffer { DAddr address{}; u32 size{}; int score{}; bool picked{};
 };
 struct RangeSet { bool dirty{}; bool Intersects(DAddr,size_t) const{return dirty;} };
 struct Tracker { bool dirty{}; bool IsRegionGpuModified(DAddr,size_t) const{return dirty;} };
-struct Async { bool dirty{}; template<class F> void ForEachInRange(DAddr addr,size_t size,F f) const { if(dirty) f(addr,addr+size,1); } };
+struct PendingDownload { RangeSet ranges; };
 struct LRU { u64 tick{}; u64 LastTouchTick(size_t) const noexcept{return tick;} };
 template<class P> class BufferCache {
 public:
@@ -165,7 +165,7 @@ public:
     std::vector<Buffer> slot_buffers=std::vector<Buffer>(1);
     u64 frame_tick=2; LRU lru_cache{1}; bool gpu_dirty{}; Tracker memory_tracker;
     RangeSet uncommitted_gpu_modified_ranges; std::vector<RangeSet> committed_gpu_modified_ranges;
-    Async async_downloads;
+    std::vector<PendingDownload> pending_downloads;
     bool IsRegionGpuModified(DAddr,size_t) const{return gpu_dirty;}
     OverlapResult ResolveOverlaps(DAddr,u32);
 };
@@ -194,7 +194,7 @@ int main() {
         c.gpu_dirty=condition==2; c.memory_tracker.dirty=condition==3;
         c.uncommitted_gpu_modified_ranges.dirty=condition==4;
         c.committed_gpu_modified_ranges={{false},{condition==5}};
-        c.async_downloads.dirty=condition==6;
+        c.pending_downloads={{{false}},{{condition==6}}};
         DAddr request=start+old_size-(condition==8?2:1)*page;
         auto r=c.ResolveOverlaps(request,4*1024*1024);
 #ifdef PS5_NATIVE

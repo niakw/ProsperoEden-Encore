@@ -41,7 +41,12 @@
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include "devices.h"
+#ifdef PS5_NATIVE
 #include "in_game_overlay_menu.h"
+#else
+// Host runtime has no native launcher menu; retain only the frame reset API.
+#include "in_game_overlay.h"
+#endif
 #include "launch_handoff.hpp"
 #include "encore_overrides_generated.h"
 #include "neural_video_policy.h"
@@ -2619,7 +2624,9 @@ int main(int argc, char** argv) {
 #endif
                 const auto session_start = std::chrono::steady_clock::now();
                 [[maybe_unused]] double session_seconds = 0;  // guest-fault relaunch (PS5 only)
+#ifdef PS5_NATIVE
                 Eden::QuickOverlay::Menu quick_menu(launch_title_id);
+#endif
                 Eden::QuickOverlay::Reset();
 #ifdef EDEN_PS5_VULKAN
                 if (pad) pad->EnableOverlay(game && backend == Eden::GraphicsBackend::Vulkan);
@@ -2630,7 +2637,9 @@ int main(int argc, char** argv) {
                     if (pad) pad->EnableOverlay(false);
                     Eden::QuickOverlay::Reset();
                 };
+#ifdef EDEN_PS5_VULKAN
                 bool quick_menu_visible = false;
+#endif
                 std::jthread input_worker;
                 if (pad) input_worker = std::jthread([&](std::stop_token stop) {
 #ifdef PS5_NATIVE

@@ -39,7 +39,9 @@ maintained_logging = maintained_logging_data.decode("utf-8")
 maintained_logging_git_blob = hashlib.sha1(
     b"blob " + str(len(maintained_logging_data)).encode() + b"\0" + maintained_logging_data
 ).hexdigest()
-assert maintained_logging_git_blob == "0a3a70c8f44fbfef2b126e35aedfd307b78ba67a", (
+# d02a830a: only FileBackend constructor initialization changed; desktop has no
+# retained filename member. Exact reverse of this delta recovers 0a3a70c8.
+assert maintained_logging_git_blob == "d4da4758d7075a711663e84085a712999c02de61", (
     "maintained PS5 logging owner changed: repeat owner review",
     maintained_logging_git_blob,
 )

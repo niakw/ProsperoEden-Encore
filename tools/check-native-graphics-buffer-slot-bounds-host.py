@@ -194,3 +194,69 @@ with tempfile.TemporaryDirectory(prefix="encore-gfx-bound-") as directory:
                         str(source), "-o", str(binary)], check=True, timeout=45)
         subprocess.run([str(binary)], check=True, timeout=20)
         print("NATIVE_GRAPHICS_SLOT_BOUNDS_PASS", opt)
+
+
+# Compile the actual SSBO extent method, independent of the slot-index mock.
+ssbo = r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <cstdio>
+using u32=std::uint32_t;using u64=std::uint64_t;
+using GPUVAddr=u64;using DAddr=u64;using BufferId=u32;
+constexpr u64 operator""_MiB(unsigned long long n){return n*1024*1024;}
+namespace Core {constexpr u64 DEVICE_PAGESIZE=4096;}
+namespace Common {
+template<class T,class U> T AlignDown(T n,U a){return n&~(T(a)-1);}
+template<class T,class U> T AlignUp(T n,U a){return (n+T(a)-1)&~(T(a)-1);}
+}
+#define LOG_DEBUG(...) ((void)cbuf_index)
+#define ASSERT_MSG(x,...) ((void)cbuf_index, (void)(x))
+struct Binding {DAddr device_addr{};GPUVAddr gpu_addr{};u32 size{};BufferId buffer_id{};};
+constexpr Binding NULL_BINDING{};
+struct Memory {
+    u64 gpu=0x10020,word=4096,layout=128_MiB;
+    std::optional<DAddr> aligned=0x20000,actual=0x20020;
+    template<class T>T Read(u64 a){return static_cast<T>(a==0x1000?gpu:word);}
+    u64 GetMemoryLayoutSize(u64){return layout;}
+    std::optional<DAddr> GpuToCpuAddress(u64 a){
+        return a==Common::AlignDown(gpu,256)?aligned:actual;
+    }
+};
+struct Runtime {u32 GetStorageBufferAlignment()const{return 256;}};
+template<class P>struct BufferCache {
+    Memory* gpu_memory;Runtime runtime;
+    Binding StorageBufferBinding(GPUVAddr,u32,bool)const;
+};
+template<class P>
+""" + grab(current, "Binding BufferCache<P>::StorageBufferBinding(") + r"""
+int main(){
+    Memory m;BufferCache<void> b{&m,{}};
+    auto get=[&](bool w){return b.StorageBufferBinding(0x1000,0,w);};
+    assert(get(true).size==4128 && get(false).size==8192);
+    m.layout=1ull<<32; m.word=64_MiB;
+    assert(get(true).size==64_MiB+32);assert(get(false).size==64_MiB+4096);
+    m.word=0;assert(get(true).size==8_MiB+32);assert(get(false).size==8_MiB+4096);
+    m.word=(1ull<<32)|1;assert(get(true).size==8_MiB+32);
+    m.word=0xffffffff;assert(get(true).size==0&&get(false).size==0);
+    m.word=0xfffff000;assert(get(true).size==0xfffff020&&get(false).size==0);
+    m.word=4096;m.actual.reset();assert(get(true).size==0&&get(false).size==0);
+    m.actual=0x20020;m.aligned.reset();assert(get(true).size==0&&get(false).size==0);
+    m.aligned=0x20000;m.actual=~u64{0}-100;assert(get(false).size==0);
+    m.actual=0x1000;assert(get(false).size==0);
+    m.actual=0x20020;m.layout=0;assert(get(true).size==0&&get(false).size==0);
+    m.layout=128_MiB;m.gpu=0;assert(get(true).size==0&&get(false).size==0);
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-ssbo-extent-") as directory:
+    source = Path(directory) / "ssbo.cpp"
+    source.write_text(ssbo)
+    for opt in ("-O0", "-O2"):
+        binary = Path(directory) / ("ssbo" + opt)
+        subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                        str(source), "-o", str(binary)], check=True, timeout=45)
+        subprocess.run([str(binary)], check=True, timeout=20)
+        print("NATIVE_SSBO_EXTENT_PASS", opt)

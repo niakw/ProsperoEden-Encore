@@ -327,7 +327,9 @@ bool Pad::Poll() {
     // never flush the log pipe from the input thread.
     // Always check the shipping GPU heartbeat, even without verbose pad logs.
     // No locks, per-frame probes, or logging unless its report has stalled.
+#ifdef PS5_NATIVE
     if (polls % 1250 == 0) Performance::ReportInputThreadGpuLiveness();
+#endif
     if (NativeLogs::Detailed() && polls % 1250 == 0) {
         // One timestamp pair per heartbeat, never on the 4ms pad hot path.
         // The two logs share this clock anchor for frame/pad correlation.

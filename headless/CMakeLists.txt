@@ -3939,6 +3939,13 @@ if(EDEN_SHARED_NS2_AUDIO)
     target_compile_definitions(core PRIVATE EDEN_NATIVE_SHARED_NS2_STPL_OWNER=1)
 endif()
 
+# The canonical host audio.cpp also owns Sysmix service registration.
+# Link the real ring/IPC implementation rather than a host success stub.
+if(NOT PS5_NATIVE)
+    target_sources(core PRIVATE
+        "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/audio/nx2_sysmix.cpp")
+endif()
+
 # N3b: shared native PS5 applet compatibility, selected by reviewed NPDM.
 # Command 320 reads the existing locked screenshot and recording state; it
 # does not advertise synthetic success or change the legacy NS1 command IDs.

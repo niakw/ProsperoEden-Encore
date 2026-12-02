@@ -21,8 +21,12 @@ assert "params.num_entries > MaxKickoffEntries" in method
 assert "params.num_entries != 0 && params.address == 0" in method
 assert "else if (params.num_entries > commands.size())" in method
 assert method.index("else if (params.num_entries > commands.size())") < method.index(
-    "Tegra::CommandList entries(params.num_entries)")
-assert "GetSessionMemory(fd).ReadBlock(params.address" in method
+    "entries.command_lists.resize(params.num_entries, boost::container::default_init)")
+assert "if (!kickoff_memory->ReadBlock(params.address" in method
+assert "kickoff_memory = &session->process->GetMemory();" in method
+assert "GetSessionMemory(fd).ReadBlock" not in method
+assert method.index("if (!kickoff_memory->ReadBlock(") < method.index("return SubmitGPFIFOImpl(")
+assert "return NvResult::InsufficientMemory;" in method and "return NvResult::InsufficientMemory;" in OWNER[OWNER.index(end):]
 assert "if (params.num_entries != 0) {" in method
 assert "const auto it = sessions.find(fd);" in method
 assert "if (!session || !session->process)" in method
@@ -45,45 +49,50 @@ cpp = r"""
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <new>
+#include "core/hle/service/nvdrv/devices/native_gpu_submission.h"
+using Service::Nvidia::Devices::NativeGpfifoGuestHeadersReadable;
 using u32 = std::uint32_t;
 using DeviceFD = int;
+namespace boost::container { inline constexpr struct default_init_t {} default_init; }
+inline bool fail_allocation{};
 namespace Tegra {
 struct CommandListHeader { std::uint64_t word{}; };
 struct CommandList {
-    explicit CommandList(std::size_t count): command_lists(count) {}
-    std::vector<CommandListHeader> command_lists;
+    struct Headers : std::vector<CommandListHeader> {
+        void resize(std::size_t n, boost::container::default_init_t) {
+            if(fail_allocation)throw std::bad_alloc{};
+            std::vector<CommandListHeader>::resize(n);
+        }
+    };
+    Headers command_lists;
 };
 }
-enum class NvResult { Success, InvalidSize, InvalidState };
+enum class NvResult { Success, InvalidSize, InvalidState, InsufficientMemory };
 struct IoctlSubmitGpfifo {
     std::uint64_t address{};
     u32 num_entries{};
 };
 #define UNIMPLEMENTED() ((void)0)
-struct GuestRam {
+namespace Core::Memory {
+struct Memory {
     std::array<Tegra::CommandListHeader,3> src{{{11},{22},{33}}};
     unsigned reads{};
-    void ReadBlock(std::uint64_t address,void* out,std::size_t bytes) {
+    bool fail_read{}, valid_range{true};
+    bool ReadBlock(std::uint64_t address,void* out,std::size_t bytes) {
         assert(address == 0x1000 && bytes == sizeof(src));
         assert(out != nullptr);
         ++reads;
+        if(fail_read){std::memset(out,0,bytes);return false;}
         std::memcpy(out,src.data(),bytes);
+        return true;
     }
-};
-struct StubMemory {
     bool IsValidVirtualAddressRange(std::uint64_t address, std::size_t bytes) const {
-        return address == 0x1000 && bytes == 3 * sizeof(Tegra::CommandListHeader);
+        return valid_range && address == 0x1000 && bytes == sizeof(src);
     }
 };
-struct StubProcess { StubMemory memory; const StubMemory& GetMemory() const { return memory; } };
-template <typename Mapped>
-bool NativeGpfifoGuestHeadersReadable(std::uint64_t address, std::size_t count,
-                                     std::size_t size, Mapped&& mapped) {
-    if (count == 0) return true;
-    if (!address || count > (UINT64_MAX / size)) return false;
-    const auto bytes = count * size;
-    return address <= UINT64_MAX - bytes && mapped(address, bytes);
 }
+struct StubProcess { Core::Memory::Memory memory; Core::Memory::Memory& GetMemory() { return memory; } };
 struct StubSession { StubProcess* process{}; };
 struct StubCore {
     StubProcess process;
@@ -93,14 +102,13 @@ struct StubCore {
 class nvhost_gpu {
 public:
     bool UsesNativeAbi(DeviceFD) const { return true; }
-    GuestRam memory;
     StubCore core;
+    Core::Memory::Memory& memory=core.process.memory;
     std::unordered_map<DeviceFD,int> sessions{{42,1}};
     std::vector<Tegra::CommandListHeader> captured;
     unsigned submissions{};
-    GuestRam& GetSessionMemory(DeviceFD) { return memory; }
     NvResult SubmitGPFIFOImpl(IoctlSubmitGpfifo&,Tegra::CommandList&& list,DeviceFD) {
-        captured=std::move(list.command_lists);
+        captured.assign(list.command_lists.begin(),list.command_lists.end());
         ++submissions;
         return NvResult::Success;
     }
@@ -175,6 +183,19 @@ int main() {
     assert(gpu.SubmitGPFIFOBase2(inline2, inline_entries, 42)
            == NvResult::InvalidSize);
     assert(gpu.submissions == 6);
+    // The mapping can be lost between range validation and the actual read.
+    gpu.memory.fail_read=true;
+    assert(gpu.SubmitGPFIFOBase1(pointer, {}, 42, true)==NvResult::InvalidSize);
+    assert(gpu.memory.reads==2 && gpu.submissions==6);
+    gpu.memory.fail_read=false;
+    gpu.memory.valid_range=false;
+    assert(gpu.SubmitGPFIFOBase1(pointer, {}, 42, true)==NvResult::InvalidSize);
+    assert(gpu.memory.reads==2 && gpu.submissions==6);
+    gpu.memory.valid_range=true;
+    fail_allocation=true;
+    assert(gpu.SubmitGPFIFOBase1(pointer, {}, 42, true)==NvResult::InsufficientMemory);
+    assert(gpu.SubmitGPFIFOBase2(pointer, inline_entries, 42)==NvResult::InsufficientMemory);
+    assert(gpu.memory.reads==2 && gpu.submissions==6);
 }
 """
 compilers = list(dict.fromkeys(p for name in ("clang++", "g++")
@@ -188,6 +209,7 @@ with tempfile.TemporaryDirectory(prefix="encore-gpfifo-kickoff-") as work:
             exe=Path(work)/(Path(compiler).name+opt)
             subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
                             "-fsanitize=undefined","-fno-sanitize-recover=all",
+                            "-I"+str(ROOT/"vendor/encore-active/eden/src"),
                             str(unit),"-o",str(exe)],check=True,timeout=60)
             subprocess.run([str(exe)],check=True,timeout=30)
             print("NS2_GPFIFO_KICKOFF_HOST_PASS",Path(compiler).name,opt)

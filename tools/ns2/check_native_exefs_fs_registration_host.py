@@ -55,14 +55,16 @@ struct RegistrationResult {
     bool rejected{};
     bool IsError() const { return rejected; }
 };
-struct ProgramId {};
+using ProgramId = u64;
 struct FakeFS {
     bool return_error{}, throw_alloc{};
     int attempts{}, commits{};
-    RegistrationResult RegisterProcess(u64 id, ProgramId,
+    ProgramId admitted_program{};
+    RegistrationResult RegisterProcess(u64 id, ProgramId program,
                                       std::shared_ptr<FileSys::RomFSFactory>&& factory) {
         assert(id == 17 && factory);
         ++attempts;
+        admitted_program=program;
         if (throw_alloc) throw std::bad_alloc{};
         if (return_error) return {true};
         ++commits;
@@ -121,6 +123,7 @@ int main() {
         assert(params->priority==23 && params->stack==0x9000);
         assert(loader.is_loaded && loader.title_id==0x123);
         assert(loader.system.fs.attempts==1 && loader.system.fs.commits==1);
+        assert(loader.system.fs.admitted_program==0x123);
         assert(Eden::NS2::SvcTrace::active==17 && Eden::NS2::SvcTrace::registered==1);
     }
     {
@@ -158,6 +161,7 @@ int main() {
         const auto [result,params]=loader.Commit(process);
         assert(result==Loader::ResultStatus::Success && params);
         assert(loader.is_loaded && loader.system.fs.attempts==1);
+        assert(loader.system.fs.admitted_program==0);
         assert(Eden::NS2::SvcTrace::active==0);
     }
     {

@@ -16,14 +16,14 @@ source=OWNER.read_text()
 present=source.split('    void Present(HLERequestContext& ctx) {',1)[1].split(
     '    void Cancel(HLERequestContext& ctx) {',1)[0]
 start='                                if(result.IsSuccess() && !m_poll){'
-stop='                                if(result.IsSuccess()){\n                                    auto native='
+stop='                                // Both host allocations must finish before the GraphicBuffer'
 assert present.count(start)==present.count(stop)==1
 arm=present[present.index(start):present.index(stop)]
 assert arm.count('Core::Timing::CreateEvent(')==1
 assert arm.count('ScheduleLoopingEvent(')==1
 assert 'catch (const std::bad_alloc&)' in arm
 assert arm.index('ScheduleLoopingEvent(')<arm.index('m_poll=std::move(timer);')
-assert present.index(start)<present.index('c->producer->QueueBuffer(')
+assert present.index(start)<present.index('native=std::make_shared<android::NvGraphicBuffer>();')<present.index('storage->emplace(nv.GetNvMapFile(),native)')<present.index('c->producer->QueueBuffer(')
 assert present.count('c->producer->QueueBuffer(')==1
 assert present.count('if(!m_poll)')==0
 

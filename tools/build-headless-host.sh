@@ -99,7 +99,7 @@ python3 -B "$root/tools/check-encore-active-eden-source-closure.py" \
     --staged "$eden" --compile-commands "$scratch/build/compile_commands.json"
 [[ "$(git rev-parse HEAD)" == "$engine_sha" && "$(git -C vendor rev-parse HEAD)" == "$vendor_sha" ]]
 printf 'engine=%s\nvendor=%s\nprofile=host-not-ps5\n' "$engine_sha" "$vendor_sha" \
-    > build/headless-host/source-pair.txt
+    > build/headless-host/configure-source-pair.txt
 cp "$scratch/build/compile_commands.json" build/headless-host/compile_commands.json
 echo "ENCORE_HOST_CANONICAL_CONFIGURE_PASS engine=$engine_sha vendor=$vendor_sha"
 if [[ "$mode" == --configure-only ]]; then
@@ -109,6 +109,7 @@ if [[ "$mode" == --runtime-only ]]; then
     cmake --build "$scratch/build" --target eden-headless --parallel "${EDEN_BUILD_JOBS:-2}"
     [[ "$(git rev-parse HEAD)" == "$engine_sha" && "$(git -C vendor rev-parse HEAD)" == "$vendor_sha" ]]
     cp "$scratch/build/bin/eden-headless" build/headless-host/eden-headless
+    { cat build/headless-host/configure-source-pair.txt; sha256sum build/headless-host/eden-headless; } > build/headless-host/source-pair.txt
     echo "ENCORE_HOST_RUNTIME_LINK_PASS engine=$engine_sha vendor=$vendor_sha"
     exit 0
 fi
@@ -130,5 +131,7 @@ python3 -B "$root/headless/check_audio_shutdown.py" "$scratch/build/headless/cor
 "$scratch/build/bin/eden-mods-check"
 "$scratch/build/bin/eden-settings-check"
 bash tools/check-headless-devices.sh "$scratch"
+[[ "$(git rev-parse HEAD)" == "$engine_sha" && "$(git -C vendor rev-parse HEAD)" == "$vendor_sha" ]]
 cp "$scratch/build/bin/eden-headless" build/headless-host/eden-headless
 cp "$scratch/build/compile_commands.json" build/headless-host/compile_commands.json
+{ cat build/headless-host/configure-source-pair.txt; sha256sum build/headless-host/eden-headless; } > build/headless-host/source-pair.txt

@@ -47,7 +47,7 @@ def main()->int:
         'm_native_memory.Adopt(id, size)',
         'auto handle = nvmap.GetHandle(packet[2])',
         'handle.reset(); // FreeHandle',
-        'nvmap.FreeHandle(packet[2], false)',
+        'nvmap.FreeHandleIfUnpinned(packet[2])',
         'table.LockForMapDeviceAddressSpace(',
         'handle->Alloc(',
         'm_native_memory.Bind(id, address, size)',
@@ -55,6 +55,14 @@ def main()->int:
         'm_native_module->GetContainer().CloseSession(',
     ):
         assert source in text, "Missing real GSV NVMap lifetime owner: " + source
+    teardown=text.split('IGraphicsSupervisor::~IGraphicsSupervisor() {',1)[1].split('Result IGraphicsSupervisor::HandleSyncRequest(',1)[0]
+    assert 'nvmap.FreeHandleIfUnpinned(id)' in teardown
+    assert 'nvmap.FreeHandle(id, false)' not in teardown
+    assert teardown.index('if (m_native_memory_session && freed.size() == ids.size())') < teardown.index('m_native_module->GetContainer().CloseSession(')
+    destroy=text.split('void IGraphicsSupervisor::DestroyNativeMemory(',1)[1].split('void IGraphicsSupervisor::BindNativeTransferMemory(',1)[0]
+    assert 'nvmap.FreeHandleIfUnpinned(packet[2])' in destroy
+    assert 'nvmap.FreeHandle(packet[2], false)' not in destroy
+    assert 'result = freed ? Kernel::ResultInvalidState : Kernel::ResultBusy;' in destroy
     assert 'm_native_memory.Create(size)' not in text, "Synthetic GSV native memory ID in runtime"
     # VI2 keeps its COPY descriptor contract. GPU-session slot events use
     # HipcMove on both firmware-19 protocol v2 and protocol v4 (libounce);

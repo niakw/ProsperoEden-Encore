@@ -264,3 +264,106 @@ with tempfile.TemporaryDirectory(prefix="f07-optional-first-use-builder-") as fo
             ran=subprocess.run([str(exe)],capture_output=True,text=True,timeout=15)
             assert ran.returncode==0,(native,opt,ran.stderr[-5000:])
 print("F07_OPTIONAL_BUILDER_FAILURE_ISOLATION_PASS first_use_ready=1 reject_known=1 reject_unknown=1 desktop_unchanged=1 O0=1 O2=1")
+
+
+# Compile the actual teardown bodies with the driver-cache member declared
+# after the pipeline map, as in the maintained PipelineCache header.
+vk_root = root / "vendor/encore-active/eden/src/video_core/renderer_vulkan"
+cache_source = (vk_root / "vk_pipeline_cache_cost.cpp").read_text()
+cache_header = (vk_root / "vk_pipeline_cache.h").read_text()
+graphics_header = (vk_root / "vk_graphics_pipeline.h").read_text()
+assert cache_header.index(" graphics_cache;") < cache_header.index("vk::PipelineCache vulkan_pipeline_cache;")
+a = graphics_header.index("    void CancelOptionalOptimization() {")
+cancel = graphics_header[a:graphics_header.index("\n    }", a)+6]
+a = source.index("GraphicsPipeline::~GraphicsPipeline() {")
+pipeline_dtor = source[a:source.index("\n\nvoid GraphicsPipeline::QueueOptimizedPipeline", a)]
+a = cache_source.index("PipelineCache::~PipelineCache() {")
+cache_dtor = cache_source[a:cache_source.index("\nnamespace {", a)]
+assert cache_dtor.index("workers.WaitForRequests();") < cache_dtor.index("pipeline->CancelOptionalOptimization();") < cache_dtor.index("graphics_cache.clear();") < cache_dtor.index("SerializeVulkanPipelineCache(")
+teardown_cpp = r"""
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <condition_variable>
+#include <future>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+using namespace std::chrono_literals;
+struct Witness {
+    std::atomic_bool driver_alive{true},builders_drained{},serializer_drained{},serialized{};
+    std::atomic<unsigned> active{},calls{},destroyed{};
+};
+struct GraphicsPipeline {
+    struct OptimizeState {std::mutex mutex;std::condition_variable done;bool cancelled{},running{};};
+    std::shared_ptr<OptimizeState> optimize_state;
+    std::atomic_bool is_built{true};
+    std::mutex build_mutex;
+    std::condition_variable build_condvar;
+    ~GraphicsPipeline();
+INJECT_CANCEL
+};
+INJECT_PIPELINE_DTOR
+struct Worker {std::atomic_bool& flag;void WaitForRequests(){flag=true;}};
+struct Driver {
+    Witness& w;
+    ~Driver(){assert(w.active==0);w.driver_alive=false;}
+};
+void EdenResetStaticVertexInputBinding(){}
+constexpr unsigned CACHE_VERSION=21;
+struct PipelineCache {
+    Witness& w;
+    std::map<unsigned,std::unique_ptr<GraphicsPipeline>> graphics_cache;
+    GraphicsPipeline* current_pipeline{};
+    Driver vulkan_pipeline_cache{w};
+    Worker workers{w.builders_drained}, serialization_thread{w.serializer_drained};
+    bool use_vulkan_pipeline_cache=true;
+    std::string vulkan_pipeline_cache_filename="cache";
+    explicit PipelineCache(Witness& w_):w(w_){}
+    ~PipelineCache();
+    void SerializeVulkanPipelineCache(const std::string&,const Driver&,unsigned){assert(w.driver_alive&&w.active==0&&w.builders_drained&&w.serializer_drained);assert(graphics_cache.empty());w.serialized=true;}
+};
+INJECT_CACHE_DTOR
+static bool cancelled(const std::shared_ptr<GraphicsPipeline::OptimizeState>& s){std::scoped_lock lock{s->mutex};return s->cancelled;}
+int main(){
+    for(bool save:{false,true})for(unsigned n:{0u,1u,16u}){
+        Witness w;
+        auto cache=std::make_unique<PipelineCache>(w);
+        cache->use_vulkan_pipeline_cache=save;
+        cache->graphics_cache.emplace(999,nullptr);
+        cache->graphics_cache.emplace(998,std::make_unique<GraphicsPipeline>());
+        std::vector<std::shared_ptr<GraphicsPipeline::OptimizeState>> states;
+        std::vector<std::thread> jobs;
+        std::promise<void> release; auto gate=release.get_future().share();
+        for(unsigned i=0;i<n;++i){
+            auto p=std::make_unique<GraphicsPipeline>();
+            auto state=std::make_shared<GraphicsPipeline::OptimizeState>();
+            state->running=true;p->optimize_state=state;states.push_back(state);
+            ++w.active;
+            jobs.emplace_back([&,state,i,gate]{gate.wait();assert(w.builders_drained&&w.driver_alive);assert(cancelled(state));if(i==0){++w.calls;assert(w.driver_alive);}--w.active;{std::scoped_lock lock{state->mutex};state->running=false;}state->done.notify_all();});
+            cache->current_pipeline=p.get();cache->graphics_cache.emplace(i,std::move(p));
+        }
+        auto teardown=std::async(std::launch::async,[&]{cache.reset();});
+        const auto deadline=std::chrono::steady_clock::now()+2s;
+        for(auto& state:states){while(!cancelled(state)&&std::chrono::steady_clock::now()<deadline)std::this_thread::yield();assert(cancelled(state));}
+        if(n){assert(w.driver_alive&&!w.serialized&&w.active==n);assert(teardown.wait_for(0ms)==std::future_status::timeout);}
+        release.set_value();
+        assert(teardown.wait_for(2s)==std::future_status::ready);teardown.get();
+        for(auto& j:jobs)j.join();
+        assert(!w.driver_alive&&w.active==0&&w.builders_drained&&w.serializer_drained&&w.serialized==save&&w.calls==(n?1u:0u));
+    }
+}
+""".replace("INJECT_CANCEL",cancel).replace("INJECT_PIPELINE_DTOR",pipeline_dtor).replace("INJECT_CACHE_DTOR",cache_dtor)
+with tempfile.TemporaryDirectory(prefix="f07-optional-cache-lifetime-") as folder:
+    src=Path(folder)/"teardown.cpp"
+    src.write_text(teardown_cpp)
+    for opt in ("-O0","-O2"):
+        exe=Path(folder)/"teardown"
+        subprocess.run([compiler,"-std=c++20",opt,"-DPS5_NATIVE=1","-Wall","-Wextra","-Werror","-pthread",
+                        "-fsanitize=undefined","-fno-sanitize-recover=all",str(src),"-o",str(exe)],
+                       check=True,timeout=60)
+        subprocess.run([str(exe)],check=True,timeout=20)
+print("F07_OPTIONAL_CACHE_LIFETIME_PASS cases=6 O0_O2=2 driver_alive_until_join=1")

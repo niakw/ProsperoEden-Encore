@@ -71,6 +71,9 @@ patches = [["    // Add the new server to sm: and get the moved server port.\n  
 assert len(patches) == 7
 for original, replacement in patches:
     server_dev = once(server_dev, original, replacement)
+# Preserve exact historical parity plus the reviewed native IPC transport change.
+server_shutdown = once(server_shutdown, "    // Send the reply.\n    res = server_session->SendReplyHLE(m_system.Kernel(), service_res == IPC::ResultSessionClosed);", "#ifdef PS5_NATIVE\n    // A failed HLE publication is a transport result, not a successful reply.\n    res = server_session->SendReplyHLE(m_system.Kernel(), service_res == IPC::ResultSessionClosed,\n                                      service_res);\n#else\n    // The generic host still selects the upstream kernel IPC implementation.\n    res = server_session->SendReplyHLE(m_system.Kernel(), service_res == IPC::ResultSessionClosed);\n#endif")
+server_shutdown = once(server_shutdown, "    R_ASSERT(res);\n    R_ASSERT(service_res);\n\n    // We succeeded, so we can process future messages on this session.", "    R_ASSERT(res);\n#ifndef PS5_NATIVE\n    R_ASSERT(service_res);\n#endif\n\n    // The transport result was delivered to the client; the session remains usable.")
 assert (active / "server_manager.cpp").read_text() == server_shutdown
 assert (active / "server_manager_dev.cpp").read_text() == server_dev
 assert "EDEN_SHUTDOWN_DTOR" in server_dev
@@ -82,6 +85,7 @@ assert 'set(EDEN_MAINTAINED_SERVER_HEADER "${EDEN_MAINTAINED_SERVER_ROOT}/server
 assert 'set(EDEN_MAINTAINED_SERVER_SOURCE "${EDEN_MAINTAINED_SERVER_ROOT}/server_manager_dev.cpp")' not in cmake
 assert 'set(EDEN_MAINTAINED_SERVER_HEADER "${EDEN_MAINTAINED_SERVER_ROOT}/server_manager.h")' in cmake
 assert 'set(EDEN_MAINTAINED_SERVER_SOURCE "${EDEN_MAINTAINED_SERVER_ROOT}/server_manager.cpp")' in cmake
+assert 'set_property(SOURCE "${EDEN_MAINTAINED_SERVER_SOURCE}" TARGET_DIRECTORY core\n        APPEND PROPERTY COMPILE_DEFINITIONS "PS5_NATIVE=1")' in cmake
 assert 'write_derived("${PORT_BUILD_DIR}/include/${server_header}"' not in cmake
 assert 'write_derived("${PORT_BUILD_DIR}/server_manager.cpp"' not in cmake
 assert 'file(READ "${PROJECT_SOURCE_DIR}/src/core/hle/service/server_manager.cpp"' not in cmake

@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""P4.2: execute the two real deferred Ampere QMD3 fence bodies under faults.
-
-This is a C++20 host fixture, NOT proof of Vulkan or PS5 hardware execution.
-Both callbacks come directly from the versioned production puller source.
+"""P4.2: execute current native QMD/report callbacks and real publication helper.
+Host memory and fence retirement are controlled doubles, not hardware Vulkan.
 """
 from pathlib import Path
 import os
@@ -11,158 +9,226 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-PULLER = ROOT / "vendor/encore-active/eden/src/video_core/engines/puller.cpp"
-source = PULLER.read_text()
+source = (ROOT / "vendor/encore-active/eden/src/video_core/engines/puller.cpp").read_text()
 
 def fenced_body(marker):
     assert source.count(marker) == 1, marker
-    remaining = source.split(marker, 1)[1]
-    start = remaining.index("                try {")
-    end = remaining.index("\n            });", start)
-    body = remaining[start:end]
-    assert body.count("Eden::RecordGpuFailure(std::current_exception());") == 1
-    assert body.count("catch (...)") == 1
-    assert "#ifdef PS5_NATIVE" in body
+    mark = source.index(marker)
+    start = source.rindex("                auto& process_registry =", 0, mark)
+    end = source.index("\n            })) {", mark)
+    body = source[start:end]
+    for token in ("SCOPE_EXIT", "EndGpuSemaphoreRelease(", "catch (...)",
+                  "RecordGpuFailure(failure)", ".ReportFault(channel)",
+                  "PublishNativeSemaphoreWord("):
+        assert body.count(token) == 1, token
+    assert body.index("EndGpuSemaphoreRelease(") < body.index("try {")
+    assert body.index("RecordGpuFailure(failure)") < body.index(".ReportFault(channel)")
     return body
 
 reduction = fenced_body("// The deferred fence may execute after a sparse GMMU unmap.")
 release = fenced_body("// A QMD3 dispatch can already be accepted when this")
+helper_start = "template <typename Memory, typename Combine>\n[[nodiscard]] bool PublishNativeSemaphoreWord("
+assert source.count(helper_start) == 1
+begin = source.index(helper_start)
+helper = source[begin:source.index("\n} // Anonymous namespace", begin)]
+queue_start = "[[nodiscard]] static bool QueueNativeSemaphoreRelease("
+assert source.count(queue_start) == 1
+begin = source.index(queue_start)
+queue = source[begin:source.index("\n}\n", begin)+3]
+assert "SignalNativeFence(std::move(completion))" in queue
 
 fixture = r"""
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
+#include <functional>
+#include <optional>
 #include <stdexcept>
+#include <utility>
 #include "gpu_failure.h"
 #include "video_core/native_qmd.h"
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
+using GPUVAddr = u64;
+template<class F> struct ScopeExit { F fn; ~ScopeExit(){fn();} };
+struct ScopeTag {};
+template<class F> ScopeExit<F> operator+(ScopeTag,F&& f){return {std::forward<F>(f)};}
+#define JOIN2(a,b) a##b
+#define JOIN(a,b) JOIN2(a,b)
+#define SCOPE_EXIT auto JOIN(scope_,__LINE__) = ScopeTag{} + [&]()
 namespace Service::Nvidia::Devices {
 class NativeGpuChannelRegistry {
-    bool active{true};
 public:
-    void Revoke() {active=false;}
-    static NativeGpuChannelRegistry& Instance() {
-        static NativeGpuChannelRegistry instance;
-        return instance;
+    bool current{true};
+    unsigned faults{};
+    static NativeGpuChannelRegistry& Instance(){static NativeGpuChannelRegistry r;return r;}
+    bool IsCurrent(const int* channel, int ticket)const{return current && channel && ticket==7;}
+    void ReportFault(const int* channel){assert(channel);++faults;}
+};
+class NativeGpuProcessRegistry {
+public:
+    using Ticket=unsigned;
+    enum class SemaphoreDirectResult {Tracked,OutOfResource};
+    unsigned begins{},ends{},pending{},publications{};
+    bool refuse_direct{};
+    static NativeGpuProcessRegistry& Instance(){static NativeGpuProcessRegistry r;return r;}
+    bool BeginGpuSemaphoreRelease(Ticket t,u64 a,u64 d){
+        assert(t==7 && a==0x2000 && d==0x9000 && pending==0);
+        ++begins;++pending;return true;
     }
-    bool IsCurrent(const int* channel, int ticket) const {
-        return active && channel && ticket == 7;
+    void EndGpuSemaphoreRelease(Ticket t,u64 a,u64 d){
+        assert(t==7 && a==0x2000 && d==0x9000 && pending==1);
+        ++ends;--pending;
+    }
+    std::optional<u32> ReadSemaphoreShadow(Ticket,u64,u32)const{return std::nullopt;}
+    bool IsSemaphoreDirectWord(Ticket,u64)const{return false;}
+    bool SetSemaphoreShadow(Ticket,u64,u32,u32){return false;}
+    SemaphoreDirectResult NoteDirectSemaphoreRelease(Ticket,u64,u64)const{
+        return refuse_direct?SemaphoreDirectResult::OutOfResource:SemaphoreDirectResult::Tracked;
+    }
+    void RecordGpuSemaphoreValue(Ticket t,u64,u64,u32){
+        assert(t==7 && pending==1);++publications;
     }
 };
 }
+using NativeProcessTicket=Service::Nvidia::Devices::NativeGpuProcessRegistry::Ticket;
 struct Memory {
-    bool mapped = true;
-    bool remapped = false;
-    bool fail_map = false;
-    bool fail_read = false;
-    bool fail_write = false;
-    u32 stored = 5;
-    u32 replacement_word = 777;
-    unsigned writes = 0;
-    bool IsFullyMappedRange(u64, std::size_t) {
-        if (fail_map) throw std::runtime_error("mapping race");
-        return mapped;
+    bool mapped=true, remapped=false, mirror_remapped=false;
+    bool fail_map=false,fail_read=false,fail_write=false;
+    u32 stored=5, replacement_word=777, mirror_word=20, mirror_replacement=888;
+    unsigned writes{};
+    bool IsFullyMappedRange(u64 a,std::size_t n)const{
+        if(fail_map)throw std::runtime_error("mapping race");
+        return mapped && n==4 && (a==0x2000 || a==0x3000);
     }
-    // The maintained deferred QMD3 release checks the CPU backing
-    // pointer in addition to the GMMU span. Keep the test's fail_map
-    // exception behavior so a late backing failure is still latched.
-    u32* GetPointer(u64) {
-        if (fail_map) throw std::runtime_error("mapping race");
-        return mapped ? (remapped ? &replacement_word : &stored) : nullptr;
+    u32* GetPointer(u64 a){
+        if(!IsFullyMappedRange(a,4))return nullptr;
+        return a==0x2000?(remapped?&replacement_word:&stored):
+            (mirror_remapped?&mirror_replacement:&mirror_word);
     }
-    template<class T> T Read(u64) {
-        if (fail_read) throw std::runtime_error("guest read fault");
-        return static_cast<T>(stored);
+    std::optional<u64> GpuToCpuAddress(u64 a,std::size_t n)const{
+        if(!IsFullyMappedRange(a,n))return std::nullopt;
+        return a==0x2000?0x9000:0xa000;
     }
-    template<class T> void Write(u64, T value) {
-        if (fail_write) throw std::runtime_error("guest write fault");
-        stored = static_cast<u32>(value);
-        ++writes;
+    template<class T>T Read(u64 a){
+        if(fail_read)throw std::runtime_error("guest read fault");
+        return static_cast<T>(*GetPointer(a));
+    }
+    template<class T>void Write(u64 a,T value){
+        if(fail_write)throw std::runtime_error("guest write fault");
+        *GetPointer(a)=static_cast<u32>(value);++writes;
     }
 };
-int main() {
-    int owner = 42;
-    const int* channel = &owner;
-    int ticket = 7;
+__HELPER__
+struct Rasterizer {
+    bool available{true};
+    std::function<void()> pending;
+    bool SignalNativeFence(std::function<void()>&& f){
+        if(!available)return false;
+        assert(!pending);pending=std::move(f);return true;
+    }
+    void Retire(){assert(pending);auto f=std::move(pending);pending={};f();}
+};
+struct DmaPusher{Rasterizer* rasterizer{};};
+__QUEUE__
+int main(){
+    using Channels=Service::Nvidia::Devices::NativeGpuChannelRegistry;
+    using Processes=Service::Nvidia::Devices::NativeGpuProcessRegistry;
+    auto& channels=Channels::Instance();
+    auto& processes=Processes::Instance();
+    Rasterizer rasterizer;
+    DmaPusher pusher{&rasterizer};
     Memory data;
-    auto* memory = &data;
-    u64 address = 0x2000;
-    u64 addr = address;
-    u32 payload = 3;
-    u32 reduction = 0;
-    u32 flags = 1u << 26;
-    const auto reduced = [channel, memory, ticket, address, payload, reduction] {
-__REDUCTION__
-    };
-    // This is the exact backing identity captured by the shipping QMD3
-    // release owner before GPU submission, not a newly looked-up pointer.
-    const auto* const backing = data.GetPointer(addr);
-    const auto released = [channel, memory, ticket, addr, payload, flags, backing] {
+    int owner=42;
+    const auto* channel=&owner;
+    auto* memory=&data;
+    const int ticket=7;
+    const NativeProcessTicket process_ticket=7;
+    const u64 address=0x2000,addr=address,release_device=0x9000;
+    const u32 payload=3,reduction=0,flags=1u<<26;
+    const bool reduction_enabled=true;
+    const auto submit=[&](bool qmd,bool mirrored=false){
+        const auto* backing=data.GetPointer(address);
+        const auto mirror=mirrored?std::optional<GPUVAddr>{0x3000}:std::nullopt;
+        const auto* mirror_backing=mirror?data.GetPointer(*mirror):nullptr;
+        assert(backing && (!mirror || mirror_backing));
+        assert(processes.BeginGpuSemaphoreRelease(process_ticket,address,release_device));
+        std::function<void()> callback;
+        if(qmd){
+            callback=[channel,memory,ticket,process_ticket,addr,payload,flags,backing,
+                      mirror,mirror_backing,release_device]{
 __RELEASE__
+            };
+        }else{
+            callback=[channel,memory,ticket,process_ticket,address,payload,reduction,
+                      reduction_enabled,backing,mirror,mirror_backing,release_device]{
+__REDUCTION__
+            };
+        }
+        if(!QueueNativeSemaphoreRelease(pusher,std::move(callback))){
+            processes.EndGpuSemaphoreRelease(process_ticket,address,release_device);
+            return false;
+        }
+        assert(processes.pending==1);
+        return true;
     };
-    Eden::ResetGpuFailureForTitle();
-    reduced();
-    assert(data.stored == 8 && data.writes == 1 && !Eden::PeekGpuFailure());
-    data.mapped = false;
-    reduced();
-    assert(data.writes == 1 && Eden::PeekGpuFailure());
-    Eden::ResetGpuFailureForTitle();
-    data.mapped = true;
-    data.fail_map = true;
-    reduced();
-    assert(data.writes == 1 && Eden::PeekGpuFailure());
-    Eden::ResetGpuFailureForTitle();
-    data.fail_map = false;
-    data.fail_read = true;
-    reduced();
-    assert(data.writes == 1 && Eden::PeekGpuFailure());
-    Eden::ResetGpuFailureForTitle();
-    data.fail_read = false;
-    data.fail_write = true;
-    reduced();
-    assert(data.stored == 8 && data.writes == 1 && Eden::PeekGpuFailure());
-    Eden::ResetGpuFailureForTitle();
-    data.fail_write = false;
-    released();
-    assert(data.stored == 11 && data.writes == 2 && !Eden::PeekGpuFailure());
-    data.fail_map = true;
-    released();
-    assert(data.writes == 2 && Eden::PeekGpuFailure());
-    Eden::ResetGpuFailureForTitle();
-    data.fail_map = false;
-    data.fail_read = true;
-    released();
-    assert(data.writes == 2 && Eden::PeekGpuFailure());
-    Eden::ResetGpuFailureForTitle();
-    data.fail_read = false;
-    data.fail_write = true;
-    released();
-    assert(data.writes == 2 && Eden::PeekGpuFailure());
-    Eden::ResetGpuFailureForTitle();
-    data.fail_write = false;
-    released();
-    assert(data.writes == 3 && data.stored == 14);
-    Eden::ResetGpuFailureForTitle();
-    // A guest GMMU VA may be recycled for a different backing before
-    // VkFence retirement even while the channel ticket remains current.
-    data.remapped = true;
-    released();
-    assert(data.writes == 3 && data.stored == 14 &&
-           data.replacement_word == 777 && Eden::PeekGpuFailure());
-    Eden::ResetGpuFailureForTitle();
-    data.remapped = false;
-    Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance().Revoke();
-    // The callback captured the historical ticket, but the registry revoked
-    // that epoch. Neither deferred path may publish a stale guest completion.
-    reduced();
-    released();
-    assert(data.writes == 3 && data.stored == 14 && !Eden::PeekGpuFailure());
+    const auto retire=[&]{
+        rasterizer.Retire();
+        assert(processes.pending==0 && processes.begins==processes.ends);
+    };
+    for(bool qmd : {false,true}){
+        Eden::ResetGpuFailureForTitle();
+        const auto start=data.stored;
+        const auto writes=data.writes;
+        const auto pubs=processes.publications;
+        const auto faults=channels.faults;
+        assert(submit(qmd));
+        assert(data.stored==start && data.writes==writes && processes.publications==pubs);
+        retire();
+        assert(data.stored==start+3 && data.writes==writes+1 &&
+               processes.publications==pubs+1 && !Eden::PeekGpuFailure());
+        for(unsigned mode=0;mode<6;++mode){
+            Eden::ResetGpuFailureForTitle();
+            assert(submit(qmd));
+            if(mode==0)data.mapped=false;
+            if(mode==1)data.fail_map=true;
+            if(mode==2)data.fail_read=true;
+            if(mode==3)data.fail_write=true;
+            if(mode==4)data.remapped=true;
+            if(mode==5)processes.refuse_direct=true;
+            retire();
+            assert(data.writes==writes+1 && data.stored==start+3 &&
+                   data.replacement_word==777 && processes.publications==pubs+1 &&
+                   Eden::PeekGpuFailure() && channels.faults==faults+mode+1);
+            data.mapped=true;data.fail_map=false;data.fail_read=false;
+            data.fail_write=false;data.remapped=false;processes.refuse_direct=false;
+        }
+        Eden::ResetGpuFailureForTitle();
+        assert(submit(qmd,true));data.mirror_remapped=true;retire();
+        assert(data.writes==writes+1 && data.mirror_replacement==888 &&
+               processes.publications==pubs+1 && Eden::PeekGpuFailure());
+        data.mirror_remapped=false;
+        Eden::ResetGpuFailureForTitle();
+        assert(submit(qmd,true));retire();
+        assert(data.stored==start+6 && data.writes==writes+3 &&
+               processes.publications==pubs+3 && !Eden::PeekGpuFailure());
+        assert(submit(qmd));channels.current=false;retire();channels.current=true;
+        assert(data.writes==writes+3 && processes.publications==pubs+3 &&
+               !Eden::PeekGpuFailure());
+        rasterizer.available=false;
+        assert(!submit(qmd));
+        assert(!rasterizer.pending && processes.pending==0 &&
+               processes.begins==processes.ends && data.writes==writes+3);
+        rasterizer.available=true;
+    }
+    assert(data.mirror_word==26 && channels.faults==14);
     std::puts("P4_2_NATIVE_DEFERRED_FENCE_FAULT_HOST_PASS");
 }
 """
-fixture = fixture.replace("__REDUCTION__", reduction).replace("__RELEASE__", release)
+fixture = (fixture.replace("__REDUCTION__", reduction).replace("__RELEASE__", release)
+           .replace("__HELPER__", helper).replace("__QUEUE__", queue))
 sdk = Path("/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk")
 env = os.environ.copy()
 if sdk.exists():

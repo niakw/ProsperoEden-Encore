@@ -822,6 +822,25 @@ _hle_bytes = hle_maintained.encode("utf-8")
 _hle_blob = hashlib.sha1(
     b"blob " + str(len(_hle_bytes)).encode() + b"\0" + _hle_bytes
 ).hexdigest()
+# Rewind only the exact reviewed IPC publication delta on the audit copy.
+# Retain the complete predecessor hash and the historical parity checks.
+if _hle_blob == "a25bb04daa5d60387f37ac86dc33be2d76702e09":
+    _old_publication = "    if (system.IsPoweredOn()) {\n        ctx.WriteToOutgoingCommandBuffer();\n    }"
+    _new_publication = "    if (system.IsPoweredOn() && !ctx.GetIsDeferred()) {\n        const auto publication_result = ctx.WriteToOutgoingCommandBuffer();\n        if (R_FAILED(publication_result)) {\n            return publication_result;\n        }\n    }"
+    assert hle_maintained.count(_new_publication) == 1
+    hle_maintained = hle_maintained.replace(_new_publication, _old_publication, 1)
+    _raw = hle_maintained.encode("utf-8")
+    _hle_blob = hashlib.sha1(b"blob " + str(len(_raw)).encode() + b"\0" + _raw).hexdigest()
+    assert _hle_blob == "bc293c4f0b404f790f3dabc421c3fcb048fb542a", ("IPC publication predecessor changed", _hle_blob)
+# The current baseline selects platform generation from effective NPDM state.
+if _hle_blob == "bc293c4f0b404f790f3dabc421c3fcb048fb542a":
+    _old_generation = "    // Eden's pre-NS2 KProcess has no IsSwitch2() field. An NPDM-confirmed\n    // 04xxxxxxxxxxxxxx program ID is the exact NS2 platform family.\n    return process != nullptr && (process->GetProgramId() >> 56) == 0x04;"
+    _new_generation = "    // Use the generation carried by the effective NPDM-loaded process. Do not\n    // infer platform generation from a game/program-id prefix.\n    return process != nullptr && process->IsSwitch2();"
+    assert hle_maintained.count(_new_generation) == 1
+    hle_maintained = hle_maintained.replace(_new_generation, _old_generation, 1)
+    _raw = hle_maintained.encode("utf-8")
+    _hle_blob = hashlib.sha1(b"blob " + str(len(_raw)).encode() + b"\0" + _raw).hexdigest()
+    assert _hle_blob == "e388765fb2cf372adc01c2c3ec174955659ccc2a", ("NPDM HLE predecessor changed", _hle_blob)
 # The shipping HLE predecessor was extended by the reviewed NX2
 # typed-placeholder replies in vendor f5c80c9. Reconstruct exactly the
 # pre-NX2 HLE snapshot on an AUDIT COPY before applying the historical

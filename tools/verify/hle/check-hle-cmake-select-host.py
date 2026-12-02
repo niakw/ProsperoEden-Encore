@@ -21,6 +21,7 @@ assert cmake, "CMake must be installed on the host CI runner"
 pinned = (
     "hle/kernel/k_thread.cpp",
     "hle/kernel/k_server_session.cpp",
+    "hle/service/hle_ipc.cpp",
     "hle/kernel/k_scheduler.cpp",
     "hle/kernel/k_condition_variable.cpp",
     "hle/kernel/k_address_arbiter.cpp",
@@ -124,6 +125,21 @@ foreach(file IN ITEMS k_thread.cpp k_server_session.cpp k_scheduler.cpp k_condit
         endif()
     endif()
 endforeach()
+
+# The native HLE publication owner must be selected together with the kernel reply owner.
+set(ipc_pinned "hle/service/hle_ipc.cpp")
+set(ipc_active "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/hle_ipc.cpp")
+list(FIND selected "${ipc_pinned}" ipc_pinned_pos)
+list(FIND selected "${ipc_active}" ipc_active_pos)
+if(PS5_NATIVE)
+    if(NOT ipc_pinned_pos EQUAL -1 OR ipc_active_pos EQUAL -1)
+        message(FATAL_ERROR "Native IPC publication owner wrong")
+    endif()
+else()
+    if(ipc_pinned_pos EQUAL -1 OR NOT ipc_active_pos EQUAL -1)
+        message(FATAL_ERROR "Generic IPC publication owner wrong")
+    endif()
+endif()
 
 # NVDEC/VIC retirement owners are native-only. Keep the synthetic pinned
 # core list aligned with the explicit production selectors and verify both

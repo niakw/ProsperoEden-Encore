@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Exact reversible receipt for selected NS2 failed-load KProcess registration.
 
-Only the two reviewed additions in vendor PR #111 are stripped for the
-historical owner/source generator checks. Compiled vendor source is untouched.
+Reverse the reviewed registration and NPDM-generation changes only on the
+audit copy. Compiled vendor source is untouched.
 """
 from __future__ import annotations
 import hashlib
 
 ORIGINAL_BLOB = "80d4186339ad6e48e86ec177a8946da67ea164ff"
 REVIEWED_BLOB = "be6874e3f0f1ec74fc8f686408b97d9122dad561"
+NPDM_BLOB = "e94b9979ca725273eede4e674691a8a375cb35f1"
+RUN_ORIGINAL = "    // N52: only the real NS2 ExeFS process registered during loader handoff\n    // must treat a kernel scheduling failure as a failed launch. Keep Switch 1\n    // semantics byte-for-byte below, until generic behavior is independently audited.\n    if (m_process && m_process->GetProcessId() != 0 &&\n        Eden::NS2::SvcTrace::active_pid.load(std::memory_order_acquire) ==\n            m_process->GetProcessId()) {"
+RUN_NPDM = "    // Use the effective NPDM generation, not the diagnostic trace owner.\n    // A trace may be absent or have moved to another process; neither\n    // changes the kernel scheduling failure contract for this NS2 process.\n    // Keep the historical NS1 branch below.\n    if (m_process && m_process->IsSwitch2()) {"
 EARLY_ORIGINAL = """    Kernel::KProcess::Register(m_system.Kernel(), process);
 
 """
@@ -31,6 +34,12 @@ def git_blob(source: str) -> str:
 
 def normalize_process_receipt(source: str) -> tuple[str,bool]:
     observed=git_blob(source)
+    if observed == NPDM_BLOB:
+        assert source.count(RUN_NPDM) == 1
+        source = source.replace(RUN_NPDM, RUN_ORIGINAL, 1)
+        observed = git_blob(source)
+        assert observed == REVIEWED_BLOB, (
+            "NPDM generation normalization changed unrelated owner code", observed)
     if observed == ORIGINAL_BLOB:
         return source, False
     assert observed == REVIEWED_BLOB, (

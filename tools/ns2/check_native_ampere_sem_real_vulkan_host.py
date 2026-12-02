@@ -21,8 +21,13 @@ assert source.count(start)==source.count(stop)==1
 owner=start+source.split(start,1)[1].split(stop,1)[0]
 for needle in ("bool Puller::ResumeNativeAcquire(",
                "void Puller::ProcessNativeSemaphoreExecute(",
-               "pusher.rasterizer->SignalFence(", "ReadCoherentNativeSemaphore("):
+               "QueueNativeSemaphoreRelease(", "ReadCoherentNativeSemaphore("):
     assert needle in owner,needle
+helper_start="using NativeProcessTicket ="
+assert source.count(helper_start)==1
+helper=helper_start+source.split(helper_start,1)[1].split("\n} // Anonymous namespace",1)[0]
+assert "PublishNativeSemaphoreWord(" in helper
+assert "ProcessTicket(" in helper
 fixture=r"""
 #include <vulkan/vulkan.h>
 #include <array>
@@ -40,6 +45,15 @@ fixture=r"""
 #include <utility>
 #include <vector>
 #include "video_core/engines/native_ampere_semaphore.h"
+#include "core/hle/service/nvdrv/devices/native_gpu_channel_registry.h"
+namespace Kernel { class KProcess {}; }
+namespace Tegra::Control { struct ChannelState {}; }
+template<class F> struct ScopeExit { F fn; ~ScopeExit(){fn();} };
+struct ScopeTag {};
+template<class F> ScopeExit<F> operator+(ScopeTag,F&& f){return {std::forward<F>(f)};}
+#define JOIN2(a,b) a##b
+#define JOIN(a,b) JOIN2(a,b)
+#define SCOPE_EXIT auto JOIN(scope_,__LINE__) = ScopeTag{} + [&]()
 using u32=std::uint32_t;
 using u64=std::uint64_t;
 using GPUVAddr=u64;
@@ -212,11 +226,12 @@ void RecordGpuFailure(std::exception_ptr why){fatal=why;}
 struct Rasterizer {
     VulkanGuestWord& guest;
     std::function<void()> completion;
-    bool dirty{};
+    bool dirty{}, strict_available{true};
     unsigned queries{},flushes{},release_fences{};
-    void SignalFence(std::function<void()>&& callback) {
+    bool SignalNativeFence(std::function<void()>&& callback) {
+        if(!strict_available)return false;
         assert(!completion);
-        completion=std::move(callback);++queries;
+        completion=std::move(callback);++queries;return true;
     }
     void CompleteQueuedVulkanWork() {
         assert(completion);
@@ -236,37 +251,25 @@ struct Rasterizer {
     }
     void ReleaseFences(){++release_fences;}
 };
-namespace Service::Nvidia::Devices {
-class NativeGpuChannelRegistry {
-    inline static int process_owner=1;
-    u64 channel_a_epoch{4};
-    bool active{true};
-public:
-    struct Ticket {
-        const void* process{};
-        u64 generation{},channel_generation{};
-    };
-    static NativeGpuChannelRegistry& Instance() {
-        static NativeGpuChannelRegistry owner;
-        return owner;
-    }
-    std::optional<Ticket> CaptureTicket(const int* channel) const {
-        if (!active || !channel) return std::nullopt;
-        return Ticket{&process_owner,7,*channel==1?channel_a_epoch:u64{8}};
-    }
-    bool IsCurrent(const int* channel,const Ticket& ticket) const {
-        const auto now=CaptureTicket(channel);
-        return now && now->process==ticket.process &&
-               now->generation==ticket.generation &&
-               now->channel_generation==ticket.channel_generation;
-    }
-    void RebindFirstChannel(){++channel_a_epoch;}
+struct FakeSystem {
+    bool powered{true}, shutting_down{};
+    bool IsPoweredOn()const{return powered;}
+    bool IsShuttingDown()const{return shutting_down;}
 };
-}
 struct DmaPusher{
     MemoryManager& memory_manager;
     Rasterizer* rasterizer{};
-    int channel_state{};
+    Tegra::Control::ChannelState channel_state{};
+    FakeSystem system{};
+    unsigned resolves{};
+    bool gpu_resolved{};
+    [[noreturn]] void FailNativeSubmission(const char* message) {
+        const auto failure=std::make_exception_ptr(std::runtime_error(message));
+        Eden::RecordGpuFailure(failure);
+        Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance().ReportFault(&channel_state);
+        std::rethrow_exception(failure);
+    }
+    void NoteNativeAcquireResolved(bool gpu){++resolves;gpu_resolved=gpu;}
 };
 struct Puller{
     struct Regs{std::array<u32,64> reg_array{};} regs;
@@ -279,14 +282,28 @@ struct Puller{
     };
     std::optional<PendingNativeAcquire> pending_native_acquire{};
     bool ResumeNativeAcquire(DmaPusher&);
+    bool PendingNativeAcquireHasGpuProducer(const DmaPusher&)const;
     void ProcessNativeSemaphoreExecute(DmaPusher&,u32);
 };
+__REAL_HELPER__
 __REAL_OWNER__
 int main() {
     VulkanGuestWord guest;
     MemoryManager memory{guest};
     Rasterizer gpu{guest};
-    DmaPusher a{memory,&gpu,1},b{memory,&gpu,2};
+    DmaPusher a{memory,&gpu},b{memory,&gpu};
+    Kernel::KProcess process;
+    using Processes=Service::Nvidia::Devices::NativeGpuProcessRegistry;
+    using Channels=Service::Nvidia::Devices::NativeGpuChannelRegistry;
+    auto& processes=Processes::Instance();
+    auto& channels=Channels::Instance();
+    assert(processes.Register(&process));
+    const auto ticket=processes.CaptureTicket(&process);
+    assert(ticket && channels.Bind(&a.channel_state,&process) && channels.Bind(&b.channel_state,&process));
+    unsigned faults_a{},faults_b{};
+    const auto notify=[](void* context) noexcept {++*static_cast<unsigned*>(context);};
+    assert(channels.AttachFaultNotifier(&a.channel_state,&faults_a,notify));
+    assert(channels.AttachFaultNotifier(&b.channel_state,&faults_b,notify));
     Puller channel_a,channel_b;
     for(auto* p:{&channel_a,&channel_b}){
         p->regs.reg_array[0x17]=0x1000;
@@ -298,12 +315,17 @@ int main() {
     assert(!channel_a.ResumeNativeAcquire(a));
     channel_b.ProcessNativeSemaphoreExecute(b,1); // real native release owner
     assert(gpu.queries==1 && gpu.completion && guest.Get()==2);
+    assert(channel_a.PendingNativeAcquireHasGpuProducer(a));
     assert(!channel_a.ResumeNativeAcquire(a)); // unsubmitted GPU work isn't complete
     gpu.CompleteQueuedVulkanWork(); // genuine vkCmdFillBuffer, vkQueueSubmit, VkFence
     assert(guest.Get()==17);
-    assert(channel_a.ResumeNativeAcquire(a)); // same owner, guest word actually signalled
-    assert(!channel_a.pending_native_acquire);
-    assert(gpu.flushes==1);
+    assert(!processes.HasPendingGpuSemaphoreRelease(*ticket,0x1000,0x9000));
+    // The real registry latches the satisfied wait even if a later CPU
+    // write advances the word before this channel gets another turn.
+    guest.Set(18);
+    assert(channel_a.ResumeNativeAcquire(a));
+    assert(!channel_a.pending_native_acquire && a.gpu_resolved && a.resolves==1);
+    assert(gpu.flushes==0);
     // Valid host fence never permits a stale page alias to satisfy a new
     // parked wait; this second round refuses a revoked CPU backing.
     channel_a.regs.reg_array[0x19]=19;
@@ -315,6 +337,8 @@ int main() {
     catch(const std::runtime_error&){rejected=true;}
     assert(rejected && channel_a.pending_native_acquire);
     memory.cpu_alias=true;
+    assert(faults_a==1 && gpu.flushes==1);
+    Eden::fatal={};
     // Even a completed Vulkan write must not wake a parked GPFIFO channel
     // when the process-owned channel has been unbound and rebound at the
     // same address. This previously had no epoch check at semaphore resume.
@@ -322,12 +346,14 @@ int main() {
     channel_b.ProcessNativeSemaphoreExecute(b,1);
     gpu.CompleteQueuedVulkanWork();
     assert(guest.Get()==19);
-    Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()
-        .RebindFirstChannel();
+    channels.Unbind(&a.channel_state);
+    assert(channels.Bind(&a.channel_state,&process));
+    assert(channels.AttachFaultNotifier(&a.channel_state,&faults_a,notify));
     bool stale_epoch_rejected=false;
     try{(void)channel_a.ResumeNativeAcquire(a);}
     catch(const std::runtime_error&){stale_epoch_rejected=true;}
-    assert(stale_epoch_rejected && channel_a.pending_native_acquire);
+    assert(stale_epoch_rejected && channel_a.pending_native_acquire && faults_a==2);
+    Eden::fatal={};
     // A valid bound channel with a revoked backing cannot publish a late
     // release, even after its Vulkan commands have genuinely retired.
     channel_b.regs.reg_array[0x19]=23;
@@ -335,17 +361,28 @@ int main() {
     assert(gpu.completion && guest.Get()==19);
     memory.cpu_alias=false;
     gpu.CompleteQueuedVulkanWork();
-    assert(guest.Get()==19 && Eden::fatal);
+    assert(guest.Get()==19 && Eden::fatal && faults_b==1);
+    assert(!processes.HasPendingGpuSemaphoreRelease(*ticket,0x1000,0x9000));
     memory.cpu_alias=true;
+    Eden::fatal={};
+    gpu.strict_available=false;
+    bool strict_rejected=false;
+    try{channel_b.ProcessNativeSemaphoreExecute(b,1);}
+    catch(const std::runtime_error&){strict_rejected=true;}
+    assert(strict_rejected && !gpu.completion && guest.Get()==19 && faults_b==2);
+    assert(!processes.HasPendingGpuSemaphoreRelease(*ticket,0x1000,0x9000));
+    channels.Unbind(&a.channel_state);channels.Unbind(&b.channel_state);
+    processes.Unregister(&process);
     std::puts("G10_REAL_VULKAN_SEMAPHORE_OWNER_PASS"
               " channels=2 vkCmdFillBuffer=1 vkQueueSubmit=1"
               " VkFence_retired=1 guest_write_observed=17"
-              " parked_replay=1 stale_alias_refused=1"
+              " parked_replay=1 real_process_registry=1 real_channel_registry=1"
+              " latched_wait_after_cpu_advance=1 strict_rejection_retires=1 stale_alias_refused=1"
               " retired_channel_epoch=refused genuine_vk_fence_after_rebind=1"
               " revoked_release_backing=no_guest_write fatal_latched=1"
               " QMD3_dispatch=not_exercised PS5=not_exercised");
 }
-""".replace("__REAL_OWNER__",owner)
+""".replace("__REAL_HELPER__",helper).replace("__REAL_OWNER__",owner)
 compilers=list(dict.fromkeys(x for x in
    (shutil.which("clang++"),shutil.which("g++")) if x))
 assert compilers

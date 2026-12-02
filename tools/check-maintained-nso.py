@@ -27,5 +27,23 @@ with tempfile.TemporaryDirectory(prefix="encore-nso-oracle-") as tmp:
         f"-DPORT_BUILD_DIR={tmp}", "-P", str(oracle),
     ], check=True, capture_output=True, text=True)
     derived = Path(tmp) / "nso.cpp"
-    assert derived.read_bytes() == maintained.read_bytes(), "G15: byte parity changed"
+    # Keep the retired generator immutable. Reconstruct only the reviewed
+    # native safety additions and compressed-only staging on the audit copy.
+    expected = derived.read_text()
+    reviewed = (
+        ("#include \"core/loader/nso.h\"\n",
+         "#include \"core/loader/nso.h\"\n#include \"core/loader/ns2_nso_preflight.h\"\n"),
+        ("    // Allocate some space at the beginning if we are patching in PreText mode.\n",
+         "    // Both NS1 and NS2 use this fixed guest argument allocation. A hostile\n    // program_args value must not overrun it or truncate the actual_size\n    // header when LoadModule copies the arguments into codeset.memory.\n    // Reject before BOTH the layout-only and materialized NSO passes.\n    if (should_pass_arguments &&\n        Settings::values.program_args.GetValue().size() >\n            NSO_ARGUMENT_DATA_ALLOCATION_SIZE - sizeof(NSOArgumentHeader)) {\n        return std::nullopt;\n    }\n\n    // The native NSO owner is shared by NS1 and NS2. Validate before\n    // computing the first-pass guest image layout or allocating host buffers.\n    static_assert(sizeof(NSOHeader) == Eden::NS2::ExeFS::NsoHeaderBytes);\n    std::array<std::uint8_t, Eden::NS2::ExeFS::NsoHeaderBytes> header_bytes{};\n    std::memcpy(header_bytes.data(), &nso_header, header_bytes.size());\n    if (!Eden::NS2::ExeFS::PreflightNso(header_bytes, nso_file.GetSize()).Ready()) {\n        LOG_ERROR(Loader, \"NS2 NSO0 {} rejected by native LoadModule\", nso_file.GetName());\n        return std::nullopt;\n    }\n\n    // Allocate some space at the beginning if we are patching in PreText mode.\n"),
+        ("        std::span<u8> patchable_section(codeset.memory.data() + module_start, codeset.memory.size() - module_start);\n",
+         "        // Untrusted or empty NSO layouts must not form an out-of-range\n        // pointer, nor pass a null data pointer to the header memcpy even\n        // when the apparent patchable payload has length zero.\n        if (module_start >= codeset.memory.size())\n            return std::nullopt;\n        std::span<u8> patchable_section(codeset.memory.data() + module_start, codeset.memory.size() - module_start);\n"),
+        ("        std::copy(pi_header.begin() + sizeof(NSOHeader), pi_header.end(), patchable_section.data());\n",
+         "        // IPS/IPSwitch mods can resize a patched NSO. The guest CodeSet was\n        // allocated from the authenticated original segment layout, so a\n        // longer result would overrun patchable_section and a shorter one\n        // would leave a partially patched executable. Reject either before\n        // copying a single byte of the guest image.\n        if (pi_header.size() != sizeof(NSOHeader) + patchable_section.size())\n            return std::nullopt;\n        std::copy(pi_header.begin() + sizeof(NSOHeader), pi_header.end(), patchable_section.data());\n"),
+        ("        std::vector<u8> compressed_data(*std::ranges::max_element(nso_header.segments_compressed_size));",
+         "        // Uncompressed segments are read directly into codeset.memory. Do\n        // not reserve a second image-sized host buffer for their stored sizes.\n        std::size_t compressed_capacity = 0;\n        for (std::size_t i = 0; i < nso_header.segments.size(); ++i) {\n            if (nso_header.IsSegmentCompressed(i)) {\n                compressed_capacity = std::max(\n                    compressed_capacity, std::size_t(nso_header.segments_compressed_size[i]));\n            }\n        }\n        std::vector<u8> compressed_data(compressed_capacity);"),
+    )
+    for before, after in reviewed:
+        assert expected.count(before) == 1, ("G15: reviewed anchor changed", before[:80])
+        expected = expected.replace(before, after, 1)
+    assert expected.encode("utf-8") == maintained.read_bytes(), "G15: unreviewed byte drift"
 print("ENCORE_MAINTAINED_NSO_PARITY_PASS G15=retired native=copy-only")

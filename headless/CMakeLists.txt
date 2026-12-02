@@ -2223,6 +2223,12 @@ endif()
 list(REMOVE_ITEM core_sources hle/service/server_manager.cpp)
 list(APPEND core_sources "${EDEN_MAINTAINED_SERVER_SOURCE}")
 set_property(TARGET core PROPERTY SOURCES "${core_sources}")
+if(PS5_NATIVE)
+    # The standard server manager is shared by the generic host and PS5.
+    # Only the native session owner exports the extended reply transport.
+    set_property(SOURCE "${EDEN_MAINTAINED_SERVER_SOURCE}" TARGET_DIRECTORY core
+        APPEND PROPERTY COMPILE_DEFINITIONS "PS5_NATIVE=1")
+endif()
 # G19: compile exactly one complete kernel source from Encore.
 set(EDEN_MAINTAINED_KERNEL_ROOT "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/kernel")
 set(EDEN_MAINTAINED_KERNEL_SOURCE "${EDEN_MAINTAINED_KERNEL_ROOT}/kernel_standard.cpp")

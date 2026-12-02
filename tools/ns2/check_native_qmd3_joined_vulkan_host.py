@@ -19,6 +19,7 @@ dma_source=(ROOT/"vendor/encore-active/eden/src/video_core/dma_pusher.cpp").read
 def dma_owner(begin,end):
     assert dma_source.count(begin)==1 and end in dma_source.split(begin,1)[1]
     return begin+dma_source.split(begin,1)[1].split(end,1)[0]
+dma_interlist=dma_owner("bool DmaPusher::ResumeNativeInterlistFence() {","\nbool DmaPusher::ResumeNativeAcquire() {")
 dma_dispatch=dma_owner("void DmaPusher::DispatchCalls() {","\nbool DmaPusher::Step() {")
 dma_step=dma_owner("bool DmaPusher::Step() {","\nvoid DmaPusher::ProcessCommands(")
 def owner(begin,end):
@@ -354,7 +355,7 @@ struct DmaPusher {
     std::atomic<u64> native_snapshot_epoch{};
     u64 split_method_end{};
     std::vector<int> parked_methods;
-    struct NativeInterlistFenceState{std::mutex mutex;std::condition_variable cv;bool complete{};};
+    struct NativeInterlistFenceState{std::atomic<bool> complete{false};};
     std::shared_ptr<NativeInterlistFenceState> native_interlist_fence;
     unsigned resolves{};
     bool gpu_resolved{};
@@ -366,6 +367,7 @@ struct DmaPusher {
     void NoteNativeAcquireResolved(bool gpu){++resolves;gpu_resolved=gpu;}
     [[noreturn]] void FailNativeSubmission(const char*);
     bool ResumeNativeAcquire();
+    bool ResumeNativeInterlistFence();
     bool HasPendingNativeAcquire()const;
     void ProcessCommands(std::span<const CommandHeader>);
     bool Step();
@@ -391,11 +393,14 @@ __REAL_QMD_CALL__
 __REAL_QMD_DISPATCH__
 __REAL_DMA_DISPATCH__
 __REAL_DMA_STEP__
+__REAL_DMA_INTERLIST__
 bool DmaPusher::ResumeNativeAcquire(){
-    return !active_puller || active_puller->ResumeNativeAcquire(*this);
+    return ResumeNativeInterlistFence() &&
+           (!active_puller || active_puller->ResumeNativeAcquire(*this));
 }
 bool DmaPusher::HasPendingNativeAcquire()const{
-    return active_puller && active_puller->pending_native_acquire.has_value();
+    return native_interlist_fence ||
+           (active_puller && active_puller->pending_native_acquire.has_value());
 }
 void DmaPusher::ProcessCommands(std::span<const CommandHeader> commands){
     assert(active_puller);
@@ -504,6 +509,31 @@ int main(){
     assert(wait_puller.pending_native_acquire &&
            !wait_puller.ResumeNativeAcquire(consumer));
     assert(!processes.HasPendingGpuSemaphoreRelease(*ticket,0x4000,0x9000));
+    // Exercise the real Step and inter-list resume owners with a controlled
+    // backend callback. No simulated retirement is claimed as PS5 evidence.
+    DmaPusher peer{memory,&gpu};
+    assert(channels.Bind(&peer.channel_state,&process));
+    CommandList interlist;
+    interlist.command_lists={{0,0,false},{0,0,true}};
+    producer.dma_pushbuffer.push(std::move(interlist));
+    producer.DispatchCalls();
+    assert(producer.HasPendingNativeAcquire() && producer.signal_sync &&
+           producer.dma_pushbuffer_subindex==1 && gpu.callback);
+    assert(!producer.ResumeNativeInterlistFence());
+    producer.DispatchCalls();
+    assert(producer.dma_pushbuffer_subindex==1 && producer.HasPendingNativeAcquire());
+    CommandList peer_work;
+    peer_work.command_lists={{0,0,false}};
+    peer.dma_pushbuffer.push(std::move(peer_work));
+    peer.DispatchCalls();
+    assert(peer.dma_pushbuffer.empty() && producer.HasPendingNativeAcquire());
+    auto retire_interlist=std::move(gpu.callback);
+    gpu.callback={};
+    retire_interlist();
+    producer.DispatchCalls();
+    assert(!producer.HasPendingNativeAcquire() && !producer.signal_sync &&
+           producer.dma_pushbuffer.empty() && producer.dma_pushbuffer_subindex==0);
+    channels.Unbind(&peer.channel_state);
     channels.Unbind(&producer.channel_state);channels.Unbind(&consumer.channel_state);
     processes.Unregister(&process);
     std::puts("G10_JOINED_REAL_QMD3_PULLER_VULKAN_SEM_PASS"
@@ -515,6 +545,7 @@ int main(){
               " unsupported_pcas=refused backing_reuse=latched"
               " revoked_epoch=no_completion"
               " real_dma_step_dispatchcalls=1 prefetch_queue_retired_after_fence=1"
+              " interlist_park_peer_resume=1 controlled_callback=1"
               " host_shader_and_command_decoder_stubs=1 PS5=not_exercised");
 }
 """
@@ -523,7 +554,7 @@ cpp=cpp.replace("__REAL_SEMAPHORES__",semaphores)
 cpp=cpp.replace("__REAL_QMD_CALL__",qmd_call)
 cpp=cpp.replace("__REAL_QMD_DISPATCH__",qmd_dispatch)
 cpp=cpp.replace("__REAL_DMA_DISPATCH__",dma_dispatch)
-cpp=cpp.replace("__REAL_DMA_STEP__",dma_step)
+cpp=cpp.replace("__REAL_DMA_STEP__",dma_step).replace("__REAL_DMA_INTERLIST__",dma_interlist)
 env=dict(os.environ)
 icd=Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")
 if icd.is_file():

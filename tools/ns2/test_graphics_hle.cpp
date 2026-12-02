@@ -425,6 +425,34 @@ int main(){
     preferences[4]=4;preferences[6]=0;
     require(!CalculateNativeImageRequirements(preferences,1),"reject unknown color layout");
 
+    // GSV 1510 sizing has its own alignment contract, distinct from 429.
+    // Lichii 0288882f restricts the 4 KiB exception to single kind-2 RGBA8.
+    std::array<u32,16> sizing{};
+    sizing[1]=2; sizing[2]=(63u<<16)|127u; sizing[4]=7;
+    sizing[5]=8; sizing[6]=1; sizing[7]=1;
+    const auto single_size=CalculateNativeImageSizingRequirements(sizing,1);
+    require(single_size && single_size->size==65536 && single_size->alignment==4096,
+            "GSV 1510 preserves proven single kind-2 RGBA8 exception");
+    const auto multiple_size=CalculateNativeImageSizingRequirements(sizing,2);
+    require(multiple_size && multiple_size->size==131072 && multiple_size->alignment==8192,
+            "GSV 1510 multi-image allocation retains block-row alignment");
+    sizing[1]=1; sizing[4]=8;
+    const auto kind1_size=CalculateNativeImageSizingRequirements(sizing,1);
+    require(kind1_size && kind1_size->size==131072 && kind1_size->alignment==16384,
+            "GSV 1510 kind-1 image uses 16 KiB block-row alignment");
+    sizing[6]=5; sizing[5]=16;
+    const auto fp16_size=CalculateNativeImageSizingRequirements(sizing,1);
+    require(fp16_size && fp16_size->size==262144 && fp16_size->alignment==16384,
+            "GSV 1510 FP16 preserves full layout alignment");
+    const auto publication=CalculateNativeImageRequirements(sizing,1);
+    require(publication && publication->size==262144 && publication->alignment==4096,
+            "GSV 429 publication helper remains unchanged");
+    require(!CalculateNativeImageSizingRequirements(sizing,1025),
+            "GSV 1510 image-count bound applies before strict shortcut");
+    sizing[8]=1;
+    require(!CalculateNativeImageSizingRequirements(sizing,1025),
+            "GSV 1510 image-count bound also covers fallback layouts");
+
     // Common feature-image sizing (GSV 391/691/1291/1691) is requirements-only.
     // It follows Lichii's 4/4/8-Bpp formats and keeps the observed MKW 0x38
     // camera format without widening actual image creation/mapping.

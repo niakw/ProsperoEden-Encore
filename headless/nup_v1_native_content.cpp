@@ -167,6 +167,40 @@ ContentSet::ContentSet(std::shared_ptr<Mount> mount,
             edition_upgrade_base_ = *active_base;
         } else {
             active_base = requested;
+            // A native Edition base can have a matching legacy update, so
+            // both the package base and caller already belong to platform 04.
+            // Unlike the cross-platform branch above, this path previously
+            // never selected the legacy Upgrade Pack family. Require the
+            // exact native program, a matching legacy update and its NPDM.
+            constexpr std::uint64_t PlatformMask = 0xFF00000000000000ULL;
+            constexpr std::uint64_t LowTitleMask = ~PlatformMask;
+            if ((requested & PlatformMask) == 0x0400000000000000ULL &&
+                *caller_program_id == requested + 1) {
+                const auto legacy_base =
+                    (requested & LowTitleMask) | 0x0100000000000000ULL;
+                bool legacy_update = false;
+                for (const auto& package : packages) {
+                    if (package.kind == 1 &&
+                        FileSys::GetBaseTitleID(package.title_id) == legacy_base) {
+                        legacy_update = true;
+                        break;
+                    }
+                }
+                if (legacy_update) {
+                    const auto exefs = ExeFS();
+                    const auto npdm = exefs ? exefs->GetFile("main.npdm")
+                                           : FileSys::VirtualFile{};
+                    constexpr std::size_t MaxNpdmBytes = 4U * 1024U * 1024U;
+                    FileSys::ProgramMetadata metadata;
+                    if (npdm && npdm->GetSize() > 0 &&
+                        npdm->GetSize() <= MaxNpdmBytes &&
+                        metadata.Load(npdm) == Loader::ResultStatus::Success &&
+                        metadata.IsSwitch2() &&
+                        metadata.GetTitleID() == *caller_program_id) {
+                        edition_upgrade_base_ = legacy_base;
+                    }
+                }
+            }
         }
     }
     // Add-on-only archives carry no owning executable title: callers must

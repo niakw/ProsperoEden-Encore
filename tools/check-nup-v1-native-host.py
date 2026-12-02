@@ -150,6 +150,12 @@ def main():
                  "files": {"exefs/main": b"legacy-update-main",
                            "exefs/main.npdm": b"latest-npdm",
                            "romfs/state.bin": b"legacy-update-state"}},
+                {"title_id": 0x0100123400001000, "version": 2, "kind": 2,
+                 "files": {"romfs/bonus.bin": b"inverse-upgrade",
+                           "romfs/System/AoCUpgradeVersion.txt": b"7"}},
+                {"title_id": 0x0100123400003000, "version": 99, "kind": 2,
+                 "files": {"romfs/foreign.bin": b"foreign-upgrade",
+                           "romfs/System/AoCUpgradeVersion.txt": b"99"}},
             ])
         inverse = temp / "inverse-edition.nup"
         inverse.write_bytes(inverse_edition(0x0400123400000001, 0x0100123400000800))

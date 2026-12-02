@@ -261,6 +261,15 @@ int main(int argc, char** argv) {
         assert(inverse_id == 0x0400123400000001ULL);
         Eden::NupV1::Native::ContentSet inverse{inverse_mount};
         assert(Read(inverse.ExeFS()->GetFile("main")) == "native-base-main");
+        Eden::NupV1::Native::ContentSet scoped_inverse{inverse_mount, inverse_id};
+        assert(Read(scoped_inverse.CreateRomFS(true)).find("bonus.bin=inverse-upgrade\n") !=
+               std::string::npos);
+        assert(Read(scoped_inverse.CreateRomFS(false)).find("bonus.bin=") == std::string::npos);
+        assert(Read(scoped_inverse.CreateRomFS(true)).find("foreign.bin=") == std::string::npos);
+        assert(Read(inverse.CreateRomFS(true)).find("bonus.bin=") == std::string::npos);
+        FileSys::VirtualFile inverse_romfs;
+        assert(inverse_loader->ReadRomFS(inverse_romfs) == Loader::ResultStatus::Success);
+        assert(Read(inverse_romfs).find("bonus.bin=inverse-upgrade\n") != std::string::npos);
         for (int i = 28; i <= 29; ++i) {
             error.clear();
             assert(!Eden::NupV1::Native::Mount::Open(

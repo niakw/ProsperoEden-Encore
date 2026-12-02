@@ -1,5 +1,14 @@
 # Eden Encore — suivi maître F07 et exploitation PS5
 
+> **02/12 — P1 FC27 : BufferCache et gel pipeline, nouvelle preuve console (non clôturé).**
+> Capture `heap(20261202-095612).log`, moteur `1f12f8ffebf02eaa2a0f10e91a13d5b7e5f99cce`, gitlink vendor `99747f5aa4ede3b3db971597ec0e616c560a9f1b` (arbre Git vérifié). 101 fenêtres appariées FRAME/PRESSURE, 14 695 images / 511,034 s, 28,755 FPS pondérés, minimum fenêtre 15,658, pire intervalle 4 338,432 ms, 34 intervalles >100 ms (15 >200, 7 >500). Pas de comparaison A/B à scène et cache identiques : cache shader invité initial vide (lignes 577–582).
+>
+> **BufferCache demeure P1** : 563 686 contentions et 16 361,300 ms cumulés contre TextureCache 1 581 / 39,398 ms (99,76 % du temps d'attente cache côté buffer). Les 8 fenêtres <25 FPS ont en moyenne 507,751 ms de cache wait, contre 131,024 ms sur les 78 fenêtres >=29,8 FPS. Frames 14011/14099 : 16,447/17,581 FPS, 32 953/23 980 contentions BufferCache, 1 315,977/953,179 ms ; texture = 0. Frame 14395 : 30,002 FPS malgré 35 014 contentions / 835,985 ms : le cumul multi-thread n'est ni une durée de frame ni une preuve de cause exclusive. Peak individuel buffer de la session 10,648 ms. Lignes 2459–2479, 2510–2514, 2541–2543.
+>
+> **Gel distinct** : frame 2302, pipeline graphique `2fbe3eba3c7fa525`, traduction shader 3,639 ms (ligne 983), attente disponibilité 4 152,287 ms dont acquisition mutex 0,001925 ms (ligne 1015), attente caches 19,312 ms (lignes 1035–1040). Le propriétaire natif `encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline_cost.cpp` appelle déjà RunBuild avant l'attente de publication : ne pas réimplémenter le claim first-use ; distinguer exécution du builder, appel driver, render-pass et publication. Cause interne non encore attribuée.
+>
+> **Source contrôlée** : moteur `9a32f483d4412db9d62cce112a223bb6c72b970b`, vendor `fed59e659f37f204c3b57fa0f3c0d3185d7cb4b4`. CMake `headless/vulkan.cmake` stage `vulkan_rasterizer.cpp` et les `*_cost.cpp` canoniques, pas le shadow `vk_rasterizer.cpp`. Le delta vendor depuis la capture ne modifie aucun fichier BufferCache/rasterizer/pipeline dans la comparaison GitHub. OnCPUWrite conserve déjà les filtres monotones, les UNTRACK différés hors verrou et la publication protégée. Ne pas supprimer ces gardes ni différer les writebacks GPU. Priorité : localiser le détenteur du verrou à partir des traces déjà disponibles, réduire les acquisitions ou la durée des sections critiques sans perdre la cohérence ; séparément attribuer le gel pipeline. HUD/pause, textures, frametimes et input-to-present restent à valider sur PS5. Aucun correctif runtime ni nouveau build dans cette passe.
+>
 > **Campagne console du 26/11 — priorité FC27 requalifiée par mesures et docs constructeurs.**
 > ### 🟢 2026-11-26 — Contrôle des mesures FC27 et des recommandations Vulkan/AMD/NVIDIA
 >

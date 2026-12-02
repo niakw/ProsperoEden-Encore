@@ -32,11 +32,15 @@ qmd_dispatch=owner("void Puller::ProcessNativeComputeQmdAt(",
 semaphores=owner("struct CoherentNativeSemaphoreValue {",
                  "void Puller::ProcessSemaphoreAcquire(")
 assert "pusher.rasterizer->DispatchNativeCompute(*launch)" in qmd_dispatch
-assert "pusher.rasterizer->SignalFence(" in qmd_dispatch
+assert "QueueNativeSemaphoreRelease(pusher," in qmd_dispatch
 assert "NativeGpuChannelRegistry::Instance()" in qmd_dispatch
 assert "ProcessNativeSemaphoreExecute" in semaphores
 assert "pending_native_acquire.reset();" in semaphores
 
+helper=owner("using NativeProcessTicket =", "\n} // Anonymous namespace")
+session=owner("std::shared_ptr<Tegra::NativeQmdSession>\nNativeGpuChannelRegistry::AcquireNativeQmdSession(",
+              "\n} // namespace Service::Nvidia::Devices")
+assert "SignalNativeFence(std::move(completion))" in semaphores
 cpp=r"""
 #include <algorithm>
 #include <array>
@@ -63,6 +67,14 @@ cpp=r"""
 #include <vulkan/vulkan.h>
 #include "video_core/native_qmd.h"
 #include "video_core/engines/native_ampere_semaphore.h"
+#include "core/hle/service/nvdrv/devices/native_gpu_channel_registry.h"
+namespace Kernel { class KProcess {}; }
+template<class F> struct ScopeExit { F fn; ~ScopeExit(){fn();} };
+struct ScopeTag {};
+template<class F> ScopeExit<F> operator+(ScopeTag,F&& f){return {std::forward<F>(f)};}
+#define JOIN2(a,b) a##b
+#define JOIN(a,b) JOIN2(a,b)
+#define SCOPE_EXIT auto JOIN(scope_,__LINE__) = ScopeTag{} + [&]()
 using u32=std::uint32_t;
 using u64=std::uint64_t;
 using GPUVAddr=u64;
@@ -100,11 +112,11 @@ struct MemoryManager {
     }
     template<class T>T Read(u64 addr) {
         if(!GetPointer(addr))throw std::runtime_error("unmapped guest read");
-        return static_cast<T>(guest);
+        return static_cast<T>(*GetPointer(addr));
     }
     template<class T>void Write(u64 addr,T value) {
         if(!GetPointer(addr))throw std::runtime_error("unmapped guest write");
-        ++writes;guest=static_cast<u32>(value);
+        ++writes;*GetPointer(addr)=static_cast<u32>(value);
     }
 };
 struct ComputeEngine {
@@ -112,50 +124,14 @@ struct ComputeEngine {
     u64 epoch{};
 };
 struct Payload{ComputeEngine kepler_compute;};
+namespace Tegra::Control {
 struct ChannelState {
     std::shared_ptr<Payload> payload=std::make_shared<Payload>();
-    u64 epoch{};
 };
+}
+using ChannelState=Tegra::Control::ChannelState;
 namespace Service::Nvidia::Devices {
-struct NativeGpuChannelRegistry {
-    struct Ticket {
-        const void* process{};
-        u64 generation{},channel_generation{};
-    };
-    inline static int native_process=1;
-    std::shared_ptr<Tegra::NativeQmdSession> qmd=
-        std::make_shared<Tegra::NativeQmdSession>();
-    static NativeGpuChannelRegistry& Instance() {
-        static NativeGpuChannelRegistry registry;return registry;
-    }
-    std::optional<Ticket> CaptureTicket(const ChannelState* c)const {
-        if(!c || !c->epoch)return {};
-        return Ticket{&native_process,7,c->epoch};
-    }
-    std::optional<Ticket> CaptureComputeTicket(const ComputeEngine* e)const {
-        if(!e || !e->epoch)return {};
-        return Ticket{&native_process,7,e->epoch};
-    }
-    bool IsNative(const ChannelState* c)const{
-        return CaptureTicket(c).has_value();
-    }
-    bool IsCurrent(const ChannelState* c,Ticket t)const {
-        const auto now=CaptureTicket(c);
-        return now && now->process==t.process &&
-               now->generation==t.generation &&
-               now->channel_generation==t.channel_generation;
-    }
-    bool IsComputeCurrent(const ComputeEngine* e,Ticket t)const {
-        const auto now=CaptureComputeTicket(e);
-        return now && now->process==t.process &&
-               now->generation==t.generation &&
-               now->channel_generation==t.channel_generation;
-    }
-    std::shared_ptr<Tegra::NativeQmdSession>
-    AcquireNativeQmdSession(const ChannelState* c){
-        return CaptureTicket(c)?qmd:nullptr;
-    }
-};
+__REAL_SESSION__
 }
 namespace VideoCommon {
 enum class CacheType{BufferCache};
@@ -182,6 +158,11 @@ struct CommandListHeader{u64 addr{};size_t size{};bool sync{};};
 struct CommandList{
     std::vector<CommandHeader> prefetch_command_list;
     std::vector<CommandListHeader> command_lists;
+    std::shared_ptr<std::atomic_bool> native_submission_lease;
+    std::vector<unsigned> submitted_valid;
+    std::vector<std::size_t> submitted_offsets;
+    std::vector<CommandHeader> submitted_words;
+    u64 snapshot_epoch{};
 };
 struct EngineAdapter{bool current_dirty{};};
 constexpr u32 ComputeInline=0x50,MacroRegistersStart=0x100;
@@ -318,16 +299,18 @@ struct Rasterizer {
     VulkanCompute vulkan;
     std::function<void()> callback;
     unsigned dispatches{},fences{},flushes{};
-    bool dirty{};
+    bool dirty{},strict_available{true};
     bool DispatchNativeCompute(const Tegra::NativeComputeLaunch& launch){
         if(callback)return false;
         if(!vulkan.Submit(launch))return false;
         ++dispatches;
         return true;
     }
-    void SignalFence(std::function<void()> done){
-        assert(!callback);callback=std::move(done);++fences;
+    bool SignalNativeFence(std::function<void()> done){
+        if(!strict_available)return false;
+        assert(!callback);callback=std::move(done);++fences;return true;
     }
+    void SignalFence(std::function<void()>){throw std::runtime_error("generic fence is outside native joined fixture");}
     void Retire(){
         vulkan.Retire();
         auto fn=std::move(callback);
@@ -367,11 +350,21 @@ struct DmaPusher {
     std::mutex sync_mutex;
     std::condition_variable sync_cv;
     size_t dma_pushbuffer_subindex{},command_resume_offset{};
-    DmaPusher(MemoryManager& m,Rasterizer* r,u64 epoch)
-      :channel_state{},memory_manager(m),rasterizer(r){
-        channel_state.epoch=epoch;
-        channel_state.payload->kepler_compute.epoch=epoch;
-    }
+    bool native_snapshot_resume_safe{},native_using_snapshot{},native_snapshot_restart{};
+    std::atomic<u64> native_snapshot_epoch{};
+    u64 split_method_end{};
+    std::vector<int> parked_methods;
+    struct NativeInterlistFenceState{std::mutex mutex;std::condition_variable cv;bool complete{};};
+    std::shared_ptr<NativeInterlistFenceState> native_interlist_fence;
+    unsigned resolves{};
+    bool gpu_resolved{};
+    DmaPusher(MemoryManager& m,Rasterizer* r):memory_manager(m),rasterizer(r){}
+    // This witness exercises prefetched command lists only. Do not silently
+    // simulate the independent split/live-fetch method machinery.
+    bool SplitResumesLater(const CommandList&,std::size_t){throw std::runtime_error("split path outside fixture");}
+    void ResolveSplitMethod(u64,bool){throw std::runtime_error("split path outside fixture");}
+    void NoteNativeAcquireResolved(bool gpu){++resolves;gpu_resolved=gpu;}
+    [[noreturn]] void FailNativeSubmission(const char*);
     bool ResumeNativeAcquire();
     bool HasPendingNativeAcquire()const;
     void ProcessCommands(std::span<const CommandHeader>);
@@ -387,10 +380,12 @@ struct Puller {
     };
     std::optional<PendingNativeAcquire> pending_native_acquire;
     bool ResumeNativeAcquire(DmaPusher&);
+    bool PendingNativeAcquireHasGpuProducer(const DmaPusher&)const;
     void ProcessNativeSemaphoreExecute(DmaPusher&,u32);
     void ProcessNativeComputeQmd(DmaPusher&,u32,u32,u32);
     void ProcessNativeComputeQmdAt(DmaPusher&,GPUVAddr,u32,u32,u32);
 };
+__REAL_HELPER__
 __REAL_SEMAPHORES__
 __REAL_QMD_CALL__
 __REAL_QMD_DISPATCH__
@@ -425,7 +420,17 @@ int main(){
     memory.qmd[25]=(1U<<23)|(1U<<30);
     memory.qmd[26]=17;
     Rasterizer gpu;
-    DmaPusher producer{memory,&gpu,41},consumer{memory,&gpu,42};
+    DmaPusher producer{memory,&gpu},consumer{memory,&gpu};
+    Kernel::KProcess process;
+    using Processes=Service::Nvidia::Devices::NativeGpuProcessRegistry;
+    using Channels=Service::Nvidia::Devices::NativeGpuChannelRegistry;
+    auto& processes=Processes::Instance();auto& channels=Channels::Instance();
+    assert(processes.Register(&process));
+    const auto ticket=processes.CaptureTicket(&process);
+    assert(ticket && channels.Bind(&producer.channel_state,&process) && channels.Bind(&consumer.channel_state,&process));
+    assert(channels.BindComputeEngine(&producer.channel_state,&producer.channel_state.payload->kepler_compute,0));
+    unsigned faults{};
+    assert(channels.AttachFaultNotifier(&producer.channel_state,&faults,[](void* p)noexcept{++*static_cast<unsigned*>(p);}));
     Puller qmd_puller,wait_puller;
     producer.active_puller=&qmd_puller;
     consumer.active_puller=&wait_puller;
@@ -438,7 +443,8 @@ int main(){
     bool rejected=false;
     try{qmd_puller.ProcessNativeComputeQmd(producer,0xb0,3,0);}
     catch(const std::runtime_error&){rejected=true;}
-    assert(rejected && gpu.dispatches==0 && memory.writes==0);
+    assert(rejected && gpu.dispatches==0 && memory.writes==0 && Eden::fatal && faults==1);
+    Eden::fatal={};
     memory.release_mapped=true;
     // Real DmaPusher::DispatchCalls and Step own both GPFIFO prefetch
     // queues. Only the method-word decoder is a host adapter.
@@ -457,6 +463,7 @@ int main(){
            consumer.dma_pushbuffer.size()==1 &&
            consumer.command_resume_offset==1 &&
            !wait_puller.ResumeNativeAcquire(consumer));
+    assert(wait_puller.PendingNativeAcquireHasGpuProducer(consumer));
     // Duplicate PCAS must not dispatch or publish a second release.
     qmd_puller.ProcessNativeComputeQmd(producer,0xb0,2,0);
     assert(gpu.dispatches==1 && gpu.fences==1 && memory.guest==0);
@@ -464,12 +471,14 @@ int main(){
     consumer.DispatchCalls(); // same real GPFIFO Step resumes and retires
     assert(memory.guest==17 && memory.writes==1 &&
            consumer.dma_pushbuffer.empty() &&
-           !wait_puller.pending_native_acquire && !Eden::fatal);
+           !wait_puller.pending_native_acquire && !Eden::fatal && consumer.gpu_resolved);
+    assert(!processes.HasPendingGpuSemaphoreRelease(*ticket,0x4000,0x9000));
     // Reject an unsupported real PCAS action without a host submission.
     rejected=false;
     try{qmd_puller.ProcessNativeComputeQmd(producer,0xb0,6,0);}
     catch(const std::runtime_error&){rejected=true;}
-    assert(rejected && gpu.dispatches==1 && memory.writes==1);
+    assert(rejected && gpu.dispatches==1 && memory.writes==1 && Eden::fatal && faults==2);
+    Eden::fatal={};
     // Backing replacement after an accepted real dispatch must latch a
     // native failure, leave the original guest release untouched.
     memory.qmd[26]=18;
@@ -478,23 +487,29 @@ int main(){
     memory.remapped=true;
     gpu.Retire();
     assert(Eden::fatal && memory.guest==17 && memory.writes==1 &&
-           memory.replacement==777);
+           memory.replacement==777 && faults==3);
+    assert(!processes.HasPendingGpuSemaphoreRelease(*ticket,0x4000,0x9000));
     Eden::fatal=nullptr;memory.remapped=false;
     // A retired GPFIFO epoch must not write to a replacement guest channel.
     memory.qmd[26]=19;
     qmd_puller.ProcessNativeComputeQmd(producer,0xb0,3,0);
     assert(gpu.dispatches==3);
-    ++producer.channel_state.epoch;
-    ++producer.channel_state.payload->kepler_compute.epoch;
+    channels.Unbind(&producer.channel_state);
+    assert(channels.Bind(&producer.channel_state,&process));
+    assert(channels.BindComputeEngine(&producer.channel_state,&producer.channel_state.payload->kepler_compute,0));
     gpu.Retire();
     assert(memory.guest==17 && memory.writes==1 && !Eden::fatal);
     wait_puller.regs.reg_array[0x19]=19;
     wait_puller.ProcessNativeSemaphoreExecute(consumer,0);
     assert(wait_puller.pending_native_acquire &&
            !wait_puller.ResumeNativeAcquire(consumer));
+    assert(!processes.HasPendingGpuSemaphoreRelease(*ticket,0x4000,0x9000));
+    channels.Unbind(&producer.channel_state);channels.Unbind(&consumer.channel_state);
+    processes.Unregister(&process);
     std::puts("G10_JOINED_REAL_QMD3_PULLER_VULKAN_SEM_PASS"
               " qmd_pcas_owner=real compute_launch_owner=real"
               " native_semaphore_owner=real VkCmdDispatch=1 VkFence=retired"
+              " real_process_registry=1 real_channel_registry=1 real_qmd_session=1"
               " guest_release_after_fence=1 cross_channel_acquire=1"
               " unmapped_release=refused duplicate_pcas=held"
               " unsupported_pcas=refused backing_reuse=latched"
@@ -503,6 +518,7 @@ int main(){
               " host_shader_and_command_decoder_stubs=1 PS5=not_exercised");
 }
 """
+cpp=cpp.replace("__REAL_HELPER__",helper).replace("__REAL_SESSION__",session)
 cpp=cpp.replace("__REAL_SEMAPHORES__",semaphores)
 cpp=cpp.replace("__REAL_QMD_CALL__",qmd_call)
 cpp=cpp.replace("__REAL_QMD_DISPATCH__",qmd_dispatch)

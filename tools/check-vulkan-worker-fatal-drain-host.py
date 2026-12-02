@@ -617,5 +617,12 @@ forced_signal = fences.split("    void SignalFence(std::function<void()>&& func,
 assert "const bool delay_fence = force_retirement ||" in forced_signal
 assert "CreateFence(!force_retirement && !should_flush)" in forced_signal
 assert "SignalFence(std::move(func), true);" in guest_wait
-assert "if ((force_wait || ShouldWait()) && !IsFenceSignaled(current_fence))" in fences
+assert "force_retirement);" in forced_signal
+retire = fences.split("    void TryReleasePendingFences() {", 1)[1].split(
+    "\n    void ReleaseThreadFunc(", 1)[0]
+assert "auto& entry = fences.front();" in retire
+assert "if ((force_wait || entry.strict || ShouldWait()) && !IsFenceSignaled(current_fence))" in retire
+assert retire.index("if ((force_wait || entry.strict || ShouldWait())") < retire.index(
+    "WaitFence(current_fence);") < retire.index("PopAsyncFlushes();") < retire.index("operation();")
+assert retire.index("return;") < retire.index("PopAsyncFlushes();")
 print("ENCORE_FORCED_FENCE_RETIREMENT_POLICY_SOURCE_PASS")

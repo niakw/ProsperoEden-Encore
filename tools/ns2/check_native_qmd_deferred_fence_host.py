@@ -149,12 +149,15 @@ int main(){
     int owner=42;
     const auto* channel=&owner;
     auto* memory=&data;
-    const int ticket=7;
-    const NativeProcessTicket process_ticket=7;
-    const u64 address=0x2000,addr=address,release_device=0x9000;
-    const u32 payload=3,reduction=0,flags=1u<<26;
-    const bool reduction_enabled=true;
-    const auto submit=[&](bool qmd,bool mirrored=false){
+    // Real callbacks capture runtime command fields by value. Model them as
+    // arguments, not constant-expression locals (Clang rejects redundant
+    // captures of the latter under -Werror).
+    const auto submit=[&](bool qmd,bool mirrored=false, int ticket=7,
+                          NativeProcessTicket process_ticket=7,
+                          u64 address=0x2000, u64 release_device=0x9000,
+                          u32 payload=3, u32 reduction=0, u32 flags=1u<<26,
+                          bool reduction_enabled=true){
+        const u64 addr=address;
         const auto* backing=data.GetPointer(address);
         const auto mirror=mirrored?std::optional<GPUVAddr>{0x3000}:std::nullopt;
         const auto* mirror_backing=mirror?data.GetPointer(*mirror):nullptr;

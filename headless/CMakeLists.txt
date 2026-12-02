@@ -5220,28 +5220,28 @@ endif()
 
 # NX is an ordinary production NS1/NS2 game container, with Lichii's
 # verified NxFormat reader, real snapshot loader and read-only VFS.
-# The one native core selects a matching loader FileType ABI; no second
-# loader graph, firmware profile or external download.
+# Both the canonical host and native core use the same NX loader owner.
+# Keep the native ABI staging unchanged; the host uses its canonical headers.
+set(EDEN_NS2_NX_ARCHIVE_ROOT
+    "${PORT_ROOT}/vendor/encore-active/eden/src")
+set(EDEN_NS2_NX_FORMAT_ROOT
+    "${PORT_ROOT}/vendor/encore-active/eden/externals/nxformat")
+foreach(eden_nx_required IN ITEMS
+        "core/loader/nx.cpp"
+        "core/loader/nx.h"
+        "core/loader/loader.h"
+        "core/file_sys/nx_content.cpp"
+        "core/file_sys/decrypted_nca.h")
+    if(NOT EXISTS "${EDEN_NS2_NX_ARCHIVE_ROOT}/${eden_nx_required}")
+        message(FATAL_ERROR "Missing real NX runtime source ${eden_nx_required}")
+    endif()
+endforeach()
+foreach(eden_nxformat_required IN ITEMS "nx_reader.hpp" "nx_session.hpp" "LICENSE")
+    if(NOT EXISTS "${EDEN_NS2_NX_FORMAT_ROOT}/${eden_nxformat_required}")
+        message(FATAL_ERROR "Missing real NxFormat source ${eden_nxformat_required}")
+    endif()
+endforeach()
 if(PS5_NATIVE)
-    set(EDEN_NS2_NX_ARCHIVE_ROOT
-        "${PORT_ROOT}/vendor/encore-active/eden/src")
-    set(EDEN_NS2_NX_FORMAT_ROOT
-        "${PORT_ROOT}/vendor/encore-active/eden/externals/nxformat")
-    foreach(eden_nx_required IN ITEMS
-            "core/loader/nx.cpp"
-            "core/loader/nx.h"
-            "core/loader/loader.h"
-            "core/file_sys/nx_content.cpp"
-            "core/file_sys/decrypted_nca.h")
-        if(NOT EXISTS "${EDEN_NS2_NX_ARCHIVE_ROOT}/${eden_nx_required}")
-            message(FATAL_ERROR "Missing real NX runtime source ${eden_nx_required}")
-        endif()
-    endforeach()
-    foreach(eden_nxformat_required IN ITEMS "nx_reader.hpp" "nx_session.hpp" "LICENSE")
-        if(NOT EXISTS "${EDEN_NS2_NX_FORMAT_ROOT}/${eden_nxformat_required}")
-            message(FATAL_ERROR "Missing real NxFormat source ${eden_nxformat_required}")
-        endif()
-    endforeach()
     if(NOT DEFINED EDEN_R23_STORAGE_HEADERS OR
        NOT EXISTS "${EDEN_R23_STORAGE_HEADERS}/core/hle/service/service.h")
         message(FATAL_ERROR "NX needs selected shared PS5 core ABI header root")
@@ -5251,15 +5251,22 @@ if(PS5_NATIVE)
         "${EDEN_R23_STORAGE_HEADERS}/core/loader/loader.h" COPYONLY)
     target_include_directories(core BEFORE PUBLIC "${EDEN_R23_STORAGE_HEADERS}")
     target_include_directories(core BEFORE PRIVATE "${EDEN_NS2_NX_ARCHIVE_ROOT}")
-    target_include_directories(core SYSTEM BEFORE PRIVATE
-        "${EDEN_NS2_NX_FORMAT_ROOT}")
-    target_sources(core PRIVATE
-        "${EDEN_NS2_NX_ARCHIVE_ROOT}/core/loader/nx.cpp"
-        "${EDEN_NS2_NX_ARCHIVE_ROOT}/core/file_sys/nx_content.cpp")
+endif()
+target_include_directories(core SYSTEM BEFORE PRIVATE
+    "${EDEN_NS2_NX_FORMAT_ROOT}")
+target_sources(core PRIVATE
+    "${EDEN_NS2_NX_ARCHIVE_ROOT}/core/loader/nx.cpp"
+    "${EDEN_NS2_NX_ARCHIVE_ROOT}/core/file_sys/nx_content.cpp")
+if(PS5_NATIVE)
     if(NOT TARGET libzstd_static)
         message(FATAL_ERROR "Native NX archive requires pinned shared zstd")
     endif()
     target_link_libraries(core PRIVATE libzstd_static)
+else()
+    # The canonical core already uses zstd::zstd and OpenSSL::Crypto.
+    if(NOT TARGET zstd::zstd OR NOT TARGET OpenSSL::Crypto)
+        message(FATAL_ERROR "Host NX archive requires canonical zstd and OpenSSL")
+    endif()
 endif()
 
 # Same-path Encore files are NOT activated by presence alone.

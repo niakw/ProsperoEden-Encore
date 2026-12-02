@@ -121,6 +121,17 @@ finish = active.index("\ntemplate <class P>\nvoid BufferCache<P>::JoinOverlap(",
 overlap = active[start:finish]
 assert "begin <= min_page || add_value > begin - min_page" in overlap
 assert "begin = (std::min)(begin, min_page);" in overlap
+# The cut path must preserve normal deletion/reupload and never introduce
+# a synchronous dirty readback into CreateBuffer.
+create_start = active.index("BufferId BufferCache<P>::CreateBuffer(")
+create_end = active.index("\ntemplate <class P>\nvoid BufferCache<P>::Register(", create_start)
+create = active[create_start:create_end]
+assert create.index("DeleteBuffer(cut_id);") < create.index("slot_buffers.insert")
+assert "DownloadBufferMemory(" not in create
+lru = (root / "vendor/encore-active/eden/src/common/lru_cache.h").read_text()
+assert "TickType LastTouchTick(size_t id) const noexcept" in lru
+assert "return item_pool[id].tick;" in lru
+
 overlap_fixture = r"""
 #include <algorithm>
 #include <cassert>
@@ -128,67 +139,103 @@ overlap_fixture = r"""
 #include <cstdint>
 #include <utility>
 #include <vector>
-using DAddr=std::uint64_t; using u64=std::uint64_t; using u32=std::uint32_t;
-namespace Common { template<class T> T DivCeil(T a,T b) {
-    return a / b + (a % b != 0);
-} }
+#include <cstdio>
+using DAddr=std::uint64_t; using u64=std::uint64_t; using u32=std::uint32_t; using s32=std::int32_t;
+namespace Common { template<class T> T DivCeil(T a,T b) { return a/b + (a%b!=0); } }
 namespace Core { constexpr DAddr DEVICE_PAGESIZE=4096; }
-namespace Tegra { struct MaxwellDeviceMemoryManager {
-    static constexpr unsigned AS_BITS=34;
-}; }
-namespace boost::container {
-template<class T,std::size_t N> using small_vector=std::vector<T>;
-}
-struct BufferId {
-    std::size_t id{};
-    operator std::size_t() const {return id;}
+namespace Tegra { struct MaxwellDeviceMemoryManager { static constexpr unsigned AS_BITS=34; }; }
+namespace boost::container { template<class T,std::size_t N> using small_vector=std::vector<T>; }
+struct BufferId { std::size_t id{}; operator std::size_t() const {return id;} };
+struct Buffer { DAddr address{}; u32 size{}; int score{}; bool picked{};
+    DAddr CpuAddr() const{return address;} u32 SizeBytes() const{return size;}
+    int StreamScore() const{return score;} bool IsPicked() const{return picked;}
+    void Pick(){picked=true;} std::size_t getLRUID() const{return 0;}
 };
-struct Buffer {
-    DAddr address{}; u32 size{}; int score{}; bool picked{};
-    DAddr CpuAddr() const{return address;}
-    u32 SizeBytes() const{return size;}
-    int StreamScore() const{return score;}
-    bool IsPicked() const{return picked;}
-    void Pick(){picked=true;}
-};
+struct RangeSet { bool dirty{}; bool Intersects(DAddr,size_t) const{return dirty;} };
+struct Tracker { bool dirty{}; bool IsRegionGpuModified(DAddr,size_t) const{return dirty;} };
+struct Async { bool dirty{}; template<class F> void ForEachInRange(DAddr addr,size_t size,F f) const { if(dirty) f(addr,addr+size,1); } };
+struct LRU { u64 tick{}; u64 LastTouchTick(size_t) const noexcept{return tick;} };
 template<class P> class BufferCache {
 public:
+    static constexpr bool IS_OPENGL=P::gl;
     static constexpr unsigned CACHING_PAGEBITS=16;
     static constexpr DAddr CACHING_PAGESIZE=DAddr{1}<<CACHING_PAGEBITS;
-    struct OverlapResult {
-        std::vector<BufferId> ids; DAddr begin{},end{}; bool has_stream_leap{};
-    };
+    struct OverlapResult { std::vector<BufferId> ids,cut; DAddr begin{},end{}; bool has_stream_leap{}; };
     std::vector<BufferId> page_table=std::vector<BufferId>(8192);
     std::vector<Buffer> slot_buffers=std::vector<Buffer>(1);
+    u64 frame_tick=2; LRU lru_cache{1}; bool gpu_dirty{}; Tracker memory_tracker;
+    RangeSet uncommitted_gpu_modified_ranges; std::vector<RangeSet> committed_gpu_modified_ranges;
+    Async async_downloads;
+    bool IsRegionGpuModified(DAddr,size_t) const{return gpu_dirty;}
     OverlapResult ResolveOverlaps(DAddr,u32);
 };
+struct Vulkan { static constexpr bool gl=false; }; struct OpenGL { static constexpr bool gl=true; };
 """ + overlap + r"""
 int main() {
     constexpr DAddr page=0x10000;
-    auto check=[&](DAddr start,DAddr wanted_begin) {
-        BufferCache<void> cache;
-        cache.slot_buffers.push_back(Buffer{start,2*u32(page),17,false});
-        cache.page_table[start>>16]=BufferId{1};
-        cache.page_table[(start>>16)+1]=BufferId{1};
-        const auto result=cache.ResolveOverlaps(start,u32(page));
+    constexpr u32 large=128*1024*1024;
+    constexpr DAddr start=page*256;
+    auto check=[&](DAddr addr,DAddr wanted_begin) {
+        BufferCache<Vulkan> cache;
+        cache.slot_buffers.push_back(Buffer{addr,2*u32(page),17,false});
+        cache.page_table[addr>>16]=BufferId{1};
+        cache.page_table[(addr>>16)+1]=BufferId{1};
+        const auto result=cache.ResolveOverlaps(addr,u32(page));
         assert(result.has_stream_leap && result.begin==wanted_begin);
-        assert(result.end==start+2*page && result.ids.size()==1);
+        assert(result.end==addr+2*page && result.ids.size()==1 && result.cut.empty());
     };
-    // Preserve the already-owned range; never move it forward or wrap.
-    check(page,page);
-    // Clamp an actual left expansion to the lowest safe device address.
-    check(2*page,page+Core::DEVICE_PAGESIZE);
-    // The usual 8 MiB stream enlargement must remain unchanged.
-    check(0x2000000,0x2000000-page*128);
+    check(page,page); check(2*page,page+Core::DEVICE_PAGESIZE); check(0x2000000,0x2000000-page*128);
+    for(int condition=0;condition<9;++condition){
+        BufferCache<Vulkan> c;
+        u32 old_size=condition==7?large-u32(page):large;
+        c.slot_buffers.push_back({start,old_size,0,false});
+        for(u64 i=start/page;i<(start+old_size)/page;++i)c.page_table[i]={1};
+        c.lru_cache.tick=condition==1?c.frame_tick:1;
+        c.gpu_dirty=condition==2; c.memory_tracker.dirty=condition==3;
+        c.uncommitted_gpu_modified_ranges.dirty=condition==4;
+        c.committed_gpu_modified_ranges={{false},{condition==5}};
+        c.async_downloads.dirty=condition==6;
+        DAddr request=start+old_size-(condition==8?2:1)*page;
+        auto r=c.ResolveOverlaps(request,4*1024*1024);
+#ifdef PS5_NATIVE
+        bool cut=condition==0;
+#else
+        bool cut=false;
+#endif
+        assert(r.cut.size()==size_t(cut)); assert(r.ids.size()==size_t(!cut));
+        assert(r.begin==(cut?request:start)); assert(r.end==request+4*1024*1024);
+    }
+    BufferCache<OpenGL> gl;
+    gl.slot_buffers.push_back({start,large,0,false});
+    for(u64 i=start/page;i<(start+large)/page;++i)gl.page_table[i]={1};
+    auto r=gl.ResolveOverlaps(start+large-page,4*1024*1024);
+    assert(r.cut.empty() && r.ids.size()==1);
+    // Two old large clean owners share one page each with a bridging range.
+    BufferCache<Vulkan> c;
+    c.slot_buffers.push_back({start,large,0,false});
+    c.slot_buffers.push_back({start+large+page,large,0,false});
+    for(u64 i=start/page;i<(start+large)/page;++i)c.page_table[i]={1};
+    for(u64 i=(start+large+page)/page;i<(start+2*large+page)/page;++i)c.page_table[i]={2};
+    auto both=c.ResolveOverlaps(start+large-page,3*page);
+#ifdef PS5_NATIVE
+    assert(both.cut.size()==2 && both.ids.empty());
+    assert(both.end-both.begin==3*page);
+#else
+    assert(both.cut.empty() && both.ids.size()==2);
+#endif
+    std::puts("PASS: old clean cut, 8 exclusions, bridge, GL, stream boundaries");
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-buffer-stream-") as folder:
     source = Path(folder) / "stream.cpp"
     source.write_text(overlap_fixture)
     for opt in ("-O0","-O2"):
-        exe = Path(folder) / ("stream"+opt)
-        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
-                        "-fsanitize=undefined",str(source),"-o",str(exe)],
-                       check=True,timeout=60)
-        subprocess.run([str(exe)],check=True,timeout=20)
-        print("BUFFER_OVERLAP_STREAM_BOUNDARY_PASS",opt)
+        for profile in ("native", "desktop"):
+            exe = Path(folder) / ("stream"+opt+profile)
+            flags = ["-DPS5_NATIVE"] if profile == "native" else []
+            subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                            "-fsanitize=undefined",*flags,str(source),"-o",str(exe)],
+                           check=True,timeout=60)
+            subprocess.run([str(exe)],check=True,timeout=20)
+            print("BUFFER_OVERLAP_STREAM_BOUNDARY_PASS",opt,profile)
+            print("BUFFER_OVERLAP_CLEAN_CHAIN_PASS",opt,profile)

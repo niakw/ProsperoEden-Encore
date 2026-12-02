@@ -905,3 +905,8 @@ Ce candidat vise précisément le mécanisme vu dans les logs : le thread GPU do
 **Pause/HUD :** le log contient une publication `EDEN_NPAD_PLUS_LIFO` et le compteur `published_plus_edges` progresse ; cela prouve la publication dans la LIFO HLE, **pas la consommation immédiate par FC27 ni le rendu du menu**. La baisse de contention peut réduire le retard si le guest/render thread était affamé, mais la correction de pause/HUD reste à confirmer console.
 
 **Statut : candidat P1 prêt pour A/B après qualification du couple exact ; aucune amélioration de gameplay attribuée au patch avant un nouveau test PS5.**
+
+
+### 02/12 — FC27 / persistance du cache Vulkan natif : admission du résultat pilote
+
+Vendor `70d2ef22ac5c1da171a55caa1cc25116d254755f` : `headless/vulkan.cmake` sélectionne le propriétaire canonique `encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp`. Le writer natif ignorait les deux `VkResult` de `vkGetPipelineCacheData` alors que les compilations peuvent modifier le cache entre requête de taille et lecture. Contrat Khronos : https://docs.vulkan.org/refpages/latest/refpages/source/vkGetPipelineCacheData.html . Rejeter une taille ou un résultat invalide (dont VK_INCOMPLETE), conserver le fichier précédent par le chemin d'échec atomique existant ; pas de verrou global GPU ni de retry immédiat, budget 512 Mio et branche desktop inchangés. Le témoin existant `ps5_driver_cache_header_host.py` compile aussi le writer exact avec pilote simulé (huit rejets, une sauvegarde complète, O0/O2) ; exécution CI à confirmer. Aucun résultat de performance, de build PS5, ni de démarrage NS2 attribué à cette correction ; le gain de réutilisation du cache et les stutters restent à mesurer sur console.

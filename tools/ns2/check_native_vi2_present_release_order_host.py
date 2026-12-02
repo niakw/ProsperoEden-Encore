@@ -26,8 +26,28 @@ assert arm.index('ScheduleLoopingEvent(')<arm.index('m_poll=std::move(timer);')
 assert present.index(start)<present.index('native=std::make_shared<android::NvGraphicBuffer>();')<present.index('storage->emplace(nv.GetNvMapFile(),native)')<present.index('c->producer->QueueBuffer(')
 assert present.count('c->producer->QueueBuffer(')==1
 assert present.count('if(!m_poll)')==0
+assert 'std::try_to_lock' in arm and 'guard.owns_lock()' in arm
+assert 'self->LockService()' not in arm
+teardown=source.split('~IVi2Session() override {',1)[1].split(
+    'Result HandleSyncRequest(',1)[0]
+assert teardown.count('Core::Timing::UnscheduleEventType::NoWait')==2
+assert teardown.index('CancelPresentFenceWait();')<teardown.index('m_context.CloseEvent(m_present_wait_event)')
+assert teardown.index('m_vsync->events.clear();')<teardown.index('m_context.CloseEvent(event);')
+
+timing=(ROOT/'vendor/encore-active/eden/src/core/core_timing.cpp').read_text()
+scope_start='struct AdvancingClockScope {'
+scope_end='thread_local const AdvancingClockScope* AdvancingClockScope::current = nullptr;'
+assert timing.count(scope_start)==timing.count(scope_end)==1
+scope=timing[timing.index(scope_start):timing.index(scope_end)+len(scope_end)]
+unschedule=timing.split('void CoreTiming::UnscheduleEvent(',1)[1].split(
+    '\nstatic u64 GetNextTickCount(',1)[0]
+unschedule='void CoreTiming::UnscheduleEvent('+unschedule
+advance='std::optional<s64> CoreTiming::Advance() {'+timing.split(
+    'std::optional<s64> CoreTiming::Advance() {',1)[1].split('void CoreTiming::Reset()',1)[0]
+assert 'const AdvancingClockScope advancing{this};' in advance
 
 cpp=r'''
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -37,7 +57,12 @@ cpp=r'''
 #include <new>
 #include <optional>
 #include <utility>
+#include <thread>
+#include <future>
+#include <list>
+#include <vector>
 using s64=std::int64_t;
+using u64=std::uint64_t;
 struct Result {
     int raw{};
     [[nodiscard]] bool IsSuccess() const {return raw==0;}
@@ -73,9 +98,8 @@ struct System {
 struct IVi2Session:std::enable_shared_from_this<IVi2Session> {
     System system;
     std::shared_ptr<Core::Timing::EventType> m_poll;
-    std::mutex mutex;
+    std::mutex lock_service;
     unsigned published{},released{};
-    auto LockService() {return std::unique_lock<std::mutex>(mutex);}
     void Release() {++released;}
     Result QueueOne() {
         Result result=ResultSuccess;
@@ -88,7 +112,100 @@ __ARM__
         return result;
     }
 };
+namespace TimingRegression {
+enum class UnscheduleEventType {Wait,NoWait};
+struct EventType {
+    unsigned sequence_number{};
+    std::function<std::optional<std::chrono::nanoseconds>(s64,std::chrono::nanoseconds)> callback;
+};
+struct Event {s64 time;u64 fifo_order;std::weak_ptr<EventType> type;s64 reschedule_time;int handle;};
+struct Heap {
+    using handle_type=int;
+    std::list<Event> items;
+    auto begin(){return items.begin();}
+    auto end(){return items.end();}
+    void erase(int h){items.remove_if([h](const Event& e){return e.handle==h;});}
+    bool empty() const {return items.empty();}
+    const Event& top() const {
+        return *std::min_element(items.begin(),items.end(),[](const Event& a,const Event& b){
+            return a.time<b.time || (a.time==b.time && a.fifo_order<b.fifo_order);
+        });
+    }
+    void pop(){erase(top().handle);}
+    void update(int h,Event e){for(auto& x:items)if(x.handle==h){x=e;return;}assert(false);}
+};
+class CoreTiming {
+public:
+    using heap_t=Heap;
+    Heap event_queue;
+    std::mutex basic_lock,advance_lock;
+    s64 global_timer{},pause_end_time{},now{10};
+    u64 event_fifo_id{};
+    std::chrono::nanoseconds GetGlobalTimeNs() const {return std::chrono::nanoseconds{now};}
+    std::optional<s64> Advance();
+    void UnscheduleEvent(const std::shared_ptr<EventType>&,UnscheduleEventType);
+};
+__SCOPE__
+__UNSCHEDULE__
+__ADVANCE__
+void TestExpired() {
+    CoreTiming clock;
+    unsigned called=0;
+    auto live=std::make_shared<EventType>();
+    live->callback=[&](s64,std::chrono::nanoseconds)->std::optional<std::chrono::nanoseconds>{
+        ++called;return std::nullopt;
+    };
+    auto gone=std::make_shared<EventType>();
+    clock.event_queue.items={{1,1,gone,0,1},{2,2,gone,20,2},{3,3,live,0,3},{20,4,live,0,4}};
+    gone.reset();
+    assert(clock.Advance()==20 && called==1 && clock.event_queue.items.size()==1);
+    clock.now=20;
+    assert(!clock.Advance() && called==2);
+}
+void Test() {
+    CoreTiming clock,other;
+    auto event=std::make_shared<EventType>();
+    auto unrelated=std::make_shared<EventType>();
+    clock.event_queue.items={{1,1,event,0,1},{2,2,unrelated,0,2},{3,3,event,0,3}};
+    {
+        std::scoped_lock held{clock.advance_lock};
+        const AdvancingClockScope active{&clock};
+        {
+            const AdvancingClockScope nested{&other};
+            assert(AdvancingClockScope::Contains(&clock));
+            assert(AdvancingClockScope::Contains(&other));
+        }
+        assert(!AdvancingClockScope::Contains(&other));
+        clock.UnscheduleEvent(event,UnscheduleEventType::Wait);
+        assert(clock.event_queue.items.size()==1 && event->sequence_number==1);
+    }
+    assert(!AdvancingClockScope::Contains(&clock));
+    // A caller on another thread must still join the active clock. The
+    // real cancellation body removes the entries before waiting.
+    std::promise<void> started,finished;
+    auto done=finished.get_future();
+    std::unique_lock held{clock.advance_lock};
+    std::thread waiter([&]{
+        started.set_value();
+        clock.UnscheduleEvent(unrelated,UnscheduleEventType::Wait);
+        finished.set_value();
+    });
+    started.get_future().wait();
+    assert(done.wait_for(std::chrono::milliseconds{20})==std::future_status::timeout);
+    held.unlock();
+    waiter.join();
+    assert(done.wait_for(std::chrono::milliseconds{0})==std::future_status::ready);
+    assert(clock.event_queue.items.empty() && unrelated->sequence_number==1);
+    {
+        std::scoped_lock locked{clock.advance_lock};
+        clock.UnscheduleEvent(event,UnscheduleEventType::NoWait);
+        assert(event->sequence_number==2);
+    }
+}
+}
 int main() {
+    TimingRegression::Test();
+    TimingRegression::TestExpired();
     {
         auto session=std::make_shared<IVi2Session>();
         Core::Timing::fail_timer=true;
@@ -97,6 +214,14 @@ int main() {
         Core::Timing::fail_timer=false;
         assert(session->QueueOne().raw==0);
         assert(session->published==1 && session->system.clock.count==1);
+        // The real callback must return when a separate service thread
+        // owns the mutex. Joining before unlocking detects the old cycle.
+        {
+            std::unique_lock held{session->lock_service};
+            std::thread clock([&]{session->system.clock.Tick();});
+            clock.join();
+            assert(session->released==0);
+        }
         session->system.clock.Tick();
         assert(session->released==1);
         assert(session->QueueOne().raw==0);
@@ -115,7 +240,7 @@ int main() {
         assert(session->released==1);
     }
 }
-'''.replace('__ARM__',arm)
+'''.replace('__ARM__',arm).replace('__SCOPE__',scope).replace('__UNSCHEDULE__',unschedule).replace('__ADVANCE__',advance)
 env=dict(os.environ)
 sdk=Path('/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk')
 if sdk.exists():env['SDKROOT']=str(sdk)
@@ -128,11 +253,11 @@ with tempfile.TemporaryDirectory(prefix='encore-vi2-present-') as temp:
             exe=Path(temp)/f'{Path(compiler).name}-{opt}'
             args=[compiler,'-std=c++20',f'-O{opt}','-Wall','-Wextra','-Werror',
                   '-pedantic','-Wno-unused-parameter','-fsanitize=undefined',
-                  '-fno-sanitize-recover=all',str(fixture),'-o',str(exe)]
+                  '-fno-sanitize-recover=all','-pthread',str(fixture),'-o',str(exe)]
             built=subprocess.run(args,env=env,capture_output=True,text=True,timeout=45)
             assert built.returncode==0,(compiler,built.stderr[-3300:])
             test=subprocess.run([str(exe)],env=env,capture_output=True,text=True,timeout=15)
             assert test.returncode==0,(compiler,test.stderr[-2100:])
             print('P2_7_VI2_PRESENT_RELEASE_TIMER_PASS',Path(compiler).name,
                   f'O{opt}', 'publication_after_timer=proved',
-                  'no_phantom_queued_frame=1',flush=True)
+                  'no_phantom_queued_frame=1', 'busy_service_poll_returns=1', 'clock_self_cancel=1', 'external_wait_preserved=1', 'expired_event_progress=1',flush=True)

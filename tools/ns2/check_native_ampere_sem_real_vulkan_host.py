@@ -198,6 +198,7 @@ struct MemoryManager {
     VulkanGuestWord& guest;
     bool mapped{true};
     bool cpu_alias{true};
+    bool fail_read{};
     bool IsFullyMappedRange(GPUVAddr address,std::size_t bytes) const {
         return mapped && address==0x1000 && bytes==4;
     }
@@ -206,6 +207,7 @@ struct MemoryManager {
             ?std::optional<u64>{0x9000}:std::nullopt;
     }
     template<class T> T Read(GPUVAddr address) const {
+        if(fail_read)throw std::runtime_error("injected coherent read failure");
         Check(IsFullyMappedRange(address,sizeof(T)),"guest semaphore read");
         return static_cast<T>(guest.Get());
     }
@@ -371,6 +373,29 @@ int main() {
     catch(const std::runtime_error&){strict_rejected=true;}
     assert(strict_rejected && !gpu.completion && guest.Get()==19 && faults_b==2);
     assert(!processes.HasPendingGpuSemaphoreRelease(*ticket,0x1000,0x9000));
+    // A read exception after waiter registration must not leave a phantom
+    // latch for a command that never became a parked acquire.
+    gpu.strict_available=true;
+    Eden::fatal={};
+    DmaPusher c{memory,&gpu};
+    Puller fresh;
+    assert(channels.Bind(&c.channel_state,&process));
+    const auto c_ticket=channels.CaptureTicket(&c.channel_state);
+    assert(c_ticket);
+    fresh.regs.reg_array[0x17]=0x1000;
+    fresh.regs.reg_array[0x19]=23;
+    memory.fail_read=true;
+    bool read_rejected=false;
+    try{fresh.ProcessNativeSemaphoreExecute(c,0);}
+    catch(const std::runtime_error&){read_rejected=true;}
+    memory.fail_read=false;
+    assert(read_rejected && !fresh.pending_native_acquire);
+    channel_b.ProcessNativeSemaphoreExecute(b,1);
+    gpu.CompleteQueuedVulkanWork();
+    assert(guest.Get()==23 && !Eden::fatal);
+    assert(!processes.ConsumeSemaphoreWaiterLatch(*ticket,&c.channel_state,
+        c_ticket->channel_generation,0x1000,0x9000));
+    channels.Unbind(&c.channel_state);
     channels.Unbind(&a.channel_state);channels.Unbind(&b.channel_state);
     processes.Unregister(&process);
     std::puts("G10_REAL_VULKAN_SEMAPHORE_OWNER_PASS"
@@ -378,6 +403,7 @@ int main() {
               " VkFence_retired=1 guest_write_observed=17"
               " parked_replay=1 real_process_registry=1 real_channel_registry=1"
               " latched_wait_after_cpu_advance=1 strict_rejection_retires=1 stale_alias_refused=1"
+              " failed_read_waiter_removed=1"
               " retired_channel_epoch=refused genuine_vk_fence_after_rebind=1"
               " revoked_release_backing=no_guest_write fatal_latched=1"
               " QMD3_dispatch=not_exercised PS5=not_exercised");

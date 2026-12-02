@@ -19,6 +19,7 @@
 #include <mutex>
 #include <thread>
 #include <queue>
+#include <utility>
 
 #include "common/common_types.h"
 #include "common/settings.h"
@@ -94,12 +95,12 @@ public:
             if (delay_fence) {
                 uncommitted_operations.emplace_back(std::move(func));
             }
-            pending_operations.emplace_back(std::move(uncommitted_operations));
             QueueFence(new_fence);
+            fences.emplace(std::move(new_fence), std::move(uncommitted_operations),
+                           force_retirement);
             if (!delay_fence) {
                 func();
             }
-            fences.push(std::move(new_fence));
             if (should_flush) {
                 rasterizer.FlushCommands();
             }
@@ -139,10 +140,9 @@ public:
         if constexpr (can_async_check) queue_lock.lock();
         try {
             uncommitted_operations.emplace_back(std::move(complete));
-            pending_operations.emplace_back(std::move(uncommitted_operations));
             // InnerFence::Queue records the scheduler tick and flushes it.
             QueueFence(new_fence);
-            fences.push(std::move(new_fence));
+            fences.emplace(std::move(new_fence), std::move(uncommitted_operations), true);
         } catch (...) {
             ::Eden::RecordGpuFailure(std::current_exception());
             if constexpr (can_async_check) {
@@ -173,11 +173,12 @@ public:
         if constexpr (can_async_check) queue_lock.lock();
         try {
             uncommitted_operations.emplace_back(std::move(retire));
-            syncpoint_manager.IncrementGuest(value);
-            pending_operations.emplace_back(std::move(uncommitted_operations));
             // InnerFence::Queue records the scheduler tick and flushes it.
             QueueFence(new_fence);
-            fences.push(std::move(new_fence));
+            fences.emplace(std::move(new_fence), std::move(uncommitted_operations), true);
+            // Do not advance the admitted guest counter for a rejected fence.
+            // The queue lock still prevents host retirement before this increment.
+            syncpoint_manager.IncrementGuest(value);
         } catch (...) {
             ::Eden::RecordGpuFailure(std::current_exception());
             if constexpr (can_async_check) {
@@ -280,25 +281,28 @@ private:
     template <bool force_wait>
     void TryReleasePendingFences() {
         while (!fences.empty()) {
-            TFence& current_fence = fences.front();
-            if ((force_wait || ShouldWait()) && !IsFenceSignaled(current_fence)) {
+            if (auto failure = ::Eden::PeekGpuFailure()) std::rethrow_exception(failure);
+            auto& entry = fences.front();
+            TFence& current_fence = entry.fence;
+            if ((force_wait || entry.strict || ShouldWait()) && !IsFenceSignaled(current_fence)) {
                 if constexpr (force_wait) {
                     WaitFence(current_fence);
                 } else {
                     return;
                 }
             }
+            if (auto failure = ::Eden::PeekGpuFailure()) std::rethrow_exception(failure);
             PopAsyncFlushes();
-            auto operations = std::move(pending_operations.front());
-            pending_operations.pop_front();
-            for (auto& operation : operations) {
+            auto retired = std::move(entry);
+            fences.pop();
+            for (auto& operation : retired.operations) {
+                if (auto failure = ::Eden::PeekGpuFailure()) std::rethrow_exception(failure);
                 operation();
             }
             {
                 std::unique_lock lock(ring_guard);
-                delayed_destruction_ring.Push(std::move(current_fence));
+                delayed_destruction_ring.Push(std::move(retired.fence));
             }
-            fences.pop();
         }
     }
 
@@ -319,19 +323,21 @@ private:
                 if (stop_token.stop_requested() || ::Eden::PeekGpuFailure()) [[unlikely]] {
                     return;
                 }
-                current_fence = std::move(fences.front());
-                current_operations = std::move(pending_operations.front());
+                current_fence = std::move(fences.front().fence);
+                current_operations.swap(fences.front().operations);
                 fences.pop();
-                pending_operations.pop_front();
             }
             if (!current_fence->IsStubbed()) {
                 WaitFence(current_fence);
             }
+            if (stop_token.stop_requested()) return;
             if (auto failure = ::Eden::PeekGpuFailure()) std::rethrow_exception(failure);
             PopAsyncFlushes();
             for (auto& operation : current_operations) {
+                if (auto failure = ::Eden::PeekGpuFailure()) std::rethrow_exception(failure);
                 operation();
             }
+            current_operations.clear();
             {
                 std::unique_lock lock(ring_guard);
                 delayed_destruction_ring.Push(std::move(current_fence));
@@ -369,9 +375,18 @@ private:
         query_cache.CommitAsyncFlushes();
     }
 
-    std::queue<TFence> fences;
+    // A fence and its operations are one FIFO element. Allocation or backend
+    // submission failure can no longer desynchronize two independent queues.
+    struct PendingFence {
+        TFence fence;
+        std::deque<std::function<void()>> operations;
+        bool strict;
+
+        PendingFence(TFence&& f, std::deque<std::function<void()>>&& ops, bool force)
+            : fence{std::move(f)}, operations{std::move(ops)}, strict{force} {}
+    };
+    std::queue<PendingFence> fences;
     std::deque<std::function<void()>> uncommitted_operations;
-    std::deque<std::deque<std::function<void()>>> pending_operations;
 
     std::mutex guard;
     std::mutex ring_guard;

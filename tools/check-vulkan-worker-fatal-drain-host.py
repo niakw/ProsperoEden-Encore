@@ -593,14 +593,17 @@ print("ENCORE_R24_LAYER_RETIREMENT_PASS normal_wait=1 retired_wait=0 no_fake_tic
 strict_native = fences.split("    void SignalNativeSyncPoint(u32 value) {", 1)[1].split("\n    void WaitPendingFences(", 1)[0]
 assert "CreateFence(false)" in strict_native
 assert "SignalFence(" not in strict_native
-assert strict_native.index("uncommitted_operations.emplace_back(std::move(retire))") < strict_native.index("QueueFence(new_fence)") < strict_native.index("fences.push(std::move(new_fence))")
+assert strict_native.index("uncommitted_operations.emplace_back(std::move(retire))") < strict_native.index("QueueFence(new_fence)") < strict_native.index("fences.emplace(std::move(new_fence), std::move(uncommitted_operations), true)") < strict_native.index("syncpoint_manager.IncrementGuest(value)")
+assert "std::queue<PendingFence> fences;" in fences and "pending_operations" not in fences
+assert "current_operations.swap(fences.front().operations);" in fences
+assert "force_wait || entry.strict || ShouldWait()" in fences
 assert strict_native.count("syncpoint_manager.IncrementHost(value)") == 1
 assert "[this, value] { syncpoint_manager.IncrementHost(value); }" in strict_native
 assert "::Eden::RecordGpuFailure(std::current_exception());" in strict_native
 native_fence = fences.split("    void SignalNativeFence(std::function<void()>&& complete) {", 1)[1].split("\n    // Native Ampere completion", 1)[0]
 assert "CreateFence(false)" in native_fence
 assert "SignalFence(" not in native_fence
-assert native_fence.index("uncommitted_operations.emplace_back(std::move(complete))") < native_fence.index("QueueFence(new_fence)") < native_fence.index("fences.push(std::move(new_fence))")
+assert native_fence.index("uncommitted_operations.emplace_back(std::move(complete))") < native_fence.index("QueueFence(new_fence)") < native_fence.index("fences.emplace(std::move(new_fence), std::move(uncommitted_operations), true)")
 assert "::Eden::RecordGpuFailure(std::current_exception());" in native_fence
 rasterizer_shutdown = (ROOT/"headless/vk_rasterizer_shutdown_ps5.h").read_text()
 assert "bool SignalNativeSyncPoint(u32 value) override;" in rasterizer_shutdown

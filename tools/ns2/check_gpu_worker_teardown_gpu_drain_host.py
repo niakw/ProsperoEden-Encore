@@ -24,6 +24,11 @@ assert 'm_dense_regions.empty()' in policy
 assert 'm_mappings.Mappings().empty()' in policy
 assert 'm_memory.empty()' in policy
 assert 'system.GPU().WaitForIdle();' in policy
+assert 'if (!system.GPU().TryRetireNativeMappings())' in policy
+identity=method.split('// Identity maps are deliberately outside MappingLedger.',1)[1].split('// The sparse reservations are gone:',1)[0]
+assert identity.index('const std::scoped_lock lock{m_shared->mutex};') < identity.index('identity_gpu_mappings.begin()') < identity.index('identity_gpu_mappings.erase(identity)')
+poison=method.split('// A failed native 215/216',1)[1].split('// 211 overlays',1)[0]
+assert poison.index('const std::scoped_lock lock{m_shared->mutex};') < poison.index('address_spaces.OwnedIds()')
 assert method.index('WaitForIdle();') < method.index('as->ReleaseNativeSparse4K(')
 assert method.index('WaitForIdle();') < method.index('as->UnmapNative4K(')
 assert method.index('WaitForIdle();') < method.index('nvmap.FreeHandleIfUnpinned(id)')
@@ -39,10 +44,13 @@ cpp=r'''
 #include <map>
 #include <vector>
 #include <stdexcept>
+#include <exception>
+namespace Eden { void RecordGpuFailure(std::exception_ptr) {} }
 struct Graphics {
     unsigned waits{};
-    bool fail{};
+    bool fail{}, busy{};
     void WaitForIdle() {++waits; if (fail) throw std::runtime_error("GPU drain failure");}
+    bool TryRetireNativeMappings() {WaitForIdle();return !busy;}
 };
 struct System {
     Graphics graphics;
@@ -74,9 +82,11 @@ int main() {
     for (unsigned mapped=0;mapped<2;++mapped)
     for (unsigned memory=0;memory<2;++memory)
     for (unsigned overlay=0;overlay<2;++overlay)
-    for (unsigned fail=0;fail<2;++fail) {
+    for (unsigned fail=0;fail<2;++fail)
+    for (unsigned busy=0;busy<2;++busy) {
         Worker worker;
         worker.system.graphics.fail=fail!=0;
+        worker.system.graphics.busy=busy!=0;
         worker.system.powered_on=powered != 0;
         worker.system.shutting_down=stopping != 0;
         if(dense)worker.m_dense_regions.emplace(2,1);
@@ -86,7 +96,7 @@ int main() {
         worker.Destroy();
         const bool should_drain=powered && !stopping && (dense||mapped||memory||overlay);
         assert(worker.system.graphics.waits==(should_drain ? 1U:0U));
-        assert(worker.m_quarantined_nv_session==(should_drain && fail));
+        assert(worker.m_quarantined_nv_session==(should_drain && (fail||busy)));
     }
 }
 '''.replace('__POLICY__',policy)
@@ -100,7 +110,7 @@ with tempfile.TemporaryDirectory(prefix='encore-worker-drain-') as temp:
     for compiler in compilers:
         for opt in (0,2):
             exe=Path(temp)/f'{Path(compiler).name}-{opt}'
-            cmd=[compiler,'-std=c++20',f'-O{opt}','-Wall','-Wextra','-Werror',
+            cmd=[compiler,'-DPS5_NATIVE=1','-std=c++20',f'-O{opt}','-Wall','-Wextra','-Werror',
                  '-pedantic','-fsanitize=undefined','-fno-sanitize-recover=all',
                  str(fixture),'-o',str(exe)]
             built=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=45)
@@ -108,7 +118,7 @@ with tempfile.TemporaryDirectory(prefix='encore-worker-drain-') as temp:
             test=subprocess.run([str(exe)],env=env,capture_output=True,text=True,timeout=20)
             assert test.returncode==0,(compiler,test.stderr[-2000:])
             print('P2_7_GPU_WORKER_DRAIN_ALL_OWNERS_PASS',Path(compiler).name,
-                  f'O{opt}', 'cases=128','powered_shutdown_guard=1','failed_drain_quarantine=1','NS1=untouched',flush=True)
+                  f'O{opt}', 'cases=256','powered_shutdown_guard=1','failed_or_busy_drain_quarantine=1','NS1=untouched',flush=True)
 
 
 # The native build must pair this maintained implementation with the one header

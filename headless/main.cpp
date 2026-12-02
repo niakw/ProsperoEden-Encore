@@ -1326,6 +1326,10 @@ int main(int argc, char** argv) {
             cycles = 6;
         }
         const char* user_dir = "user";
+        // Host has no native metadata launcher. Use the existing filename
+        // fallback (zero for unknown titles), and the same settings owner.
+        const std::uint64_t launch_title_id = guest ? Eden::TitleIdFromRomFilename(guest) : 0;
+        const auto game_video = Eden::LoadGameSettings(launch_title_id);
 #endif
         const auto passed = [&](const char* name) {
 #if defined(EDEN_DEV_PROFILE) && defined(PS5_NATIVE)
@@ -1514,7 +1518,9 @@ int main(int argc, char** argv) {
 #endif
         Settings::values.memory_layout_mode = Settings::MemoryLayout::Memory_4Gb;
         [[maybe_unused]] int dev_vertex_input = -1;
+#ifdef PS5_NATIVE
         Eden::DevVulkan::static_vertex_input = true; // do not leak A/B settings to the next title
+#endif
 #if defined(PS5_NATIVE) && !defined(EDEN_DEV_PROFILE)
         // Shipping native release keeps fast-first enabled unless the operator
         // explicitly disables it for a single A/B comparison. Read only this
@@ -2087,7 +2093,9 @@ int main(int argc, char** argv) {
         // The PS5 port has software FFmpeg decoders but no FFmpeg hardware-device adapter.
         Settings::values.nvdec_emulation = game ? Settings::NvdecEmulation::Cpu
                                                 : Settings::NvdecEmulation::Off;
+#ifdef PS5_NATIVE
         if (game) Eden::Performance::ResetUnmappedAccessCount();
+#endif
         Settings::values.use_gdbstub = false;
         // Settings > Language: the system language games see, with its console region.
         static_assert(static_cast<int>(Settings::Language::EnglishBritish) == 12 &&
@@ -2229,9 +2237,13 @@ int main(int argc, char** argv) {
                 });
                 SCOPE_EXIT {
                     if (system.IsPoweredOn()) {
+#ifdef PS5_NATIVE
                         Eden::StopLimit::Begin();
+#endif
                         system.ShutdownMainProcess();
+#ifdef PS5_NATIVE
                         Eden::StopLimit::End();
+#endif
                     }
                     system.RegisterExitCallback({});
                 };
@@ -2329,7 +2341,9 @@ int main(int argc, char** argv) {
                                 Eden::Report("exit", "Touchpad + L1 while loading; requesting bounded return");
                                 Eden::Ncz::SetUnpackAllowed(false);
                                 left_while_loading = true;
+#ifdef PS5_NATIVE
                                 Eden::StopLimit::Begin();
+#endif
                                 break;
                             }
                             std::this_thread::sleep_for(std::chrono::milliseconds(8));
@@ -2351,7 +2365,9 @@ int main(int argc, char** argv) {
                 } catch (const std::exception& error) {
                     load_input.request_stop();
                     if (load_input.joinable()) load_input.join();
+#ifdef PS5_NATIVE
                     if (left_while_loading) Eden::StopLimit::End();
+#endif
                     // Preserve the original error before partial core teardown.
                     std::fprintf(stderr, "Game load failed: %s\n", error.what());
                     std::fflush(stdout);
@@ -2360,7 +2376,9 @@ int main(int argc, char** argv) {
                 load_input.request_stop();
                 if (load_input.joinable()) load_input.join();
                 if (loaded != Core::SystemResultStatus::Success) {
+#ifdef PS5_NATIVE
                     if (left_while_loading) Eden::StopLimit::End();
+#endif
                     std::fprintf(stderr, "Core load failed: %u\n", static_cast<unsigned>(loaded));
                     if (loaded == Core::SystemResultStatus::ErrorVideoCore) {
                         throw std::runtime_error("Graphics backend initialization failed. Try another backend in Settings; see stderr.log and eden_log.txt for driver details.");
@@ -2912,9 +2930,13 @@ int main(int argc, char** argv) {
                 record_session_phase("guest_stopping");
 #endif
                 Eden::ReportStep("shutdown", "Stopping the game");
+#ifdef PS5_NATIVE
                 Eden::StopLimit::Begin();
+#endif
                 system.ShutdownMainProcess();
+#ifdef PS5_NATIVE
                 Eden::StopLimit::End();
+#endif
 #ifdef PS5_NATIVE
                 record_session_phase("renderer_release");
 #endif

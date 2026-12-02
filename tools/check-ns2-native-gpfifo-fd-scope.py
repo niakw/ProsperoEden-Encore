@@ -150,13 +150,16 @@ required_header = (
 kickoff = source.split("NvResult nvhost_gpu::SubmitGPFIFOBase1(", 1)[1].split(
     "NvResult nvhost_gpu::SubmitGPFIFOBase2(", 1)[0]
 kickoff_preflight = "NativeGpfifoGuestHeadersReadable("
-kickoff_read = "this->GetSessionMemory(fd).ReadBlock("
+kickoff_read = "if (!kickoff_memory->ReadBlock("
 guard = (ROOT / "vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/native_gpu_submission.h").read_text()
 checks = [
     (kickoff_preflight in kickoff and kickoff_read in kickoff and
      kickoff.index(kickoff_preflight) < kickoff.index(kickoff_read) and
      "if (UsesNativeAbi(fd) &&" in kickoff and
-     "session->process->GetMemory().IsValidVirtualAddressRange(" in kickoff and
+     "kickoff_memory = &session->process->GetMemory();" in kickoff and
+     "kickoff_memory->IsValidVirtualAddressRange(" in kickoff and
+     "GetSessionMemory(fd).ReadBlock(" not in kickoff and
+     kickoff.index(kickoff_read) < kickoff.index("return SubmitGPFIFOImpl(") and
      "return NvResult::InvalidSize;" in kickoff and
      "if (count == 0) return true;" in guard and
      "if (address == 0 || entry_size == 0 ||" in guard and

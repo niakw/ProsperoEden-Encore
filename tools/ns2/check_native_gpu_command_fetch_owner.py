@@ -79,8 +79,11 @@ for submission in (base1, base2):
     assert "return SubmitGPFIFOImpl(params, std::move(entries), fd);" in submission
 assert "params.num_entries > MaxKickoffEntries" in base1
 assert "NativeGpfifoGuestHeadersReadable(" in base1
-assert "session->process->GetMemory().IsValidVirtualAddressRange(" in base1
-assert "this->GetSessionMemory(fd).ReadBlock(" in base1
+assert "kickoff_memory = &session->process->GetMemory();" in base1
+assert "kickoff_memory->IsValidVirtualAddressRange(" in base1
+assert "if (!kickoff_memory->ReadBlock(" in base1
+assert "GetSessionMemory(fd).ReadBlock(" not in base1
+assert base1.index("if (!kickoff_memory->ReadBlock(") < base1.index("return SubmitGPFIFOImpl(")
 assert nvdrv.count("entries.command_lists.data()") >= 3
 # The maintained NVDRV now installs the GSV address-space revocation lease on
 # EVERY published native GPU list (including increment/wait packets).

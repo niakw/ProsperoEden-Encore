@@ -221,3 +221,102 @@ with tempfile.TemporaryDirectory(prefix='encore-exclusive-nvmap-free-') as temp:
             print('NS2_EXCLUSIVE_NVMAP_FINAL_FREE_PASS',Path(compiler).name,
                   f'O{opt}','external_pins=refused','dupes=refused','stale=retired',
                   'legacy=unchanged','destructive_failure=no_retry',flush=True)
+
+# The selected Vulkan owner must retire outside the draw/dispatch lease.
+# Execute the actual method with a minimal queue, scheduler and backend.
+gpu=(ROOT/'vendor/encore-active/eden/src/video_core/gpu_vulkan.cpp').read_text()
+begin='    bool TryRetireNativeMappings() {'
+finish='\n#endif'
+assert gpu.count(begin)==1
+retire=begin+gpu.split(begin,1)[1].split(finish,1)[0]
+gsv=(ROOT/'vendor/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp').read_text()
+unmap=gsv.split('void IGraphicsSupervisor::UnmapVideoGpuImage(',1)[1].split('\nvoid IGraphicsSupervisor::',1)[0]
+assert 'retired = system.GPU().TryRetireNativeMappings();' in unmap
+assert unmap.index('retired = system.GPU().TryRetireNativeMappings();') < unmap.index('const std::scoped_lock lock{m_native_memory_mutex};')
+assert 'if (!retired || !system.IsPoweredOn() || system.IsShuttingDown())' in unmap
+assert unmap.index('result = Kernel::ResultBusy;') < unmap.index('UnmapNative4K(')
+fixture_code=r"""
+#include <atomic>
+#include <cassert>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+namespace VideoCommon::GPUThread {
+    bool worker=false;
+    bool IsWorkerThread(){return worker;}
+}
+struct Scheduler {
+    bool pending{};
+    bool HasPendingNativeChannels() const {return pending;}
+};
+struct Rasterizer {
+    unsigned drained{};
+    bool fail{};
+    void ReleaseFences(bool force) {
+        assert(force && VideoCommon::GPUThread::worker);
+        if(fail)throw std::runtime_error("backend failure");
+        ++drained;
+    }
+};
+struct Renderer {
+    Rasterizer raster;
+    Rasterizer* ReadRasterizer(){return &raster;}
+};
+struct Worker {
+    bool abandon{};
+    unsigned boundaries{};
+    void RetireChannelAtBoundary(std::function<void()> action,bool) {
+        ++boundaries;
+        if(abandon)return;
+        VideoCommon::GPUThread::worker=true;
+        try {action();}
+        catch(...) {VideoCommon::GPUThread::worker=false;throw;}
+        VideoCommon::GPUThread::worker=false;
+    }
+};
+struct Impl {
+    std::atomic_bool shutting_down{};
+    Worker gpu_thread;
+    Scheduler scheduler;
+    std::unique_ptr<Renderer> renderer=std::make_unique<Renderer>();
+    bool is_async{true};
+__RETIRE__
+};
+int main(){
+    Impl impl;
+    auto& raster=impl.renderer->raster;
+    impl.scheduler.pending=true;
+    assert(!impl.TryRetireNativeMappings() && raster.drained==0);
+    impl.scheduler.pending=false;
+    assert(impl.TryRetireNativeMappings() && raster.drained==1);
+    impl.gpu_thread.abandon=true;
+    assert(!impl.TryRetireNativeMappings() && raster.drained==1);
+    impl.gpu_thread.abandon=false;
+    raster.fail=true;
+    try{(void)impl.TryRetireNativeMappings();assert(false);}
+    catch(const std::runtime_error&){}
+    assert(raster.drained==1);
+    raster.fail=false;
+    const auto count=impl.gpu_thread.boundaries;
+    impl.shutting_down=true;
+    assert(!impl.TryRetireNativeMappings() && impl.gpu_thread.boundaries==count);
+    impl.shutting_down=false;
+    VideoCommon::GPUThread::worker=true;
+    assert(!impl.TryRetireNativeMappings() && impl.gpu_thread.boundaries==count);
+    VideoCommon::GPUThread::worker=false;
+}
+""".replace('__RETIRE__',retire)
+with tempfile.TemporaryDirectory(prefix='encore-gsv-retirement-') as temp:
+    fixture=Path(temp)/'retirement.cpp';fixture.write_text(fixture_code)
+    for compiler in compilers:
+        for opt in (0,2):
+            exe=Path(temp)/f'{Path(compiler).name}-{opt}'
+            cmd=[compiler,'-std=c++20',f'-O{opt}','-Wall','-Wextra','-Werror',
+                 '-pedantic','-fsanitize=undefined','-fno-sanitize-recover=all',
+                 str(fixture),'-o',str(exe)]
+            built=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=45)
+            assert built.returncode==0,(compiler,built.stderr[-2500:])
+            test=subprocess.run([str(exe)],env=env,capture_output=True,text=True,timeout=20)
+            assert test.returncode==0,(compiler,test.stderr[-2000:])
+            print('NS2_GSV_STRICT_RETIREMENT_PASS',Path(compiler).name,f'O{opt}',
+                  'parked=refused','abandoned=refused','worker=refused','shutdown=refused','backend_failure=propagated',flush=True)

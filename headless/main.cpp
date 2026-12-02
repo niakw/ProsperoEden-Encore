@@ -2566,6 +2566,12 @@ int main(int argc, char** argv) {
 #endif
                 Eden::JitList::Session jit_list;
                 if (auto* process = system.ApplicationProcess()) {
+#ifndef PS5_NATIVE
+                    // The host bench must distinguish actual process generation from
+                    // the author release label or the metadata's preliminary probe.
+                    std::fprintf(stderr, "EDEN_HOST_PROCESS_GENERATION switch2=%u\n",
+                                 unsigned(process->IsSwitch2()));
+#endif
                     Eden::JitList::BuildId build{};
                     const auto& id = system.GetApplicationProcessBuildID();
                     std::memcpy(build.data(), id.data(), std::min(build.size(), id.size()));

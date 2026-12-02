@@ -1394,6 +1394,11 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
         base = expected(kind, dev)
         expected_owner = (apply_reviewed_kepler_bounds(apply_reviewed_native_gpfifo_replay(expected_dma_unified(base))) if not dev else expected_dma_unified(base)) if kind == "dma" else base
         actual_owner = (ACTIVE / path).read_text()
+        if path == "dma_pusher.cpp" and git_blob(actual_owner) == "a41c03acf59cddad73d80d660c254f3a0cbdcf79":
+            # Reverse only the reviewed Linux fallback; PS5 bytes must
+            # reconstruct the previous exact owner before the G20 oracle.
+            actual_owner = once(actual_owner, "#else\nbool DmaPusher::ResumeNativeAcquire() {\n    // Host dispatch cannot retire a native-only GPU dependency. Never\n    // report completion if a native wait reaches the host scheduler.\n    if (HasPendingNativeAcquire())\n        throw std::runtime_error(\"Native GPU acquire unavailable on host\");\n    return true;\n}\n", "")
+            assert git_blob(actual_owner) == "5fde3d41796a391f420d3f198ae57c23ae767323"
         if path == "dma_pusher.cpp" and git_blob(actual_owner) == "5fde3d41796a391f420d3f198ae57c23ae767323":
             # Reverse only the reviewed inter-list scheduler delta; then
             # apply the unchanged historical G20 source reconstruction.

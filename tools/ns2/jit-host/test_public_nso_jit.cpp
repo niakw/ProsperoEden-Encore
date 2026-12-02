@@ -3,8 +3,8 @@
 // in the same maintained Dynarmic JIT already used by Encore's NS2 tests.
 //
 // The host test stages NSO text/rodata/data and zero-filled BSS, using a
-// deterministic six-SVC *test dispatcher*, not Encore's
-// production HLE, NPDM process creation, application loader or PS5 hardware.
+// five real A64 ABI wrappers and their dispatch cases, with deterministic
+// kernel leaf doubles, not the complete production HLE or PS5 hardware.
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -12,6 +12,8 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <memory>
+#include <type_traits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -47,6 +49,49 @@ struct SvcHost final : A64TestEnv {
         throw std::runtime_error("guest AArch64 exception in HOS hello");
     }
 };
+namespace Core {
+struct System {
+    SvcHost& env;
+    std::uint64_t guest_base;
+    std::size_t text_bytes;
+    std::string output;
+    unsigned notified_breaks{};
+    unsigned timer_reads{};
+    bool exited{};
+};
+}
+namespace Kernel::Svc {
+// Explicit host doubles for the leaf calls; the ABI conversion and dispatch
+// case bodies below are extracted from the active production source.
+struct Result { std::uint32_t raw; };
+enum class BreakReason : std::uint32_t {};
+static_assert(sizeof(Result) == 4 && sizeof(BreakReason) == 4);
+static Result OutputDebugString64(Core::System& system, std::uint64_t address, std::uint64_t count) {
+    Require(count == 15 && address >= system.guest_base &&
+                address - system.guest_base <= system.text_bytes &&
+                count <= system.text_bytes - (address - system.guest_base),
+            "AArch64 guest debug string outside loaded NSO0 text");
+    for (std::uint64_t i = 0; i < count; ++i)
+        system.output.push_back(static_cast<char>(system.env.MemoryRead8(address + i)));
+    Require(system.output == "hello from HOS\n", "guest ADR or text read incorrect");
+    return {0};
+}
+static void SleepThread64(Core::System&, std::int64_t ns) {
+    Require(ns == 1'000'000, "guest A64 64-bit sleep argument mismatch");
+}
+static std::int64_t GetSystemTick64(Core::System& system) {
+    return 0x12340000 + ++system.timer_reads * 1'000;
+}
+static void Break64(Core::System& system, BreakReason reason, std::uint64_t, std::uint64_t) {
+    const auto raw = static_cast<std::uint32_t>(reason);
+    Require((raw & 0x80000000U) != 0 && (raw & 0xffffU) == 2,
+            "guest attempted panic: system tick did not advance");
+    ++system.notified_breaks;
+}
+static void ExitProcess64(Core::System& system) { system.exited = true; }
+#include "fixture_svc64.inc"
+}
+
 static std::vector<std::uint8_t> ReadFile(const char* path) {
     std::ifstream input(path, std::ios::binary);
     Require(bool(input), "missing independently built NSO0");
@@ -125,11 +170,8 @@ int main(int argc, char** argv) {
         cpu.SetPC(guest_base);
         cpu.SetSP(0x90000000);
         std::vector<std::uint32_t> calls;
-        std::string output;
-        unsigned notified_breaks = 0;
-        unsigned timer_reads = 0;
-        bool exited = false;
-        for (unsigned instruction = 0; instruction < 128 && !exited; ++instruction) {
+        Core::System system{env, guest_base, text_bytes, {}};
+        for (unsigned instruction = 0; instruction < 128 && !system.exited; ++instruction) {
             Require(cpu.GetPC() >= guest_base &&
                         cpu.GetPC() - guest_base < text_bytes &&
                         (cpu.GetPC() - guest_base) % 4 == 0,
@@ -142,46 +184,20 @@ int main(int argc, char** argv) {
             if (env.callbacks == prior) continue;
             const auto svc = env.pending_svc;
             calls.push_back(svc);
-            switch (svc) {
-            case 0x27: { // svcOutputDebugString (HOS test stub)
-                const auto address = cpu.GetRegister(0);
-                const auto count = cpu.GetRegister(1);
-                Require(count == 15 && address >= guest_base &&
-                        address <= guest_base + text_bytes &&
-                        count <= text_bytes - (address - guest_base),
-                        "AArch64 guest debug string outside loaded NSO0 text");
-                output.reserve(count);
-                for (std::uint64_t i = 0; i < count; ++i)
-                    output.push_back(static_cast<char>(env.MemoryRead8(address + i)));
-                Require(output == "hello from HOS\n", "guest ADR or text read incorrect");
-                break;
-            }
-            case 0x0B: // svcSleepThread: check request, do not really sleep
-                Require(cpu.GetRegister(0) == 1'000'000,
-                        "guest A64 64-bit sleep argument mismatch");
-                break;
-            case 0x1E: // svcGetSystemTick: deterministic monotonic stub
-                cpu.SetRegister(0, 0x12340000 + ++timer_reads * 1'000);
-                break;
-            case 0x26: // svcBreak notification only (not panic)
-                Require((cpu.GetRegister(0) & 0x80000000ULL) != 0 &&
-                        (cpu.GetRegister(0) & 0xffffULL) == 2,
-                        "guest attempted panic: system tick did not advance");
-                ++notified_breaks;
-                break;
-            case 0x07: // svcExitProcess
-                exited = true;
-                break;
-            default:
-                throw std::runtime_error("unexpected HOS service call in real homebrew");
-            }
+            std::array<std::uint64_t, 8> args{};
+            for (std::size_t i = 0; i < args.size(); ++i)
+                args[i] = cpu.GetRegister(i);
+            Kernel::Svc::DispatchFixture64(system, svc, args);
+            for (std::size_t i = 0; i < args.size(); ++i)
+                cpu.SetRegister(i, args[i]);
         }
         const std::vector<std::uint32_t> expected{0x27, 0x0B, 0x1E, 0x26, 0x1E, 0x07};
-        Require(exited && calls == expected && timer_reads == 2 && notified_breaks == 1,
+        Require(system.exited && calls == expected && system.timer_reads == 2 && system.notified_breaks == 1,
                 "real guest did not complete the expected HOS execution flow");
         std::cout << "NS2 A64 real NSO0 text -> maintained Dynarmic JIT -> HOS SVC"
                   << " callbacks: PASS (" << calls.size() << " calls, three NSO segments + BSS, no panic)\n"
-                  << "No production AppLoader/NPDM/HLE or native PS5 execution tested.\n";
+                  << "Active SVC A64 ABI wrappers: PASS; kernel leaves simulated.\n"
+                  << "No production AppLoader/NPDM/full HLE or native PS5 execution tested.\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "NS2 real NSO0 CPU JIT: FAILED: " << error.what() << '\n';

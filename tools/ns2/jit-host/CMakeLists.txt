@@ -37,8 +37,18 @@ target_include_directories(ns2_lse_jit_test BEFORE PRIVATE "${REPO}/vendor/encor
 target_link_libraries(ns2_lse_jit_test PRIVATE dynarmic fmt::fmt Threads::Threads)
 # Link the same maintained Dynarmic JIT to the cross-built *real* HOS
 # NSO0 text rather than testing only instruction-level synthetic snippets.
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+set(SVC_OWNER "${REPO}/vendor/encore-active/eden/src/core/hle/kernel")
+set(SVC_EXTRACTOR "${CMAKE_CURRENT_LIST_DIR}/extract_fixture_svc.py")
+set(SVC_FIXTURE_HEADER "${CMAKE_CURRENT_BINARY_DIR}/fixture_svc64.inc")
+add_custom_command(OUTPUT "${SVC_FIXTURE_HEADER}"
+    COMMAND "${Python3_EXECUTABLE}" "${SVC_EXTRACTOR}"
+        "${SVC_OWNER}/svc.cpp" "${SVC_OWNER}/svc.h" "${SVC_FIXTURE_HEADER}"
+    DEPENDS "${SVC_EXTRACTOR}" "${SVC_OWNER}/svc.cpp" "${SVC_OWNER}/svc.h"
+    VERBATIM)
 add_executable(ns2_public_nso_jit_test
-    "${CMAKE_CURRENT_LIST_DIR}/test_public_nso_jit.cpp")
+    "${CMAKE_CURRENT_LIST_DIR}/test_public_nso_jit.cpp" "${SVC_FIXTURE_HEADER}")
+target_include_directories(ns2_public_nso_jit_test PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(ns2_public_nso_jit_test BEFORE PRIVATE
     "${REPO}/vendor/encore-active/eden/src"
     "${REPO}/vendor/encore-active/eden/src")

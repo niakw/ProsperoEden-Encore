@@ -75,17 +75,17 @@ jobs:
         run: |
           cat > preview/notes.md <<'NOTES'
           # Eden Encore R457 — NS1 recovery test preview (2 December 2026)
-          
+
           **Pre-release for testing only — not a stable release.** Built for PS5 firmware 13.60. FC27 (Switch 1) has resumed booting and gameplay in a console test lasting approximately 8m48s; HUD update delays and micro-stutters remain. This is encouraging for NS1, not a guarantee of compatibility with every title. Switch 2 titles tested (Mario Kart World, Donkey Kong Bananza, Pokopia and Pokémon Legends Z-A Switch 2 Edition) still do not reach gameplay.
-          
+
           This preview preserves the exact native application compiled by [run 46803242146](https://github.com/niakw/ProsperoEden-Encore/actions/runs/46803242146). No new compilation, new runtime profile or source substitution.
           - Engine: `1f12f8ffebf02eaa2a0f10e91a13d5b7e5f99cce`
           - Vendor: `99747f5aa4ede3b3db971597ec0e616c560a9f1b`
           - TestBench: 42/42 source/component checks and 5/5 RADV source/component checks; not full guest execution.
           - Includes cumulative fixes to HLE/IPC reply publication and domain handling, GPU synchronization and lifetime, checked memory reads and active-source ownership.
-          
+
           **Installation:** Back up your existing saves and settings. Extract the single FTP ZIP and replace only the complete PPSA99008 application folder according to the [installation guide](https://github.com/niakw/ProsperoEden-Encore/blob/1f12f8ffebf02eaa2a0f10e91a13d5b7e5f99cce/INSTALL.md). Preserve your user-data directory; do not create or delete save folders just to upgrade. Verify SHA256SUMS. No games, keys or firmware are provided.
-          
+
           **Feedback requested:** Please retest your existing NS1 games, particularly the graphics-memory crash reported in #307. Report firmware, console model, title/version, renderer, settings, and whether the same scene crashes; if it does, attach sanitized logs. NS2 remains under development. The stable R1 release is unchanged.
           NOTES
       - name: Publish only the validated prerelease

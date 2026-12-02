@@ -271,7 +271,7 @@ print("P2_7_GPFIFO_PREFLIGHT_HOST_ALL_PASS",flush=True)
 sync_src=(ROOT/"vendor/encore-active/eden/src/core/hle/service/nvdrv/core/syncpoint_manager.cpp").read_text()
 lease_code=sync_src[ sync_src.index("void SyncpointManager::FreeSyncpoint("):sync_src.index("bool SyncpointManager::IsSyncpointAllocated(")]
 dma_src=(ROOT/"vendor/encore-active/eden/src/video_core/dma_pusher.cpp").read_text()
-resume_code=dma_src[dma_src.index("bool DmaPusher::ResumeNativeAcquire() {"):dma_src.index("#endif\n\nvoid DmaPusher::DispatchCalls()")]
+resume_code=dma_src[dma_src.index("bool DmaPusher::ResumeNativeInterlistFence() {"):dma_src.index("#endif\n\nvoid DmaPusher::DispatchCalls()")]
 wait_cpp=r'''
 #include <atomic>
 #include <cassert>
@@ -283,6 +283,7 @@ wait_cpp=r'''
 #include <stdexcept>
 #include <functional>
 #include <array>
+#include <exception>
 using u32=std::uint32_t;
 #define ASSERT(x) assert(x)
 struct SyncpointManager {
@@ -300,7 +301,17 @@ struct Counter {
     u32 GetHostSyncpointValue(u32 id) {assert(id==1); if(on_read) on_read(); return host;}
 };
 struct Host {Counter counter; Counter& GetSyncpointManager(){return counter;}};
-struct System {Host h; Host& Host1x(){return h;}};
+struct System {
+    Host h;
+    bool powered=true, shutting_down=false;
+    Host& Host1x(){return h;}
+    bool IsPoweredOn() const {return powered;}
+    bool IsShuttingDown() const {return shutting_down;}
+};
+namespace Eden {
+std::exception_ptr failure;
+std::exception_ptr PeekGpuFailure(){return failure;}
+}
 struct Channel {};
 namespace Service::Nvidia::Devices {
 struct NativeGpuChannelRegistry {
@@ -317,6 +328,10 @@ struct DmaPusher {
     Puller puller;std::queue<List> dma_pushbuffer;Channel channel_state;
     System system;Rasterizer raster;Rasterizer* rasterizer=&raster;
     unsigned cpu_unknown_resolutions{};
+    struct NativeInterlistFenceState {std::atomic<bool> complete{false};};
+    std::shared_ptr<NativeInterlistFenceState> native_interlist_fence;
+    bool signal_sync{};
+    bool ResumeNativeInterlistFence();
     bool ResumeNativeAcquire();
     void NoteNativeAcquireResolved(bool gpu_produced) {
         assert(!gpu_produced);
@@ -335,7 +350,21 @@ int main(){
     DmaPusher d;
     d.dma_pushbuffer.push({Wait{1,7,old}});
     d.system.h.counter.guest=99; d.system.h.counter.host=6;
+    auto fence=std::make_shared<DmaPusher::NativeInterlistFenceState>();
+    d.native_interlist_fence=fence;
+    d.signal_sync=true;
+    assert(!d.ResumeNativeAcquire() && d.raster.polls==0);
+    d.system.shutting_down=true;
+    assert(!d.ResumeNativeAcquire() && d.signal_sync);
+    d.system.shutting_down=false;
+    Eden::failure=std::make_exception_ptr(std::runtime_error("controlled failure"));
+    bool failed=false;
+    try {d.ResumeNativeAcquire();} catch(const std::runtime_error&){failed=true;}
+    assert(failed && d.native_interlist_fence==fence && d.raster.polls==0);
+    Eden::failure=nullptr;
+    fence->complete.store(true,std::memory_order_release);
     assert(!d.ResumeNativeAcquire() && d.raster.polls==1);
+    assert(!d.native_interlist_fence && !d.signal_sync);
     d.puller.ready=false;
     assert(!d.ResumeNativeAcquire() && d.raster.polls==1);
     d.puller.ready=true;d.system.h.counter.host=7;

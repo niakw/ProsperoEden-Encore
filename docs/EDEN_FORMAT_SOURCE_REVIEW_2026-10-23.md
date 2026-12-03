@@ -198,3 +198,8 @@ Candidat vendor `9024221f682012f8fd5d22e9092a92ae0b99bddd`. `AppLoader_NX::Impl:
 ### 3 décembre 2026 — origine de la section de code KIP
 
 Candidat vendor `039ad9c16d2b76cb90f6ca51758afc6a41529dbd`. `BuildKipCodeSet` refuse désormais un offset texte non nul, conformément à l'invariant `start_address == 0` de [Atmosphère, MakeCreateProcessParameter](https://github.com/Atmosphere-NX/Atmosphere/blob/6b0c077b4c608a3a2ee712b8dc35fee87ceb62e8/libraries/libmesosphere/source/kern_k_initial_process_reader.cpp). Témoin local des helpers exacts FNV-1a 63e41aef → 9d9e0261, objets KIP/CodeSet simulés : GCC et Clang O0/O2 UBSan -Werror, ancien 28/32, nouveau 32/32. Huit scénarios par configuration, incluant BSS, section vide, chevauchement et origine texte. Pas de modification des métadonnées ni des permissions KProcess ; pas de validation intégrée ou PS5.
+
+
+### 3 décembre 2026 — cohérence des flags d'architecture KIP
+
+Candidat vendor `5019481c9c840002360e470a48b260c27da89c64`. Le constructeur KIP refuse désormais la combinaison exécutable 32 bits / espace d'adressage 64 bits, conformément à [Atmosphère, MakeCreateProcessParameter](https://github.com/Atmosphere-NX/Atmosphere/blob/6b0c077b4c608a3a2ee712b8dc35fee87ceb62e8/libraries/libmesosphere/source/kern_k_initial_process_reader.cpp#L190). Témoin local du constructeur exact FNV-1a 2484c80b → 9447f77b, VFS simulé, en-têtes KIP de 256 octets et sections non compressées : GCC/Clang O0/O2 UBSan -Werror, ancien 24/32, nouveau 32/32 (huit combinaisons par configuration, flags 0x10 et 0x30 désormais rejetés). Aucune modification du chemin KProcess, des capacités ou permissions ; validation intégrée et PS5 non effectuée.

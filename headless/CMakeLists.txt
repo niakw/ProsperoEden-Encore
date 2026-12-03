@@ -2485,6 +2485,11 @@ set(EDEN_HOST_VULKAN OFF)
 if(NOT PS5_NATIVE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(EDEN_HOST_VULKAN ON)
     find_package(X11 REQUIRED)
+    find_package(Vulkan REQUIRED)
+    # The upstream desktop frontends own VMA; headless must supply exactly
+    # one real implementation to all consumers of the portable video_core.
+    list(APPEND video_sources "${EDEN_PORT_DIR}/vulkan_allocator.cpp")
+    target_link_libraries(video_core PRIVATE Vulkan::Vulkan)
     # Reuse the same graphics policy headers as the native Vulkan target.
     # This is an include dependency only; no native WSI or driver is selected.
     target_include_directories(video_core PRIVATE "${PORT_ROOT}/extras/graphics")
@@ -4727,6 +4732,11 @@ include("${CMAKE_CURRENT_LIST_DIR}/nup_v1_runtime.cmake")
 # P2.4 Native Task/Mesh shaders: maintained compiler units and ABI headers.
 # Shared shader ABI for NS1/NS2: no alternate emulator mode and no runtime
 # patch generation. Existing Maxwell paths retain their legacy behavior.
+if(EDEN_HOST_VULKAN AND NOT EDEN_SHARED_NS2_SPIRV_COMPILER)
+    # The canonical SPIR-V emitter already calls these real Mesh/ISBE owners.
+    target_sources(shader_recompiler PRIVATE
+        "${PORT_ROOT}/vendor/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_mesh.cpp")
+endif()
 if(EDEN_SHARED_NS2_SPIRV_COMPILER)
     set(EDEN_NATIVE_TASK_MESH_ROOT
         "${PORT_ROOT}/vendor/encore-active/eden/src")

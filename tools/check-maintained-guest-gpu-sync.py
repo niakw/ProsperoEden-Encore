@@ -1394,6 +1394,10 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
         base = expected(kind, dev)
         expected_owner = (apply_reviewed_kepler_bounds(apply_reviewed_native_gpfifo_replay(expected_dma_unified(base))) if not dev else expected_dma_unified(base)) if kind == "dma" else base
         actual_owner = (ACTIVE / path).read_text()
+        if path == "dma_pusher.cpp" and git_blob(actual_owner) == "3691612111408d8081a20470bcc264ff73bfba8d":
+            # Reverse only the reviewed coherent live-read restart.
+            actual_owner = once(actual_owner, "            require_native_submission_lease();\n            // SafeRead can materialize a discontiguous guest range in scratch\n            // storage before an inline CPU acquire observes its release.\n            // Treat that command image like a submit-time snapshot: stop at\n            // the acquire and fetch the unconsumed suffix again coherently.\n            native_using_snapshot = native_channel;\n            ProcessCommands(std::span<const CommandHeader>{\n                headers.data(), headers.size()}.subspan(command_resume_offset));\n            native_using_snapshot = false;\n            if (native_snapshot_restart) {\n                native_snapshot_restart = false;\n                return true;\n            }\n#else\n            ProcessCommands(headers);\n#endif", "            require_native_submission_lease();\n            ProcessCommands(std::span<const CommandHeader>{\n                headers.data(), headers.size()}.subspan(command_resume_offset));\n#else\n            ProcessCommands(headers);\n#endif")
+            assert git_blob(actual_owner) == "b36ea9bc379a0c24ec5a52dd0cdcab4456309f48"
         if path == "dma_pusher.cpp" and git_blob(actual_owner) == "b36ea9bc379a0c24ec5a52dd0cdcab4456309f48":
             # Reverse only the reviewed post-acquire snapshot refresh.
             start = actual_owner.index("#ifdef PS5_NATIVE\nvoid DmaPusher::RefreshQueuedNativeSnapshots()")

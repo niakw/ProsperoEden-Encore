@@ -162,6 +162,12 @@ def git_blob_text(source):
     return hashlib.sha1(b'blob '+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
 
 dma_receipt=dma_owner.read_text()
+if git_blob_text(dma_receipt) == '3691612111408d8081a20470bcc264ff73bfba8d':
+    # Reverse only the coherent live-read restart on the audit copy.
+    live_restart="            require_native_submission_lease();\n            // SafeRead can materialize a discontiguous guest range in scratch\n            // storage before an inline CPU acquire observes its release.\n            // Treat that command image like a submit-time snapshot: stop at\n            // the acquire and fetch the unconsumed suffix again coherently.\n            native_using_snapshot = native_channel;\n            ProcessCommands(std::span<const CommandHeader>{\n                headers.data(), headers.size()}.subspan(command_resume_offset));\n            native_using_snapshot = false;\n            if (native_snapshot_restart) {\n                native_snapshot_restart = false;\n                return true;\n            }\n#else\n            ProcessCommands(headers);\n#endif"
+    assert dma_receipt.count(live_restart)==1
+    dma_receipt=dma_receipt.replace(live_restart,"            require_native_submission_lease();\n            ProcessCommands(std::span<const CommandHeader>{\n                headers.data(), headers.size()}.subspan(command_resume_offset));\n#else\n            ProcessCommands(headers);\n#endif",1)
+    assert git_blob_text(dma_receipt)=='b36ea9bc379a0c24ec5a52dd0cdcab4456309f48'
 if git_blob_text(dma_receipt) == 'b36ea9bc379a0c24ec5a52dd0cdcab4456309f48':
     start=dma_receipt.index("#ifdef PS5_NATIVE\nvoid DmaPusher::RefreshQueuedNativeSnapshots()")
     end=dma_receipt.index("void DmaPusher::BindRasterizer(",start)

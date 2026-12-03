@@ -209,10 +209,11 @@ hdr=(owner/"dma_pusher.h").read_text()
 def section(src,begin,end):
     start=src.index(begin)
     return src[start:src.index(end,start)]
-helper=section(source,"#ifdef PS5_NATIVE\nvoid DmaPusher::RefreshQueuedNativeSnapshots()","void DmaPusher::BindRasterizer(")
+dma_source=(owner/"dma_pusher.cpp").read_text()
+helper=section(dma_source,"#ifdef PS5_NATIVE\nvoid DmaPusher::RefreshQueuedNativeSnapshots()","void DmaPusher::BindRasterizer(")
 queue=section(hdr,"    struct CommandQueue : std::queue<CommandList> {","    std::size_t dma_pushbuffer_subindex")
 push=section(hdr,"    void Push(CommandList&& entries) {","\n    void DispatchCalls();")
-hook=section(source,"    if (native_snapshot_refresh_pending) {","#endif\n\n    CommandList& command_list")
+hook=section(dma_source,"    if (native_snapshot_refresh_pending) {","#endif\n\n    CommandList& command_list")
 note=section(hdr,"    void NoteNativeAcquireResolved(bool gpu_produced) noexcept {","\n    // Fatal native GPU")
 fixture=r'''
 #include <algorithm>
@@ -328,3 +329,87 @@ with tempfile.TemporaryDirectory(prefix="encore-native-resnapshot-") as tmp:
                 assert built.returncode==0,built.stderr
                 subprocess.run([str(exe)],check=True,timeout=20)
                 print("NATIVE_GPFIFO_RESNAPSHOT_PASS",cc,opt,profile,flush=True)
+
+
+# Compile the actual SafeRead branch and decoder. A discontiguous read
+# materializes scratch before the immediate acquire observes CPU release.
+# Re-enter only the unconsumed suffix, with no replay of the semaphore.
+safe_start=dma_source.index("            require_native_submission_lease();",dma_source.index("GuestMemoryFlags::SafeRead>headers"))
+safe_end=dma_source.index("#endif",safe_start)+len("#endif")
+safe_branch=dma_source[safe_start:safe_end]
+decoder=section(dma_source,"void DmaPusher::ProcessCommands(","// NVN2 may split one register-write payload").rstrip()
+live_fixture=r'''
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <queue>
+#include <span>
+#include <stdexcept>
+#include <vector>
+using u32=std::uint32_t;using u64=std::uint64_t;using s64=std::int64_t;
+enum class SubmissionMode:u32 {Increasing,NonIncreasing,Inline,IncreaseOnce};
+struct CommandHeader {u32 argument{},method{},subchannel{},arg_count{};SubmissionMode mode{SubmissionMode::Inline};};
+struct ChannelState {bool native=true;};
+namespace Service::Nvidia::Devices {struct NativeGpuChannelRegistry {static NativeGpuChannelRegistry& Instance(){static NativeGpuChannelRegistry r;return r;}bool IsNative(const ChannelState* s){return s->native;}};}
+struct System {bool stop=false;bool IsShuttingDown(){return stop;}bool IsPoweredOn(){return !stop;}};
+struct List {std::shared_ptr<std::atomic_bool> native_submission_lease;};
+struct DmaPusher {
+    System system;ChannelState channel_state;std::queue<List> dma_pushbuffer;
+    struct {u32 method{},method_count{},subchannel{};bool non_incrementing{},is_last_call{};u64 dma_get{},dma_word_offset{};} dma_state;
+    static constexpr u32 non_puller_methods=0x40;
+    bool dma_increment_once{},native_snapshot_resume_safe{},native_using_snapshot{},native_snapshot_restart{},native_snapshot_refresh_pending{};
+    std::atomic<u64> native_snapshot_epoch{1};size_t command_resume_offset{};
+    bool pending{},gpu_producer{},copy=true;
+    unsigned acquire_count{},reads{};std::vector<u32> executed;
+    std::array<CommandHeader,3> ring{{{0,0x1b,0,1},{0,0x80,0,2},{0,0x81,0,3}}};
+    bool HasPendingNativeAcquire(){return pending;}
+    [[noreturn]] void FailNativeSubmission(const char* x){throw std::runtime_error(x);}
+    void SetState(const CommandHeader& h){dma_state.method=h.method;dma_state.method_count=h.arg_count;}
+    void CallMethod(u32 x){if(dma_state.method==0x1b){++acquire_count; if(channel_state.native){ring[1].arg_count=22; if(!pending)NoteNativeAcquireResolved(gpu_producer);}}else executed.push_back(x);}
+    void CallMultiMethod(const u32* x,u32 n){for(u32 i=0;i<n;++i)CallMethod(x[i]);}
+    void ProcessCommands(std::span<const CommandHeader> commands);
+__NOTE__
+    bool StepBoundary(){
+        if(pending||dma_pushbuffer.empty()||system.stop)return false;
+        auto scratch=ring;++reads;
+        const std::span<const CommandHeader> headers=copy?std::span<const CommandHeader>{scratch}:std::span<const CommandHeader>{ring};
+#ifdef PS5_NATIVE
+        [[maybe_unused]] const bool native_channel=channel_state.native;
+        const auto require_native_submission_lease=[&]{if(auto& l=dma_pushbuffer.front().native_submission_lease;l&&!l->load())FailNativeSubmission("revoked");};
+__SAFE__
+        if(HasPendingNativeAcquire())return false;
+        command_resume_offset=0;dma_pushbuffer.pop();return true;
+    }
+};
+__DECODER__
+static DmaPusher* init(DmaPusher& p,bool native=true){p.channel_state.native=native;p.dma_pushbuffer.push({native?std::make_shared<std::atomic_bool>(true):nullptr});return &p;}
+int main(){
+#ifdef PS5_NATIVE
+    for(bool copy:{false,true}){
+        DmaPusher p;init(p);p.copy=copy;
+        assert(p.StepBoundary());assert(p.command_resume_offset==1&&p.executed.empty()&&p.acquire_count==1&&!p.native_snapshot_restart&&!p.native_using_snapshot);
+        assert(p.StepBoundary());assert((p.executed==std::vector<u32>{22,3}));assert(p.acquire_count==1&&p.reads==2&&p.dma_pushbuffer.empty());
+    }
+    {DmaPusher p;init(p);p.gpu_producer=true;assert(p.StepBoundary());assert((p.executed==std::vector<u32>{2,3}));assert(p.reads==1&&p.dma_pushbuffer.empty());}
+    {DmaPusher p;init(p,false);assert(p.StepBoundary());assert((p.executed==std::vector<u32>{2,3}));assert(p.reads==1&&p.dma_pushbuffer.empty());}
+#else
+    {DmaPusher p;init(p,false);assert(p.StepBoundary());assert((p.executed==std::vector<u32>{2,3}));assert(p.reads==1&&p.dma_pushbuffer.empty());}
+#endif
+}
+'''.replace("__NOTE__",note).replace("__SAFE__",safe_branch).replace("__DECODER__",decoder)
+with tempfile.TemporaryDirectory(prefix="encore-native-saferead-resume-") as tmp:
+    path=Path(tmp)/"live.cpp";path.write_text(live_fixture)
+    for cc in compilers:
+        for opt in ("-O0","-O2"):
+            for profile in ([],["-DPS5_NATIVE"]):
+                exe=Path(tmp)/"live"
+                built=subprocess.run([cc,"-std=c++20",opt,*profile,"-Wall","-Wextra","-Werror",
+                                      "-fsanitize=undefined","-fno-sanitize-recover=all",
+                                      str(path),"-o",str(exe)],capture_output=True,text=True,timeout=60)
+                assert built.returncode==0,built.stderr
+                subprocess.run([str(exe)],check=True,timeout=20)
+                print("NATIVE_GPFIFO_COHERENT_RESTART_PASS",cc,opt,profile,flush=True)

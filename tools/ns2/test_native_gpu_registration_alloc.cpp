@@ -161,6 +161,28 @@ int main() {
                                                  wait_va,word));
     assert(!processes.ConsumeSemaphoreWaiterLatch(*process_ticket,&channel,channel_generation,
                                                   wait_va,word));
+    // VI2's advisory producer classification follows the same backing word
+    // as the latch, but exact-VA accounting and retired provenance stay separate.
+    constexpr std::uint64_t idle_va=0x81000, alias_va=0x83000, shared_word=0x91000;
+    assert(!processes.HasPendingGpuSemaphoreRelease(*process_ticket,idle_va,shared_word));
+    assert(processes.BeginGpuSemaphoreRelease(*process_ticket,idle_va,shared_word));
+    processes.EndGpuSemaphoreRelease(*process_ticket,idle_va,shared_word);
+    assert(processes.BeginGpuSemaphoreRelease(*process_ticket,alias_va,shared_word));
+    assert(processes.HasPendingGpuSemaphoreRelease(*process_ticket,alias_va,shared_word));
+    assert(processes.HasPendingGpuSemaphoreRelease(*process_ticket,idle_va,shared_word));
+    assert(!processes.HasPendingGpuSemaphoreRelease(*process_ticket,idle_va,shared_word+4));
+    assert(!processes.HasPendingGpuSemaphoreRelease(*other_ticket,idle_va,shared_word));
+    assert(!processes.HasPendingGpuSemaphoreRelease({&process,other_ticket->generation},idle_va,shared_word));
+    assert(!processes.IsGpuProducedSemaphoreValue(*process_ticket,idle_va,shared_word,0));
+    assert(processes.BeginGpuSemaphoreRelease(*process_ticket,idle_va,shared_word));
+    processes.EndGpuSemaphoreRelease(*process_ticket,idle_va,shared_word);
+    assert(processes.HasPendingGpuSemaphoreRelease(*process_ticket,idle_va,shared_word));
+    processes.EndGpuSemaphoreRelease(*process_ticket,alias_va,shared_word);
+    assert(!processes.HasPendingGpuSemaphoreRelease(*process_ticket,idle_va,shared_word));
+    assert(!processes.HasPendingGpuSemaphoreRelease(*process_ticket,alias_va,shared_word));
+    assert(processes.BeginGpuSemaphoreRelease(*other_ticket,alias_va,shared_word));
+    assert(!processes.HasPendingGpuSemaphoreRelease(*process_ticket,idle_va,shared_word));
+    processes.EndGpuSemaphoreRelease(*other_ticket,alias_va,shared_word);
     processes.Unregister(&other_process);
     channels.Unbind(&channel);
     processes.Unregister(&process);

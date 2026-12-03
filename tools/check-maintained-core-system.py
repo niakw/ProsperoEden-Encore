@@ -232,7 +232,9 @@ for native in (False, True):
 # order directly rather than replaying an incomplete historical reverse chain.
 ns2 = (root / "vendor/encore-active/eden/src/core/core.cpp").read_text()
 # 20d278d9: release SM GPU factories before Services while kernel lives.
-assert git_blob(ns2) == "b9cf51414004b284eab9bce162d668e7f456ee4e", (
+# NRO target declaration and extracted NSP/NAX pre-kernel selection;
+# the complete shutdown and following source are byte-identical to the prior owner.
+assert git_blob(ns2) == "602f7740940bb38e44020691e753be1b9dbd814b", (
     "reviewed current NS2 Core source drift")
 ns2_shutdown = ns2.split("    void ShutdownMainProcess() {", 1)[1].split(
     "\n    bool IsShuttingDown()", 1)[0]

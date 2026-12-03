@@ -2891,6 +2891,9 @@ int main(int argc, char** argv) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(4));
                     }
                 });
+#ifdef EDEN_HOST_VULKAN
+                bool host_capture_suspend_failed = false;
+#endif
                 {
                     std::unique_lock lock(completion->mutex);
                     constexpr unsigned stop_delays_ms[] = {0, 1, 10, 100, 1000, 30000};
@@ -2997,6 +3000,22 @@ int main(int argc, char** argv) {
                     passed(return_to_menu ? "shortcut_return_to_menu" :
                         guest_exited ? "guest_exit_callback" : !completion->guest_fault.empty() ? "guest_fault" :
                         completion->captured ? "game_capture_shutdown" : "game_observation_complete");
+#ifdef EDEN_HOST_VULKAN
+                    const bool captured_stop = host_vulkan && completion->captured &&
+                        !guest_exited && !return_to_menu && !completion->failure &&
+                        completion->guest_fault.empty();
+                    if (captured_stop) {
+                        // This host witness deliberately stops after a completed readback.
+                        // Request guest-process suspension before the ordinary teardown
+                        // starts rejecting IPC replies. Do not pause timing or wait for
+                        // GPU producers; the normal shutdown still cancels and joins them.
+                        lock.unlock();
+                        auto* process = system.ApplicationProcess();
+                        host_capture_suspend_failed = !process ||
+                            !process->SetActivity(system.Kernel(),
+                                                  Kernel::Svc::ProcessActivity::Paused).IsSuccess();
+                    }
+#endif
                 }
 #if defined(EDEN_DEV_PROFILE) && defined(PS5_NATIVE)
                 Eden::Stall::DisarmGame(); // game wait ended; no false alerts during teardown
@@ -3080,6 +3099,8 @@ int main(int argc, char** argv) {
 #endif
 #ifdef EDEN_HOST_VULKAN
                 if (host_vulkan) {
+                    if (host_capture_suspend_failed)
+                        throw std::runtime_error("Could not suspend guest after Linux Vulkan capture");
                     bool inverted{};
                     {
                         std::lock_guard lock(completion->mutex);

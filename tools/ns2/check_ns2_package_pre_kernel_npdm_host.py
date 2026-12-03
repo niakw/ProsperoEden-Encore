@@ -13,6 +13,12 @@ begin="[[nodiscard]] bool IsSwitch2LaunchProgram("
 end="\n} // namespace"
 assert source.count(begin)==1
 helper=begin+source.split(begin,1)[1].split(end,1)[0]
+nro_source=(ROOT/"vendor/encore-active/eden/src/core/loader/nro.cpp").read_text()
+nro_begin="static bool NroTargetsSwitch2("
+nro_end="bool AppLoader_NRO::IsSwitch2Nro("
+assert nro_source.count(nro_begin)==1 and nro_source.count(nro_end)==1
+nro_parser=nro_begin+nro_source.split(nro_begin,1)[1].split(nro_end,1)[0]
+assert "Loader::AppLoader_NRO::IsSwitch2Nro(file)" in helper
 # PS5 library launches loose ExeFS by ".../exefs/main". Generation detection
 # must resolve main.npdm from that launched file's VFS parent before the kernel.
 assert 'Common::SplitPath(filepath, &launch_dir, &launch_filename, nullptr);' in source
@@ -26,6 +32,7 @@ for required in ("Loader::FileType::NSP","Loader::FileType::XCI",
     assert required in helper
 
 cpp=r"""
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -33,13 +40,22 @@ cpp=r"""
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <span>
 #include <string>
 #include <utility>
+#include <vector>
 using u64=std::uint64_t;
 using u8=std::uint8_t;
+using u32=std::uint32_t;
+namespace Common {
+constexpr u32 MakeMagic(char a,char b,char c,char d) {
+    return u32(u8(a)) | (u32(u8(b)) << 8) | (u32(u8(c)) << 16) | (u32(u8(d)) << 24);
+}
+}
+__NRO_PARSER__
 namespace Loader {
 enum class ResultStatus { Success, Error };
-enum class FileType { Error, Unknown, NSP, XCI, NCA, NX };
+enum class FileType { Error, Unknown, NSP, XCI, NCA, NX, NRO };
 }
 namespace FileSys {
 struct Dir; struct File;
@@ -52,6 +68,7 @@ struct File {
     VirtualFile program{},secure{};
     bool valid{true},is_second{},throwing{},late_error{},nup{},nup_mounted{true},nx{};
     u8 nx_platform{};
+    std::vector<u8> nro_bytes;
     std::size_t GetSize() const { return 256; }
     u64 title{0x100};
     VirtualDir GetContainingDirectory() const { return directory; }
@@ -111,6 +128,14 @@ FileType IdentifyFile(const FileSys::VirtualFile& file) {
     if (file->throwing) throw std::runtime_error("bad container");
     return file->kind;
 }
+struct AppLoader_NRO {
+    static FileType IdentifyType(const FileSys::VirtualFile& file) {
+        return file && file->kind == FileType::NRO ? FileType::NRO : FileType::Error;
+    }
+    static bool IsSwitch2Nro(const FileSys::VirtualFile& file) {
+        return file && NroTargetsSwitch2(file->nro_bytes, file->nro_bytes.size());
+    }
+};
 struct AppLoader_NX {
     struct ProgramPlatform { u64 program_id; u8 platform; };
     static FileType IdentifyType(const FileSys::VirtualFile& file) {
@@ -181,6 +206,32 @@ int main() {
     assert(!IsSwitch2LaunchProgram(nx,{},0x400,0));
     nx->nx=false;
     assert(!IsSwitch2LaunchProgram(nx,{},0x400,0));
+    // Real NRO parser over synthetic startup records. An adjacent NS2
+    // NPDM must not override a legacy NRO's own declared target.
+    auto nro=std::make_shared<File>();nro->kind=Loader::FileType::NRO;
+    nro->directory=dir2;
+    nro->nro_bytes.resize(0x1000);
+    const auto put=[&](size_t at,u32 word) {
+        for (unsigned i=0;i<4;++i) nro->nro_bytes.at(at+i)=u8(word>>(8*i));
+    };
+    put(4,0x100);
+    put(0x10,Common::MakeMagic('N','R','O','0'));
+    put(0x18,0x1000);
+    put(0x24,0x1000);
+    put(0x100,Common::MakeMagic('M','O','D','0'));
+    put(0x11c,Common::MakeMagic('L','N','Y','0'));
+    put(0x128,Common::MakeMagic('L','N','Y','1'));
+    put(0x134,Common::MakeMagic('L','N','Y','2'));
+    put(0x140,Common::MakeMagic('O','U','N','0'));
+    put(0x144,2);put(0x148,1);
+    assert(IsSwitch2LaunchProgram(nro,{},0,0));
+    put(0x144,1);
+    assert(!IsSwitch2LaunchProgram(nro,{},0,0));
+    put(0x144,2);put(0x148,2);
+    assert(!IsSwitch2LaunchProgram(nro,{},0,0));
+    put(0x148,1);
+    put(0x140,0);
+    assert(!IsSwitch2LaunchProgram(nro,{},0,0));
     auto old=std::make_shared<File>();old->directory=dir1;
     assert(!IsSwitch2LaunchProgram(old,{},0,0));
     prog->exefs=dir1;
@@ -212,7 +263,7 @@ int main() {
     assert(IsSwitch2LaunchProgram(card,{},0x200,0));
     std::puts("P1_1_NS2_PREKERNEL_CONTAINER_NPDM_PASS");
 }
-""".replace("__HELPER__",helper)
+""".replace("__HELPER__",helper).replace("__NRO_PARSER__",nro_parser)
 env=os.environ.copy()
 sdk=Path("/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk")
 if sdk.is_dir():env["SDKROOT"]=str(sdk)

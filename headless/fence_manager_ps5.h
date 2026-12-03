@@ -129,7 +129,11 @@ public:
 
     void SignalSyncPoint(u32 value) {
         if (auto failure = ::Eden::PeekGpuFailure()) std::rethrow_exception(failure);
-        std::function<void()> func([this, value] { syncpoint_manager.IncrementHost(value); });
+        std::function<void()> func(
+            [this, value, lease = syncpoint_manager.CaptureGpuRetirement(value)] {
+                (void)lease;
+                syncpoint_manager.IncrementHost(value);
+            });
         syncpoint_manager.IncrementGuest(value);
         SignalFence(std::move(func));
     }
@@ -186,7 +190,10 @@ public:
             CommitAsyncFlushes();
             TFence new_fence = CreateFence(false);
             std::function<void()> retire(
-                [this, value] { syncpoint_manager.IncrementHost(value); });
+                [this, value, lease = syncpoint_manager.CaptureGpuRetirement(value)] {
+                    (void)lease;
+                    syncpoint_manager.IncrementHost(value);
+                });
             if constexpr (can_async_check) queue_lock.lock();
             if (auto failure = ::Eden::PeekGpuFailure()) std::rethrow_exception(failure);
             uncommitted_operations.emplace_back(std::move(retire));

@@ -598,7 +598,8 @@ assert "std::queue<PendingFence> fences;" in fences and "pending_operations" not
 assert "current_operations.swap(fences.front().operations);" in fences
 assert "force_wait || entry.strict || ShouldWait()" in fences
 assert strict_native.count("syncpoint_manager.IncrementHost(value)") == 1
-assert "[this, value] { syncpoint_manager.IncrementHost(value); }" in strict_native
+assert "lease = syncpoint_manager.CaptureGpuRetirement(value)" in strict_native
+assert fences.count("lease = syncpoint_manager.CaptureGpuRetirement(value)") == 2
 assert "::Eden::RecordGpuFailure(std::current_exception());" in strict_native
 native_fence = fences.split("    void SignalNativeFence(std::function<void()>&& complete) {", 1)[1].split("\n    // Native Ampere completion", 1)[0]
 assert "CreateFence(false)" in native_fence
@@ -630,7 +631,15 @@ print("ENCORE_FORCED_FENCE_RETIREMENT_POLICY_SOURCE_PASS")
 
 # Compile the complete selected FenceManager with minimal backend contracts.
 # Faults before QueueFence must latch the same fatal state as queue failures.
+host1x_header = (ROOT / "vendor/encore-active/eden/src/video_core/host1x/syncpoint_manager.h").read_text()
+lease_start = host1x_header.index("    // Keep an ID unavailable to NVDRV")
+lease_end = host1x_header.index("    u32 GetGuestSyncpointValue(", lease_start)
+lease = host1x_header[lease_start:lease_end]
+member_start = host1x_header.index("    std::shared_ptr<std::array<std::atomic<u32>, NUM_MAX_SYNCPOINTS>> gpu_retirement_counts")
+member_end = host1x_header.index("    std::array<std::atomic<u32>, NUM_MAX_SYNCPOINTS> syncpoints_guest", member_start)
+member = host1x_header[member_start:member_end]
 publish_cpp = r"""
+#include <array>
 #include <cassert>
 #include <atomic>
 #include <chrono>
@@ -663,7 +672,11 @@ struct RasterizerInterface {
 }
 namespace Tegra {
 namespace Host1x {
-struct SyncpointManager {
+class SyncpointManager {
+public:
+    static constexpr size_t NUM_MAX_SYNCPOINTS=192;
+__LEASE__
+__MEMBER__
     std::atomic<unsigned> guest{},host{};
     void IncrementGuest(u32){++guest;}
     void IncrementHost(u32){++host;}
@@ -697,12 +710,13 @@ template<bool Async>struct Manager final:VideoCommon::FenceManager<Traits<Async>
     using F=std::shared_ptr<Fence>;
     unsigned creates{},queues{};
     bool fail_create{},fail_queue{};
+    std::atomic_bool hold_retirement{};
     Manager(VideoCore::RasterizerInterface& r,Tegra::GPU& g,Cache& t,Cache& b,Cache& q):Base(r,g,t,b,q){}
     ~Manager() override {this->StopFenceThread();}
     F CreateFence(bool stub) override {++creates;if(fail_create)throw std::runtime_error("create");return std::make_shared<Fence>(stub);}
     void QueueFence(F&) override {++queues;if(fail_queue)throw std::runtime_error("queue");}
     bool IsFenceSignaled(F&) const override{return true;}
-    void WaitFence(F&) override{}
+    void WaitFence(F&) override{while(hold_retirement.load(std::memory_order_acquire))std::this_thread::yield();}
 };
 template<class F>void expect_failure(F&& f){bool caught=false;try{f();}catch(const std::runtime_error&){caught=true;}assert(caught);}
 template<bool Async>void run() {
@@ -751,8 +765,31 @@ template<bool Async>void run() {
     }
     Eden::ResetGpuFailureForTitle();
 }
-int main(){run<false>();run<true>();}
-"""
+template<bool Async>void lease_test(){
+    for(bool native:{false,true}){
+        Eden::ResetGpuFailureForTitle();
+        VideoCore::RasterizerInterface r;Tegra::GPU g;Cache t,b,q;
+        {
+            Manager<Async> m(r,g,t,b,q);
+            m.hold_retirement=true;
+            if(native)m.SignalNativeSyncPoint(3);else m.SignalSyncPoint(3);
+            assert(g.h.sync.guest==1&&g.h.sync.host==0);
+            assert(g.h.sync.HasPendingGpuRetirement(3));
+            m.hold_retirement=false;
+            m.WaitPendingFences(true);
+        }
+        assert(g.h.sync.host==1&&!g.h.sync.HasPendingGpuRetirement(3));
+        Eden::ResetGpuFailureForTitle();
+        {
+            Manager<Async> m(r,g,t,b,q);m.fail_queue=true;
+            expect_failure([&]{m.SignalNativeSyncPoint(4);});
+        }
+        assert(!g.h.sync.HasPendingGpuRetirement(4)&&g.h.sync.host==1);
+    }
+    Eden::ResetGpuFailureForTitle();
+}
+int main(){run<false>();run<true>();lease_test<false>();lease_test<true>();}
+""".replace("__LEASE__",lease).replace("__MEMBER__",member)
 with tempfile.TemporaryDirectory(prefix="encore-fence-publication-") as tmp:
     d=Path(tmp)
     # The test provides only the external type contracts. The header and
@@ -768,4 +805,4 @@ with tempfile.TemporaryDirectory(prefix="encore-fence-publication-") as tmp:
             "-fsanitize=address,undefined","-fno-sanitize-recover=all",
             "-I",str(d),"-I",str(ROOT/"headless"),str(src),"-o",str(exe)],check=True,timeout=70)
         subprocess.run([str(exe)],check=True,timeout=20)
-print("ENCORE_FENCE_PUBLICATION_FATAL_PASS stages=5 signals=3 pop_stages=3 sync_async=2 O0_O2=2")
+print("ENCORE_FENCE_PUBLICATION_FATAL_PASS stages=5 signals=3 pop_stages=3 sync_async=2 O0_O2=2 retirement_lease=1")

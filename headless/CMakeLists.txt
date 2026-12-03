@@ -2488,6 +2488,29 @@ if(NOT PS5_NATIVE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # Reuse the same graphics policy headers as the native Vulkan target.
     # This is an include dependency only; no native WSI or driver is selected.
     target_include_directories(video_core PRIVATE "${PORT_ROOT}/extras/graphics")
+    # The canonical BlitImageHelper consumes the same two X8D24 shaders as
+    # the native renderer. Generate them here without loading PS5 overlays.
+    find_program(EDEN_HOST_X8D24_GLSLANG NAMES glslangValidator REQUIRED)
+    set(EDEN_HOST_X8D24_DIR "${PORT_BUILD_DIR}/include/video_core/host_shaders")
+    set(EDEN_HOST_X8D24_HEADERS)
+    foreach(shader IN ITEMS convert_abgr8_to_x8d24 convert_x8d24_to_abgr8)
+        string(TOUPPER "${shader}_frag_spv" variable_name)
+        set(header "${EDEN_HOST_X8D24_DIR}/${shader}_frag_spv.h")
+        add_custom_command(
+            OUTPUT "${header}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${EDEN_HOST_X8D24_DIR}"
+            COMMAND "${EDEN_HOST_X8D24_GLSLANG}" -V --target-env spirv1.3
+                    "-I${EDEN_PORT_DIR}" -DUseUniformBlock=1
+                    --variable-name "${variable_name}" -o "${header}"
+                    "${EDEN_PORT_DIR}/${shader}.frag"
+            DEPENDS "${EDEN_PORT_DIR}/${shader}.frag"
+                    "${EDEN_PORT_DIR}/x8d24_conversion.glsl"
+            VERBATIM)
+        list(APPEND EDEN_HOST_X8D24_HEADERS "${header}")
+    endforeach()
+    add_custom_target(eden-host-x8d24-spv DEPENDS ${EDEN_HOST_X8D24_HEADERS})
+    add_dependencies(video_core eden-host-x8d24-spv)
+    target_include_directories(video_core PRIVATE "${PORT_BUILD_DIR}/include")
 endif()
 if(NOT EDEN_PS5_VULKAN)
     if(NOT EDEN_HOST_VULKAN)

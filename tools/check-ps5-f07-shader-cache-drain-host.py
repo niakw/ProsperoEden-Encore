@@ -56,6 +56,8 @@ cpp=r"""
 #include <cassert>
 #include <cstddef>
 #include <functional>
+#include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -71,8 +73,19 @@ struct Worker {
         drained=true;
     }
 };
+struct MockPipeline {
+    bool cancelled{};
+    void CancelOptionalOptimization(){cancelled=true;}
+    ~MockPipeline(){
+#ifdef PS5_NATIVE
+        assert(cancelled);
+#endif
+    }
+};
 class PipelineCache {
 public:
+    std::map<unsigned,std::unique_ptr<MockPipeline>> graphics_cache;
+    MockPipeline* current_pipeline{};
     Worker workers;
     Worker serialization_thread;
     bool use_vulkan_pipeline_cache{true};
@@ -82,6 +95,7 @@ public:
     void SerializeVulkanPipelineCache(const std::string&, int, unsigned) {
 #ifdef PS5_NATIVE
         assert(serialization_thread.drained);
+        assert(graphics_cache.empty() && current_pipeline==nullptr);
 #endif
         driver_saved_after_metadata=metadata_persisted;
     }
@@ -95,6 +109,8 @@ int main() {
     bool builder=false, metadata=false;
     {
         PipelineCache cache;
+        cache.graphics_cache.emplace(1,std::make_unique<MockPipeline>());
+        cache.current_pipeline=cache.graphics_cache.at(1).get();
         cache.workers.QueueWork([&]{builder=true;});
         cache.serialization_thread.QueueWork([&]{metadata=true; cache.metadata_persisted=true;});
     }
@@ -124,8 +140,9 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-shader-exit-") as temp:
     for flags in ([], ["-DPS5_NATIVE=1"]):
         for opt in ("-O0","-O2"):
             exe=Path(temp)/("exit"+("ps5" if flags else "desktop")+opt[1:])
-            subprocess.run([compiler,"-std=c++20",opt,*flags,"-Wall","-Wextra",
-                            "-Werror",str(path),"-o",str(exe)],check=True,
+            compiled=subprocess.run([compiler,"-std=c++20",opt,*flags,"-Wall","-Wextra",
+                            "-Werror",str(path),"-o",str(exe)],
                            capture_output=True,text=True,timeout=30)
+            assert compiled.returncode==0,(flags,opt,compiled.stderr[-5000:])
             subprocess.run([str(exe)],check=True,timeout=15)
 print("F07_SHADER_CACHE_EXIT_DRAIN_HOST_PASS native=1 desktop=1 builders=drained serializers=drained O0=1 O2=1")

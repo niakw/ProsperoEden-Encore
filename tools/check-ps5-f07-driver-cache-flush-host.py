@@ -58,7 +58,9 @@ constexpr size_t VULKAN_CACHE_FLUSH_MIN_SECONDS=30;
 struct TestCache {
     bool throw_read{};
     bool throw_unknown{};
+    unsigned reads{};
     void Read(size_t* n, void*) {
+        ++reads;
         if(throw_unknown) throw 17;
         if(throw_read) throw std::runtime_error("read");
         *n=128;
@@ -81,8 +83,20 @@ struct PipelineCache {
     SerializationThread serialization_thread;
     TestCache vulkan_pipeline_cache;
     bool throw_serialize{};
-    void SerializeVulkanPipelineCache(const std::string&, TestCache&, unsigned) {
+    bool soft_rejection{};
+    void SerializeVulkanPipelineCache(const std::string&, TestCache& cache, unsigned) {
         if(throw_serialize) throw std::runtime_error("save");
+#ifdef PS5_NATIVE
+        if(soft_rejection) {
+            flush_worker_failed.store(true, std::memory_order_release);
+            return;
+        }
+        if(cache.throw_unknown) throw 17;
+        if(cache.throw_read) throw std::runtime_error("read");
+        last_cache_size.store(128, std::memory_order_relaxed);
+#else
+        (void)cache;
+#endif
     }
     void QueueVulkanPipelineCacheFlush();
 };
@@ -92,6 +106,11 @@ int main() {
     normal.QueueVulkanPipelineCacheFlush();
     assert(!normal.flush_in_flight.load());
     assert(normal.last_cache_size.load()==128);
+#ifdef PS5_NATIVE
+    assert(normal.vulkan_pipeline_cache.reads==0);
+#else
+    assert(normal.vulkan_pipeline_cache.reads==1);
+#endif
     assert(normal.pipelines_since_flush==0);
     // Time gate must remain intact even after threshold reached.
     normal.pipelines_since_flush=127;
@@ -129,6 +148,19 @@ int main() {
     save.last_flush-=std::chrono::seconds(31);
     save.QueueVulkanPipelineCacheFlush();
     assert(save.last_cache_size.load()==128);
+    PipelineCache soft;
+    soft.last_cache_size.store(64);
+    soft.soft_rejection=true;
+    soft.QueueVulkanPipelineCacheFlush();
+    assert(!soft.flush_in_flight && soft.flush_worker_failed && soft.last_cache_size==64);
+    assert(soft.vulkan_pipeline_cache.reads==0);
+    soft.soft_rejection=false;
+    soft.QueueVulkanPipelineCacheFlush();
+    assert(soft.pipelines_since_flush==VULKAN_CACHE_FLUSH_PIPELINES+1);
+    assert(soft.last_cache_size==64);
+    soft.last_flush-=std::chrono::seconds(31);
+    soft.QueueVulkanPipelineCacheFlush();
+    assert(soft.last_cache_size==128 && soft.vulkan_pipeline_cache.reads==0);
     PipelineCache unknown;
     unknown.vulkan_pipeline_cache.throw_unknown=true;
     unknown.QueueVulkanPipelineCacheFlush();
@@ -168,4 +200,4 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-flush-") as directory:
                             *(['-DPS5_NATIVE=1'] if native else []),
                             str(file),"-o",str(exe)],check=True,capture_output=True,text=True,timeout=40)
             subprocess.run([str(exe)],check=True,timeout=15)
-print("F07_DRIVER_CACHE_FLUSH_HOST_PASS normal=1 failed_save=1 failed_read=1 failed_enqueue=1 retry_after_cooldown=1 worker_failure_handoff=1 unknown_exception=1 desktop_unchanged=1 O0=1 O2=1")
+print("F07_DRIVER_CACHE_FLUSH_HOST_PASS normal=1 failed_save=1 failed_read=1 failed_enqueue=1 retry_after_cooldown=1 worker_failure_handoff=1 soft_rejection=1 native_no_extra_read=1 unknown_exception=1 desktop_unchanged=1 O0=1 O2=1")

@@ -105,6 +105,33 @@ int main() {
     channels.Unbind(&other_channel);
     assert(channels.IsCurrent(&channel,*reopened));
     assert(!channels.CaptureComputeTicket(&second_compute));
+    // A reserved producer starts invalid. Its real completion must publish
+    // into the same slot, even when every slot has a pending release.
+    constexpr std::uint64_t gpu_base=0x10000, device_base=0x20000;
+    constexpr auto capacity=NativeGpuProcessRegistry::MaxGpuSemaphoreValues;
+    for (std::size_t i=0; i<capacity; ++i)
+        assert(processes.BeginGpuSemaphoreRelease(*process_ticket,gpu_base+i*4,device_base+i*4));
+    assert(!processes.BeginGpuSemaphoreRelease(*process_ticket,gpu_base+capacity*4,device_base+capacity*4));
+    processes.RecordGpuSemaphoreValue(*process_ticket,gpu_base,device_base,7);
+    assert(processes.IsGpuProducedSemaphoreValue(*process_ticket,gpu_base,device_base,7));
+    assert(processes.HasPendingGpuSemaphoreRelease(*process_ticket,gpu_base,device_base));
+    assert(processes.BeginGpuSemaphoreRelease(*process_ticket,gpu_base,device_base));
+    processes.EndGpuSemaphoreRelease(*process_ticket,gpu_base,device_base);
+    assert(processes.HasPendingGpuSemaphoreRelease(*process_ticket,gpu_base,device_base));
+    processes.EndGpuSemaphoreRelease(*process_ticket,gpu_base,device_base);
+    assert(!processes.HasPendingGpuSemaphoreRelease(*process_ticket,gpu_base,device_base));
+    assert(processes.IsGpuProducedSemaphoreValue(*process_ticket,gpu_base,device_base,7));
+    // CPU overwrite invalidates provenance; the next real GPU release restores it.
+    assert(!processes.IsGpuProducedSemaphoreValue(*process_ticket,gpu_base,device_base,8));
+    assert(!processes.IsGpuProducedSemaphoreValue(*process_ticket,gpu_base,device_base,7));
+    assert(processes.BeginGpuSemaphoreRelease(*process_ticket,gpu_base,device_base));
+    processes.RecordGpuSemaphoreValue(*process_ticket,gpu_base,device_base,9);
+    assert(processes.IsGpuProducedSemaphoreValue(*process_ticket,gpu_base,device_base,9));
+    processes.EndGpuSemaphoreRelease(*process_ticket,gpu_base,device_base);
+    assert(!processes.IsGpuProducedSemaphoreValue(*process_ticket,gpu_base+0x1000,device_base,9));
+    assert(!processes.IsGpuProducedSemaphoreValue(*process_ticket,gpu_base,device_base+4,9));
+    for (std::size_t i=1; i<capacity; ++i)
+        processes.EndGpuSemaphoreRelease(*process_ticket,gpu_base+i*4,device_base+i*4);
     channels.Unbind(&channel);
     processes.Unregister(&process);
     assert(processes.Count()==0 && !processes.IsCurrent(*process_ticket));

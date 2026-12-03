@@ -143,3 +143,8 @@ Le harnais `tools/check-exefs-directory-host.py` compile le vrai
 UBSan, et exerce les chemins conservés et refusés. Contrôle sur macOS
 avec les pilotes `clang++` et `g++` du CLT (deux alias Apple Clang,
 pas une preuve GCC indépendante). Aucun build ni gameplay PS5.
+
+
+### 3 décembre 2026 — propriétaire NSP et métadonnées Control facultatives
+
+Vendor `2e2f8e6d1d42a24e77493d5bcf1a4fbcb0cfb6c3`, `encore-active/eden/src/core/loader/nsp.cpp` : le loader Program NCA n'est plus conditionné par la présence d'un Control NCA valide. Les délégués RomFS, banner, logo et modules refusent explicitement l'absence de loader secondaire ; la validation du programme demeure obligatoire. Même omission dans Eden figé et Lichii `562f4cd57b5b6deec2e45e1e7c3e37db837cc7e1`. Témoin local C++ (constructeur et ReadRomFS extraits, objets simulés) : GCC/Clang O0/O2 UBSan, ancien 4/4 échecs, nouveau 4/4 réussites. Contrôle NCZ historique maintenu par inversion exacte du seul delta. Aucune exécution intégrée ni validation PS5 de ce correctif à ce stade.

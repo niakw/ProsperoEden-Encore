@@ -27,6 +27,20 @@ for rel,sha,marker in pairs:
     digest=hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
     assert digest==sha,("Pinned Eden changed",rel)
     text=(active/rel).read_text()
+    if rel == "loader/nsp.cpp":
+        # Optional control metadata is not executable admission. Check the
+        # exact successor delta, then preserve the original NCZ oracle.
+        for previous, successor in (
+            ("    return secondary_loader->ReadNSOModules(modules);", "    return secondary_loader ? secondary_loader->ReadNSOModules(modules) : ResultStatus::ErrorNotInitialized;"),
+            ("    return secondary_loader->ReadLogo(buffer);", "    return secondary_loader ? secondary_loader->ReadLogo(buffer) : ResultStatus::ErrorNotInitialized;"),
+            ("    return secondary_loader->ReadBanner(buffer);", "    return secondary_loader ? secondary_loader->ReadBanner(buffer) : ResultStatus::ErrorNotInitialized;"),
+            ("    return secondary_loader->ReadRomFS(out_file);", "    return secondary_loader ? secondary_loader->ReadRomFS(out_file) : ResultStatus::ErrorNotInitialized;"),
+            ("    const auto result = secondary_loader->Load(process, system);", "    if (!secondary_loader) {\n        return {ResultStatus::ErrorNSPMissingProgramNCA, {}};\n    }\n    const auto result = secondary_loader->Load(process, system);"),
+            ("        if (control_nca == nullptr || control_nca->GetStatus() != ResultStatus::Success) {\n            return;\n        }\n\n        std::tie(nacp_file, icon_file) = [this, &content_provider, &control_nca, &fsc] {\n            const FileSys::PatchManager pm{FileSys::GetBaseTitleID(nsp->GetProgramTitleID()), fsc, content_provider};\n            return pm.ParseControlNCA(*control_nca);\n        }();\n\n        secondary_loader = std::make_unique<AppLoader_NCA>(\n            nsp->GetNCAFile(nsp->GetProgramTitleID(), FileSys::ContentRecordType::Program));", "        // Control metadata is optional; executable admission belongs to the Program NCA.\n        if (control_nca && control_nca->GetStatus() == ResultStatus::Success) {\n            std::tie(nacp_file, icon_file) = [this, &content_provider, &control_nca, &fsc] {\n                const FileSys::PatchManager pm{FileSys::GetBaseTitleID(nsp->GetProgramTitleID()), fsc, content_provider};\n                return pm.ParseControlNCA(*control_nca);\n            }();\n        }\n\n        if (auto program = nsp->GetNCAFile(nsp->GetProgramTitleID(), FileSys::ContentRecordType::Program)) {\n            secondary_loader = std::make_unique<AppLoader_NCA>(std::move(program));\n        }"),
+            ("#include <vector>\n", "#include <utility>\n#include <vector>\n"),
+        ):
+            assert text.count(successor) == 1, ("NSP loader ownership drift", rel)
+            text = text.replace(successor, previous, 1)
     if rel == "loader/loader.cpp":
         # The canonical loader now owns additional reviewed NS2/NX/DXCI/DNSP
         # logic. Do not reverse those later features merely to reconstruct an

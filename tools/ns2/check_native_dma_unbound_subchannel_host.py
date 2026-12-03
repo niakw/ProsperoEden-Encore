@@ -15,7 +15,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 OWNERS = ROOT / 'vendor/encore-active/eden/src/video_core'
 START = 'void DmaPusher::CallMethod(u32 argument) {'
-END = '\nvoid DmaPusher::BindRasterizer('
+MULTI_START = 'void DmaPusher::CallMultiMethod('
 
 cpp = r'''
 #include <array>
@@ -144,9 +144,15 @@ int main() {
 
 def source_methods(name: str) -> str:
     source = (OWNERS / name).read_text()
-    assert source.count(START) == 1 and source.count(END) == 1
-    methods = source.split(START, 1)[1].split(END, 1)[0]
-    methods = START + methods
+    # Extract the two exact definitions, not every function before
+    # BindRasterizer. The native resnapshot helper now lives between them
+    # and BindRasterizer and has its own dedicated host fixture.
+    def extract(start: str) -> str:
+        assert source.count(start) == 1, (name, start)
+        begin = source.index(start)
+        return source[begin:source.index('\n}', begin) + 2]
+
+    methods = '\n\n'.join(extract(start) for start in (START, MULTI_START))
     assert methods.count('if (!subchannel) {') == 2, name
     assert methods.count('LOG_ERROR(HW_GPU, "GPFIFO method {:#x} on unbound subchannel {}"') == 2, name
     fatal = ('FailNativeSubmission("Native GPFIFO method on unbound subchannel")'

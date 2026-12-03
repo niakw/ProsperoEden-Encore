@@ -68,11 +68,11 @@ struct TestNVDEC {
 __NVDEC_METHOD__
  }
 };
-struct Allocator {u32 address{}; unsigned calls{};u32 Allocate(u32){++calls;return address;} };
-struct Gmmu {unsigned maps{}; void Map(u64,u64,u64){++maps;} };
+struct Allocator {u32 address{}; unsigned calls{};u32 reserved{};u32 Allocate(u32 bytes){++calls;reserved=bytes;return address;} };
+struct Gmmu {unsigned maps{};u64 mapped_bytes{}; void Map(u64,u64,u64 bytes){++maps;mapped_bytes=bytes;} };
 struct Host1x {Allocator allocator;Gmmu gmmu_manager;Allocator& AllocatorRef(){return allocator;}
  Allocator& Allocator(){return allocator;} };
-struct Handle {u64 aligned_size{};u32 pin_virt_address{};u64 d_address{4096};};
+struct Handle {u64 size{4096};u64 aligned_size{};u32 pin_virt_address{};u64 d_address{4096};};
 struct LowArea {
  Host1x host1x;
  std::shared_ptr<Handle> handle_description=std::make_shared<Handle>();
@@ -102,6 +102,12 @@ int main(){
  area.host1x.allocator.address=0x4000;
  assert(area.Try() && area.host1x.gmmu_manager.maps==1);
  assert(area.Try() && area.host1x.gmmu_manager.maps==1);
+ LowArea padded;padded.handle_description->aligned_size=131072;
+ padded.host1x.allocator.address=0x20000;
+ assert(padded.Try());
+ assert(padded.host1x.allocator.reserved==131072);
+ assert(padded.host1x.gmmu_manager.mapped_bytes==4096);
+ assert(padded.Try() && padded.host1x.gmmu_manager.maps==1);
  LowArea wide;wide.handle_description->aligned_size=u64{1}<<33;
  wide.host1x.allocator.address=0x1000;
  assert(!wide.Try() && wide.host1x.allocator.calls==0);

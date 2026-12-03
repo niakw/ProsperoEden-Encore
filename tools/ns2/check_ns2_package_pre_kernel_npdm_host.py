@@ -19,6 +19,7 @@ nro_end="bool AppLoader_NRO::IsSwitch2Nro("
 assert nro_source.count(nro_begin)==1 and nro_source.count(nro_end)==1
 nro_parser=nro_begin+nro_source.split(nro_begin,1)[1].split(nro_end,1)[0]
 assert "Loader::AppLoader_NRO::IsSwitch2Nro(file)" in helper
+assert "patch_manager.PatchExeFS(std::move(exefs), false)" in source
 # PS5 library launches loose ExeFS by ".../exefs/main". Generation detection
 # must resolve main.npdm from that launched file's VFS parent before the kernel.
 assert 'Common::SplitPath(filepath, &launch_dir, &launch_filename, nullptr);' in source
@@ -37,6 +38,7 @@ cpp=r"""
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -90,6 +92,8 @@ struct ProgramMetadata {
         return npdm->late_error ? Loader::ResultStatus::Error : Loader::ResultStatus::Success;
     }
     bool IsSwitch2() const { return second; }
+    u64 GetTitleID() const { return 0x100; }
+    Loader::ResultStatus Reload(const VirtualFile& npdm) { return Load(npdm); }
 };
 struct NCA {
     VirtualFile file;
@@ -298,6 +302,32 @@ int main() {
     assert(!IsSwitch2LaunchProgram(missing,{},0x200,0));
     assert(!IsSwitch2LaunchProgram({}, {},0,0));
     assert(IsSwitch2LaunchProgram(card,{},0x200,0));
+    // The real pre-kernel owner must use the selected update for NCA-backed
+    // routes and leave extracted/NRO/NUP/NX selection independent.
+    prog->exefs=dir1;unsigned patched_calls=0;
+    auto effective_dir=dir2;
+    const auto resolve=[&](u64 id,VirtualDir base) {
+        assert(id==0x100 && base==prog->exefs);
+        ++patched_calls;
+        return effective_dir;
+    };
+    assert(IsSwitch2LaunchProgram(prog,{},0,0,resolve));
+    assert(IsSwitch2LaunchProgram(pkg,{},0x200,0,resolve));
+    assert(IsSwitch2LaunchProgram(card,{},0x200,0,resolve));
+    assert(IsSwitch2LaunchProgram(nax,{},0,0,resolve));
+    assert(patched_calls==4);
+    prog->exefs=dir2;effective_dir=dir1;
+    assert(!IsSwitch2LaunchProgram(prog,{},0,0,resolve));
+    effective_dir=dir2;assert(IsSwitch2LaunchProgram(prog,{},0,0,resolve));
+    effective_dir={};assert(IsSwitch2LaunchProgram(prog,{},0,0,resolve));
+    prog->exefs=dir1;effective_dir=dir2;npdm2->late_error=true;
+    assert(IsSwitch2LaunchProgram(prog,{},0,0,resolve));
+    npdm2->late_error=false;
+    const auto before=patched_calls;
+    loose->exefs=dir1;
+    assert(!IsSwitch2LaunchProgram(loose,{},0,0,resolve));
+    assert(!IsSwitch2LaunchProgram(extracted,{},0,0,resolve));
+    assert(patched_calls==before);
     std::puts("P1_1_NS2_PREKERNEL_CONTAINER_NPDM_PASS");
 }
 """.replace("__HELPER__",helper).replace("__NRO_PARSER__",nro_parser)

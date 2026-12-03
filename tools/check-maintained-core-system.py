@@ -234,7 +234,19 @@ ns2 = (root / "vendor/encore-active/eden/src/core/core.cpp").read_text()
 # 20d278d9: release SM GPU factories before Services while kernel lives.
 # NRO target declaration and extracted NSP/NAX pre-kernel selection;
 # the complete shutdown and following source are byte-identical to the prior owner.
-assert git_blob(ns2) == "602f7740940bb38e44020691e753be1b9dbd814b", (
+ns2_pre_effective_exefs = ns2
+for previous, current in (
+        ("                                      params.program_id, params.program_index);\n        if (is_ns2_program) {", "                                      params.program_id, params.program_index,\n                                      [&](u64 title_id, FileSys::VirtualDir exefs) {\n                                          if (!content_provider) return exefs;\n                                          const FileSys::PatchManager patch_manager(\n                                              title_id, fs_controller, *content_provider);\n                                          return patch_manager.PatchExeFS(std::move(exefs), false);\n                                      });\n        if (is_ns2_program) {"),
+        ("        return check_npdm(exefs ? exefs->GetFile(\"main.npdm\") : nullptr);\n    };", "        return check_npdm(exefs ? exefs->GetFile(\"main.npdm\") : nullptr, exefs);\n    };"),
+        ("        const bool switch2 = metadata.IsSwitch2();", "        bool switch2 = metadata.IsSwitch2();\n        // Only NCA-backed launches use PatchExeFS in their actual loader.\n        // Classify their effective metadata before selecting guest memory.\n        if (status == Loader::ResultStatus::Success && exefs && patch_exefs) {\n            const auto effective = patch_exefs(metadata.GetTitleID(), exefs);\n            const auto effective_npdm = effective ? effective->GetFile(\"main.npdm\") : nullptr;\n            if (effective_npdm && effective_npdm != npdm) {\n                status = metadata.Reload(effective_npdm);\n                switch2 = status == Loader::ResultStatus::Success\n                    ? metadata.IsSwitch2() : switch2 || metadata.IsSwitch2();\n            }\n        }"),
+        ("        const auto status = metadata.Load(npdm);", "        auto status = metadata.Load(npdm);"),
+        ("    const auto check_npdm = [](const FileSys::VirtualFile& npdm) {", "    const auto check_npdm = [&](const FileSys::VirtualFile& npdm,\n                                const FileSys::VirtualDir& exefs = {}) {"),
+        ("                                          u64 program_id, std::size_t program_index) {\n    if (!file) {", "                                          u64 program_id, std::size_t program_index,\n                                          const std::function<FileSys::VirtualDir(u64, FileSys::VirtualDir)>&\n                                              patch_exefs = {}) {\n    if (!file) {"),
+        ("#include <cstdio>\n", "#include <cstdio>\n#include <functional>\n"),
+):
+    assert ns2_pre_effective_exefs.count(current) == 1, "effective ExeFS delta drift"
+    ns2_pre_effective_exefs = ns2_pre_effective_exefs.replace(current, previous, 1)
+assert git_blob(ns2_pre_effective_exefs) == "602f7740940bb38e44020691e753be1b9dbd814b", (
     "reviewed current NS2 Core source drift")
 ns2_shutdown = ns2.split("    void ShutdownMainProcess() {", 1)[1].split(
     "\n    bool IsShuttingDown()", 1)[0]

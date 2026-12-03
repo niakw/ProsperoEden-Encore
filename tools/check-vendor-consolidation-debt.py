@@ -1754,9 +1754,16 @@ pm_current = (active / "eden/src/core/file_sys/patch_manager.cpp").read_text()
 pm_receipt = json.loads(
     (root / "tools/fixtures/r23-parent-patch-manager-reverse.json").read_text())
 assert pm_receipt["schema_version"] == 1 and len(pm_receipt["hunks"]) == 20
-assert r23_blob_sha(pm_current) == pm_receipt["post_r23_blob"], (
+pm_pre_effective_exefs = pm_current
+for previous, current in (
+        ("    if (Settings::values.dump_exefs) {", "    if (dump_requested && Settings::values.dump_exefs) {"),
+        ("VirtualDir PatchManager::PatchExeFS(VirtualDir exefs) const {", "VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool dump_requested) const {"),
+):
+    assert pm_pre_effective_exefs.count(current) == 1, "PatchManager probe delta drift"
+    pm_pre_effective_exefs = pm_pre_effective_exefs.replace(current, previous, 1)
+assert r23_blob_sha(pm_pre_effective_exefs) == pm_receipt["post_r23_blob"], (
     "Unreviewed PatchManager parent-program source", r23_blob_sha(pm_current))
-pm_recovered = pm_current
+pm_recovered = pm_pre_effective_exefs
 for pm_hunk in reversed(pm_receipt["hunks"]):
     assert pm_recovered.count(pm_hunk["after"]) == 1, (
         "PatchManager R23 source edit context drift")

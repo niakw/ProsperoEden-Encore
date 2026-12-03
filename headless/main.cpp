@@ -1370,6 +1370,8 @@ int main(int argc, char** argv) {
         bool cpu_pressure = false;
         bool shutdown_sweep = false;
         [[maybe_unused]] bool host_vulkan = false;
+        std::string_view guest_args;
+        bool guest_args_seen = false;
         for (int i = 2; i < argc; ++i) {
             if (std::string_view{argv[i]} == "--repeat" && cycles == 1) cycles = 3;
             else if (std::string_view{argv[i]} == "--soak" && cycles == 1) cycles = 20;
@@ -1378,11 +1380,19 @@ int main(int argc, char** argv) {
 #ifdef EDEN_HOST_VULKAN
             else if (std::string_view{argv[i]} == "--vulkan" && !host_vulkan) host_vulkan = true;
 #endif
+            else if (std::string_view{argv[i]} == "--guest-args" && !guest_args_seen && i + 1 < argc) {
+                guest_args_seen = true;
+                guest_args = argv[++i];
+                // Bound the startup argument block passed to the existing loader.
+                if (guest_args.empty() || guest_args.size() > 1024) return 2;
+            }
             else if (std::string_view{argv[i]} == "--cpu-pressure" && !cpu_pressure) cpu_pressure = true;
             else if (std::string_view{argv[i]} == "--shutdown-sweep" && !shutdown_sweep) shutdown_sweep = true;
             else return 2;
         }
         if (host_vulkan && (!game || cycles != 1 || shutdown_sweep)) return 2;
+        if (guest_args_seen && (!game || cycles != 1 || shutdown_sweep)) return 2;
+        Settings::values.program_args.SetValue(std::string{guest_args});
         // Device mock assertions describe the homebrew fixture, not arbitrary games.
         if (game && devices) return 2;
         if (cpu_pressure && (game || devices || cycles == 20)) return 2;

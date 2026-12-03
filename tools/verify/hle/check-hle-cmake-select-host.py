@@ -29,6 +29,7 @@ pinned = (
     "hle/kernel/svc/svc_address_arbiter.cpp",
     "hle/kernel/svc/svc_synchronization.cpp",
     "hle/kernel/svc/svc_thread.cpp",
+    "hle/kernel/svc/svc_process.cpp",
     "hle/service/nvdrv/core/syncpoint_manager.cpp",
     "hle/service/nvdrv/devices/nvhost_nvdec.cpp",
     "hle/service/nvdrv/devices/nvhost_vic.cpp",
@@ -91,7 +92,7 @@ endif()
 
 foreach(file IN ITEMS k_thread.cpp k_server_session.cpp k_scheduler.cpp k_condition_variable.cpp
                      k_address_arbiter.cpp svc_condition_variable.cpp
-                     svc_address_arbiter.cpp svc_synchronization.cpp svc_thread.cpp)
+                     svc_address_arbiter.cpp svc_synchronization.cpp svc_thread.cpp svc_process.cpp)
     if(file STREQUAL "k_thread.cpp")
         set(rel "hle/kernel/${file}")
         set(relative "core/hle/kernel/${file}")
@@ -104,6 +105,10 @@ foreach(file IN ITEMS k_thread.cpp k_server_session.cpp k_scheduler.cpp k_condit
         set(rel "hle/kernel/${file}")
         set(relative "core/hle/kernel/${file}")
         set(native_file ${EDEN_BLOCKING_GUEST_CONTEXT_LOCKS})
+    elseif(file STREQUAL "svc_process.cpp")
+        set(rel "hle/kernel/svc/${file}")
+        set(relative "core/hle/kernel/svc/${file}")
+        set(native_file ON)
     elseif(file MATCHES "^svc_")
         set(rel "hle/kernel/svc/${file}")
         set(relative "core/hle/kernel/svc/${file}")

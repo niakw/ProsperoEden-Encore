@@ -111,6 +111,7 @@ struct System {
     Kernel::FixtureKernel kernel;
     FixtureTiming timing{};
     unsigned notified_breaks{};
+    unsigned retired_callers{};
     bool exited{};
     System(SvcHost& env, std::uint64_t base, std::size_t size)
         : kernel{Kernel::FixtureMemory{env, base, size, 0, {}}} {}
@@ -123,6 +124,12 @@ namespace Kernel::Svc {
 struct Result { std::uint32_t raw; };
 enum class BreakReason : std::uint32_t {};
 static_assert(sizeof(Result) == 4 && sizeof(BreakReason) == 4);
+// The real ExitProcess body delegates to the existing thread-exit owner.
+// This adapter verifies ordering only, not real scheduler retirement.
+static void ExitThread(Core::System& system) {
+    Require(system.exited, "ExitProcess did not notify frontend before retiring caller");
+    ++system.retired_callers;
+}
 // Break's reporting/debugger dependencies are deliberately still simulated.
 static void Break64(Core::System& system, BreakReason reason, std::uint64_t, std::uint64_t) {
     const auto raw = static_cast<std::uint32_t>(reason);
@@ -255,8 +262,9 @@ int main(int argc, char** argv) {
         Require(system.kernel.thread.sleeps == 1 &&
                     system.kernel.thread.deadline == 1'001'236,
                 "active SleepThread did not calculate expected deadline");
-        Require(system.kernel.process.GetState() == Kernel::KProcess::State::Exited,
-                "active ExitProcess did not reach exit adapter");
+        Require(system.kernel.process.GetState() == Kernel::KProcess::State::Exited &&
+                    system.retired_callers == 1,
+                "active ExitProcess did not notify and retire exactly one caller");
 
         // Exercise the same selected implementations at their ABI boundary.
         // Zero-length output must not touch the guest memory adapter; sleep's

@@ -118,6 +118,10 @@ extern "C" int sceNetInit();
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/loader/loader.h"
+#ifndef PS5_NATIVE
+#include "core/file_sys/vfs/vfs_real.h"
+#include "core/loader/nro.h"
+#endif
 #include "core/cpu_manager.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
@@ -1596,6 +1600,18 @@ int main(int argc, char** argv) {
         Settings::values.renderer_backend = Settings::RendererBackend::Null;
 #endif
         Settings::values.memory_layout_mode = Settings::MemoryLayout::Memory_4Gb;
+#ifndef PS5_NATIVE
+        // This headless invocation has one immutable guest path (including
+        // repeat/soak cycles). Classify a real NRO before constructing device
+        // memory; ordinary NS1 and directory/ExeFS fixtures stay unchanged.
+        if (guest) {
+            FileSys::RealVfsFilesystem probe_vfs;
+            if (Loader::AppLoader_NRO::IsSwitch2Nro(
+                    probe_vfs.OpenFile(guest, FileSys::OpenMode::Read))) {
+                Settings::values.memory_layout_mode = Settings::MemoryLayout::Memory_12Gb;
+            }
+        }
+#endif
         [[maybe_unused]] int dev_vertex_input = -1;
 #ifdef PS5_NATIVE
         Eden::DevVulkan::static_vertex_input = true; // do not leak A/B settings to the next title

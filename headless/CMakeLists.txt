@@ -4296,7 +4296,12 @@ if(NOT PS5_NATIVE)
         message(FATAL_ERROR "Canonical Linux SelfController owner changed")
     endif()
     get_target_property(eden_host_core_dir core SOURCE_DIR)
-    set_property(SOURCE "${eden_host_core_dir}/hle/service/am/service/self_controller.cpp"
+    if(NOT "hle/service/service.cpp" IN_LIST eden_host_core_sources)
+        message(FATAL_ERROR "Canonical Linux IPC reply owner changed")
+    endif()
+    set_property(SOURCE
+        "${eden_host_core_dir}/hle/service/am/service/self_controller.cpp"
+        "${eden_host_core_dir}/hle/service/service.cpp"
         TARGET_DIRECTORY core APPEND PROPERTY COMPILE_DEFINITIONS "EDEN_HOST_GSV=1")
     target_sources(core PRIVATE ${eden_host_gsv_sources})
     target_sources(video_core PRIVATE "${eden_host_gsv_video_source}")

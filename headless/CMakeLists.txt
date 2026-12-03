@@ -365,6 +365,20 @@ if(PS5_NATIVE)
         COMPILE_OPTIONS "-Wno-unused-function;-Wno-missing-declarations;-Wno-shadow")
     target_include_directories(core PRIVATE "${EDEN_PORT_DIR}")
     target_include_directories(video_core PRIVATE "${EDEN_PORT_DIR}")
+else()
+    # Canonical host uses the same pinned ZBIC decoder, directly from the
+    # immutable vendor source tree; no native dependency bootstrap is needed.
+    set(EDEN_HOST_ZBIC_DIR "${PORT_ROOT}/vendor/sources/zbic/src")
+    foreach(eden_host_zbic_file IN ITEMS zstd.c zstd.h zstd_errors.h)
+        if(NOT EXISTS "${EDEN_HOST_ZBIC_DIR}/${eden_host_zbic_file}")
+            message(FATAL_ERROR "Missing pinned host ZBIC input ${eden_host_zbic_file}")
+        endif()
+    endforeach()
+    target_sources(common PRIVATE "${EDEN_PORT_DIR}/zbic_compression.cpp")
+    set_property(SOURCE "${EDEN_PORT_DIR}/zbic_compression.cpp" TARGET_DIRECTORY common
+        APPEND PROPERTY INCLUDE_DIRECTORIES "${EDEN_HOST_ZBIC_DIR}")
+    set_property(SOURCE "${EDEN_PORT_DIR}/zbic_compression.cpp" TARGET_DIRECTORY common
+        APPEND PROPERTY COMPILE_OPTIONS -Wno-unused-function -Wno-missing-declarations -Wno-shadow)
 endif()
 
 # C++26 removes the deprecated codecvt conversion machinery used by the
@@ -3223,6 +3237,13 @@ target_compile_definitions(eden-headless PRIVATE PS5_NATIVE=1)
     endif()
     target_compile_definitions(common PRIVATE PS5_NATIVE=1 YUZU_BUNDLED_OPENSSL=1)
 else()
+    # Canonical guest DNS/BSD sources also call the real policy and audit
+    # on the host. Keep fail-closed policy until an explicit policy is loaded.
+    # Link through core so its other host executables resolve the same owners.
+    add_library(eden-host-network-policy STATIC
+        "${EDEN_PORT_DIR}/network_domain_rules.c"
+        "${EDEN_PORT_DIR}/network_audit.c")
+    target_link_libraries(core PRIVATE eden-host-network-policy)
     add_executable(eden-headless "${EDEN_PORT_DIR}/main.cpp" "${PORT_ROOT}/src/aligned_alloc.c")
     target_link_options(eden-headless PRIVATE -Wl,--wrap=aligned_alloc)
     add_executable(eden-romfs-check "${EDEN_PORT_DIR}/romfs_check.cpp")
@@ -4196,6 +4217,17 @@ if(PS5_NATIVE AND EDEN_REVIEWED_DUAL_NPDM)
     target_include_directories(core BEFORE PRIVATE
         "${EDEN_NS2_GPU_SESSION_ROOT}"
         "${PORT_ROOT}/vendor/encore-active/eden/src")
+endif()
+
+# The canonical host NVDRV AS owner shares the real GSV VM lifetime code,
+# including its destructor/unbind path. No fabricated native session entry.
+if(NOT PS5_NATIVE)
+    set(EDEN_HOST_GPU_SHARED_SOURCE
+        "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/am/service/gpu_worker_shared.cpp")
+    if(NOT EXISTS "${EDEN_HOST_GPU_SHARED_SOURCE}")
+        message(FATAL_ERROR "Missing maintained host GPU shared lifetime owner")
+    endif()
+    target_sources(core PRIVATE "${EDEN_HOST_GPU_SHARED_SOURCE}")
 endif()
 
 # Shared NS1/NS2 host video decoder: the native NS2 codec path reuses the

@@ -20,6 +20,7 @@ assert cmake, "CMake must be installed on the host CI runner"
 
 pinned = (
     "hle/kernel/k_thread.cpp",
+    "loader/nro.cpp",
     "hle/kernel/k_server_session.cpp",
     "hle/service/hle_ipc.cpp",
     "hle/kernel/k_scheduler.cpp",
@@ -75,6 +76,12 @@ add_library(video_core STATIC
 include("${PORT_ROOT}/vendor/encore-active/eden/native-hle-overrides.cmake")
 get_target_property(selected core SOURCES)
 get_target_property(video_selected video_core SOURCES)
+# The shared NRO loader must have exactly the maintained source on both graphs.
+list(FILTER selected INCLUDE REGEX "(^|/)loader/nro[.]cpp$")
+if(NOT "${selected}" STREQUAL "${PORT_ROOT}/vendor/encore-active/eden/src/core/loader/nro.cpp")
+    message(FATAL_ERROR "Shared NRO loader owner wrong: ${selected}")
+endif()
+get_target_property(selected core SOURCES)
 # A native-only NVDRV pool replaces the pinned owner when PS5_NATIVE is ON.
 set(sync_pinned "hle/service/nvdrv/core/syncpoint_manager.cpp")
 set(sync_native "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/nvdrv/core/syncpoint_manager.cpp")

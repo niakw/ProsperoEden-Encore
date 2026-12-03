@@ -162,6 +162,14 @@ def git_blob_text(source):
     return hashlib.sha1(b'blob '+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
 
 dma_receipt=dma_owner.read_text()
+if git_blob_text(dma_receipt) == 'b36ea9bc379a0c24ec5a52dd0cdcab4456309f48':
+    start=dma_receipt.index("#ifdef PS5_NATIVE\nvoid DmaPusher::RefreshQueuedNativeSnapshots()")
+    end=dma_receipt.index("void DmaPusher::BindRasterizer(",start)
+    dma_receipt=dma_receipt[:start]+dma_receipt[end:]
+    hook="    if (native_snapshot_refresh_pending) {\n        RefreshQueuedNativeSnapshots();\n        if (system.IsShuttingDown() || !system.IsPoweredOn()) return false;\n        require_native_submission_lease();\n    }\n"
+    assert dma_receipt.count(hook)==1
+    dma_receipt=dma_receipt.replace(hook,"",1)
+    assert git_blob_text(dma_receipt)=='446b19d9ce5eb8668c4f20fec059bddc4a15c723'
 if git_blob_text(dma_receipt) == '446b19d9ce5eb8668c4f20fec059bddc4a15c723':
     # Exact reverse on the audit copy only. The actual TU is compiled below.
     guard="    // Scheduler::ResumePendingNative calls this directly, before Step's\n    // submission guard. Check the queued AS lease before polling any parked\n    // inter-list fence, semaphore or NVDRV counter.\n    const auto submission_current = [this] {\n        if (system.IsShuttingDown() || !system.IsPoweredOn()) return false;\n        if (!dma_pushbuffer.empty()) {\n            const auto& lease = dma_pushbuffer.front().native_submission_lease;\n            if (lease && !lease->load(std::memory_order_acquire))\n                FailNativeSubmission(\"Native GPFIFO address-space lease retired during acquire\");\n        }\n        return true;\n    };\n    if (!submission_current()) return false;\n"
@@ -176,7 +184,20 @@ if git_blob_text(dma_receipt) == 'a41c03acf59cddad73d80d660c254f3a0cbdcf79':
     assert dma_receipt.count(fallback)==1
     dma_receipt=dma_receipt.replace(fallback,"",1)
 assert git_blob_text(dma_receipt)=='5fde3d41796a391f420d3f198ae57c23ae767323'
-assert git_blob(dma_header) == '77e3423dedab55befa22374eefb91dbe9fd253a7'
+header_receipt=dma_header.read_text()
+if git_blob_text(header_receipt)=='43b1982ef0aaef61622636f981aeb1f2fc59ebcf':
+    start=header_receipt.index("    void Push(CommandList&& entries) {")
+    end=header_receipt.index("\n    }\n",start)+len("\n    }\n")
+    header_receipt=header_receipt[:start]+"    void Push(CommandList&& entries) {\n        dma_pushbuffer.push(std::move(entries));\n    }\n"+header_receipt[end:]
+    start=header_receipt.index("    struct CommandQueue : std::queue<CommandList> {")
+    end=header_receipt.index("    CommandQueue dma_pushbuffer; ///< Queue of command lists to be processed\n",start)+len("    CommandQueue dma_pushbuffer; ///< Queue of command lists to be processed\n")
+    header_receipt=header_receipt[:start]+"    std::queue<CommandList> dma_pushbuffer; ///< Queue of command lists to be processed\n"+header_receipt[end:]
+    for marker in ("        native_snapshot_refresh_pending = true;\n",
+                   "    void RefreshQueuedNativeSnapshots();\n",
+                   "    bool native_snapshot_refresh_pending{};\n"):
+        assert header_receipt.count(marker)==1
+        header_receipt=header_receipt.replace(marker,"",1)
+assert git_blob_text(header_receipt) == '77e3423dedab55befa22374eefb91dbe9fd253a7'
 dma_text=dma_owner.read_text()
 dma_header_text=dma_header.read_text()
 for token in (

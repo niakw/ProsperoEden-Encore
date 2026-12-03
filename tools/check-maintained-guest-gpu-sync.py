@@ -1394,6 +1394,13 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
         base = expected(kind, dev)
         expected_owner = (apply_reviewed_kepler_bounds(apply_reviewed_native_gpfifo_replay(expected_dma_unified(base))) if not dev else expected_dma_unified(base)) if kind == "dma" else base
         actual_owner = (ACTIVE / path).read_text()
+        if path == "dma_pusher.cpp" and git_blob(actual_owner) == "b36ea9bc379a0c24ec5a52dd0cdcab4456309f48":
+            # Reverse only the reviewed post-acquire snapshot refresh.
+            start = actual_owner.index("#ifdef PS5_NATIVE\nvoid DmaPusher::RefreshQueuedNativeSnapshots()")
+            end = actual_owner.index("void DmaPusher::BindRasterizer(", start)
+            actual_owner = actual_owner[:start] + actual_owner[end:]
+            actual_owner = once(actual_owner, "    if (native_snapshot_refresh_pending) {\n        RefreshQueuedNativeSnapshots();\n        if (system.IsShuttingDown() || !system.IsPoweredOn()) return false;\n        require_native_submission_lease();\n    }\n", "")
+            assert git_blob(actual_owner) == "446b19d9ce5eb8668c4f20fec059bddc4a15c723"
         if path == "dma_pusher.cpp" and git_blob(actual_owner) == "446b19d9ce5eb8668c4f20fec059bddc4a15c723":
             # Reverse only the reviewed acquire admission change on the audit copy.
             actual_owner = once(actual_owner, "    // Scheduler::ResumePendingNative calls this directly, before Step's\n    // submission guard. Check the queued AS lease before polling any parked\n    // inter-list fence, semaphore or NVDRV counter.\n    const auto submission_current = [this] {\n        if (system.IsShuttingDown() || !system.IsPoweredOn()) return false;\n        if (!dma_pushbuffer.empty()) {\n            const auto& lease = dma_pushbuffer.front().native_submission_lease;\n            if (lease && !lease->load(std::memory_order_acquire))\n                FailNativeSubmission(\"Native GPFIFO address-space lease retired during acquire\");\n        }\n        return true;\n    };\n    if (!submission_current()) return false;\n", "")

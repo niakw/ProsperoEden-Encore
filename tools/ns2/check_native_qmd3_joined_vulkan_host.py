@@ -352,6 +352,8 @@ struct DmaPusher {
     std::condition_variable sync_cv;
     size_t dma_pushbuffer_subindex{},command_resume_offset{};
     bool native_snapshot_resume_safe{},native_using_snapshot{},native_snapshot_restart{};
+    bool native_snapshot_refresh_pending{};
+    void RefreshQueuedNativeSnapshots(){throw std::runtime_error("snapshot refresh outside prefetched-only fixture");}
     std::atomic<u64> native_snapshot_epoch{};
     u64 split_method_end{};
     std::vector<int> parked_methods;

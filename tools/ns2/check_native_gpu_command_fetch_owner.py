@@ -199,3 +199,132 @@ print("P2_7_NATIVE_GPU_COMMAND_FETCH_OWNER_PASS real_dma=1 selected_owner=dma_pu
       " guest_words=live_fetch synthetic_prefetch=fences_only"
       " upstream_submitted_snapshot=inapplicable"
       " gpu_write_readback=SOURCE_CHAIN_PRESENT hardware_completion=P5")
+
+
+# Compile the production post-acquire refresh and queue ingress, with a
+# deliberately recycled guest ring and a small simulated memory owner.
+import tempfile
+import shutil
+hdr=(owner/"dma_pusher.h").read_text()
+def section(src,begin,end):
+    start=src.index(begin)
+    return src[start:src.index(end,start)]
+helper=section(source,"#ifdef PS5_NATIVE\nvoid DmaPusher::RefreshQueuedNativeSnapshots()","void DmaPusher::BindRasterizer(")
+queue=section(hdr,"    struct CommandQueue : std::queue<CommandList> {","    std::size_t dma_pushbuffer_subindex")
+push=section(hdr,"    void Push(CommandList&& entries) {","\n    void DispatchCalls();")
+hook=section(source,"    if (native_snapshot_refresh_pending) {","#endif\n\n    CommandList& command_list")
+note=section(hdr,"    void NoteNativeAcquireResolved(bool gpu_produced) noexcept {","\n    // Fatal native GPU")
+fixture=r'''
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <queue>
+#include <set>
+#include <stdexcept>
+#include <vector>
+using u64=std::uint64_t;
+using u32=std::uint32_t;
+struct CommandHeader {u32 argument;};
+struct Header {u64 addr;u32 size;};
+struct CommandList {
+    std::shared_ptr<std::atomic_bool> native_submission_lease;
+    std::vector<Header> command_lists;
+    std::vector<CommandHeader> submitted_words;
+    std::vector<size_t> submitted_offsets;
+    std::vector<unsigned char> submitted_valid;
+    u64 snapshot_epoch{};
+};
+struct System {bool alive=true,stop=false;bool IsPoweredOn(){return alive;}bool IsShuttingDown(){return stop;}};
+struct Memory {
+    std::map<u64,std::vector<CommandHeader>> contents;
+    std::set<u64> dirty;
+    std::vector<u64> reads;
+    std::function<void()> on_read;
+    bool IsFullyMappedRange(u64 address,size_t bytes){return contents.contains(address)&&contents.at(address).size()*sizeof(CommandHeader)>=bytes;}
+    bool IsMemoryDirty(u64 address,size_t){return dirty.contains(address);}
+    void ReadBlockUnsafe(u64 address,void* dest,size_t bytes){assert(!dirty.contains(address));assert(IsFullyMappedRange(address,bytes));reads.push_back(address);std::memcpy(dest,contents.at(address).data(),bytes);if(on_read)on_read();}
+};
+struct DmaPusher {
+    System system; Memory memory_manager;
+    size_t dma_pushbuffer_subindex{},command_resume_offset{};
+    bool native_snapshot_refresh_pending{};
+    bool native_snapshot_resume_safe{},native_using_snapshot{},native_snapshot_restart{};
+    std::atomic<u64> native_snapshot_epoch{1};
+    u64 NativeSnapshotEpoch()const{return native_snapshot_epoch.load(std::memory_order_acquire);}
+__NOTE__
+    [[noreturn]] void FailNativeSubmission(const char* msg){throw std::runtime_error(msg);}
+__QUEUE__
+__PUSH__
+    void RefreshQueuedNativeSnapshots();
+    bool StepBoundary(bool ready){if(dma_pushbuffer.empty()||!ready)return false;const auto require_native_submission_lease=[&]{if(auto& l=dma_pushbuffer.front().native_submission_lease;l&&!l->load())FailNativeSubmission("revoked");};require_native_submission_lease();
+#ifdef PS5_NATIVE
+__HOOK__
+#endif
+        return true;
+    }
+};
+__HELPER__
+static CommandList make_list(std::initializer_list<u64> addresses,u64 epoch=1){CommandList l;l.native_submission_lease=std::make_shared<std::atomic_bool>(true);l.snapshot_epoch=epoch;for(auto a:addresses){l.command_lists.push_back({a,2});l.submitted_offsets.push_back(l.submitted_words.size());l.submitted_words.push_back({99});l.submitted_words.push_back({99});l.submitted_valid.push_back(1);}return l;}
+static void fill(DmaPusher& p){for(u64 a=1;a<=9;++a)p.memory_manager.contents[a]={{u32(a*10)},{u32(a*10+1)}};}
+int main(){
+    DmaPusher p;fill(p);
+    p.Push(make_list({1,2,3,4,5,6}));p.Push(make_list({7,8}));
+    p.dma_pushbuffer_subindex=1;p.command_resume_offset=1;
+    p.memory_manager.dirty.insert(4);p.memory_manager.contents[5]={{0},{0}};p.memory_manager.contents.erase(6);
+    p.NoteNativeAcquireResolved(false);
+    assert(!p.StepBoundary(false)&&p.memory_manager.reads.empty());
+    assert(p.StepBoundary(true));
+#ifdef PS5_NATIVE
+    auto& front=p.dma_pushbuffer.front();
+    assert((p.memory_manager.reads==std::vector<u64>{3,5,7,8}));
+    assert(front.snapshot_epoch==2&&front.submitted_valid[2]==1&&front.submitted_words[4].argument==30);
+    assert(front.submitted_valid[0]==0&&front.submitted_valid[1]==0&&front.submitted_valid[3]==0&&front.submitted_valid[4]==0&&front.submitted_valid[5]==0);
+    assert(front.submitted_words[0].argument==99&&front.submitted_words[2].argument==99);
+    assert(p.dma_pushbuffer.back().submitted_words[0].argument==70&&p.dma_pushbuffer.back().snapshot_epoch==2);
+    p.memory_manager.contents[7]={{777},{778}};
+    assert(p.dma_pushbuffer.back().submitted_words[0].argument==70);
+    auto count=p.memory_manager.reads.size();assert(p.StepBoundary(true)&&p.memory_manager.reads.size()==count);
+    p.Push(make_list({9},1));assert(p.native_snapshot_refresh_pending);assert(p.StepBoundary(true));
+    assert(p.memory_manager.reads.size()==count+1&&p.dma_pushbuffer.back().submitted_words[0].argument==90);
+    p.NoteNativeAcquireResolved(true);count=p.memory_manager.reads.size();assert(p.StepBoundary(true)&&p.memory_manager.reads.size()==count);
+    {
+        DmaPusher q;fill(q);q.Push(make_list({1,2}));q.NoteNativeAcquireResolved(false);
+        auto lease=q.dma_pushbuffer.front().native_submission_lease;
+        q.memory_manager.on_read=[&]{lease->store(false);};
+        bool caught=false;try{q.StepBoundary(true);}catch(const std::runtime_error&){caught=true;}
+        assert(caught&&q.memory_manager.reads.size()==1&&q.dma_pushbuffer.front().snapshot_epoch==1);
+    }
+    {
+        DmaPusher q;fill(q);q.Push(make_list({1,2}));q.NoteNativeAcquireResolved(false);
+        q.memory_manager.on_read=[&]{q.system.stop=true;};
+        assert(!q.StepBoundary(true)&&q.memory_manager.reads.size()==1&&q.dma_pushbuffer.front().snapshot_epoch==1);
+    }
+    {
+        DmaPusher q;fill(q);auto bad=make_list({1});bad.submitted_offsets[0]=100;q.Push(std::move(bad));q.NoteNativeAcquireResolved(false);
+        bool caught=false;try{q.StepBoundary(true);}catch(const std::runtime_error&){caught=true;}assert(caught&&q.memory_manager.reads.empty());
+    }
+#else
+    assert(p.memory_manager.reads.empty());
+#endif
+}
+'''.replace("__NOTE__",note).replace("__QUEUE__",queue).replace("__PUSH__",push).replace("__HOOK__",hook).replace("__HELPER__",helper)
+with tempfile.TemporaryDirectory(prefix="encore-native-resnapshot-") as tmp:
+    path=Path(tmp)/"refresh.cpp";path.write_text(fixture)
+    compilers=[cc for cc in (shutil.which("g++"),shutil.which("clang++")) if cc]
+    assert compilers
+    for cc in compilers:
+        for opt in ("-O0","-O2"):
+            for profile in ([],["-DPS5_NATIVE"]):
+                exe=Path(tmp)/"refresh"
+                built=subprocess.run([cc,"-std=c++20",opt,*profile,"-Wall","-Wextra","-Werror",
+                                      "-fsanitize=undefined","-fno-sanitize-recover=all",
+                                      str(path),"-o",str(exe)],capture_output=True,text=True,timeout=60)
+                assert built.returncode==0,built.stderr
+                subprocess.run([str(exe)],check=True,timeout=20)
+                print("NATIVE_GPFIFO_RESNAPSHOT_PASS",cc,opt,profile,flush=True)

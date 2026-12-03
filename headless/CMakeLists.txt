@@ -3960,11 +3960,14 @@ if(EDEN_SHARED_NS2_AUDIO)
     target_compile_definitions(core PRIVATE EDEN_NATIVE_SHARED_NS2_STPL_OWNER=1)
 endif()
 
-# The canonical host audio.cpp also owns Sysmix service registration.
+# The canonical host audio.cpp also owns Sysmix and stpl:u registration.
 # Link the real ring/IPC implementation rather than a host success stub.
+# The same exclusive owner contract must apply to the host: HOS 23 NGC
+# would otherwise register stpl:u a second time and create a null wait port.
 if(NOT PS5_NATIVE)
     target_sources(core PRIVATE
         "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/audio/nx2_sysmix.cpp")
+    target_compile_definitions(core PRIVATE EDEN_NATIVE_SHARED_NS2_STPL_OWNER=1)
 endif()
 
 # N3b: shared native PS5 applet compatibility, selected by reviewed NPDM.

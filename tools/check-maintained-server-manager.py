@@ -74,7 +74,10 @@ for original, replacement in patches:
 # Preserve exact historical parity plus the reviewed native IPC transport change.
 server_shutdown = once(server_shutdown, "    // Send the reply.\n    res = server_session->SendReplyHLE(m_system.Kernel(), service_res == IPC::ResultSessionClosed);", "#ifdef PS5_NATIVE\n    // A failed HLE publication is a transport result, not a successful reply.\n    res = server_session->SendReplyHLE(m_system.Kernel(), service_res == IPC::ResultSessionClosed,\n                                      service_res);\n#else\n    // The generic host still selects the upstream kernel IPC implementation.\n    res = server_session->SendReplyHLE(m_system.Kernel(), service_res == IPC::ResultSessionClosed);\n#endif")
 server_shutdown = once(server_shutdown, "    R_ASSERT(res);\n    R_ASSERT(service_res);\n\n    // We succeeded, so we can process future messages on this session.", "    R_ASSERT(res);\n#ifndef PS5_NATIVE\n    R_ASSERT(service_res);\n#endif\n\n    // The transport result was delivered to the client; the session remains usable.")
+# Registration errors must return before creating a port holder; ASSERT is soft.
+server_shutdown = once(server_shutdown, "    R_ASSERT(m_system.ServiceManager().RegisterService(std::addressof(server_port), service_name,\n                                                       max_sessions, handler_factory));", "    // RegisterService can fail (e.g. duplicate names). A soft assertion\n    // must not publish a null port into the server's synchronization list.\n    R_TRY(m_system.ServiceManager().RegisterService(std::addressof(server_port), service_name,\n                                                    max_sessions, handler_factory));")
 assert (active / "server_manager.cpp").read_text() == server_shutdown
+assert cmake.count("target_compile_definitions(core PRIVATE EDEN_NATIVE_SHARED_NS2_STPL_OWNER=1)") == 2
 assert (active / "server_manager_dev.cpp").read_text() == server_dev
 assert "EDEN_SHUTDOWN_DTOR" in server_dev
 assert "EDEN_SHUTDOWN_DTOR" not in server

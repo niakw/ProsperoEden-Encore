@@ -302,8 +302,9 @@ struct SyncpointManager {
 __LEASE__
 struct Counter {
     u32 host{},guest{};
+    unsigned reads{};
     std::function<void()> on_read;
-    u32 GetHostSyncpointValue(u32 id) {assert(id==1); if(on_read) on_read(); return host;}
+    u32 GetHostSyncpointValue(u32 id) {assert(id==1); ++reads; if(on_read) on_read(); return host;}
 };
 struct Host {Counter counter; Counter& GetSyncpointManager(){return counter;}};
 struct System {
@@ -324,11 +325,23 @@ struct NativeGpuChannelRegistry {
     bool IsNative(Channel*){return true;}
 };
 }
-struct Rasterizer {unsigned polls{};void ReleaseFences(bool force){assert(!force);++polls;}};
+struct Rasterizer {
+    unsigned polls{};
+    std::function<void()> on_poll;
+    void ReleaseFences(bool force){assert(!force);++polls;if(on_poll)on_poll();}
+};
 struct DmaPusher;
-struct Puller {bool ready=true;bool ResumeNativeAcquire(DmaPusher&){return ready;}};
+struct Puller {
+    bool ready=true;
+    unsigned calls{};
+    std::function<void()> on_resume;
+    bool ResumeNativeAcquire(DmaPusher&){++calls;if(on_resume)on_resume();return ready;}
+};
 struct Wait {u32 id,threshold;std::shared_ptr<const std::atomic<bool>> lease;};
-struct List {std::optional<Wait> native_syncpoint_wait;};
+struct List {
+    std::optional<Wait> native_syncpoint_wait;
+    std::shared_ptr<const std::atomic<bool>> native_submission_lease{};
+};
 struct DmaPusher {
     Puller puller;std::queue<List> dma_pushbuffer;Channel channel_state;
     System system;Rasterizer raster;Rasterizer* rasterizer=&raster;
@@ -396,6 +409,59 @@ int main(){
     d.system.h.counter.on_read=[&]{m.FreeSyncpoint(1);};
     try {d.ResumeNativeAcquire();assert(false);} catch(const std::runtime_error&){}
     assert(d.cpu_unknown_resolutions==2);
+    // Exercise the scheduler's direct replay entry, without calling Step.
+    auto rejected=[](DmaPusher& pusher) {
+        try {pusher.ResumeNativeAcquire();}
+        catch(const std::runtime_error&){return true;}
+        return false;
+    };
+    for(int stage=0;stage<4;++stage) {
+        DmaPusher pusher;
+        auto as=std::make_shared<std::atomic_bool>(true);
+        auto reservation=std::make_shared<std::atomic_bool>(true);
+        pusher.dma_pushbuffer.push({Wait{1,7,reservation},as});
+        pusher.system.h.counter.host=7;
+        if(stage==0)as->store(false);
+        if(stage==1)pusher.puller.on_resume=[&]{as->store(false);};
+        if(stage==2)pusher.raster.on_poll=[&]{as->store(false);};
+        if(stage==3)pusher.system.h.counter.on_read=[&]{as->store(false);};
+        assert(rejected(pusher));
+        assert(pusher.dma_pushbuffer.front().native_syncpoint_wait);
+        assert(pusher.cpu_unknown_resolutions==0);
+        assert(pusher.puller.calls==static_cast<unsigned>(stage>=1));
+        assert(pusher.raster.polls==static_cast<unsigned>(stage>=2));
+        assert(pusher.system.h.counter.reads==static_cast<unsigned>(stage>=3));
+    }
+    {
+        DmaPusher pusher;
+        auto as=std::make_shared<std::atomic_bool>(false);
+        pusher.dma_pushbuffer.push({{},as});
+        auto fence=std::make_shared<DmaPusher::NativeInterlistFenceState>();
+        fence->complete=true;
+        pusher.native_interlist_fence=fence;
+        pusher.signal_sync=true;
+        assert(rejected(pusher));
+        assert(pusher.native_interlist_fence==fence && pusher.signal_sync && pusher.puller.calls==0);
+    }
+    {
+        DmaPusher pusher;
+        pusher.system.shutting_down=true;
+        assert(!pusher.ResumeNativeAcquire() && pusher.puller.calls==0);
+        pusher.system.shutting_down=false;
+        pusher.system.powered=false;
+        assert(!pusher.ResumeNativeAcquire() && pusher.puller.calls==0);
+    }
+    {
+        DmaPusher pusher;
+        auto as=std::make_shared<std::atomic_bool>(true);
+        auto reservation=std::make_shared<std::atomic_bool>(true);
+        pusher.dma_pushbuffer.push({Wait{1,7,reservation},as});
+        pusher.system.h.counter.host=6;
+        assert(!pusher.ResumeNativeAcquire());
+        pusher.system.h.counter.host=7;
+        assert(pusher.ResumeNativeAcquire());
+        assert(!pusher.dma_pushbuffer.front().native_syncpoint_wait && pusher.cpu_unknown_resolutions==1);
+    }
     return 0;
 }
 '''.replace("__LEASE__",lease_code).replace("__RESUME__",resume_code)

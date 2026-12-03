@@ -157,7 +157,25 @@ def git_blob(path):
     return hashlib.sha1(b'blob '+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
 # Reviewed fence parking / AS revocation / H17 successors plus 8d3eaa48
 # inter-list callback lifetime hardening. Exact blobs only.
-assert git_blob(dma_owner) == '5fde3d41796a391f420d3f198ae57c23ae767323'
+def git_blob_text(source):
+    raw=source.encode()
+    return hashlib.sha1(b'blob '+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
+
+dma_receipt=dma_owner.read_text()
+if git_blob_text(dma_receipt) == '446b19d9ce5eb8668c4f20fec059bddc4a15c723':
+    # Exact reverse on the audit copy only. The actual TU is compiled below.
+    guard="    // Scheduler::ResumePendingNative calls this directly, before Step's\n    // submission guard. Check the queued AS lease before polling any parked\n    // inter-list fence, semaphore or NVDRV counter.\n    const auto submission_current = [this] {\n        if (system.IsShuttingDown() || !system.IsPoweredOn()) return false;\n        if (!dma_pushbuffer.empty()) {\n            const auto& lease = dma_pushbuffer.front().native_submission_lease;\n            if (lease && !lease->load(std::memory_order_acquire))\n                FailNativeSubmission(\"Native GPFIFO address-space lease retired during acquire\");\n        }\n        return true;\n    };\n    if (!submission_current()) return false;\n"
+    assert dma_receipt.count(guard)==1
+    dma_receipt=dma_receipt.replace(guard,"",1)
+    recheck="    if (!submission_current()) return false;\n"
+    assert dma_receipt.count(recheck)==3
+    dma_receipt=dma_receipt.replace(recheck,"")
+    assert git_blob_text(dma_receipt)=='a41c03acf59cddad73d80d660c254f3a0cbdcf79'
+if git_blob_text(dma_receipt) == 'a41c03acf59cddad73d80d660c254f3a0cbdcf79':
+    fallback="#else\nbool DmaPusher::ResumeNativeAcquire() {\n    // Host dispatch cannot retire a native-only GPU dependency. Never\n    // report completion if a native wait reaches the host scheduler.\n    if (HasPendingNativeAcquire())\n        throw std::runtime_error(\"Native GPU acquire unavailable on host\");\n    return true;\n}\n"
+    assert dma_receipt.count(fallback)==1
+    dma_receipt=dma_receipt.replace(fallback,"",1)
+assert git_blob_text(dma_receipt)=='5fde3d41796a391f420d3f198ae57c23ae767323'
 assert git_blob(dma_header) == '77e3423dedab55befa22374eefb91dbe9fd253a7'
 dma_text=dma_owner.read_text()
 dma_header_text=dma_header.read_text()

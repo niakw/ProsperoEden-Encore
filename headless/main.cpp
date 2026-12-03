@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <system_error>
 #include <condition_variable>
+#include <functional>
 #include <chrono>
 #include <ctime>
 #include <cstdlib>
@@ -201,11 +202,21 @@ public:
         return false;
 #endif
     }
+#ifdef EDEN_HOST_VULKAN
+    // Installed before GPU start; invoked on the compositor thread.
+    void SetFrameObserver(std::function<void()> observer) {
+        frame_observer = std::move(observer);
+    }
+    void OnFrameDisplayed() override {
+        if (frame_observer) frame_observer();
+    }
+#endif
     std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
         return std::make_unique<Core::Frontend::GraphicsContext>();
     }
 private:
 #ifdef EDEN_HOST_VULKAN
+    std::function<void()> frame_observer;
     Display* display{};
     Window surface{};
 #endif
@@ -2287,6 +2298,9 @@ int main(int argc, char** argv) {
                     bool captured = false;
 #ifdef EDEN_HOST_VULKAN
                     bool capture_inverted = false;
+                    bool capture_in_flight = false;
+                    unsigned capture_attempts = 0;
+                    std::chrono::steady_clock::time_point next_capture{};
 #endif
                     bool return_to_menu = false;
                     std::exception_ptr failure;
@@ -2517,14 +2531,50 @@ int main(int argc, char** argv) {
                         throw std::runtime_error("Invalid Linux capture dimensions");
                     host_pixels = std::make_shared<std::vector<u8>>(
                         static_cast<std::size_t>(host_layout.width) * host_layout.height * 4);
-                    system.GPU().Renderer().RequestScreenshot(host_pixels->data(),
-                        [completion, host_pixels](bool invert_y) {
-                            (void)host_pixels; // Keep capture backing alive until callback returns.
-                            std::lock_guard lock(completion->mutex);
-                            completion->capture_inverted = invert_y;
-                            completion->captured = true;
-                            completion->wake.notify_one();
-                        }, host_layout);
+                    // Keep the first-frame witness, but a loading clear is
+                    // not a useful image. Retry on later compositor callbacks,
+                    // never from the detached screenshot completion thread.
+                    constexpr unsigned max_capture_attempts = 8;
+                    auto* renderer = &system.GPU().Renderer();
+                    auto request = [completion, host_pixels, host_layout, renderer] {
+                        std::lock_guard lock(completion->mutex);
+                        const auto now = std::chrono::steady_clock::now();
+                        if (completion->captured || completion->exited ||
+                            completion->failure || completion->return_to_menu ||
+                            !completion->guest_fault.empty() ||
+                            completion->capture_in_flight ||
+                            completion->capture_attempts >= max_capture_attempts ||
+                            now < completion->next_capture || renderer->IsScreenshotPending())
+                            return;
+                        ++completion->capture_attempts;
+                        completion->capture_in_flight = true;
+                        completion->next_capture = now + std::chrono::seconds(1);
+                        renderer->RequestScreenshot(host_pixels->data(),
+                            [completion, host_pixels](bool invert_y) {
+                                // The renderer has completed its GPU copy.
+                                // Ignore alpha, matching the RGB PPM validator.
+                                bool varied = false;
+                                for (std::size_t p = 4; p < host_pixels->size(); p += 4) {
+                                    if ((*host_pixels)[p] != (*host_pixels)[0] ||
+                                        (*host_pixels)[p + 1] != (*host_pixels)[1] ||
+                                        (*host_pixels)[p + 2] != (*host_pixels)[2]) {
+                                        varied = true;
+                                        break;
+                                    }
+                                }
+                                std::lock_guard lock(completion->mutex);
+                                completion->capture_in_flight = false;
+                                if (varied || completion->capture_attempts >= max_capture_attempts) {
+                                    // Even the final uniform capture is written
+                                    // unchanged; TestBench still rejects it.
+                                    completion->capture_inverted = invert_y;
+                                    completion->captured = true;
+                                    completion->wake.notify_one();
+                                }
+                            }, host_layout);
+                    };
+                    request(); // Before GPU start, as in the original witness.
+                    window.SetFrameObserver(std::move(request));
                 }
 #endif
 #ifdef EDEN_PS5_OPENGL

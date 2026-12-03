@@ -40,6 +40,17 @@ int main() {
         0x8000000, 1ULL << 34, 1ULL << 34, 0x20000);
     assert(only_small && only_small->small_end > only_small->small_begin &&
            only_small->big_begin == only_small->big_end);
+    // Imported VM v5 grants the 768 GiB user window only; the virtual
+    // Host1x shim begins at its exclusive end, outside either allocator.
+    const auto imported = PlanNativeGpuVaLayout(
+        NativeNs2GpuVaStart, NativeNs2GpuVaSmallSplit,
+        NativeNs2GpuVaSmallSplit, 0x20000);
+    assert(imported && imported->big_begin == imported->big_end);
+    assert(std::uint64_t{imported->small_end} * 0x1000 == NativeNs2GpuVaSmallSplit);
+    constexpr std::uint64_t shim_base = NativeNs2GpuVaSmallSplit;
+    constexpr std::uint64_t shim_size = 192 * 0x1000ULL;
+    static_assert(shim_base + shim_size < NativeNs2GpuVaEnd);
+    static_assert(shim_base + 191 * 0x1000ULL + sizeof(std::uint32_t) <= shim_base + shim_size);
     // Still reject a view with no 4-KiB region (start == split) and one
     // with a reversed split/end, rather than widening the admission rule.
     assert(!PlanNativeGpuVaLayout(1ULL << 34, 1ULL << 34,

@@ -42,6 +42,13 @@ with tempfile.TemporaryDirectory(prefix="encore-nso-oracle-") as tmp:
         ("        std::vector<u8> compressed_data(*std::ranges::max_element(nso_header.segments_compressed_size));",
          "        // Uncompressed segments are read directly into codeset.memory. Do\n        // not reserve a second image-sized host buffer for their stored sizes.\n        std::size_t compressed_capacity = 0;\n        for (std::size_t i = 0; i < nso_header.segments.size(); ++i) {\n            if (nso_header.IsSegmentCompressed(i)) {\n                compressed_capacity = std::max(\n                    compressed_capacity, std::size_t(nso_header.segments_compressed_size[i]));\n            }\n        }\n        std::vector<u8> compressed_data(compressed_capacity);"),
     )
+    # Standalone NSO requires an initialized code layout; preserve the exact
+    # historical generator and review only the explicit runtime delta.
+    reviewed += (
+        ("#include \"common/logging.h\"\n", "#include \"common/logging.h\"\n#include \"common/random.h\"\n"),
+        ("#include \"core/file_sys/patch_manager.h\"\n", "#include \"core/file_sys/patch_manager.h\"\n#include \"core/file_sys/program_metadata.h\"\n"),
+        ("    // Load module\n    const VAddr base_address = GetInteger(process.GetEntryPoint());", "    // Standalone NSO has no NPDM. Use the existing default NS1 profile,\n    // but allocate its code layout before the materialized module pass.\n    // NS2 applications must use their authoritative ExeFS/NPDM route.\n    if (!file) {\n        return {ResultStatus::ErrorNullFile, {}};\n    }\n    const auto code_size = LoadModule(process, system, *file, 0, true, false);\n    if (!code_size || !*code_size || (*code_size & Core::Memory::YUZU_PAGEMASK)) {\n        return {ResultStatus::ErrorLoadingNSO, {}};\n    }\n    const auto metadata = FileSys::ProgramMetadata::GetDefault();\n    const std::uintptr_t aslr_offset = ((::Settings::values.rng_seed_enabled.GetValue()\n        ? ::Settings::values.rng_seed.GetValue() : Common::Random::Random64(0)) << 14) & 0xffc000;\n    if (process.LoadFromMetadata(system.Kernel(), metadata, *code_size, 0, aslr_offset).IsError()) {\n        return {ResultStatus::ErrorUnableToParseKernelMetadata, {}};\n    }\n\n    // Load module\n    const VAddr base_address = GetInteger(process.GetEntryPoint());"),
+    )
     for before, after in reviewed:
         assert expected.count(before) == 1, ("G15: reviewed anchor changed", before[:80])
         expected = expected.replace(before, after, 1)

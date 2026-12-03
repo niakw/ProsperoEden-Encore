@@ -14,7 +14,7 @@ s = selected.read_text()
 needle = "    Result Unknown230(u32 in_val, Out<u16> out_val);\n"
 extra = "    Result Unknown240(u32 in_val);\n"
 comment = "// Selected PS5 NS1/NS2 SelfController ABI header; exact vendor base + command 240.\n"
-assert blob(base.read_bytes()) == "571793025a886f3878e7b61ec9569faba84647f2"
+assert blob(base.read_bytes()) == "dcfe9d8f7994a5a2aac20d9d13ecb06e245451f1"
 # The selected vendor already carries command 240 exactly once.
 # Preserve that ABI unchanged; do not add another declaration to an
 # already-integrated base header or silently discard the selected overlay.

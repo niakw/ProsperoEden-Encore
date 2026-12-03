@@ -660,10 +660,28 @@ jobs:
             .deps
           key: prospero-eden-encore-040-${{ runner.os }}-${{ hashFiles('tools/deps.json') }}-${{ github.run_id }}
 
-  release:
-    needs: build
+  # A release performs a full CodeQL analysis of its own immutable engine
+  # and vendor gitlink in parallel with the native build. No new native build.
+  release-security:
     if: >-
-      ${{ needs.build.result == 'success' &&
+      ${{ github.ref == 'refs/heads/main' &&
+          ((github.event_name == 'push' && contains(github.event.head_commit.message, '[release]') &&
+            (startsWith(github.event.head_commit.message || '', '[full-build]') ||
+             startsWith(github.event.head_commit.message || '', '[build-only]') ||
+             startsWith(github.event.head_commit.message || '', '[resume-stage:45087056642]'))) ||
+           (github.event_name == 'workflow_dispatch' && inputs.publish)) }}
+    permissions:
+      contents: read
+      actions: read
+      security-events: write
+    uses: ./.github/workflows/codeql-advanced.yml
+    with:
+      full_scan: true
+
+  release:
+    needs: [build, release-security]
+    if: >-
+      ${{ needs.build.result == 'success' && needs.release-security.result == 'success' &&
           github.ref == 'refs/heads/main' &&
           ((github.event_name == 'push' && contains(github.event.head_commit.message, '[release]')) ||
            (github.event_name == 'workflow_dispatch' && inputs.publish)) }}

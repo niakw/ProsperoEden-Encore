@@ -73,8 +73,7 @@ assert "Switch to advanced" in doc
 assert "default" in doc
 assert "config-file: ./.github/codeql/codeql-config.yml" in advanced
 assert "security-events: write" in advanced
-for language in ("actions", "python", "c-cpp"):
-    assert "- language: " + language in advanced
+assert "language: [actions, python, c-cpp]" in advanced
 assert "paths-ignore:" in config
 assert "#23" in doc and "#28" in doc
 print("R419 CodeQL scope policy: narrow third-party test exclusions PASS")

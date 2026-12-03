@@ -4267,7 +4267,7 @@ if(PS5_NATIVE AND EDEN_REVIEWED_DUAL_NPDM)
 endif()
 
 # The canonical host NVDRV AS owner shares the real GSV VM lifetime code,
-# including its destructor/unbind path. No fabricated native session entry.
+# including its destructor/unbind path. Share real GSV session owners on Linux.
 if(NOT PS5_NATIVE)
     set(EDEN_HOST_GPU_SHARED_SOURCE
         "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/am/service/gpu_worker_shared.cpp")
@@ -4275,6 +4275,31 @@ if(NOT PS5_NATIVE)
         message(FATAL_ERROR "Missing maintained host GPU shared lifetime owner")
     endif()
     target_sources(core PRIVATE "${EDEN_HOST_GPU_SHARED_SOURCE}")
+    # Linux qualification uses the maintained NS2 graphics IPC owners.
+    # Keep console-specific retirement and device code behind PS5_NATIVE;
+    # only the SelfController session entry needs a host capability define.
+    set(EDEN_HOST_GSV_ROOT "${PORT_ROOT}/vendor/encore-active/eden/src")
+    set(eden_host_gsv_sources
+        "${EDEN_HOST_GSV_ROOT}/core/hle/service/am/service/graphics_supervisor.cpp"
+        "${EDEN_HOST_GSV_ROOT}/core/hle/service/am/service/gpu_session.cpp"
+        "${EDEN_HOST_GSV_ROOT}/core/hle/service/am/service/gpu_worker.cpp"
+        "${EDEN_HOST_GSV_ROOT}/core/hle/service/am/service/graphics_video_decoder_session.cpp")
+    set(eden_host_gsv_video_source
+        "${EDEN_HOST_GSV_ROOT}/video_core/host1x/nx2_video_decoder.cpp")
+    foreach(eden_host_gsv_source IN LISTS eden_host_gsv_sources eden_host_gsv_video_source)
+        if(NOT EXISTS "${eden_host_gsv_source}")
+            message(FATAL_ERROR "Missing maintained Linux GSV owner: ${eden_host_gsv_source}")
+        endif()
+    endforeach()
+    get_target_property(eden_host_core_sources core SOURCES)
+    if(NOT "hle/service/am/service/self_controller.cpp" IN_LIST eden_host_core_sources)
+        message(FATAL_ERROR "Canonical Linux SelfController owner changed")
+    endif()
+    get_target_property(eden_host_core_dir core SOURCE_DIR)
+    set_property(SOURCE "${eden_host_core_dir}/hle/service/am/service/self_controller.cpp"
+        TARGET_DIRECTORY core APPEND PROPERTY COMPILE_DEFINITIONS "EDEN_HOST_GSV=1")
+    target_sources(core PRIVATE ${eden_host_gsv_sources})
+    target_sources(video_core PRIVATE "${eden_host_gsv_video_source}")
     # Canonical platform_service_manager.cpp uses the real shared font merger.
     set(EDEN_HOST_FONT_MERGE_SOURCE
         "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/ns/font_merge.cpp")

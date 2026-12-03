@@ -193,3 +193,8 @@ Candidat vendor `9ae1b477c8d75f20311e249ee671e39742819bc6`, propriétaire `encor
 ### 3 décembre 2026 — cohérence du Program ID NX natif
 
 Candidat vendor `9024221f682012f8fd5d22e9092a92ae0b99bddd`. `AppLoader_NX::Impl::OpenNative` vérifie le Program ID retourné par AppLoader_NSP avant de publier le loader et les ressources. La sélection interne NSP peut sinon retomber sur un autre programme. Le Program ID retenu correspond au programme effectivement demandé ; le filtre du provider utilise son identifiant de base via le helper commun existant. Les additions d'index sont vérifiées dans Open et OpenNative. Témoin local du corps OpenNative exact (FNV-1a 7b11587c → 7be21b4a), dépendances simulées, huit scénarios par configuration GCC/Clang O0/O2 sous UBSan : ancien 8/32, nouveau 32/32. Le garde dans Open et le filtre provider sont contrôlés par lecture source uniquement ; validation intégrée NX multiprogramme nécessaire. Pas de preuve de démarrage invité ni de compilation PS5.
+
+
+### 3 décembre 2026 — origine de la section de code KIP
+
+Candidat vendor `039ad9c16d2b76cb90f6ca51758afc6a41529dbd`. `BuildKipCodeSet` refuse désormais un offset texte non nul, conformément à l'invariant `start_address == 0` de [Atmosphère, MakeCreateProcessParameter](https://github.com/Atmosphere-NX/Atmosphere/blob/6b0c077b4c608a3a2ee712b8dc35fee87ceb62e8/libraries/libmesosphere/source/kern_k_initial_process_reader.cpp). Témoin local des helpers exacts FNV-1a 63e41aef → 9d9e0261, objets KIP/CodeSet simulés : GCC et Clang O0/O2 UBSan -Werror, ancien 28/32, nouveau 32/32. Huit scénarios par configuration, incluant BSS, section vide, chevauchement et origine texte. Pas de modification des métadonnées ni des permissions KProcess ; pas de validation intégrée ou PS5.

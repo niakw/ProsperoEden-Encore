@@ -4228,6 +4228,13 @@ if(NOT PS5_NATIVE)
         message(FATAL_ERROR "Missing maintained host GPU shared lifetime owner")
     endif()
     target_sources(core PRIVATE "${EDEN_HOST_GPU_SHARED_SOURCE}")
+    # Canonical platform_service_manager.cpp uses the real shared font merger.
+    set(EDEN_HOST_FONT_MERGE_SOURCE
+        "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/ns/font_merge.cpp")
+    if(NOT EXISTS "${EDEN_HOST_FONT_MERGE_SOURCE}")
+        message(FATAL_ERROR "Missing canonical host font merger")
+    endif()
+    target_sources(core PRIVATE "${EDEN_HOST_FONT_MERGE_SOURCE}")
 endif()
 
 # Shared NS1/NS2 host video decoder: the native NS2 codec path reuses the

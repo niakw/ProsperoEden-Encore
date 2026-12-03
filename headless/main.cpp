@@ -82,7 +82,7 @@ extern "C" std::uint64_t eden_ps5_direct_failure_snapshot(
 #ifdef EDEN_PS5_OPENGL
 #include "graphics.h"
 #endif
-#if defined(EDEN_PS5_OPENGL) || defined(EDEN_PS5_VULKAN)
+#if defined(EDEN_PS5_OPENGL) || defined(EDEN_PS5_VULKAN) || defined(EDEN_HOST_VULKAN)
 #include "video_core/renderer_base.h"
 #include "video_core/rasterizer_interface.h"
 #endif
@@ -144,6 +144,16 @@ extern "C" bool eden_jit_shared;  // headless/dynarmic/jit_group_support.inc
 #include "core/memory.h"
 #endif
 #include "video_core/gpu.h"
+#ifdef EDEN_HOST_VULKAN
+#include <X11/Xlib.h>
+// Xlib macros must not shadow scoped core/settings enumerators.
+#undef None
+#undef Success
+#undef Status
+#undef Always
+#undef True
+#undef False
+#endif
 namespace Common {
 bool SparseTablesAvailable() noexcept; // src/memory_pages.cpp
 #ifdef PS5_NATIVE
@@ -153,12 +163,52 @@ bool ProbeSparseJitAlias() noexcept; // development-only validation of fixed RX/
 
 class HeadlessWindow final : public Core::Frontend::EmuWindow {
 public:
-    HeadlessWindow() { UpdateCurrentFramebufferLayout(1280, 720); }
-    ~HeadlessWindow() override = default;
-    bool IsShown() const override { return false; }
+    explicit HeadlessWindow([[maybe_unused]] bool use_vulkan = false) {
+        UpdateCurrentFramebufferLayout(1280, 720);
+#ifdef EDEN_HOST_VULKAN
+        if (!use_vulkan) return;
+        static const bool thread_support = XInitThreads() != 0;
+        if (!thread_support) throw std::runtime_error("X11 thread support unavailable");
+        display = XOpenDisplay(nullptr);
+        if (!display) throw std::runtime_error("Linux Vulkan requires an X11 display");
+        const int screen = DefaultScreen(display);
+        surface = XCreateSimpleWindow(display, RootWindow(display, screen),
+                                      0, 0, 1280, 720, 0, 0, BlackPixel(display, screen));
+        if (!surface) {
+            XCloseDisplay(display);
+            display = nullptr;
+            throw std::runtime_error("Could not create Linux Vulkan window");
+        }
+        XMapWindow(display, surface);
+        XSync(display, 0);
+        window_info.type = Core::Frontend::WindowSystemType::X11;
+        window_info.display_connection = display;
+        window_info.render_surface = reinterpret_cast<void*>(static_cast<std::uintptr_t>(surface));
+#endif
+    }
+    ~HeadlessWindow() override {
+#ifdef EDEN_HOST_VULKAN
+        if (display) {
+            XDestroyWindow(display, surface);
+            XCloseDisplay(display);
+        }
+#endif
+    }
+    bool IsShown() const override {
+#ifdef EDEN_HOST_VULKAN
+        return display != nullptr;
+#else
+        return false;
+#endif
+    }
     std::unique_ptr<Core::Frontend::GraphicsContext> CreateSharedContext() const override {
         return std::make_unique<Core::Frontend::GraphicsContext>();
     }
+private:
+#ifdef EDEN_HOST_VULKAN
+    Display* display{};
+    Window surface{};
+#endif
 };
 
 #ifdef PS5_NATIVE
@@ -1308,15 +1358,20 @@ int main(int argc, char** argv) {
         bool game = false;
         bool cpu_pressure = false;
         bool shutdown_sweep = false;
+        [[maybe_unused]] bool host_vulkan = false;
         for (int i = 2; i < argc; ++i) {
             if (std::string_view{argv[i]} == "--repeat" && cycles == 1) cycles = 3;
             else if (std::string_view{argv[i]} == "--soak" && cycles == 1) cycles = 20;
             else if (std::string_view{argv[i]} == "--devices" && !devices) devices = true;
             else if (std::string_view{argv[i]} == "--game" && !game) game = true;
+#ifdef EDEN_HOST_VULKAN
+            else if (std::string_view{argv[i]} == "--vulkan" && !host_vulkan) host_vulkan = true;
+#endif
             else if (std::string_view{argv[i]} == "--cpu-pressure" && !cpu_pressure) cpu_pressure = true;
             else if (std::string_view{argv[i]} == "--shutdown-sweep" && !shutdown_sweep) shutdown_sweep = true;
             else return 2;
         }
+        if (host_vulkan && (!game || cycles != 1 || shutdown_sweep)) return 2;
         // Device mock assertions describe the homebrew fixture, not arbitrary games.
         if (game && devices) return 2;
         if (cpu_pressure && (game || devices || cycles == 20)) return 2;
@@ -1513,6 +1568,9 @@ int main(int argc, char** argv) {
         // every frame (20-25 FPS). Eden's larger integrated budget (6 GiB) holds it at 30 FPS
         // with ~0.9 GB of direct memory to spare.
         Settings::values.vram_usage_mode.SetValue(Settings::VramUsageMode::Aggressive);
+#elif defined(EDEN_HOST_VULKAN)
+        Settings::values.renderer_backend = host_vulkan ? Settings::RendererBackend::Vulkan :
+                                                          Settings::RendererBackend::Null;
 #else
         Settings::values.renderer_backend = Settings::RendererBackend::Null;
 #endif
@@ -2196,6 +2254,8 @@ int main(int argc, char** argv) {
             passed("GPU_PROBE_COMPLETE");
             return 0;
 #endif
+#elif defined(EDEN_HOST_VULKAN)
+            HeadlessWindow window(host_vulkan);
 #else
             HeadlessWindow window;
 #endif
@@ -2225,6 +2285,9 @@ int main(int argc, char** argv) {
                     std::condition_variable wake;
                     bool exited = false;
                     bool captured = false;
+#ifdef EDEN_HOST_VULKAN
+                    bool capture_inverted = false;
+#endif
                     bool return_to_menu = false;
                     std::exception_ptr failure;
                     std::string guest_fault;
@@ -2443,6 +2506,27 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "EDEN_BOOT_STAGE stage=core_loaded guest=%s\n",
                              game ? "game" : "homebrew");
                 Eden::Report("loader", "Game loaded; initializing renderer");
+#ifdef EDEN_HOST_VULKAN
+                // The renderer owns the asynchronous callback and its backing.
+                // Write the image only after the GPU and core have shut down.
+                std::shared_ptr<std::vector<u8>> host_pixels;
+                const auto host_layout = window.GetFramebufferLayout();
+                if (host_vulkan) {
+                    if (!host_layout.width || !host_layout.height ||
+                        host_layout.width > 4096 || host_layout.height > 4096)
+                        throw std::runtime_error("Invalid Linux capture dimensions");
+                    host_pixels = std::make_shared<std::vector<u8>>(
+                        static_cast<std::size_t>(host_layout.width) * host_layout.height * 4);
+                    system.GPU().Renderer().RequestScreenshot(host_pixels->data(),
+                        [completion, host_pixels](bool invert_y) {
+                            (void)host_pixels; // Keep capture backing alive until callback returns.
+                            std::lock_guard lock(completion->mutex);
+                            completion->capture_inverted = invert_y;
+                            completion->captured = true;
+                            completion->wake.notify_one();
+                        }, host_layout);
+                }
+#endif
 #ifdef EDEN_PS5_OPENGL
                 // Retain the failure, then release CPU readiness and complete normal
                 // shutdown before reporting it. Unwinding before OnGpuReady can hang.
@@ -2993,6 +3077,34 @@ int main(int argc, char** argv) {
                     if (!captured) throw std::runtime_error("No completed game frame capture");
                 }
 #endif
+#endif
+#ifdef EDEN_HOST_VULKAN
+                if (host_vulkan) {
+                    bool inverted{};
+                    {
+                        std::lock_guard lock(completion->mutex);
+                        if (!completion->captured)
+                            throw std::runtime_error("No completed Linux Vulkan frame");
+                        inverted = completion->capture_inverted;
+                    }
+                    // RenderScreenshot copies the completed B8G8R8A8 image.
+                    // PPM is an evidence file, not a second rendering path.
+                    std::ofstream frame("host-frame.ppm", std::ios::binary | std::ios::trunc);
+                    frame << "P6\n" << host_layout.width << ' ' << host_layout.height << "\n255\n";
+                    std::vector<char> row(static_cast<std::size_t>(host_layout.width) * 3);
+                    for (u32 y = 0; y < host_layout.height; ++y) {
+                        const u32 src_y = inverted ? host_layout.height - 1 - y : y;
+                        for (u32 x = 0; x < host_layout.width; ++x) {
+                            const auto p = (static_cast<std::size_t>(src_y) * host_layout.width + x) * 4;
+                            row[x * 3] = static_cast<char>((*host_pixels)[p + 2]);
+                            row[x * 3 + 1] = static_cast<char>((*host_pixels)[p + 1]);
+                            row[x * 3 + 2] = static_cast<char>((*host_pixels)[p]);
+                        }
+                        frame.write(row.data(), row.size());
+                    }
+                    frame.close();
+                    if (!frame) throw std::runtime_error("Linux Vulkan frame write failed");
+                }
 #endif
                 if (game) LOG_INFO(Frontend, "EDEN_GAME_SESSION_END {}", cycle + 1);
             }

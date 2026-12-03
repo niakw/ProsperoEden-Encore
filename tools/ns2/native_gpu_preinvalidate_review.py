@@ -22,6 +22,16 @@ def blob(content: str) -> str:
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
 def recover_prior_memory_manager(actual: str) -> str:
+    # Preserve the historical native oracle after the portable renderer lifetime fix.
+    if blob(actual) == "bb1ed445db2545725f812664bd7e3b939528eb9b":
+        for newer, older, occurrences in (
+            ("#include \"core/native_renderer_lifetime.h\"\n", "#ifdef PS5_NATIVE\n#include \"core/native_renderer_lifetime.h\"\n#endif\n", 1),
+            ("        const ::Eden::NativeRendererLifetime::MappingCallbackLease lease;\n        if (!lease || !rasterizer) return; // Still update software PTEs below.\n", "#ifdef PS5_NATIVE\n        const ::Eden::NativeRendererLifetime::MappingCallbackLease lease;\n        if (!lease) return; // Renderer retired; still update software PTEs below.\n#endif\n", 2),
+            ("        const ::Eden::NativeRendererLifetime::MappingCallbackLease lease;\n        if (lease && rasterizer)\n        for (const auto& [map_addr, map_size] : page_stash) {", "#ifdef PS5_NATIVE\n        const ::Eden::NativeRendererLifetime::MappingCallbackLease lease;\n        if (lease)\n#endif\n        for (const auto& [map_addr, map_size] : page_stash) {", 1),
+        ):
+            assert actual.count(newer) == occurrences
+            actual = actual.replace(newer, older)
+        assert blob(actual) == "60446449c26a68b6e2b665148a8045612beb49ef"
     # R457 renderer lifetime: reverse the exact reviewed delta on the audit copy only.
     if blob(actual) == "60446449c26a68b6e2b665148a8045612beb49ef":
         for newer, older in (

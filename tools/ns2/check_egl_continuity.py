@@ -17,6 +17,16 @@ def once(t, old, new):
     return t.replace(old, new)
 
 t = OWNER.read_text()
+# Preserve the historical native oracle after the portable renderer lifetime fix.
+if blob(t) == "d465743e64d1ee7c760b44213cc3d0c49f54b14b":
+    for newer, older, occurrences in (
+        ("#include \"core/memory.h\"\n#include \"core/native_renderer_lifetime.h\"\n", "#include \"core/memory.h\"\n", 1),
+        ("#include \"core/hle/kernel/board/nintendo/nx/k_system_control.h\"\n", "#include \"core/hle/kernel/board/nintendo/nx/k_system_control.h\"\n#include \"core/native_renderer_lifetime.h\"\n", 1),
+        ("        const ::Eden::NativeRendererLifetime::MappingCallbackLease lease;\n        if (lease && device_inter)\n            device_inter->InvalidateRegion(address, size);", "#ifdef PS5_NATIVE\n        const ::Eden::NativeRendererLifetime::MappingCallbackLease lease;\n        if (lease)\n#endif\n        device_inter->InvalidateRegion(address, size);", 1),
+    ):
+        assert t.count(newer) == occurrences
+        t = t.replace(newer, older)
+    assert blob(t) == "8cba9e434b7648df3086bc55333ffe06ae76acba"
 # R457 renderer lifetime: reverse the exact reviewed delta on the audit copy only.
 if blob(t) == "8acbdfe9ac970d24fecd334ca7b943f6bcd958f4":
     for newer, older in (

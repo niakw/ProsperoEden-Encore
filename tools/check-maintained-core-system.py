@@ -195,8 +195,23 @@ for native in (False, True):
             False: "024e35e6e4274c0c8fc8fcb4450176c8c97bd984",
             True: "9a62448fa07ce437da719b8a08e6a241541cbb29",
         }[native]
-        assert git_blob(actual) == current_1932, ("reviewed #1932 source drift", filename)
-        before_1932 = reverse_1932(actual)
+        historical = actual
+        if not native:
+            assert git_blob(actual) == "66044906df9d92e6152031478a2d8b4e52c23203"
+            old_order = "        kernel.SuspendEmulation(true);\n        kernel.CloseServices();\n        kernel.ShutdownCores();\n        services.reset();\n        service_manager.reset();\n        fs_controller.Reset();\n        core_timing.ClearPendingEvents();\n        app_loader.reset();\n        audio_core.reset();\n        gpu_core.reset();"
+            new_order = "        kernel.SuspendEmulation(true);\n        // Keep SM's NVDRV factories (and their Module/Container) alive while\n        // the GPU still holds address-space leases. Stop service producers\n        // first, but release GPU channels before the NVMap owner or KProcess.\n        if (service_manager) service_manager->Close();\n        kernel.CloseServices();\n        services.reset();\n        gpu_core.reset();\n        if (service_manager) service_manager->ReleaseRegisteredHandlersForShutdown();\n        kernel.ShutdownCores();\n        service_manager.reset();\n        fs_controller.Reset();\n        core_timing.ClearPendingEvents();\n        app_loader.reset();\n        audio_core.reset();"
+            assert actual.count(new_order) == 1
+            shutdown_order = ("kernel.SuspendEmulation(true);", "service_manager->Close();",
+                              "kernel.CloseServices();", "services.reset();", "gpu_core.reset();",
+                              "service_manager->ReleaseRegisteredHandlersForShutdown();",
+                              "kernel.ShutdownCores();", "service_manager.reset();")
+            shutdown = actual.split("    void ShutdownMainProcess() {", 1)[1].split(
+                "\n    bool IsShuttingDown()", 1)[0]
+            positions = [shutdown.index(marker) for marker in shutdown_order]
+            assert positions == sorted(positions), "portable GPU/NVDRV lifetime order"
+            historical = actual.replace(new_order, old_order, 1)
+        assert git_blob(historical) == current_1932, ("reviewed #1932 source drift", filename)
+        before_1932 = reverse_1932(historical)
         assert git_blob(before_1932) == expected_current, ("reviewed #1932 reverse drift", filename)
         predecessor = reverse_1952(before_1932, native)
         assert generated == predecessor, ("G14 byte parity after #1952 reverse", filename)

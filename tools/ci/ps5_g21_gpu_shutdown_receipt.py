@@ -90,6 +90,30 @@ def normalize_g21_shutdown_source(filename: str, source: str) -> tuple[str, bool
     """Accept EXACT old or new Git blob and reconstruct prior byte-for-byte."""
     if filename not in OLD:
         raise AssertionError(("Unrecognized G21 source owner", filename))
+    # Portable GPU shutdown now uses the existing renderer mapping lease.
+    # Reverse only the three reviewed additions on the historical audit copy.
+    portable_successors = {
+        "gpu_vulkan.cpp": ("0199daca5ee1f5223e9dcc963c5573d932a540da", "5e3d9430532c4dcd26823437ba8cd0dcafd5253c"),
+        "gpu_gl_host.cpp": ("f9b74ccd3f2f146fb1abc3942caa338355e18b67", "3d3753176b512622b30204a4f1239e3b59c07b84"),
+        "gpu_gl_host_dev.cpp": ("8fd3d5cfa2dda24c3be6663ec842feb232995723", "a70ea3cb604f2ea08a4b674bc33295fee56c4147"),
+    }
+    if filename in portable_successors and git_blob(source) == portable_successors[filename][0]:
+        assert source.index("gpu_thread.Stop();") < source.index(
+            "::Eden::NativeRendererLifetime::RetireMappingCallbacks();") < source.index("renderer.reset();")
+        guarded = filename == "gpu_vulkan.cpp"
+        retire = "        // Service-owned page tables may outlive the renderer. Retire only\n        // after the GPU worker joins, without holding renderer/cache locks.\n        if (renderer) ::Eden::NativeRendererLifetime::RetireMappingCallbacks();\n"
+        activate = "        ::Eden::NativeRendererLifetime::ActivateMappingCallbacks();\n"
+        if guarded:
+            retire = "#ifndef PS5_NATIVE\n" + retire + "#endif\n"
+            activate = "#ifndef PS5_NATIVE\n" + activate + "#endif\n"
+        for newer, older in (
+            ("#include \"core/core.h\"\n#include \"core/native_renderer_lifetime.h\"\n", "#include \"core/core.h\"\n"),
+            (retire + "        renderer.reset();\n    }\n", "        renderer.reset();\n    }\n"),
+            ("        system.Host1x().gmmu_manager.BindRasterizer(renderer->ReadRasterizer());\n" + activate, "        system.Host1x().gmmu_manager.BindRasterizer(renderer->ReadRasterizer());\n"),
+        ):
+            assert source.count(newer) == 1, filename
+            source = source.replace(newer, older, 1)
+        assert git_blob(source) == portable_successors[filename][1], filename
     # 2b60011/b8cf8ef/413f9d2/bbbc9f3/b0275c1:
     # HasCpuBlockedNativeChannels is the same reviewed NS2 scheduler query
     # added to all five G21 owners after the shutdown fix. Reverse only this

@@ -408,3 +408,101 @@ with tempfile.TemporaryDirectory(prefix="encore-native-wait-") as temp:
             subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror","-fsanitize=undefined","-fno-sanitize-recover=all",str(source),"-o",str(output)],check=True,env=env,timeout=80)
             subprocess.run([str(output)],check=True,env=env,timeout=30)
             print(compiler,opt,"NATIVE_GPFIFO_HOST_FENCE_LEASE_PASS",flush=True)
+
+
+# Compile the actual NVDRV reservation-aware methods. The underlying mutex
+# is real; record each attempted acquisition to avoid timing-based tests.
+reservation_body=sync_src[sync_src.index("bool SyncpointManager::HasSyncpointExpired"):
+                          sync_src.index("\n} // namespace Service::Nvidia::NvCore")]
+reservation_cpp=r'''
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+using u32=std::uint32_t;
+using s32=std::int32_t;
+#define ASSERT(x) ((void)(x))
+#define Service_NVDRV 0
+template<class... T> void LOG_WARNING(T&&...){}
+struct NvFence { s32 id{};u32 value{}; };
+// Real mutex with a deterministic observation of acquisition, before blocking.
+struct ObservedMutex {
+    std::mutex inner;
+    std::atomic<unsigned> attempts{0};
+    void lock(){attempts.fetch_add(1);inner.lock();}
+    void unlock(){inner.unlock();}
+};
+struct Host {
+    std::array<std::atomic<u32>,192> guest{},host{};
+    std::function<void(char)> action;
+    Host& GetSyncpointManager(){return *this;}
+    u32 GetHostSyncpointValue(u32 id){return host.at(id).load();}
+    u32 GetGuestSyncpointValue(u32 id){return guest.at(id).load();}
+    void IncrementGuest(u32 id){++guest.at(id);if(action)action('G');}
+    void IncrementHost(u32 id){++host.at(id);if(action)action('H');}
+};
+struct SyncpointManager {
+    struct SyncpointInfo {std::atomic<u32> counter_min{},counter_max{};bool interface_managed{},reserved{};};
+    std::array<SyncpointInfo,192> syncpoints{};
+    mutable ObservedMutex reservation_lock;
+    Host host1x;
+    bool HasSyncpointExpired(u32,u32)const;
+    u32 IncrementSyncpointMaxExt(u32,u32);
+    u32 ReadSyncpointMinValue(u32);
+    u32 UpdateMin(u32);
+    u32 CompleteSyncpoint(u32);
+    NvFence GetSyncpointFence(u32);
+};
+''' + reservation_body + r'''
+int main(){
+    SyncpointManager m;
+    auto& s=m.syncpoints[1];
+    s.reserved=true;s.counter_min=7;s.counter_max=9;
+    m.host1x.host[1]=7;m.host1x.guest[1]=8;
+    auto blocked=[&](auto operation){
+        std::atomic_bool finished{false};
+        m.reservation_lock.lock();
+        const unsigned before=m.reservation_lock.attempts.load();
+        std::thread t([&]{operation();finished=true;});
+        while(m.reservation_lock.attempts.load()==before && !finished.load())std::this_thread::yield();
+        const bool bypass=finished.load()||m.reservation_lock.attempts.load()==before;
+        m.reservation_lock.unlock();t.join();assert(!bypass);
+    };
+    blocked([&]{assert(!m.HasSyncpointExpired(1,8));});
+    blocked([&]{assert(m.IncrementSyncpointMaxExt(1,1)==10);});
+    blocked([&]{assert(m.ReadSyncpointMinValue(1)==7);});
+    blocked([&]{assert(m.UpdateMin(1)==7);});
+    blocked([&]{assert(m.GetSyncpointFence(1).value==10);});
+    std::vector<char> order;
+    m.host1x.action=[&](char c){order.push_back(c);assert(m.GetSyncpointFence(1).value==10);};
+    blocked([&]{assert(m.CompleteSyncpoint(1)==10);});
+    assert((order==std::vector<char>{'G','G','H','H','H'}));
+    s.reserved=false;
+    assert(m.GetSyncpointFence(1).id==0);assert(!m.HasSyncpointExpired(1,8));
+    assert(m.IncrementSyncpointMaxExt(1,1)==0);assert(m.ReadSyncpointMinValue(1)==0);
+    assert(m.UpdateMin(1)==0);assert(m.CompleteSyncpoint(1)==0);
+    assert(s.counter_max==10&&s.counter_min==10);
+    s.reserved=true;s.interface_managed=true;
+    s.counter_min=0;s.counter_max=1;assert(m.HasSyncpointExpired(1,0xffffffffU));
+    s.interface_managed=false;s.counter_min=0xfffffffeU;s.counter_max=1;
+    assert(!m.HasSyncpointExpired(1,0));assert(m.HasSyncpointExpired(1,0xfffffffeU));
+    s.counter_max=100000;s.counter_min=0;m.host1x.host[1]=0;m.host1x.guest[1]=0;
+    m.host1x.action=nullptr;assert(m.CompleteSyncpoint(1)==0);
+    assert(m.host1x.host[1]==0&&m.host1x.guest[1]==0);
+}
+'''
+with tempfile.TemporaryDirectory(prefix="encore-native-reservation-") as temp:
+    source=Path(temp)/"reservation.cpp"
+    source.write_text(reservation_cpp)
+    for compiler in ("clang++","g++"):
+        for opt in ("-O0","-O2"):
+            output=Path(temp)/"reservation"
+            subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                            "-pthread","-fsanitize=undefined","-fno-sanitize-recover=all",
+                            str(source),"-o",str(output)],check=True,env=env,timeout=80)
+            subprocess.run([str(output)],check=True,env=env,timeout=30)
+            print(compiler,opt,"NATIVE_SYNCPOINT_RESERVATION_PASS",flush=True)

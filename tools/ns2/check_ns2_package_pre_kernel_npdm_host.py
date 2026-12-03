@@ -20,6 +20,12 @@ assert nro_source.count(nro_begin)==1 and nro_source.count(nro_end)==1
 nro_parser=nro_begin+nro_source.split(nro_begin,1)[1].split(nro_end,1)[0]
 assert "Loader::AppLoader_NRO::IsSwitch2Nro(file)" in helper
 assert "patch_manager.PatchExeFS(std::move(exefs), false)" in source
+nca_source=(ROOT/"vendor/encore-active/eden/src/core/loader/nca.cpp").read_text()
+resolver_begin="FileSys::VirtualDir AppLoader_NCA::ResolveProgramExeFS("
+assert nca_source.count(resolver_begin)==1
+resolver=resolver_begin+nca_source.split(resolver_begin,1)[1].split("\n}",1)[0]+"\n}"
+assert "ResolveProgramExeFS(*nca, system.GetContentProvider())" in nca_source
+assert "ResolveProgramExeFS(*program, *content_provider)" in helper
 # PS5 library launches loose ExeFS by ".../exefs/main". Generation detection
 # must resolve main.npdm from that launched file's VFS parent before the kernel.
 assert 'Common::SplitPath(filepath, &launch_dir, &launch_filename, nullptr);' in source
@@ -64,13 +70,15 @@ struct Dir; struct File;
 using VirtualFile=std::shared_ptr<File>;
 using VirtualDir=std::shared_ptr<Dir>;
 enum class ContentRecordType { Program };
+enum class NCAContentType { Program, Control };
+u64 GetUpdateTitleID(u64 id) { return id+1; }
 struct File {
     Loader::FileType kind{Loader::FileType::Unknown};
     VirtualDir directory{},exefs{};
     VirtualFile program{},secure{};
     bool valid{true},is_second{},throwing{},late_error{},nup{},nup_mounted{true},nx{};
     u8 nx_platform{};
-    bool extracted{};
+    bool extracted{}, non_program{};
     std::string name{"test"};
     std::string GetName() const { return name; }
     std::vector<u8> nro_bytes;
@@ -102,6 +110,17 @@ struct NCA {
         return file && file->valid ? Loader::ResultStatus::Success : Loader::ResultStatus::Error;
     }
     VirtualDir GetExeFS() const { return file ? file->exefs : nullptr; }
+    u64 GetTitleId() const { return file->title; }
+    NCAContentType GetType() const { return file->non_program ? NCAContentType::Control : NCAContentType::Program; }
+};
+struct ContentProvider {
+    VirtualFile update;
+    mutable unsigned calls{};
+    std::unique_ptr<NCA> GetEntry(u64 id, ContentRecordType type) const {
+        assert(id==GetUpdateTitleID(0x100) && type==ContentRecordType::Program);
+        ++calls;
+        return update ? std::make_unique<NCA>(update) : nullptr;
+    }
 };
 struct NSP {
     VirtualFile file;
@@ -143,6 +162,11 @@ struct XCI {
 };
 }
 namespace Loader {
+struct AppLoader_NCA {
+    static FileSys::VirtualDir ResolveProgramExeFS(const FileSys::NCA& program,
+                                                   const FileSys::ContentProvider& installed);
+};
+__RESOLVER__
 FileType IdentifyFile(const FileSys::VirtualFile& file) {
     if (file->throwing) throw std::runtime_error("bad container");
     return file->kind;
@@ -328,9 +352,33 @@ int main() {
     assert(!IsSwitch2LaunchProgram(loose,{},0,0,resolve));
     assert(!IsSwitch2LaunchProgram(extracted,{},0,0,resolve));
     assert(patched_calls==before);
+    // The identical resolver now runs before the kernel and during NCA loading.
+    ContentProvider provider;
+    provider.update=std::make_shared<File>();provider.update->exefs=dir2;
+    prog->exefs=dir1;
+    assert(!IsSwitch2LaunchProgram(prog,{},0,0,{},&provider));
+    assert(provider.calls==0);
+    prog->exefs={};
+    assert(IsSwitch2LaunchProgram(prog,{},0,0,{},&provider));
+    assert(IsSwitch2LaunchProgram(pkg,{},0x200,0,{},&provider));
+    assert(IsSwitch2LaunchProgram(card,{},0x200,0,{},&provider));
+    assert(IsSwitch2LaunchProgram(nax,{},0,0,{},&provider));
+    assert(provider.calls==4);
+    provider.update->exefs=dir1;
+    assert(!IsSwitch2LaunchProgram(prog,{},0,0,{},&provider));
+    provider.update->exefs={};
+    assert(!IsSwitch2LaunchProgram(prog,{},0,0,{},&provider));
+    provider.update={};
+    assert(!IsSwitch2LaunchProgram(prog,{},0,0,{},&provider));
+    const auto reads=provider.calls;
+    prog->valid=false;
+    assert(!IsSwitch2LaunchProgram(prog,{},0,0,{},&provider));
+    prog->valid=true;prog->non_program=true;
+    assert(!IsSwitch2LaunchProgram(prog,{},0,0,{},&provider));
+    assert(provider.calls==reads);
     std::puts("P1_1_NS2_PREKERNEL_CONTAINER_NPDM_PASS");
 }
-""".replace("__HELPER__",helper).replace("__NRO_PARSER__",nro_parser)
+""".replace("__HELPER__",helper).replace("__NRO_PARSER__",nro_parser).replace("__RESOLVER__",resolver)
 env=os.environ.copy()
 sdk=Path("/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk")
 if sdk.is_dir():env["SDKROOT"]=str(sdk)

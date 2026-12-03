@@ -133,6 +133,11 @@ jobs:
           python3 -B tools/check-eden-backport-patch-integrity-host.py
           python3 -B tools/check-python-source-syntax.py
           python3 -B tools/check-encore-ncz-sources.py
+          # Real ZBIC roundtrips: pinned encoder + actual native decoder, host only.
+          clang++-18 -std=c++20 -O1 -fsanitize=undefined -fno-sanitize-recover=all \
+            -Iheadless -Ivendor/encore-active/eden/src -Ivendor/sources/zbic/src \
+            tools/fixtures/zbic_roundtrip.cpp -o "$RUNNER_TEMP/encore-zbic-roundtrip"
+          "$RUNNER_TEMP/encore-zbic-roundtrip"
           python3 -B tools/check-exefs-directory-host.py
           python3 -B tools/check-ps5-extracted-size-native-owner-host.py
           python3 -B tools/check-ns2-extracted-inputs-host.py

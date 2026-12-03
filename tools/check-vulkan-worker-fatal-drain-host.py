@@ -806,3 +806,105 @@ with tempfile.TemporaryDirectory(prefix="encore-fence-publication-") as tmp:
             "-I",str(d),"-I",str(ROOT/"headless"),str(src),"-o",str(exe)],check=True,timeout=70)
         subprocess.run([str(exe)],check=True,timeout=20)
 print("ENCORE_FENCE_PUBLICATION_FATAL_PASS stages=5 signals=3 pop_stages=3 sync_async=2 O0_O2=2 retirement_lease=1")
+
+
+# The portable Linux owner has a separate forced-drain contract. Execute
+# its exact producer/wait bodies with a controlled retirement consumer;
+# do not infer a real Vulkan fence or PS5 completion from this fixture.
+portable = (ROOT / "vendor/encore-active/eden/src/video_core/fence_manager.h").read_text()
+def portable_extract(begin, end):
+    assert portable.count(begin) == 1
+    start = portable.index(begin)
+    return portable[start:portable.index(end, start)].rstrip()
+portable_signal = portable_extract("    void SignalFence(", "\n    void SignalSyncPoint(")
+portable_wait = portable_extract("    void WaitPendingFences(", "\nprotected:")
+portable_cpp = r"""
+#include <cassert>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <thread>
+#include <utility>
+namespace Settings {
+inline bool delayed=false;
+bool IsGPUFenceBehaviorDefault(){return false;}
+bool IsGPULevelHigh(){return false;}
+bool IsGPUFenceBehaviorBalanced(){return delayed;}
+bool IsGPUFenceBehaviorAccurate(){return false;}
+}
+struct Test {
+    static constexpr bool can_async_check=true;
+    struct Fence {bool stub;};
+    using TFence=std::shared_ptr<Fence>;
+    struct Rasterizer {
+        void FlushCommands(){}
+        void InvalidateGPUCache(){}
+    } rasterizer;
+    std::mutex guard;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> uncommitted_operations;
+    std::deque<std::deque<std::function<void()>>> pending_operations;
+    std::queue<TFence> fences;
+    bool ShouldFlush(){return false;}
+    void CommitAsyncFlushes(){}
+    template<bool> void TryReleasePendingFences(){}
+    TFence CreateFence(bool stub){return std::make_shared<Fence>(Fence{stub});}
+    void QueueFence(TFence&){}
+__SIGNAL__
+__WAIT__
+    bool retire() {
+        std::deque<std::function<void()>> ops;
+        bool stub;
+        {
+            std::unique_lock lk(guard);
+            assert(cv.wait_for(lk,std::chrono::seconds(2),[&]{return !fences.empty();}));
+            stub=fences.front()->stub;
+            fences.pop();
+            ops=std::move(pending_operations.front());
+            pending_operations.pop_front();
+        }
+        for(auto& op:ops) op();
+        return stub;
+    }
+};
+int main(){
+    using namespace std::chrono_literals;
+    for(bool delayed:{false,true}){
+        Settings::delayed=delayed;
+        Test x;
+        bool called=false;
+        x.SignalFence([&]{called=true;});
+        assert(called!=delayed);
+        assert(x.retire());
+        assert(called);
+        x.WaitPendingFences(false);
+        assert(x.fences.empty());
+        auto wait=std::async(std::launch::async,[&]{x.WaitPendingFences(true);});
+        {
+            std::unique_lock lk(x.guard);
+            assert(x.cv.wait_for(lk,2s,[&]{return !x.fences.empty();}));
+            assert(!x.fences.front()->stub);
+        }
+        assert(wait.wait_for(20ms)==std::future_status::timeout);
+        assert(!x.retire());
+        assert(wait.wait_for(2s)==std::future_status::ready);
+        wait.get();
+    }
+}
+""".replace("__SIGNAL__", portable_signal).replace("__WAIT__", portable_wait)
+with tempfile.TemporaryDirectory(prefix="encore-portable-fence-") as tmp:
+    d=Path(tmp)
+    src=d/"portable.cpp"
+    src.write_text(portable_cpp)
+    for opt in ("-O0","-O2"):
+        exe=d/"portable"
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror","-pthread",
+            "-fsanitize=address,undefined","-fno-sanitize-recover=all",
+            str(src),"-o",str(exe)],check=True,timeout=70)
+        subprocess.run([str(exe)],check=True,timeout=20)
+print("ENCORE_PORTABLE_FORCED_FENCE_PASS immediate=1 delayed=1 real_fence=1 O0_O2=2")

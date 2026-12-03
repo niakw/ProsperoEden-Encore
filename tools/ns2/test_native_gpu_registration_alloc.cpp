@@ -132,6 +132,36 @@ int main() {
     assert(!processes.IsGpuProducedSemaphoreValue(*process_ticket,gpu_base,device_base+4,9));
     for (std::size_t i=1; i<capacity; ++i)
         processes.EndGpuSemaphoreRelease(*process_ticket,gpu_base+i*4,device_base+i*4);
+    // Two distinct GPU virtual addresses can alias the same physical word.
+    // The value can pass through an exact acquire between scheduler turns.
+    constexpr std::uint64_t wait_va=0x50000, release_va=0x60000, word=0x70000;
+    const auto channel_generation=reopened->channel_generation;
+    assert(processes.RegisterSemaphoreWaiter(*process_ticket,&channel,channel_generation,
+                                             wait_va,word,5,0));
+    assert(processes.Register(&other_process));
+    const auto other_ticket=processes.CaptureTicket(&other_process);
+    assert(other_ticket);
+    processes.RecordGpuSemaphoreValue(*other_ticket,release_va,word,5);
+    processes.RecordGpuSemaphoreValue({&process,0},release_va,word,5);
+    processes.RecordGpuSemaphoreValue(*process_ticket,release_va+4,word+4,5);
+    processes.RecordGpuSemaphoreValue(*process_ticket,release_va,word,4);
+    assert(!processes.ConsumeSemaphoreWaiterLatch(*process_ticket,&channel,channel_generation,
+                                                  wait_va,word));
+    processes.RecordGpuSemaphoreValue(*process_ticket,release_va,word,5);
+    processes.RecordGpuSemaphoreValue(*process_ticket,release_va,word,6);
+    assert(!processes.ConsumeSemaphoreWaiterLatch(*process_ticket,&other_channel,channel_generation,
+                                                  wait_va,word));
+    assert(!processes.ConsumeSemaphoreWaiterLatch(*process_ticket,&channel,channel_generation+1,
+                                                  wait_va,word));
+    assert(!processes.ConsumeSemaphoreWaiterLatch(*process_ticket,&channel,channel_generation,
+                                                  release_va,word));
+    assert(!processes.ConsumeSemaphoreWaiterLatch(*process_ticket,&channel,channel_generation,
+                                                  wait_va,word+4));
+    assert(processes.ConsumeSemaphoreWaiterLatch(*process_ticket,&channel,channel_generation,
+                                                 wait_va,word));
+    assert(!processes.ConsumeSemaphoreWaiterLatch(*process_ticket,&channel,channel_generation,
+                                                  wait_va,word));
+    processes.Unregister(&other_process);
     channels.Unbind(&channel);
     processes.Unregister(&process);
     assert(processes.Count()==0 && !processes.IsCurrent(*process_ticket));

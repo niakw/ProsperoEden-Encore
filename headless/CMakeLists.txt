@@ -2485,6 +2485,9 @@ set(EDEN_HOST_VULKAN OFF)
 if(NOT PS5_NATIVE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(EDEN_HOST_VULKAN ON)
     find_package(X11 REQUIRED)
+    # Reuse the same graphics policy headers as the native Vulkan target.
+    # This is an include dependency only; no native WSI or driver is selected.
+    target_include_directories(video_core PRIVATE "${PORT_ROOT}/extras/graphics")
 endif()
 if(NOT EDEN_PS5_VULKAN)
     if(NOT EDEN_HOST_VULKAN)

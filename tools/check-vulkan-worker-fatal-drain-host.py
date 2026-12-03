@@ -818,9 +818,13 @@ def portable_extract(begin, end):
     return portable[start:portable.index(end, start)].rstrip()
 portable_signal = portable_extract("    void SignalFence(", "\n    void SignalSyncPoint(")
 portable_wait = portable_extract("    void WaitPendingFences(", "\nprotected:")
+portable_sync = portable_extract("    void SignalSyncPoint(", "\n#ifdef PS5_NATIVE")
 portable_cpp = r"""
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdint>
 #include <condition_variable>
 #include <deque>
 #include <functional>
@@ -837,7 +841,18 @@ bool IsGPULevelHigh(){return false;}
 bool IsGPUFenceBehaviorBalanced(){return delayed;}
 bool IsGPUFenceBehaviorAccurate(){return false;}
 }
+using u32=std::uint32_t;
+class SyncpointManager {
+public:
+    static constexpr size_t NUM_MAX_SYNCPOINTS=192;
+__LEASE__
+__MEMBER__
+    unsigned guest{},host{};
+    void IncrementGuest(u32){++guest;}
+    void IncrementHost(u32){++host;}
+};
 struct Test {
+    SyncpointManager syncpoint_manager;
     static constexpr bool can_async_check=true;
     struct Fence {bool stub;};
     using TFence=std::shared_ptr<Fence>;
@@ -856,6 +871,7 @@ struct Test {
     TFence CreateFence(bool stub){return std::make_shared<Fence>(Fence{stub});}
     void QueueFence(TFence&){}
 __SIGNAL__
+__SYNC__
 __WAIT__
     bool retire() {
         std::deque<std::function<void()>> ops;
@@ -894,9 +910,27 @@ int main(){
         assert(!x.retire());
         assert(wait.wait_for(2s)==std::future_status::ready);
         wait.get();
+
+        // The real lease must prevent allocator reuse until the deferred
+        // callback is consumed. Immediate policy must remain immediate.
+        x.SignalSyncPoint(3);
+        assert(x.syncpoint_manager.guest==1);
+        assert(x.syncpoint_manager.host==unsigned(!delayed));
+        assert(x.syncpoint_manager.HasPendingGpuRetirement(3)==delayed);
+        assert(x.retire());
+        assert(x.syncpoint_manager.host==1);
+        assert(!x.syncpoint_manager.HasPendingGpuRetirement(3));
+        if (delayed) {
+            {
+                Test abandoned;
+                abandoned.SignalSyncPoint(4);
+                assert(abandoned.syncpoint_manager.HasPendingGpuRetirement(4));
+            }
+        }
     }
 }
-""".replace("__SIGNAL__", portable_signal).replace("__WAIT__", portable_wait)
+""".replace("__SIGNAL__", portable_signal).replace("__WAIT__", portable_wait).replace(
+    "__SYNC__", portable_sync).replace("__LEASE__", lease).replace("__MEMBER__", member)
 with tempfile.TemporaryDirectory(prefix="encore-portable-fence-") as tmp:
     d=Path(tmp)
     src=d/"portable.cpp"
@@ -907,4 +941,4 @@ with tempfile.TemporaryDirectory(prefix="encore-portable-fence-") as tmp:
             "-fsanitize=address,undefined","-fno-sanitize-recover=all",
             str(src),"-o",str(exe)],check=True,timeout=70)
         subprocess.run([str(exe)],check=True,timeout=20)
-print("ENCORE_PORTABLE_FORCED_FENCE_PASS immediate=1 delayed=1 real_fence=1 O0_O2=2")
+print("ENCORE_PORTABLE_FORCED_FENCE_PASS immediate=1 delayed=1 real_fence=1 syncpoint_lease=1 O0_O2=2")

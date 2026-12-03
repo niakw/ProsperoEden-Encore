@@ -55,7 +55,7 @@ constexpr u32 MakeMagic(char a,char b,char c,char d) {
 __NRO_PARSER__
 namespace Loader {
 enum class ResultStatus { Success, Error };
-enum class FileType { Error, Unknown, NSP, XCI, NCA, NX, NRO };
+enum class FileType { Error, Unknown, NSP, XCI, NCA, NX, NRO, NAX, DeconstructedRomDirectory };
 }
 namespace FileSys {
 struct Dir; struct File;
@@ -68,6 +68,9 @@ struct File {
     VirtualFile program{},secure{};
     bool valid{true},is_second{},throwing{},late_error{},nup{},nup_mounted{true},nx{};
     u8 nx_platform{};
+    bool extracted{};
+    std::string name{"test"};
+    std::string GetName() const { return name; }
     std::vector<u8> nro_bytes;
     std::size_t GetSize() const { return 256; }
     u64 title{0x100};
@@ -102,11 +105,23 @@ struct NSP {
     Loader::ResultStatus GetStatus() const {
         return file && file->valid ? Loader::ResultStatus::Success : Loader::ResultStatus::Error;
     }
+    bool IsExtractedType() const { return file && file->extracted; }
+    VirtualDir GetExeFS() const { return file ? file->exefs : nullptr; }
     u64 GetProgramTitleID() const { return file->title; }
     std::shared_ptr<NCA> GetNCA(u64 id,ContentRecordType type) const {
         assert(type==ContentRecordType::Program);
         if (!file->program || id!=file->title) return {};
         return std::make_shared<NCA>(file->program);
+    }
+};
+struct NAX {
+    VirtualFile file;
+    explicit NAX(VirtualFile f):file(std::move(f)){}
+    Loader::ResultStatus GetStatus() const {
+        return file && file->valid ? Loader::ResultStatus::Success : Loader::ResultStatus::Error;
+    }
+    std::unique_ptr<NCA> AsNCA() const {
+        return file && file->program ? std::make_unique<NCA>(file->program) : nullptr;
     }
 };
 struct XCI {
@@ -232,6 +247,28 @@ int main() {
     put(0x148,1);
     put(0x140,0);
     assert(!IsSwitch2LaunchProgram(nro,{},0,0));
+    // The generation must come from the selected content, not a sibling NPDM.
+    auto loose=std::make_shared<File>();loose->kind=Loader::FileType::NSP;
+    loose->extracted=true;loose->exefs=dir2;
+    assert(IsSwitch2LaunchProgram(loose,{},0,0));
+    loose->exefs=dir1;assert(!IsSwitch2LaunchProgram(loose,{},0,0));
+    loose->exefs={};assert(!IsSwitch2LaunchProgram(loose,{},0,0));
+    loose->exefs=dir2;loose->valid=false;assert(!IsSwitch2LaunchProgram(loose,{},0,0));
+    loose->valid=true;
+    auto nax=std::make_shared<File>();nax->kind=Loader::FileType::NAX;nax->program=prog;
+    assert(IsSwitch2LaunchProgram(nax,{},0,0));
+    nax->valid=false;assert(!IsSwitch2LaunchProgram(nax,{},0,0));
+    nax->valid=true;nax->program={};assert(!IsSwitch2LaunchProgram(nax,{},0,0));
+    nax->program=prog;prog->valid=false;assert(!IsSwitch2LaunchProgram(nax,{},0,0));
+    prog->valid=true;prog->exefs=dir1;assert(!IsSwitch2LaunchProgram(nax,{},0,0));
+    pkg->directory=dir2;assert(!IsSwitch2LaunchProgram(pkg,{},0x200,0));
+    prog->exefs=dir2;pkg->directory=dir1;
+    assert(IsSwitch2LaunchProgram(pkg,{},0x200,0));pkg->directory={};
+    extracted->name="main";extracted->kind=Loader::FileType::DeconstructedRomDirectory;
+    extracted->directory=dir2;assert(IsSwitch2LaunchProgram(extracted,{},0,0));
+    extracted->directory=dir1;assert(!IsSwitch2LaunchProgram(extracted,{},0,0));
+    auto unrelated=std::make_shared<File>();unrelated->name="main";unrelated->directory=dir2;
+    assert(!IsSwitch2LaunchProgram(unrelated,{},0,0));
     auto old=std::make_shared<File>();old->directory=dir1;
     assert(!IsSwitch2LaunchProgram(old,{},0,0));
     prog->exefs=dir1;

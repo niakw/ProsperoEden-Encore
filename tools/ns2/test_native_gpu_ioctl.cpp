@@ -21,7 +21,8 @@ int main() {
     std::array<u8, 0xa0> legacy{};
     legacy[0x28]=0x00; legacy[0x29]=0x10;
     legacy[0x34]=0x00; legacy[0x35]=0x00; legacy[0x36]=0x03;
-    legacy[0x50]=0x55;
+    legacy[0x08]=0xa1; legacy[0x0c]=1; legacy[0x38]=1;
+    legacy[0x44]=0x80; legacy[0x48]=40; legacy[0x50]=0x55;
     for (const auto [raw,size,sm,channel] :
          {std::array<u32,4>{0xc0e04705,0xd0,0x808,0x1d},
           std::array<u32,4>{0xc0e84705,0xd8,0x808,0x1f}}) {
@@ -37,7 +38,18 @@ int main() {
         assert(le32(output.data()+0x10)==0x170);
         assert(le32(output.data()+0x14)==0xe);
         assert(le32(output.data()+0x10+0x3c)==sm);
-        assert(le32(output.data()+0x10+0x40)==sm);
+        const bool extended = size == 0xd8;
+        assert(le32(output.data()+0x10+0x40)==(extended ? 0x806U : sm));
+        assert(le32(output.data()+0x10+0x44)==(extended ? 0x60U : 0x80U));
+        assert(le32(output.data()+0x10+0x0c)==1);
+        assert(le32(output.data()+0x10+0x98)==(extended ? 1U : 0U));
+        // OunceVK requires consistent topology and independent Q3c/Q40.
+        assert(le32(inline_output.data()+0x0c)==1);
+        assert(le32(inline_output.data()+0x98)==(extended ? 1U : 0U));
+        assert(le32(inline_output.data()+0x20)==6);
+        assert(le32(inline_output.data()+0x38)==1);
+        assert(le32(inline_output.data()+0x08)==0xa1);
+        assert(inline_output[0x48]==40);
         // OunceVK import_as rejects nonzero legacy big-page capability words.
         assert(le32(output.data()+0x10+0x28)==0);
         assert(le32(output.data()+0x10+0x34)==0);
@@ -46,7 +58,7 @@ int main() {
         // Never publish NS1 Maxwell engine classes in native GPU replies.
         assert(le32(output.data()+0x10+0x5c)==0xc797);
         assert(le32(output.data()+0x10+0x60)==0xc7c0);
-        assert(le32(output.data()+0x10+0x64)==0xc56f);
+        assert(le32(output.data()+0x10+0x64)==(extended ? 0xc76fU : 0xc56fU));
         assert(le32(output.data()+0x10+0x6c)==0xc7b5);
         assert((le64(output.data()+0x10+0x50)&((1ULL<<8)|(1ULL<<22)))==
                ((1ULL<<8)|(1ULL<<22)));
@@ -55,6 +67,10 @@ int main() {
         assert(std::memcmp(output.data()+0x10,inline_output.data(),size)==0);
         assert(output[packet_size]==0xcd && output[packet_size+1]==0xcd);
         assert(inline_output[size]==0xef && inline_output[size+1]==0xef);
+        // Explicit model-808 selection must preserve the extended Q40 ABI.
+        assert(ApplyNativeGpuProfile(std::span<u8>(inline_output.data(),size),0x808));
+        assert(le32(inline_output.data()+0x3c)==0x808);
+        assert(le32(inline_output.data()+0x40)==(extended ? 0x806U : 0x808U));
         // Truncated in/out/inline buffers: reject WITHOUT mutating outputs.
         for(int which=0;which<3;++which){
             output.fill(0xcd);inline_output.fill(0xef);

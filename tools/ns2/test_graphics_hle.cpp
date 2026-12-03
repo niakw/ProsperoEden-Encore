@@ -627,7 +627,8 @@ int main(){
     require(N::GetNativeGpuContextSlot(0xc797)==std::optional<u32>{1} &&
             N::GetNativeGpuContextSlot(0xc7c0)==std::optional<u32>{2} &&
             N::GetNativeGpuContextSlot(0xc7b5)==std::optional<u32>{4} &&
-            N::GetNativeGpuContextSlot(0xc56f)==std::optional<u32>{5},
+            N::GetNativeGpuContextSlot(0xc56f)==std::optional<u32>{5} &&
+            N::GetNativeGpuContextSlot(0xc76f)==std::optional<u32>{5},
             "native context identities");
     require(!N::GetNativeGpuContextSlot(0xb197),
             "legacy Maxwell context is not native");

@@ -42,7 +42,7 @@ def main() -> None:
             fail(f"stable ABI drift: {key}={stable.get(key)!r}")
 
     classes = {value.upper() for value in stable.get("ampere_engine_classes", [])}
-    if classes != {"0XC797", "0XC7C0", "0XC7B5", "0XC56F"}:
+    if classes != {"0XC797", "0XC7C0", "0XC7B5", "0XC56F", "0XC76F"}:
         fail(f"Ampere class list drift: {sorted(classes)}")
 
     capabilities = data["capabilities"]

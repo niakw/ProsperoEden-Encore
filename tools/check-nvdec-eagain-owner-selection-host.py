@@ -1112,6 +1112,23 @@ assert hashlib.sha1(b"blob "+str(len(_sync_prior)).encode()+bytes([0])+_sync_pri
        "103ed91c68bae0238f2a2ce181e3e292845c19c1"
 print("NS1_HOST1X_THROWING_ACTION_EXACT_REVERSE_PASS prior_blob=103ed91c running_cleanup=1")
 sync_hdr_blob=blob(SYNC_HDR)
+if sync_hdr_blob=="c97918bac1ed2d9dab03b0ba27f1d3e2b800463f":
+    # Reverse exactly the reviewed GPU retirement lease addition, not an
+    # arbitrary header change. The runtime header stays untouched.
+    receipt=SYNC_HDR.read_text()
+    start=receipt.index("    // Keep an ID unavailable to NVDRV")
+    end=receipt.index("    u32 GetGuestSyncpointValue(",start)
+    receipt=receipt[:start]+receipt[end:]
+    start=receipt.index("    std::shared_ptr<std::array<std::atomic<u32>, NUM_MAX_SYNCPOINTS>> gpu_retirement_counts")
+    end=receipt.index("    std::array<std::atomic<u32>, NUM_MAX_SYNCPOINTS> syncpoints_guest",start)
+    receipt=receipt[:start]+receipt[end:]
+    includes="#include <memory>\n#include <utility>\n"
+    assert receipt.count(includes)==1
+    receipt=receipt.replace(includes,"",1)
+    raw=receipt.encode()
+    assert hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()=="898e9bf7b2ac5c504701964084baca1157f311b0"
+    sync_hdr_blob="898e9bf7b2ac5c504701964084baca1157f311b0"
+    print("NS1_HOST1X_RETIREMENT_LEASE_EXACT_REVERSE_PASS prior_blob=898e9bf7")
 assert sync_hdr_blob in {
     "a62b9a9e8019c2df085fc9d393fcbd4207cd78d7",
     "4f45e7ca10bef7fadf94b4d08a310dea953e7315",

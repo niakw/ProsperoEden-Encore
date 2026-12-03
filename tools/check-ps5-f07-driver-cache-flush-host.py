@@ -30,7 +30,9 @@ assert method.split("serialization_thread.QueueWork(", 1)[1].split("    } catch 
 assert method.count("flush_in_flight.store(false, std::memory_order_release);") == 2
 assert "struct ReleaseFlush" in method and "catch (const std::exception& error)" in method
 assert "flush_worker_failed.exchange(false, std::memory_order_acq_rel)" in method
-assert method.count("flush_worker_failed.store(true, std::memory_order_release)") == 2
+assert method.count("flush_worker_failed.store(true, std::memory_order_release)") == 3
+assert method.index("pending_first_use_graphics_builds.load(") < method.index("SerializeVulkanPipelineCache(")
+assert method.index("pending_first_use_compute_builds.load(") < method.index("SerializeVulkanPipelineCache(")
 header=(root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.h").read_text()
 assert "std::atomic_bool flush_worker_failed{};" in header
 for name in ("F07 driver cache worker failure owner handoff state",
@@ -66,9 +68,17 @@ struct TestCache {
         *n=128;
     }
 };
+std::atomic<unsigned> pending_first_use_graphics_builds{0};
+std::atomic<unsigned> pending_first_use_compute_builds{0};
 struct SerializationThread {
-    bool throw_enqueue{};
-    template<class F> void QueueWork(F fn) { if(throw_enqueue) throw std::runtime_error("enqueue"); fn(); }
+    bool throw_enqueue{}, hold{};
+    std::function<void()> pending;
+    template<class F> void QueueWork(F fn) {
+        if(throw_enqueue) throw std::runtime_error("enqueue");
+        if(hold) { assert(!pending); pending=std::move(fn); }
+        else fn();
+    }
+    void Run() { auto fn=std::move(pending); assert(fn); fn(); }
 };
 struct PipelineCache {
     bool use_vulkan_pipeline_cache{true};
@@ -161,6 +171,33 @@ int main() {
     soft.last_flush-=std::chrono::seconds(31);
     soft.QueueVulkanPipelineCacheFlush();
     assert(soft.last_cache_size==128 && soft.vulkan_pipeline_cache.reads==0);
+    for(unsigned busy=1;busy<4;++busy) for(bool late:{false,true}) {
+        PipelineCache deferred;
+        deferred.last_cache_size.store(64);
+        deferred.serialization_thread.hold=late;
+        const auto set_busy=[&](bool on) {
+            pending_first_use_graphics_builds.store(on && (busy&1));
+            pending_first_use_compute_builds.store(on && (busy&2));
+        };
+        if(!late) set_busy(true);
+        deferred.QueueVulkanPipelineCacheFlush();
+        if(late) {
+            assert(deferred.flush_in_flight);
+            set_busy(true);
+            deferred.serialization_thread.Run();
+        }
+        assert(!deferred.flush_in_flight && deferred.flush_worker_failed &&
+               deferred.last_cache_size==64 && deferred.vulkan_pipeline_cache.reads==0);
+        set_busy(false);
+        deferred.serialization_thread.hold=false;
+        deferred.QueueVulkanPipelineCacheFlush();
+        assert(deferred.pipelines_since_flush==VULKAN_CACHE_FLUSH_PIPELINES+1 &&
+               deferred.last_cache_size==64);
+        deferred.last_flush-=std::chrono::seconds(31);
+        deferred.QueueVulkanPipelineCacheFlush();
+        assert(deferred.last_cache_size==128 && !deferred.flush_in_flight &&
+               !deferred.flush_worker_failed && deferred.vulkan_pipeline_cache.reads==0);
+    }
     PipelineCache unknown;
     unknown.vulkan_pipeline_cache.throw_unknown=true;
     unknown.QueueVulkanPipelineCacheFlush();
@@ -200,4 +237,4 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-flush-") as directory:
                             *(['-DPS5_NATIVE=1'] if native else []),
                             str(file),"-o",str(exe)],check=True,capture_output=True,text=True,timeout=40)
             subprocess.run([str(exe)],check=True,timeout=15)
-print("F07_DRIVER_CACHE_FLUSH_HOST_PASS normal=1 failed_save=1 failed_read=1 failed_enqueue=1 retry_after_cooldown=1 worker_failure_handoff=1 soft_rejection=1 native_no_extra_read=1 unknown_exception=1 desktop_unchanged=1 O0=1 O2=1")
+print("F07_DRIVER_CACHE_FLUSH_HOST_PASS normal=1 failed_save=1 failed_read=1 failed_enqueue=1 retry_after_cooldown=1 worker_failure_handoff=1 soft_rejection=1 native_no_extra_read=1 foreground_deferral=6 unknown_exception=1 desktop_unchanged=1 O0=1 O2=1")

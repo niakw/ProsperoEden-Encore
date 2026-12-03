@@ -67,7 +67,7 @@ outer_gfx = source[source.index("std::unique_ptr<GraphicsPipeline> PipelineCache
 assert outer_gfx.count("GraphicsTranslationPriorityScope first_use_preparation_priority{") == 1
 assert outer_gfx.index("GraphicsTranslationPriorityScope first_use_preparation_priority{") < outer_gfx.index("GetGraphicsEnvironments(environments")
 assert outer_gfx.index("GraphicsTranslationPriorityScope first_use_preparation_priority{") < outer_gfx.index("main_pools.ReleaseContents()")
-assert "::Eden::DevVulkan::fast_first_pipelines" in outer_gfx
+assert "GraphicsTranslationPriorityScope first_use_preparation_priority{true};" in outer_gfx
 outer_cmp = source[source.index("std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline("):
                    source.index("std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(\n    ShaderPools& pools")]
 assert outer_cmp.count("ComputeTranslationPriorityScope first_use_preparation_priority{true};") == 1
@@ -80,7 +80,7 @@ graphics_method_end = "    auto hash = key.Hash();\n    LOG_DEBUG(Render_Vulkan,
 assert source.count(graphics_method_start) == source.count(graphics_method_end) == 1
 graphics_fragment = source[source.index(graphics_method_start):source.index(graphics_method_end, source.index(graphics_method_start))]
 assert "GraphicsTranslationPriorityScope translation_priority{" in graphics_fragment
-assert "build_in_parallel && ::Eden::DevVulkan::fast_first_pipelines" in graphics_fragment
+assert "GraphicsTranslationPriorityScope translation_priority{build_in_parallel};" in graphics_fragment
 priority_pos = source.index("GraphicsTranslationPriorityScope translation_priority",
                             source.index(graphics_method_start))
 # Both the worker and owner CFG paths must execute inside the foreground scope.
@@ -111,11 +111,11 @@ void Check(bool foreground, bool fail) {
            before + (foreground ? 1u : 0u));
     if (fail) throw std::runtime_error("shader translation failed");
 }
-void CheckGraphics(bool in_parallel, bool fast_first, bool fail) {
+void CheckGraphics(bool in_parallel, bool fail) {
     const unsigned before = pending_first_use_graphics_builds.load(std::memory_order_acquire);
-    GraphicsTranslationPriorityScope translation_priority{in_parallel && fast_first};
+    GraphicsTranslationPriorityScope translation_priority{in_parallel};
     assert(pending_first_use_graphics_builds.load(std::memory_order_acquire) ==
-           before + (in_parallel && fast_first ? 1u : 0u));
+           before + (in_parallel ? 1u : 0u));
     if (fail) throw std::runtime_error("graphics shader CFG/IR translation failed");
 }
 void CheckInterleaved() {
@@ -124,7 +124,7 @@ void CheckInterleaved() {
     GraphicsTranslationPriorityScope graphics_priority{true};
     assert(pending_first_use_graphics_builds.load()==1);
     Check(true, false);
-    CheckGraphics(true, true, false);
+    CheckGraphics(true, false);
     assert(pending_first_use_graphics_builds.load()==1);
     assert(pending_first_use_compute_builds.load()==1);
 }
@@ -151,11 +151,10 @@ int main() {
         assert(pending_first_use_compute_builds.load() == 0);
         CheckNested();
         assert(pending_first_use_compute_builds.load() == 0);
-        CheckGraphics(false, true, false);     // disk preload
-        CheckGraphics(true, false, false);     // dev optimizer disabled
-        CheckGraphics(true, true, false);      // foreground graphics first use
+        CheckGraphics(false, false);  // disk preload
+        CheckGraphics(true, false);   // mandatory regardless of fast-first policy
         assert(pending_first_use_graphics_builds.load() == 0);
-        try { CheckGraphics(true, true, true); }
+        try { CheckGraphics(true, true); }
         catch (const std::runtime_error&) {}
         assert(pending_first_use_graphics_builds.load() == 0);
         CheckInterleaved();
@@ -181,3 +180,69 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-compute-translation-") as d:
         assert result.returncode == 0, (opt, result.stdout, result.stderr[-5000:])
 print("F07_GRAPHICS_COMPUTE_TRANSLATION_PRIORITY_PASS runtime=1 disk_preload=0"
       " exception_unwind=1 nested=1 graphics_first_use=1 O0=1 O2=1")
+
+
+# Compile the production queued-build reservation, including queue rejection.
+qstart=graphics.index("#ifdef PS5_NATIVE\n        // Every queued first-use build is mandatory")
+qend=graphics.index("\n#endif",qstart)+len("\n#endif")
+queue=graphics[qstart:qend]
+queue_cpp=r"""
+#include <atomic>
+#include <cassert>
+#include <functional>
+#include <stdexcept>
+#include <utility>
+#include <type_traits>
+std::atomic<unsigned> pending_first_use_graphics_builds{0};
+struct ExitMaker{};
+template<class F>struct ExitGuard{F f;~ExitGuard(){f();}};
+template<class F> ExitGuard<std::decay_t<F>> operator+(ExitMaker,F&& f){return {std::forward<F>(f)};}
+#define SCOPE_EXIT auto release_guard=ExitMaker{}+[&]
+struct Worker {
+    bool reject{};
+    std::function<void()> pending;
+    template<class F>void QueueWork(F&& f){
+        if(reject)throw std::runtime_error("reject");
+        pending=std::forward<F>(f);
+    }
+    void Run(){auto f=std::move(pending);assert(f);f();}
+};
+struct Pipeline {
+    unsigned builds{};
+    Worker* worker_thread{};
+    void RunBuild(){++builds;}
+    void Queue(){
+""" + queue + r"""
+    }
+};
+int main(){
+    for(bool reject:{false,true}){
+        Worker w;w.reject=reject;Pipeline p{0,&w};
+        bool failed=false;
+        try{p.Queue();}catch(const std::runtime_error&){failed=true;}
+        assert(failed==reject);
+        if(reject){
+            assert(!w.pending&&pending_first_use_graphics_builds==0&&p.builds==0);
+        }else{
+#ifdef PS5_NATIVE
+            assert(pending_first_use_graphics_builds==1);
+#else
+            assert(pending_first_use_graphics_builds==0);
+#endif
+            w.Run();assert(p.builds==1&&pending_first_use_graphics_builds==0);
+        }
+    }
+}
+"""
+with tempfile.TemporaryDirectory(prefix="f07-graphics-queue-priority-") as directory:
+    path=Path(directory)/"queue.cpp"
+    path.write_text(queue_cpp)
+    for opt in ("-O0","-O2"):
+        for profile in ([],["-DPS5_NATIVE=1"]):
+            exe=Path(directory)/"queue"
+            result=subprocess.run([compiler,"-std=c++20",opt,*profile,"-Wall","-Wextra","-Werror",
+                                   "-fsanitize=undefined","-fno-sanitize-recover=all",
+                                   str(path),"-o",str(exe)],capture_output=True,text=True,timeout=45)
+            assert result.returncode==0,result.stderr
+            subprocess.run([str(exe)],check=True,timeout=20)
+print("F07_GRAPHICS_QUEUE_PRIORITY_PASS native_desktop=1 queue_rejection=1 O0_O2=1")

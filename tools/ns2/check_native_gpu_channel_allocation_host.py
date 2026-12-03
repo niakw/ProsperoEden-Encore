@@ -237,3 +237,121 @@ with tempfile.TemporaryDirectory(prefix='encore-gpu-alloc-owner-') as temp:
         assert ran.returncode==0,ran.stderr[-4400:]
         assert 'P0_2_NATIVE_GPU_ALLOC_FD_OWNER_RECOVERY_PASS' in ran.stdout
         print('P0_2_NATIVE_GPU_ALLOC_FD_UBSAN_PASS',f'O{opt}',flush=True)
+
+
+# Admission of a GPU FD must fail before creating events or a channel if
+# every syncpoint is reserved or retained by a renderer callback.
+ctor=extract_method('nvhost_gpu::nvhost_gpu(')
+dtor=extract_method('nvhost_gpu::~nvhost_gpu()')
+module=(ROOT/'vendor/encore-active/eden/src/core/hle/service/nvdrv/nvdrv.cpp').read_text()
+builder_start=module.index('    builders["/dev/nvhost-gpu"]')
+builder_end=module.index('\n    };',builder_start)+len('\n    };')
+builder=module[builder_start:builder_end]
+open_start=module.index('    auto& builder = it->second;',module.index('DeviceFD Module::Open('))
+open_end=module.index('\n\n    try {',open_start)
+admit=module[open_start:open_end]
+assert 'if (channel_syncpoint == 0) return;' in dtor
+assert ctor.index('TryAllocateSyncpoint(false)') < ctor.index('if (channel_syncpoint == 0) return;') < ctor.index('events_interface.CreateEvent(') < ctor.index('system.GPU().AllocateChannel()')
+assert 'if (!device->HasChannelSyncpoint()) return open_files.end();' in builder
+assert 'if (device_it == open_files.end()) return INVALID_NVDRV_FD;' in admit
+assert 'bool HasChannelSyncpoint() const noexcept { return channel_syncpoint != 0; }' in HEADER.read_text()
+open_fixture=r'''
+#include <cassert>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <new>
+#include <stdexcept>
+#include <string>
+#include <functional>
+#include <vector>
+#include <exception>
+using u32=std::uint32_t;
+using DeviceFD=int;
+constexpr DeviceFD INVALID_NVDRV_FD=-1;
+namespace Kernel { struct KEvent {}; }
+namespace Eden {void RecordGpuFailure(std::exception_ptr){}}
+struct SyncpointManager {
+    u32 available=0; unsigned reservations=0, releases=0;
+    u32 TryAllocateSyncpoint(bool) {if(!available)return 0;auto id=available;available=0;++reservations;return id;}
+    void FreeSyncpoint(u32 id){assert(id!=0 && available==0);available=id;++releases;}
+};
+namespace NvCore {struct Container {SyncpointManager sync;int map{};auto& GetSyncpointManager(){return sync;}auto& GetNvMapFile(){return map;}};}
+struct EventInterface {
+    int fail_at=-1,calls=0,live=0;
+    bool return_null=false;
+    Kernel::KEvent* CreateEvent(const char*){if(++calls==fail_at){if(return_null)return nullptr;throw std::bad_alloc{};}++live;return new Kernel::KEvent;}
+    void FreeEvent(Kernel::KEvent* e){assert(e && live>0);delete e;--live;}
+};
+struct ChannelState {};
+struct FakeGPU {
+    unsigned calls{},retired{};bool fail{};
+    std::shared_ptr<ChannelState> AllocateChannel(){++calls;if(fail)throw std::bad_alloc{};return std::make_shared<ChannelState>();}
+    void ReleaseChannel(ChannelState&){++retired;}
+};
+namespace Core {struct System {FakeGPU gpu;auto& GPU(){return gpu;}bool IsPoweredOn(){return true;}bool IsShuttingDown(){return false;}};}
+struct nvdevice {Core::System& system;explicit nvdevice(Core::System& sys):system(sys){}virtual ~nvdevice()=default;};
+namespace Devices {
+struct NativeGpuChannelRegistry {
+    static NativeGpuChannelRegistry& Instance(){static NativeGpuChannelRegistry r;return r;}
+    void Unbind(ChannelState* c){assert(c);}
+};
+struct nvhost_gpu: nvdevice {
+    EventInterface& events_interface; NvCore::Container& core; SyncpointManager& syncpoint_manager; int& nvmap;
+    std::shared_ptr<ChannelState> channel_state;
+    std::vector<int> sessions;
+    u32 channel_syncpoint{};
+    Kernel::KEvent *sm_exception_breakpoint_int_report_event{}, *sm_exception_breakpoint_pause_report_event{}, *error_notifier_event{};
+    unsigned opened{};
+    nvhost_gpu(Core::System&,EventInterface&,NvCore::Container&);
+    bool HasChannelSyncpoint() const noexcept {return channel_syncpoint != 0;}
+    ~nvhost_gpu() override;
+    void OnOpen(){++opened;sessions.push_back(1);}
+};
+__CTOR__
+__DTOR__
+}
+struct Module {
+    NvCore::Container container;EventInterface events_interface;Core::System system;
+    std::map<DeviceFD,std::shared_ptr<Devices::nvhost_gpu>> open_files;
+    using It=decltype(open_files)::iterator;
+    std::map<std::string,std::function<It(DeviceFD)>> builders;
+    DeviceFD next_fd=1;
+    Module(){auto& system=this->system;
+__BUILDER__
+    }
+    DeviceFD Open(){auto it=builders.find("/dev/nvhost-gpu");
+    const DeviceFD fd = next_fd++;
+__ADMIT__
+    device->OnOpen();return fd;
+    }
+};
+int main(){
+    {Module m;assert(m.Open()==INVALID_NVDRV_FD);assert(m.open_files.empty() && m.system.gpu.calls==0 && m.events_interface.calls==0 && m.container.sync.releases==0);
+     m.container.sync.available=77;auto fd=m.Open();assert(fd>0 && m.open_files.size()==1 && m.open_files.at(fd)->opened==1);
+     assert(m.system.gpu.calls==1 && m.events_interface.live==3 && m.container.sync.reservations==1);
+     assert(m.Open()==INVALID_NVDRV_FD && m.open_files.size()==1 && m.system.gpu.calls==1);
+     m.open_files.erase(fd);assert(m.container.sync.available==77 && m.events_interface.live==0 && m.container.sync.releases==1);
+     fd=m.Open();assert(fd>0 && m.open_files.at(fd)->channel_syncpoint==77);m.open_files.clear();assert(m.events_interface.live==0);}
+    for(bool null_failure:{false,true})for(int fail=1;fail<=3;++fail){
+        Module m;m.container.sync.available=17;m.events_interface.fail_at=fail;m.events_interface.return_null=null_failure;
+        bool threw=false;try{m.Open();}catch(const std::bad_alloc&){threw=true;}
+        assert(threw && m.open_files.empty() && m.container.sync.available==17 && m.container.sync.releases==1 && m.events_interface.live==0 && m.system.gpu.calls==0);
+        m.events_interface.fail_at=-1;assert(m.Open()>0);m.open_files.clear();}
+    {Module m;m.container.sync.available=13;m.system.gpu.fail=true;bool threw=false;try{m.Open();}catch(const std::bad_alloc&){threw=true;}
+     assert(threw && m.open_files.empty() && m.container.sync.available==13 && m.container.sync.releases==1 && m.events_interface.live==0 && m.system.gpu.calls==1);
+     m.system.gpu.fail=false;assert(m.Open()>0);m.open_files.clear();}
+}
+'''.replace('__CTOR__',ctor).replace('__DTOR__',dtor).replace('__BUILDER__',builder).replace('__ADMIT__',admit)
+with tempfile.TemporaryDirectory(prefix='encore-gpu-syncpoint-admission-') as temp:
+    path=Path(temp)/'channel-open.cpp'
+    path.write_text(open_fixture)
+    for cc in (shutil.which('g++'),shutil.which('clang++')):
+        if not cc: continue
+        for opt in ('-O0','-O2'):
+            exe=Path(temp)/'channel-open'
+            subprocess.run([cc,'-std=c++20',opt,'-DPS5_NATIVE','-Wall','-Wextra','-Werror',
+                            '-fsanitize=undefined','-fno-sanitize-recover=all',str(path),'-o',str(exe)],
+                           check=True,env=env,timeout=60)
+            subprocess.run([str(exe)],check=True,env=env,timeout=20)
+            print('P0_GPU_CHANNEL_SYNCPOINT_ADMISSION_PASS',cc,opt,flush=True)

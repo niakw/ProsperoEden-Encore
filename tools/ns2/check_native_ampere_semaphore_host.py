@@ -65,10 +65,25 @@ assert "observed.cpu_address" in native_acquire
 assert "ReadCoherentNativeSemaphore(dma_pusher, address)" in native_acquire
 assert "release has no CPU backing" in native_acquire
 assert native_acquire.index("GpuToCpuAddress(address, sizeof(u32))") < native_acquire.index(
-    "rasterizer->SignalFence(")
+    "QueueNativeSemaphoreRelease(")
 assert "memory->GetPointer(address) != backing" in native_acquire
-assert "memory->Write<u32>(address, value)" in native_acquire
 assert "current.IsCurrent(channel, ticket)" in native_acquire
+assert native_acquire.index("current.IsCurrent(channel, ticket)") < native_acquire.index(
+    "PublishNativeSemaphoreWord(")
+assert native_acquire.index("memory->GetPointer(address) != backing") < native_acquire.index(
+    "PublishNativeSemaphoreWord(")
+release_queue = puller.split("static bool QueueNativeSemaphoreRelease(", 1)[1].split(
+    "// 0xC797 Ampere host SEM_EXECUTE", 1)[0]
+assert "SignalNativeFence(std::move(completion))" in release_queue
+assert "lease->Cancel()" in release_queue
+assert "rasterizer->SignalFence(" not in release_queue
+assert "rasterizer->Query(" not in native_acquire
+assert "#ifdef PS5_NATIVE" not in native_acquire
+publish = puller.split("bool PublishNativeSemaphoreWord(", 1)[1].split(
+    "} // Anonymous namespace", 1)[0]
+assert "memory.template Write<u32>(address, guest_after)" in publish
+assert publish.index("memory.template Write<u32>(address, guest_after)") < publish.index(
+    "registry.RecordGpuSemaphoreValue(")
 assert "ReadCoherentNativeSemaphore(dma_pusher, pending.address)" in native_resume
 assert "pending_native_acquire.reset();" in native_resume
 assert "return false;" in native_resume

@@ -27,7 +27,10 @@ def get_method(path: Path) -> str:
 native = get_method(NATIVE)
 shared = get_method(SHARED)
 assert native == shared, 'NS2 native puller diverged from shipping NS1 wait semantics'
-assert '#ifdef PS5_NATIVE\n#include "gpu_failure.h"\n#endif' in NATIVE.read_text()
+assert NATIVE.read_text().count('#include "gpu_failure.h"') == 1
+# The common owner includes its failure declaration on both platforms;
+# the legacy Maxwell wait body still gates its PS5-specific failure probe.
+assert native.count("#ifdef PS5_NATIVE") == 2
 assert 'IsShuttingDown()' in native and '::Eden::PeekGpuFailure()' in native
 # DEV has a timing diagnostic wrapper only; it must retain the same safety checks.
 assert 'IsShuttingDown()' in get_method(DEV)

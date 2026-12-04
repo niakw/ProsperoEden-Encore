@@ -29,6 +29,10 @@ assert source.count(helper_start)==1
 helper=helper_start+source.split(helper_start,1)[1].split("\n} // Anonymous namespace",1)[0]
 assert "PublishNativeSemaphoreWord(" in helper
 assert "ProcessTicket(" in helper
+# The native semaphore owners must no longer select different Linux/PS5
+# implementations. Execute the common source in the ordinary host build.
+assert "#ifdef PS5_NATIVE" not in owner
+assert "#ifdef PS5_NATIVE" not in helper
 fixture=r"""
 #include <vulkan/vulkan.h>
 #include <array>
@@ -554,7 +558,7 @@ def run(scenario="all"):
         for cc in compilers:
             for opt in opts:
                 exe=Path(tmp)/(Path(cc).name.replace("+","p")+opt)
-                cmd=[cc,"-std=c++20",opt,"-DPS5_NATIVE=1","-Wall","-Wextra","-Werror",
+                cmd=[cc,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
                      "-Wno-missing-field-initializers","-pthread",
                      "-I"+str(NATIVE),str(cpp),"-o",str(exe),"-lvulkan"]
                 if scenario not in ("all","vulkan"):

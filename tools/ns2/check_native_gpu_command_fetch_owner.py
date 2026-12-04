@@ -35,7 +35,10 @@ assert "native_snapshot_resume_safe" in step
 assert "GpuGuestMemory<Tegra::CommandHeader," in step
 assert "GuestMemoryFlags::SafeRead" in step
 assert "GuestMemoryFlags::UnsafeRead" in step
-assert "#ifdef PS5_NATIVE" in step
+# The production owner enforces the same checks on both platforms.
+assert "#ifdef PS5_NATIVE" not in step
+assert "if (!ResumeNativeInterlistFence()) return false;" in source
+assert "require_native_submission_lease();" in step
 compact_step = ''.join(step.split())
 native_channel_probe = 'NativeGpuChannelRegistry::Instance().IsNative(&channel_state);'
 assert native_channel_probe in compact_step

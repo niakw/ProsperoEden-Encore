@@ -47,7 +47,8 @@ assert (root / "tools/ns2/check_native_gpu_fence_policy_host.py").is_file()
 assert 'const bool use_safe =' not in step
 assert 'const bool explicit_sync = command_list.command_lists[dma_pushbuffer_subindex].sync;' in step
 assert 'signal_sync = explicit_sync &&' in step
-assert 'signal_sync = explicit_sync && user_sync;' in step
+assert 'signal_sync = explicit_sync && user_sync;' not in step
+assert 'rasterizer->SignalNativeFence([state]()' in step
 assert step.index('signal_sync = explicit_sync &&') < step.index('rasterizer->SignalFence(')
 assert step.index("dma_state.dma_get = header.addr;") < step.index(
     "GpuGuestMemory<Tegra::CommandHeader,"

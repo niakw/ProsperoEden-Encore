@@ -808,18 +808,21 @@ with tempfile.TemporaryDirectory(prefix="encore-fence-publication-") as tmp:
 print("ENCORE_FENCE_PUBLICATION_FATAL_PASS stages=5 signals=3 pop_stages=3 sync_async=2 O0_O2=2 retirement_lease=1")
 
 
-# The portable Linux owner has a separate forced-drain contract. Execute
-# its exact producer/wait bodies with a controlled retirement consumer;
-# do not infer a real Vulkan fence or PS5 completion from this fixture.
+# Linux and native PS5 now share the exact failure-aware fence contract.
+# Retain the independent immediate/delayed policy witness on the Linux owner.
 portable = (ROOT / "vendor/encore-active/eden/src/video_core/fence_manager.h").read_text()
+assert portable == fences, "Linux and PS5 fence owners diverged"
+portable_vk = (ROOT / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_fence_manager.h").read_text()
+assert "~FenceManager() override { StopFenceThread(); }" in portable_vk
 def portable_extract(begin, end):
     assert portable.count(begin) == 1
     start = portable.index(begin)
     return portable[start:portable.index(end, start)].rstrip()
 portable_signal = portable_extract("    void SignalFence(", "\n    void SignalSyncPoint(")
 portable_wait = portable_extract("    void WaitPendingFences(", "\nprotected:")
-portable_sync = portable_extract("    void SignalSyncPoint(", "\n#ifdef PS5_NATIVE")
+portable_sync = portable_extract("    void SignalSyncPoint(", "\n    // Native C7xx")
 portable_cpp = r"""
+#include "gpu_failure.h"
 #include <array>
 #include <atomic>
 #include <cassert>
@@ -863,8 +866,14 @@ struct Test {
     std::mutex guard;
     std::condition_variable cv;
     std::deque<std::function<void()>> uncommitted_operations;
-    std::deque<std::deque<std::function<void()>>> pending_operations;
-    std::queue<TFence> fences;
+    struct PendingFence {
+        TFence fence;
+        std::deque<std::function<void()>> operations;
+        bool strict;
+        PendingFence(TFence&& f, std::deque<std::function<void()>>&& ops, bool force)
+            : fence{std::move(f)}, operations{std::move(ops)}, strict{force} {}
+    };
+    std::queue<PendingFence> fences;
     bool ShouldFlush(){return false;}
     void CommitAsyncFlushes(){}
     template<bool> void TryReleasePendingFences(){}
@@ -879,10 +888,9 @@ __WAIT__
         {
             std::unique_lock lk(guard);
             assert(cv.wait_for(lk,std::chrono::seconds(2),[&]{return !fences.empty();}));
-            stub=fences.front()->stub;
+            stub=fences.front().fence->stub;
+            ops=std::move(fences.front().operations);
             fences.pop();
-            ops=std::move(pending_operations.front());
-            pending_operations.pop_front();
         }
         for(auto& op:ops) op();
         return stub;
@@ -891,6 +899,7 @@ __WAIT__
 int main(){
     using namespace std::chrono_literals;
     for(bool delayed:{false,true}){
+        Eden::ResetGpuFailureForTitle();
         Settings::delayed=delayed;
         Test x;
         bool called=false;
@@ -904,7 +913,7 @@ int main(){
         {
             std::unique_lock lk(x.guard);
             assert(x.cv.wait_for(lk,2s,[&]{return !x.fences.empty();}));
-            assert(!x.fences.front()->stub);
+            assert(!x.fences.front().fence->stub && x.fences.front().strict);
         }
         assert(wait.wait_for(20ms)==std::future_status::timeout);
         assert(!x.retire());
@@ -939,6 +948,6 @@ with tempfile.TemporaryDirectory(prefix="encore-portable-fence-") as tmp:
         exe=d/"portable"
         subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror","-pthread",
             "-fsanitize=address,undefined","-fno-sanitize-recover=all",
-            str(src),"-o",str(exe)],check=True,timeout=70)
+            "-I",str(ROOT/"headless"),str(src),"-o",str(exe)],check=True,timeout=70)
         subprocess.run([str(exe)],check=True,timeout=20)
 print("ENCORE_PORTABLE_FORCED_FENCE_PASS immediate=1 delayed=1 real_fence=1 syncpoint_lease=1 O0_O2=2")

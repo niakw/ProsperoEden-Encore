@@ -34,7 +34,8 @@ for name in ('dma_pusher.cpp','dma_pusher_dev.cpp'):
     step=source.split('bool DmaPusher::Step() {',1)[1].split(
         'void DmaPusher::ProcessCommands(',1)[0]
     assert '"core/hle/service/nvdrv/devices/native_gpu_fetch_admission.h"' in source
-    assert '#ifdef PS5_NATIVE' in step
+    if name == 'dma_pusher_dev.cpp':
+        assert '#ifdef PS5_NATIVE' in step
     assert 'NativeGpfifoFetchMapped(' in step
     assert 'memory_manager.IsFullyMappedRange(addr, bytes)' in step
     # Shipping dma_pusher.cpp reports the native fault and rethrows through
@@ -64,7 +65,8 @@ for name in ('dma_pusher.cpp','dma_pusher_dev.cpp'):
     assert fetch < step.index('memory_manager.IsMemoryDirty(') < step.index(consume)
     assert step.index('if (signal_sync && !synced)') < fetch
     assert step.index(fatal_call) < step.index(consume)
-    assert 'signal_sync = explicit_sync && user_sync;' in step
+    assert ('signal_sync = explicit_sync && user_sync;' in step) == (name == 'dma_pusher_dev.cpp')
+    assert 'signal_sync = explicit_sync &&\n' in step
     assert 'NativeGpuChannelRegistry::Instance().IsNative(' in step
     assert 'if (header.size > 0) {' in step
 

@@ -19,13 +19,18 @@ for name in ('dma_pusher.cpp','dma_pusher_dev.cpp'):
     source=(OWNER/name).read_text()
     assert source.count(start)==1
     code=source[source.index(start):]
-    assert stop in code
-    policy=code[:code.index(stop)+len(stop)]
-    assert '#ifdef PS5_NATIVE' in policy
+    if name == 'dma_pusher.cpp':
+        policy=code[:code.index('\n    }')]
+        assert '#ifdef PS5_NATIVE' not in policy
+        assert 'signal_sync = explicit_sync && user_sync;' not in policy
+    else:
+        assert stop in code
+        policy=code[:code.index(stop)+len(stop)]
+        assert '#ifdef PS5_NATIVE' in policy
+        assert 'signal_sync = explicit_sync && user_sync;' in policy
     assert 'NativeGpuChannelRegistry::' in policy
-    assert 'signal_sync = explicit_sync && user_sync;' in policy
     policies.append(policy)
-assert policies[0]==policies[1],'maintained DMA paths must have identical fences'
+assert policies[0] == policies[1].replace('#ifdef PS5_NATIVE\n','').split('\n#else')[0], 'production and DEV native fence policy diverged'
 cpp=r'''
 #include <array>
 #include <cassert>
@@ -75,7 +80,7 @@ int main() {
         const unsigned before=registry.probes;
         dma.signal_sync=true; // stale state must never bypass a false barrier
         dma.NextListFence();
-#ifdef PS5_NATIVE
+#if defined(PS5_NATIVE) || defined(SHARED_FENCE_POLICY)
         const bool expected=explicit_sync && (user_sync || native);
         // Deferred native authorization is not needed unless an explicit
         // GPU barrier is present and the host setting did not already wait.
@@ -87,26 +92,29 @@ int main() {
         assert(dma.signal_sync==expected);
     }
 }
-'''.replace('__POLICY__',policies[0])
+'''
 env=dict(os.environ)
 sdk=Path('/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk')
 if sdk.exists():env['SDKROOT']=str(sdk)
 compilers=list(dict.fromkeys(filter(None,(shutil.which('clang++'),shutil.which('g++')))))
 assert compilers
 with tempfile.TemporaryDirectory(prefix='encore-gpfifo-fence-') as temp:
-    src=Path(temp)/'policy.cpp';src.write_text(cpp)
-    for compiler in compilers:
-        for native in (False,True):
-            for opt in (0,2):
-                exe=Path(temp)/f'{Path(compiler).name}-{native}-{opt}'
-                cmd=[compiler,'-std=c++20',f'-O{opt}','-Wall','-Wextra',
-                     '-Werror','-pedantic','-fsanitize=undefined',
-                     '-fno-sanitize-recover=all',str(src),'-o',str(exe)]
-                if native:cmd.insert(1,'-DPS5_NATIVE=1')
-                built=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=45)
-                assert built.returncode==0,(compiler,built.stderr[-3300:])
-                run=subprocess.run([str(exe)],env=env,capture_output=True,text=True,timeout=15)
-                assert run.returncode==0,(compiler,run.stderr[-2500:])
-                print('P2_7_GPU_FIFO_FENCE_POLICY_PASS',Path(compiler).name,
-                      f'O{opt}','PS5-unified' if native else 'desktop-legacy',
-                      'cases=8',flush=True)
+    src=Path(temp)/'policy.cpp'
+    for owner, policy in enumerate(policies):
+        src.write_text(cpp.replace('__POLICY__',policy))
+        for compiler in compilers:
+            for native in (False,True):
+                for opt in (0,2):
+                    exe=Path(temp)/f'{Path(compiler).name}-{native}-{opt}'
+                    cmd=[compiler,'-std=c++20',f'-O{opt}','-Wall','-Wextra',
+                         '-Werror','-pedantic','-fsanitize=undefined',
+                         '-fno-sanitize-recover=all',str(src),'-o',str(exe)]
+                    if native:cmd.insert(1,'-DPS5_NATIVE=1')
+                    if owner == 0:cmd.insert(1,'-DSHARED_FENCE_POLICY=1')
+                    built=subprocess.run(cmd,env=env,capture_output=True,text=True,timeout=45)
+                    assert built.returncode==0,(compiler,built.stderr[-3300:])
+                    run=subprocess.run([str(exe)],env=env,capture_output=True,text=True,timeout=15)
+                    assert run.returncode==0,(compiler,run.stderr[-2500:])
+                    print('P2_7_GPU_FIFO_FENCE_POLICY_PASS',Path(compiler).name,
+                          f'O{opt}','production' if owner == 0 else 'DEV', 'PS5' if native else 'Linux',
+                          'cases=8',flush=True)

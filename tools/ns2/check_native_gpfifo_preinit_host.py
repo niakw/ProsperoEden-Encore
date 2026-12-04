@@ -505,7 +505,8 @@ struct Host {
     std::array<std::atomic<u32>,192> guest{},host{};
     std::function<void(char)> action;
     Host& GetSyncpointManager(){return *this;}
-    u32 GetHostSyncpointValue(u32 id){return host.at(id).load();}
+    const Host& GetSyncpointManager()const{return *this;}
+    u32 GetHostSyncpointValue(u32 id)const{return host.at(id).load();}
     u32 GetGuestSyncpointValue(u32 id){return guest.at(id).load();}
     void IncrementGuest(u32 id){++guest.at(id);if(action)action('G');}
     void IncrementHost(u32 id){++host.at(id);if(action)action('H');}
@@ -516,6 +517,7 @@ struct SyncpointManager {
     mutable ObservedMutex reservation_lock;
     Host host1x;
     bool HasSyncpointExpired(u32,u32)const;
+    bool IsSyncpointRetired(u32,u32)const;
     u32 IncrementSyncpointMaxExt(u32,u32);
     u32 ReadSyncpointMinValue(u32);
     u32 UpdateMin(u32);
@@ -538,6 +540,7 @@ int main(){
         m.reservation_lock.unlock();t.join();assert(!bypass);
     };
     blocked([&]{assert(!m.HasSyncpointExpired(1,8));});
+    blocked([&]{assert(!m.IsSyncpointRetired(1,8));});
     blocked([&]{assert(m.IncrementSyncpointMaxExt(1,1)==10);});
     blocked([&]{assert(m.ReadSyncpointMinValue(1)==7);});
     blocked([&]{assert(m.UpdateMin(1)==7);});
@@ -546,7 +549,9 @@ int main(){
     m.host1x.action=[&](char c){order.push_back(c);assert(m.GetSyncpointFence(1).value==10);};
     blocked([&]{assert(m.CompleteSyncpoint(1)==10);});
     assert((order==std::vector<char>{'G','G','H','H','H'}));
+    blocked([&]{assert(m.IsSyncpointRetired(1,10));});
     s.reserved=false;
+    assert(!m.IsSyncpointRetired(1,10));
     assert(m.GetSyncpointFence(1).id==0);assert(!m.HasSyncpointExpired(1,8));
     assert(m.IncrementSyncpointMaxExt(1,1)==0);assert(m.ReadSyncpointMinValue(1)==0);
     assert(m.UpdateMin(1)==0);assert(m.CompleteSyncpoint(1)==0);

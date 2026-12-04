@@ -271,12 +271,11 @@ print("P2_7_GPFIFO_PREFLIGHT_HOST_ALL_PASS",flush=True)
 sync_src=(ROOT/"vendor/encore-active/eden/src/core/hle/service/nvdrv/core/syncpoint_manager.cpp").read_text()
 lease_code=sync_src[ sync_src.index("void SyncpointManager::FreeSyncpoint("):sync_src.index("bool SyncpointManager::IsSyncpointAllocated(")]
 dma_src=(ROOT/"vendor/encore-active/eden/src/video_core/dma_pusher.cpp").read_text()
-# The native and host implementations share one conditional owner. Extract
-# the native arm only; the host arm has a different fail-closed contract.
-resume_block=dma_src[dma_src.index("bool DmaPusher::ResumeNativeInterlistFence() {"):dma_src.index("#endif\n\nvoid DmaPusher::DispatchCalls()")]
-resume_code, host_separator, host_tail = resume_block.partition("#else\nbool DmaPusher::ResumeNativeAcquire() {")
-assert host_separator and "HasPendingNativeAcquire()" in host_tail
+# The wait and lease replay owner is shared by Linux and PS5.
+resume_code=dma_src[dma_src.index("bool DmaPusher::ResumeNativeInterlistFence() {"):dma_src.index("\nvoid DmaPusher::DispatchCalls()")]
+assert "Native GPU acquire unavailable on host" not in dma_src
 assert "#else" not in resume_code
+assert "if (!ResumeNativeAcquire())" in dma_src
 wait_cpp=r'''
 #include <atomic>
 #include <cassert>

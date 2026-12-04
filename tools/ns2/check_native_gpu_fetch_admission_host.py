@@ -52,12 +52,18 @@ for name in ('dma_pusher.cpp','dma_pusher_dev.cpp'):
     else:
         fatal_call = f'throw std::runtime_error("{fatal}");'
     assert fatal_call in step
-    assert 'return false;' in step.split('NativeGpfifoFetchMapped(',1)[1].split('if (subchannels[dma_state.subchannel]',1)[0]
+    rejected_span=step.split('NativeGpfifoFetchMapped(',1)[1].split('if (subchannels[dma_state.subchannel]',1)[0]
+    if name == 'dma_pusher.cpp':
+        assert 'return false;' not in rejected_span
+        consume='ProcessCommands(std::span<const CommandHeader>{'
+    else:
+        assert 'return false;' in rejected_span
+        consume='ProcessCommands(headers);'
     fetch=step.index('NativeGpfifoFetchMapped(')
     assert step.index('dma_state.dma_get = header.addr;') < fetch
-    assert fetch < step.index('memory_manager.IsMemoryDirty(') < step.index('ProcessCommands(headers);')
+    assert fetch < step.index('memory_manager.IsMemoryDirty(') < step.index(consume)
     assert step.index('if (signal_sync && !synced)') < fetch
-    assert step.index(fatal_call) < step.index('ProcessCommands(headers);')
+    assert step.index(fatal_call) < step.index(consume)
     assert 'signal_sync = explicit_sync && user_sync;' in step
     assert 'NativeGpuChannelRegistry::Instance().IsNative(' in step
     assert 'if (header.size > 0) {' in step

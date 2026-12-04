@@ -162,6 +162,14 @@ def git_blob_text(source):
     return hashlib.sha1(b'blob '+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
 
 dma_receipt=dma_owner.read_text()
+if git_blob_text(dma_receipt) == '0949d1fbd9c28de83c075a4e397a9bf96d2091ce':
+    # The PS5 preprocessed owner is unchanged; restore the former host guards.
+    route_hunks = [[9,["#ifdef PS5_NATIVE"]],[10,["#endif"]],[20,["#ifdef PS5_NATIVE"]],[22,["#endif"]],[54,["#ifdef PS5_NATIVE"]],[119,["#else","bool DmaPusher::ResumeNativeAcquire() {","    // Host dispatch cannot retire a native-only GPU dependency. Never","    // report completion if a native wait reaches the host scheduler.","    if (HasPendingNativeAcquire())","        throw std::runtime_error(\"Native GPU acquire unavailable on host\");","    return true;","}","#endif"]],[121,["#ifdef PS5_NATIVE"]],[125,["#else","    dma_pushbuffer_subindex = 0;","#endif"]],[127,["#ifdef PS5_NATIVE"]],[130,["#endif"]],[134,["#ifdef PS5_NATIVE"]],[140,["#endif"]],[159,["#ifdef PS5_NATIVE"]],[181,["#endif"]],[190,["#ifdef PS5_NATIVE"]],[192,["#endif"]],[196,["#ifdef PS5_NATIVE"]],[211,["#else","        ProcessCommands(command_list.prefetch_command_list);","#endif"]],[222,["#ifdef PS5_NATIVE"]],[225,["#endif"]],[227,["#ifdef PS5_NATIVE"]],[231,["#endif"]],[234,["#ifdef PS5_NATIVE"]],[235,["#endif"]],[238,["#ifdef PS5_NATIVE"]],[252,["#ifdef PS5_NATIVE"]],[259,["#else","            return false;","#endif"]],[279,["#endif"]],[289,["#ifdef PS5_NATIVE"]],[337,["#endif"]],[339,["#ifdef PS5_NATIVE"]],[355,["#else","            ProcessCommands(headers);","#endif"]],[357,["#ifdef PS5_NATIVE"]],[363,["#else","            ProcessCommands(headers);","#endif"]],[366,["#ifdef PS5_NATIVE"]],[381,["#endif"]],[382,["#ifdef PS5_NATIVE"]],[389,["#endif"]],[440,["#ifdef PS5_NATIVE"]],[441,["#endif"]],[442,["#ifdef PS5_NATIVE"]],[454,["#endif"]],[458,["#ifdef PS5_NATIVE"]],[459,["#endif"]],[462,["#ifdef PS5_NATIVE"]],[469,["#endif"]],[476,["#ifdef PS5_NATIVE"]],[477,["#endif"]],[516,["#ifdef PS5_NATIVE"]],[523,["#endif"]],[696,["#ifdef PS5_NATIVE"]],[749,["#endif"]]]
+    restored_lines = dma_receipt.split("\n")
+    for at, added in reversed(route_hunks):
+        restored_lines[at:at] = added
+    dma_receipt = "\n".join(restored_lines)
+    assert git_blob_text(dma_receipt) == '265fc9298e4c9b8bef7bd6aaf84632af969e210b'
 if git_blob_text(dma_receipt) == '265fc9298e4c9b8bef7bd6aaf84632af969e210b':
     # Reverse only the shared Ampere routing repair on the receipt copy.
     route_deltas = (

@@ -23,7 +23,7 @@ step = source.split("bool DmaPusher::Step() {", 1)[1].split(
     "void DmaPusher::ProcessCommands(", 1
 )[0]
 assert "CommandList& command_list = dma_pushbuffer.front();" in step
-assert "ProcessCommands(command_list.prefetch_command_list);" in step
+assert "ProcessCommands(commands.subspan(command_resume_offset));" in step
 assert "command_list.command_lists[dma_pushbuffer_subindex]" in step
 # The canonical owner now carries the reviewed bounded submit-time snapshot
 # for CPU-authored words. GPU-dirty/unknown dependency provenance invalidates
@@ -51,7 +51,7 @@ assert 'signal_sync = explicit_sync && user_sync;' in step
 assert step.index('signal_sync = explicit_sync &&') < step.index('rasterizer->SignalFence(')
 assert step.index("dma_state.dma_get = header.addr;") < step.index(
     "GpuGuestMemory<Tegra::CommandHeader,"
-) < step.index("ProcessCommands(headers);")
+) < step.index("ProcessCommands(std::span<const CommandHeader>{")
 
 # The DEV shadow is intentionally not a production owner. Its existence must
 # never force production parity or resurrect a second native execution path.
@@ -210,10 +210,10 @@ def section(src,begin,end):
     start=src.index(begin)
     return src[start:src.index(end,start)]
 dma_source=(owner/"dma_pusher.cpp").read_text()
-helper=section(dma_source,"#ifdef PS5_NATIVE\nvoid DmaPusher::RefreshQueuedNativeSnapshots()","void DmaPusher::BindRasterizer(")
+helper=section(dma_source,"void DmaPusher::RefreshQueuedNativeSnapshots()","void DmaPusher::BindRasterizer(")
 queue=section(hdr,"    struct CommandQueue : std::queue<CommandList> {","    std::size_t dma_pushbuffer_subindex")
 push=section(hdr,"    void Push(CommandList&& entries) {","\n    void DispatchCalls();")
-hook=section(dma_source,"    if (native_snapshot_refresh_pending) {","#endif\n\n    CommandList& command_list")
+hook=section(dma_source,"    if (native_snapshot_refresh_pending) {","\n    CommandList& command_list")
 note=section(hdr,"    void NoteNativeAcquireResolved(bool gpu_produced) noexcept {","\n    // Fatal native GPU")
 fixture=r'''
 #include <algorithm>
@@ -264,9 +264,7 @@ __QUEUE__
 __PUSH__
     void RefreshQueuedNativeSnapshots();
     bool StepBoundary(bool ready){if(dma_pushbuffer.empty()||!ready)return false;const auto require_native_submission_lease=[&]{if(auto& l=dma_pushbuffer.front().native_submission_lease;l&&!l->load())FailNativeSubmission("revoked");};require_native_submission_lease();
-#ifdef PS5_NATIVE
 __HOOK__
-#endif
         return true;
     }
 };
@@ -281,7 +279,6 @@ int main(){
     p.NoteNativeAcquireResolved(false);
     assert(!p.StepBoundary(false)&&p.memory_manager.reads.empty());
     assert(p.StepBoundary(true));
-#ifdef PS5_NATIVE
     auto& front=p.dma_pushbuffer.front();
     assert((p.memory_manager.reads==std::vector<u64>{3,5,7,8}));
     assert(front.snapshot_epoch==2&&front.submitted_valid[2]==1&&front.submitted_words[4].argument==30);
@@ -310,9 +307,6 @@ int main(){
         DmaPusher q;fill(q);auto bad=make_list({1});bad.submitted_offsets[0]=100;q.Push(std::move(bad));q.NoteNativeAcquireResolved(false);
         bool caught=false;try{q.StepBoundary(true);}catch(const std::runtime_error&){caught=true;}assert(caught&&q.memory_manager.reads.empty());
     }
-#else
-    assert(p.memory_manager.reads.empty());
-#endif
 }
 '''.replace("__NOTE__",note).replace("__QUEUE__",queue).replace("__PUSH__",push).replace("__HOOK__",hook).replace("__HELPER__",helper)
 with tempfile.TemporaryDirectory(prefix="encore-native-resnapshot-") as tmp:
@@ -335,7 +329,7 @@ with tempfile.TemporaryDirectory(prefix="encore-native-resnapshot-") as tmp:
 # materializes scratch before the immediate acquire observes CPU release.
 # Re-enter only the unconsumed suffix, with no replay of the semaphore.
 safe_start=dma_source.index("            require_native_submission_lease();",dma_source.index("GuestMemoryFlags::SafeRead>headers"))
-safe_end=dma_source.index("#endif",safe_start)+len("#endif")
+safe_end=dma_source.index("\n        } else {",safe_start)
 safe_branch=dma_source[safe_start:safe_end]
 decoder=section(dma_source,"void DmaPusher::ProcessCommands(","// NVN2 may split one register-write payload").rstrip()
 live_fixture=r'''
@@ -363,13 +357,13 @@ struct DmaPusher {
     static constexpr u32 non_puller_methods=0x40;
     bool dma_increment_once{},native_snapshot_resume_safe{},native_using_snapshot{},native_snapshot_restart{},native_snapshot_refresh_pending{};
     std::atomic<u64> native_snapshot_epoch{1};size_t command_resume_offset{};
-    bool pending{},gpu_producer{},copy=true;
+    bool pending{},park_on_acquire{},gpu_producer{},copy=true;
     unsigned acquire_count{},reads{};std::vector<u32> executed;
     std::array<CommandHeader,3> ring{{{0,0x1b,0,1},{0,0x80,0,2},{0,0x81,0,3}}};
     bool HasPendingNativeAcquire(){return pending;}
     [[noreturn]] void FailNativeSubmission(const char* x){throw std::runtime_error(x);}
     void SetState(const CommandHeader& h){dma_state.method=h.method;dma_state.method_count=h.arg_count;}
-    void CallMethod(u32 x){if(dma_state.method==0x1b){++acquire_count; if(channel_state.native){ring[1].arg_count=22; if(!pending)NoteNativeAcquireResolved(gpu_producer);}}else executed.push_back(x);}
+    void CallMethod(u32 x){if(dma_state.method==0x1b){++acquire_count; if(channel_state.native){ring[1].arg_count=22; if(park_on_acquire)pending=true; if(!pending)NoteNativeAcquireResolved(gpu_producer);}}else executed.push_back(x);}
     void CallMultiMethod(const u32* x,u32 n){for(u32 i=0;i<n;++i)CallMethod(x[i]);}
     void ProcessCommands(std::span<const CommandHeader> commands);
 __NOTE__
@@ -377,7 +371,6 @@ __NOTE__
         if(pending||dma_pushbuffer.empty()||system.stop)return false;
         auto scratch=ring;++reads;
         const std::span<const CommandHeader> headers=copy?std::span<const CommandHeader>{scratch}:std::span<const CommandHeader>{ring};
-#ifdef PS5_NATIVE
         [[maybe_unused]] const bool native_channel=channel_state.native;
         const auto require_native_submission_lease=[&]{if(auto& l=dma_pushbuffer.front().native_submission_lease;l&&!l->load())FailNativeSubmission("revoked");};
 __SAFE__
@@ -388,17 +381,14 @@ __SAFE__
 __DECODER__
 static DmaPusher* init(DmaPusher& p,bool native=true){p.channel_state.native=native;p.dma_pushbuffer.push({native?std::make_shared<std::atomic_bool>(true):nullptr});return &p;}
 int main(){
-#ifdef PS5_NATIVE
     for(bool copy:{false,true}){
         DmaPusher p;init(p);p.copy=copy;
         assert(p.StepBoundary());assert(p.command_resume_offset==1&&p.executed.empty()&&p.acquire_count==1&&!p.native_snapshot_restart&&!p.native_using_snapshot);
         assert(p.StepBoundary());assert((p.executed==std::vector<u32>{22,3}));assert(p.acquire_count==1&&p.reads==2&&p.dma_pushbuffer.empty());
     }
+    {DmaPusher p;init(p);p.park_on_acquire=true;assert(!p.StepBoundary());assert(p.pending&&p.command_resume_offset==1&&p.executed.empty()&&p.acquire_count==1&&!p.dma_pushbuffer.empty());p.pending=false;p.NoteNativeAcquireResolved(false);assert(p.StepBoundary());assert((p.executed==std::vector<u32>{22,3}));assert(p.acquire_count==1&&p.dma_pushbuffer.empty());}
     {DmaPusher p;init(p);p.gpu_producer=true;assert(p.StepBoundary());assert((p.executed==std::vector<u32>{2,3}));assert(p.reads==1&&p.dma_pushbuffer.empty());}
     {DmaPusher p;init(p,false);assert(p.StepBoundary());assert((p.executed==std::vector<u32>{2,3}));assert(p.reads==1&&p.dma_pushbuffer.empty());}
-#else
-    {DmaPusher p;init(p,false);assert(p.StepBoundary());assert((p.executed==std::vector<u32>{2,3}));assert(p.reads==1&&p.dma_pushbuffer.empty());}
-#endif
 }
 '''.replace("__NOTE__",note).replace("__SAFE__",safe_branch).replace("__DECODER__",decoder)
 with tempfile.TemporaryDirectory(prefix="encore-native-saferead-resume-") as tmp:

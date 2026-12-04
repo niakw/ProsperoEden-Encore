@@ -53,12 +53,16 @@ struct Result {
 constexpr Result ResultOutOfResource{0xfeed};
 constexpr Result ResultInvalidCombination{0xf001};
 constexpr Result ResultInvalidHandle{0xf002};
+constexpr Result ResultInvalidState{0xf003};
 
 struct Kernel {};
 struct KEvent {
     bool closed{};
     unsigned signals{};
-    KEvent* GetReadableEvent() {return this;}
+    unsigned refs{1};
+    bool Open(Kernel&) {if (!refs) return false; ++refs; return true;}
+    void Close(Kernel&) {assert(refs); --refs;}
+    KEvent& GetReadableEvent() {return *this;}
     void Signal(Kernel&) {assert(!closed);++signals;}
 };
 }
@@ -68,7 +72,8 @@ struct HLERequestContext {
     std::array<u32,8> words{47,1,0,0,0,0,0,0};
     u32 command{31};
     u32 status{0xffffffff};
-    unsigned copies{};
+    unsigned copies{},moves{};
+    bool fail_move{};
     u32 GetCommand() const {return command;}
     const u32* CommandBuffer() const {return words.data();}
     u32 GetCopyHandle(int) const {return words[3];}
@@ -88,9 +93,16 @@ namespace IPC { constexpr std::size_t COMMAND_BUFFER_LENGTH=8; }
 namespace IPC {
 struct ResponseBuilder {
     HLERequestContext& ctx;
-    ResponseBuilder(HLERequestContext& request, int, int=0, int=0):ctx{request} {}
+    ResponseBuilder(HLERequestContext& request, int, int=0, int=0):ctx{request} {
+        ctx.copies=ctx.moves=0;
+    }
     void Push(u32 result) {ctx.status=result;}
-    void PushCopyObjects(HLERequestContext&, Kernel::KEvent*) {++ctx.copies;}
+    void PushCopyObjects(HLERequestContext&, Kernel::KEvent&) {++ctx.copies;}
+    void PushMoveObjects(HLERequestContext&, Kernel::KEvent& object) {
+        assert(object.refs>=2);
+        if(ctx.fail_move) throw std::bad_alloc{};
+        ++ctx.moves;
+    }
 };
 }
 namespace Core::Timing {
@@ -144,6 +156,7 @@ struct IVi2Session {
     System system;
     Kernel::Kernel& kernel=system.Kernel();
     Context m_context;
+    bool m_move_event_reply{};
     std::shared_ptr<VsyncState> m_vsync=std::make_shared<VsyncState>();
     std::vector<Kernel::KEvent*> m_vsync_events;
     std::array<Kernel::KEvent*,GraphicsSupervisorProtocol::RequestGroupCount>
@@ -234,7 +247,31 @@ int main() {
         assert(extra.status==Kernel::ResultInvalidCombination.raw);
         assert(s.m_context.created==8 && s.m_vsync_events.size()==8);
     }
-    std::puts("P1_3_VI2_VSYNC_OOM_PASS reserves timer_retry 8_slots stable_duplicate");
+    {
+        IVi2Session s;
+        s.m_move_event_reply=true;
+        HLERequestContext request;
+        s.VsyncEvent(request);
+        auto* event=s.m_native_events[0];
+        assert(event && request.status==0 && request.moves==1 && request.copies==0);
+        assert(event->refs==2);
+        event->Close(s.kernel);
+        request={}; request.fail_move=true;
+        s.VsyncEvent(request);
+        assert(request.status==Kernel::ResultOutOfResource.raw);
+        assert(request.moves==0 && request.copies==0 && event->refs==1);
+        request={};
+        s.VsyncEvent(request);
+        assert(request.status==0 && request.moves==1 && event->refs==2);
+        event->Close(s.kernel);
+        HLERequestContext duplicate;
+        duplicate.command=32;
+        duplicate.words={48,0x80000001U,2,0x4455,0,0,0,0};
+        s.VsyncEvent(duplicate);
+        assert(duplicate.status==0 && duplicate.copies==1 && duplicate.moves==0);
+        assert(s.m_context.created==1 && event->refs==1);
+    }
+    std::puts("P1_3_VI2_VSYNC_OOM_PASS reserves timer_retry 8_slots stable_duplicate move_copy_rollback");
 }
 '''.replace('__METHOD__',method)
 env=dict(os.environ)

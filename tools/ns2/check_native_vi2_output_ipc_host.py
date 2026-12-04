@@ -148,6 +148,7 @@ public:
     int kernel{};
     FakeContext m_context{};
     FakeEvent* m_event{};
+    bool m_move_event_reply{};
     std::array<u32,32> m_notes{};
 __NOTIFICATIONLIMIT__
 __LIMIT__
@@ -241,7 +242,7 @@ int main() {
     assert(ctx.reply[0]==Kernel::ResultOutOfResource.raw && !service.m_event);
     service.m_context.fail=false; service.Event(ctx);
     assert(ctx.reply[0]==0 && ctx.move_handles==1 && ctx.copy_handles==0);
-    assert(service.m_event->readable.refs==2 && !service.m_event->signaled);
+    assert(service.m_move_event_reply && service.m_event->readable.refs==2 && !service.m_event->signaled);
     service.m_event->readable.Close(service.kernel); // response releases its reference
     ctx.fail_move=true; service.Event(ctx);
     assert(ctx.reply[0]==Kernel::ResultOutOfResource.raw &&
@@ -251,6 +252,7 @@ int main() {
     service.m_notes[0]=4; service.Event(ctx);
     assert(ctx.reply[0]==0 && ctx.copy_handles==1 && ctx.move_handles==0 &&
            service.m_event->readable.refs==1 && service.m_event->signaled);
+    assert(!service.m_move_event_reply);
     std::puts("H04_REAL_VI2_IPC_OWNER_PASS maxres=2 encoding=0x14 notification_limit=31 move=1 copy=1 move_oom_rollback=1");
 }
 """

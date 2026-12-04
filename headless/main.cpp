@@ -119,6 +119,7 @@ extern "C" int sceNetInit();
 #include "core/core.h"
 #include "core/loader/loader.h"
 #include "core/loader/nso.h"
+#include "core/loader/kip.h"
 #include "nup_v1_native_vfs.h"
 #ifndef PS5_NATIVE
 #include "core/file_sys/vfs/vfs_real.h"
@@ -2420,7 +2421,7 @@ int main(int argc, char** argv) {
                     } else {
                         auto selected_file = system.GetFilesystem()->OpenFile(
                             guest, FileSys::OpenMode::Read);
-                        // NUP and standalone NSO have their own loader routes.
+                        // NUP, standalone NSO and KIP have their own loader routes.
                         // Do not probe them as encrypted NCA-bearing containers.
                         if (Eden::NupV1::Native::HasNupV1Header(selected_file)) {
                             Eden::Report("loader",
@@ -2430,6 +2431,10 @@ int main(int argc, char** argv) {
                                        selected_file) == Loader::FileType::NSO) {
                             Eden::Report("loader",
                                 "EDEN_CONTENT_PATH kind=nso manual_nca=not_applicable");
+                        } else if (selected_file && Loader::AppLoader_KIP::IdentifyType(
+                                       selected_file) == Loader::FileType::KIP) {
+                            Eden::Report("loader",
+                                "EDEN_CONTENT_PATH kind=kip manual_nca=not_applicable");
                         } else if (!game_contents.AddEntriesFromContainer(
                                        std::move(selected_file))) {
                             Eden::Report("loader",

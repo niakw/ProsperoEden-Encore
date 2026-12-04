@@ -91,6 +91,9 @@ assert manual_route.index("HasNupV1Header(selected_file)") < manual_route.index(
 assert manual_route.index("AppLoader_NSO::IdentifyType(") < manual_route.index("game_contents.AddEntriesFromContainer(")
 assert "kind=nup manual_nca=not_applicable" in manual_route
 assert "kind=nso manual_nca=not_applicable" in manual_route
+assert identify.index("IdentifyFileLoader<AppLoader_KIP>(file)") < identify.index("IdentifyFileLoader<AppLoader_NCA>(file)")
+assert manual_route.index("AppLoader_KIP::IdentifyType(") < manual_route.index("game_contents.AddEntriesFromContainer(")
+assert "kind=kip manual_nca=not_applicable" in manual_route
 
 # The real launcher must read the owning NPDM for extracted program identity,
 # rather than claiming the 20-40 MiB 'main' executable is a complete game.

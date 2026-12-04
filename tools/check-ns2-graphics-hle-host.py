@@ -197,7 +197,7 @@ def main()->int:
         'image->size>backing_handle->orig_size-offset',
         'backing_session->process != m_process',
         'FreeHandle(*id,true)',
-        'syncpoints.HasSyncpointExpired(point.id,point.value)',
+        'syncpoints.IsSyncpointRetired(point.id,point.value)',
         '{111,&IVi2Session::OpenEndpoint,"OpenEndpoint"}',
         '{112,&IVi2Session::CloseEndpoint,"CloseEndpoint"}',
         '{352,&IVi2Session::OutputLevels,"SetClientOutputLevels"}',

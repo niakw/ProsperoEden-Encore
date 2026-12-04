@@ -31,13 +31,14 @@ loop = method[method.index(start):method.index(stop,method.index(start))]
 declare_anchor = "    const auto& image_map_ids = it->second;\n"
 assert method.count(declare_anchor) == 1
 declaration = method[method.index(declare_anchor)+len(declare_anchor):method.index(start)]
-selection_anchor = "\n#ifdef PS5_NATIVE\n    if (freshest_found)"
+selection_anchor = "\n    if (freshest_found)"
 assert method.count(selection_anchor) == 1
 selection = method[method.index(selection_anchor)+1:method.rindex("\n}")]
 assert "ImageId freshest_id{};" in declaration
 assert "bool freshest_found = false;" in declaration
 assert "std::uint64_t freshest_tick{};" in declaration
-assert "#else\n    boost::container::small_vector<ImageId, 4> valid_image_ids;" in declaration
+assert "PS5_NATIVE" not in method
+assert "valid_image_ids" not in method
 assert loop.count("if (True(image.flags & ImageFlagBits::IsDecoding)) {") == 1
 assert loop.count("ImageFlagBits::Remapped | ImageFlagBits::CpuModified") == 1
 assert ("if (True(image.flags & (ImageFlagBits::Remapped | ImageFlagBits::CpuModified))) {\n"
@@ -49,10 +50,8 @@ assert "slot_images[freshest_id].modification_tick" not in loop
 assert "freshest_tick = image.modification_tick;" in loop
 assert loop.index("if (image.cpu_addr != cpu_addr)") < loop.index("ImageFlagBits::IsDecoding")
 assert loop.index("ImageFlagBits::IsDecoding") < loop.index("if (image.image_view_ids.empty())")
-assert "valid_image_ids.push_back(map.image_id);" in loop
 assert "return GetImageViewForFramebuffer(freshest_id);" in selection
 assert selection.index("VideoCore::Surface::IsViewCompatible(") < selection.index("return GetImageViewForFramebuffer(freshest_id);")
-assert "std::ranges::max_element(valid_image_ids" in selection  # desktop untouched
 for label in (
     "F07 P0.4 accelerated present rejects remapped or CPU-dirty framebuffer",
     "F07 P0.4 exclude asynchronously decoding accelerated framebuffer",
@@ -220,27 +219,29 @@ assert unsafe_loop != loop
 with tempfile.TemporaryDirectory(prefix="encore-f07-present-fresh-") as d:
     src=Path(d)/"fresh.cpp"
     for optimization in ("-O0","-O2"):
-        for label, source_loop, should_pass in (
-            ("repaired", loop, True),
-            ("old_alias_policy", unsafe_loop, False),
-        ):
-            src.write_text(cpp.replace(loop,source_loop,1))
-            out=Path(d)/(optimization + label)
-            subprocess.run(["c++","-std=c++20",optimization,"-DPS5_NATIVE",
-                            "-Wall","-Wextra","-Werror",str(src),"-o",str(out)],
-                           check=True,timeout=60)
-            run=subprocess.run([str(out)],capture_output=True,text=True,timeout=15)
-            if should_pass:
-                assert run.returncode == 0,(optimization,label,run.stderr)
-                print("F07_PRESENT_FRAMEBUFFER_FRESHNESS_PASS",optimization)
-            else:
-                assert run.returncode != 0,(optimization,label,"old policy unexpectedly passed")
-                print("F07_PRESENT_STALE_SIBLING_OLD_EXPECTED_FAIL_PASS",optimization)
+        for native in (True, False):
+            for label, source_loop, should_pass in (
+                ("repaired", loop, True),
+                ("old_alias_policy", unsafe_loop, False),
+            ):
+                src.write_text(cpp.replace(loop,source_loop,1))
+                out=Path(d)/(optimization + label + str(native))
+                subprocess.run(["c++","-std=c++20",optimization,
+                                *(["-DPS5_NATIVE=1"] if native else []),
+                                "-Wall","-Wextra","-Werror",str(src),"-o",str(out)],
+                               check=True,timeout=60)
+                run=subprocess.run([str(out)],capture_output=True,text=True,timeout=15)
+                if should_pass:
+                    assert run.returncode == 0,(optimization,label,native,run.stderr)
+                    print("F07_PRESENT_FRAMEBUFFER_FRESHNESS_PASS",optimization,"native",int(native))
+                else:
+                    assert run.returncode != 0,(optimization,label,native,"old policy unexpectedly passed")
+                    print("F07_PRESENT_STALE_SIBLING_OLD_EXPECTED_FAIL_PASS",optimization,"native",int(native))
 
 
 # C04: source-extracted accelerated renderer method, not only the candidate
 # selector. Missing Vulkan image OR color view must fall back without
-# claiming a valid GPU read segment. Desktop behavior remains untouched.
+# claiming a valid GPU read segment. Exercise the actual owner for each platform.
 method_signature = "std::optional<FramebufferTextureInfo> RasterizerVulkan::AccelerateDisplay("
 assert raster.count(method_signature) == 1
 start = raster.index(method_signature)
@@ -257,8 +258,14 @@ for pos in range(opening, len(raster)):
             break
 assert stop is not None
 display_method = raster[start:stop]
+portable_raster = (root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer.cpp").read_text()
+assert portable_raster.count(method_signature) == 1
+portable_display = portable_raster.split(method_signature, 1)[1].split("\nvoid RasterizerVulkan::LoadDiskResources", 1)[0]
+portable_display = method_signature + portable_display.rstrip()
 guard = "if (info.image == VK_NULL_HANDLE || info.image_view == VK_NULL_HANDLE)"
-assert guard in display_method
+assert guard in display_method and guard in portable_display
+assert portable_display.index(guard) < portable_display.index("query_cache.NotifySegment(false);")
+assert portable_display.index("gpu_memory->FlushCaching();") < portable_display.index("std::scoped_lock lock{texture_cache.mutex};")
 assert display_method.index(guard) < display_method.index("query_cache.NotifySegment(false);")
 assert "F07 C04 accelerated framebuffer rejects missing Vulkan handles" in generator
 assert "info.sample_count = image_view->Samples();" in display_method
@@ -340,18 +347,10 @@ int main(){
     raster.texture_cache.candidate=&source;
     source.image=0;source.view=43;
     auto invalid_image=raster.AccelerateDisplay(config,1234,0);
-#ifdef PS5_NATIVE
     assert(!invalid_image && raster.query_cache.notices==0);
-#else
-    assert(invalid_image && raster.query_cache.notices==1);
-#endif
     source.image=42;source.view=0;
     auto invalid_view=raster.AccelerateDisplay(config,1234,0);
-#ifdef PS5_NATIVE
     assert(!invalid_view && raster.query_cache.notices==0);
-#else
-    assert(invalid_view && raster.query_cache.notices==2);
-#endif
     source.image=42;source.view=43;
     raster.texture_cache.scaled=true;
     auto ok=raster.AccelerateDisplay(config,1234,0);
@@ -367,16 +366,19 @@ int main(){
     auto missing_format = raster.AccelerateDisplay(config,1234,0);
     assert(!missing_format && raster.query_cache.notices==1 && memory.flush==5);
 #else
-    assert(raster.query_cache.notices==3 && memory.flush==0);
+    assert(raster.query_cache.notices==1 && memory.flush==4);
+    raster.gpu_memory=nullptr;
+    assert(raster.AccelerateDisplay(config,1234,0));
+    assert(memory.flush==4 && raster.query_cache.notices==2);
 #endif
     std::puts("F07_C04_DISPLAY_NULL_HANDLE_FALLBACK_PASS");
 }
-""".replace("__METHOD__",display_method)
+"""
 with tempfile.TemporaryDirectory(prefix="encore-c04-display-handle-") as d:
     src=Path(d)/"display.cpp"
-    src.write_text(mock)
     for opt in ("-O0","-O2"):
         for native in (True,False):
+            src.write_text(mock.replace("__METHOD__",display_method if native else portable_display))
             exe=Path(d)/("display-"+opt[1:]+("-native" if native else "-desktop"))
             subprocess.run(["c++","-std=c++20",opt,"-Wall","-Wextra","-Werror",
                             "-Wno-unused-parameter",  # upstream ABI keeps pixel_stride

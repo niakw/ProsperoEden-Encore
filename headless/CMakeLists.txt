@@ -93,19 +93,6 @@ if(PS5_NATIVE)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${EDEN_MAINTAINED_THREAD_WORKER_HEADER}")
     message(STATUS "PS5 ThreadWorker: reviewed lost-wake override selected")
-elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    # The lost-wakeup fix is portable. Stage only this header, not the native
-    # include tree, so all host consumers share one definition without ABI drift.
-    set(EDEN_MAINTAINED_THREAD_WORKER_HEADER
-        "${PORT_ROOT}/vendor/encore-active/eden/src/common/thread_worker.h")
-    if(NOT EXISTS "${EDEN_MAINTAINED_THREAD_WORKER_HEADER}")
-        message(FATAL_ERROR "Missing maintained Linux ThreadWorker lost-wake fix")
-    endif()
-    configure_file("${EDEN_MAINTAINED_THREAD_WORKER_HEADER}"
-        "${PORT_BUILD_DIR}/include/common/thread_worker.h" COPYONLY)
-    target_include_directories(common BEFORE PUBLIC "${PORT_BUILD_DIR}/include")
-    target_include_directories(core BEFORE PRIVATE "${PORT_BUILD_DIR}/include")
-    target_include_directories(video_core BEFORE PRIVATE "${PORT_BUILD_DIR}/include")
 endif()
 file(GLOB overlay_inputs CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/*.inc")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${overlay_inputs})
@@ -836,7 +823,7 @@ list(APPEND core_sources "${EDEN_MAINTAINED_SVC_IPC_STANDARD}")
 # NS1 cache SVC: operate on the validated guest process memory, not a
 # success-only stub or the caller's memory when targeting another process.
 # Preserve the original Eden source for parity and select exactly one TU.
-if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(PS5_NATIVE)
     set(EDEN_NS1_SVC_CACHE
         "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/kernel/svc/svc_cache.cpp")
     if(NOT EXISTS "${EDEN_NS1_SVC_CACHE}")
@@ -1008,7 +995,7 @@ endif()
 # NS1 Maxwell FP64 condition codes: select the reviewed DADD/DMUL translators.
 # The maintained sources update only Z/N for .CC and preserve C/O, matching
 # the measured Maxwell/Tesla floating condition-code relation to zero.
-if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(PS5_NATIVE)
     set(EDEN_NS1_FP64_CC_ROOT
         "${PORT_ROOT}/vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl")
     foreach(eden_ns1_fp64_cc_unit IN ITEMS double_add.cpp double_multiply.cpp)
@@ -1032,7 +1019,7 @@ endif()
 
 # NS1 Maxwell FP32 condition codes: select the reviewed FADD/FMUL translators.
 # These sources set Z/N from the final post-SAT/FMZ value and preserve C/O.
-if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(PS5_NATIVE)
     set(EDEN_NS1_FP32_CC_ROOT
         "${PORT_ROOT}/vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl")
     foreach(eden_ns1_fp32_cc_unit IN ITEMS floating_point_add.cpp floating_point_multiply.cpp)
@@ -1057,7 +1044,7 @@ endif()
 # NS1 Maxwell fused/min-max condition codes: select the reviewed FFMA,
 # DFMA and FMNMX translators. DMNMX.CC intentionally remains fail-closed:
 # current hardware evidence only covers a bounded set of exact words/cubes.
-if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(PS5_NATIVE)
     set(EDEN_NS1_FLOAT_CC_EXTRA_ROOT
         "${PORT_ROOT}/vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl")
     foreach(eden_ns1_float_cc_unit IN ITEMS
@@ -1506,15 +1493,13 @@ if(PS5_NATIVE)
 endif()
 
 
-# R23 #64 / FC27: Linux Vulkan and PS5 must execute the same reviewed HWC.
-# Retain a framebuffer only while the consumer owns it; a released image
-# must never be resampled when another layer supplies a fresh frame.
-# Linux Vulkan is selected below from this same platform predicate.
-if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+# NS1 R23 #64: visible HWC composition must preserve waited buffer
+# retirement. Select exactly one full maintained native HWC source owner.
+if(PS5_NATIVE)
     set(EDEN_R23_HWC_SOURCE
         "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/nvnflinger/hardware_composer.cpp")
     if(NOT EXISTS "${EDEN_R23_HWC_SOURCE}")
-        message(FATAL_ERROR "R23 #64 maintained HWC visibility source missing")
+        message(FATAL_ERROR "R23 #64 native HWC visibility source missing")
     endif()
     get_target_property(eden_r23_hwc_units core SOURCES)
     list(FIND eden_r23_hwc_units
@@ -2436,7 +2421,7 @@ get_target_property(video_sources video_core SOURCES)
 # Runtime-selected index-buffer dirty flags must follow macro draw arguments
 # (first/count), not only Maxwell register writes. Keep the single maintained
 # override in encore-active, and never build the pinned source alongside it.
-if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(PS5_NATIVE)
     set(EDEN_MAINTAINED_DRAW_MANAGER
         "${PORT_ROOT}/vendor/encore-active/eden/src/video_core/engines/draw_manager.cpp")
     if(NOT EXISTS "${EDEN_MAINTAINED_DRAW_MANAGER}")
@@ -2472,6 +2457,11 @@ if(PS5_NATIVE)
     endif()
     target_include_directories(video_core BEFORE PRIVATE
         "${PORT_ROOT}/vendor/encore-active/eden/src")
+    target_compile_definitions(video_core PRIVATE EDEN_NS2_GPU_RANGE_BATCH=1)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The canonical host staging already contains the same maintained C++
+    # and headers. Match its portable changed-PTE invalidation behavior,
+    # without enabling PS5_NATIVE or adding a second source owner.
     target_compile_definitions(video_core PRIVATE EDEN_NS2_GPU_RANGE_BATCH=1)
 endif()
 # R411: Eden #4473/#4477 are already applied once by the audited

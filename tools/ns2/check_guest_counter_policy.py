@@ -44,6 +44,17 @@ assert main.index("Eden::GuestCounter::SelectProgram(false, Common::g_cpu_caps.t
 assert "if(EDEN_SHARED_NS2_EXEFS)" in cmake
 assert "EDEN_NS2_EXEFS_EXPERIMENTAL" not in cmake
 assert "n76_core_sources" in cmake
+assert "target_compile_definitions(common PUBLIC EDEN_NS2_GUEST_COUNTER=1)" in cmake
+for profile in ("normal", "dev"):
+    host_jit = (vendor/f"src/core/arm/dynarmic/g11/arm_dynarmic_64_host_{profile}.cpp").read_text()
+    assert "config.cntfrq_el0 = static_cast<u32>(Eden::GuestCounter::Rate());" in host_jit
+    assert "config.cntfrq_el0 = Hardware::CNTFREQ;" in host_jit
+nro = (vendor/"src/core/loader/nro.cpp").read_text()
+select = "Eden::GuestCounter::SelectProgram(metadata.IsSwitch2(),"
+assert nro.index("const auto metadata = FileSys::ProgramMetadata::GetDefaultForHomebrew(") < nro.index(select)
+assert nro.index(select) < nro.index(".LoadFromMetadata(system.Kernel(), metadata,")
+assert nro.index(".LoadFromMetadata(system.Kernel(), metadata,") < nro.index("clock_committed = true;")
+assert "if (!clock_committed)" in nro and "SelectProgram(previous_switch2," in nro
 program=r"""
 #include <cassert>
 #include <cstdint>

@@ -43,11 +43,9 @@ for bits in (32,64):
     assert "ConstructWithCapacityFallback" not in existing
     assert "if (!CheckMemoryAccess(vaddr" not in existing
 
-# N76 is a native-only opt-in layered on the shared A64 owner. The pinned
-# preparatory A64 source carries N76, while host G11 owners deliberately
-# retain the exact NS1 counter path. Compare the complete G11 translation
-# units after reversing ONLY this exact, guarded guest-clock overlay.
-# Native variants must contain the guarded guest rate; host variants must not.
+# N76 is shared by the canonical Linux and native A64 owners.
+# Compare complete G11 units after reversing ONLY this exact, guarded
+# guest-clock overlay; both profiles must retain the legacy fallback.
 N76_HEADER = '#ifdef EDEN_NS2_GUEST_COUNTER\n#include "encore/guest_counter_policy.h"\n#endif\n'
 N76_RATE = re.compile(
     r'^#ifdef EDEN_NS2_GUEST_COUNTER\n'
@@ -240,13 +238,13 @@ file(WRITE "${PORT_BUILD_DIR}/selected.txt" "${g11_sources}")
                     chosen = (match.group(1)+"config.fastmem_exclusive_access = true;"
                               if inline else match.group("fallback"))
                     if bits == 64:
-                        # The native-only N76 guest clock remains positively
+                        # The shared N76 guest clock remains positively
                         # required above the legacy byte-for-byte parity gate.
                         # The separately reviewed low-write witness is also
                         # required only in native A64 and exactly reversed for
                         # historical G11 parity.
                         expected = reverse_exact_n76_clock(expected, required=True)
-                        candidate = reverse_exact_n76_clock(candidate, required=native)
+                        candidate = reverse_exact_n76_clock(candidate, required=True)
                         candidate = reverse_exact_low_write(
                             candidate, required=native, dev=dev)
                     else:

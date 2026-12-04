@@ -11,7 +11,9 @@ OWNER=ROOT/'vendor/encore-active/eden/src/video_core/gpu_gl_native.cpp'
 CLOCK=ROOT/'vendor/encore-active/eden/include/encore/guest_counter_policy.h'
 source=OWNER.read_text()
 vulkan=(OWNER.parent/'gpu_vulkan.cpp').read_text()
-assert source.split('[[nodiscard]] u64 GetTicks() const {',1)[1].split('void RendererFrameEndNotify',1)[0] == vulkan.split('[[nodiscard]] u64 GetTicks() const {',1)[1].split('void RendererFrameEndNotify',1)[0]
+native_guard = '#if defined(PS5_NATIVE) && defined(EDEN_NS2_GUEST_COUNTER)'
+portable_guard = '#if defined(EDEN_NS2_GUEST_COUNTER)'
+assert source.split('[[nodiscard]] u64 GetTicks() const {',1)[1].split('void RendererFrameEndNotify',1)[0].replace(native_guard, portable_guard) == vulkan.split('[[nodiscard]] u64 GetTicks() const {',1)[1].split('void RendererFrameEndNotify',1)[0]
 cmake=(ROOT/'headless/CMakeLists.txt').read_text()
 assert CLOCK.is_file()
 assert '#include "encore/guest_counter_policy.h"' in source
@@ -31,19 +33,21 @@ assert npdm.index('Eden::GuestCounter::SelectProgram(true,') > npdm.index(
 assert 'SelectProgram(false, Common::g_cpu_caps.tsc_frequency)' in main
 assert 'EDEN_NS2_GUEST_COUNTER' not in (ROOT/'vendor/sources/eden/src/video_core/gpu.cpp').read_text()
 
-def actual_function(marker):
-    assert source.count(marker)==1
-    start=source.index(marker)
-    at=source.index('{',start)
+def actual_function(marker, owner=source):
+    assert owner.count(marker)==1
+    start=owner.index(marker)
+    at=owner.index('{',start)
     depth=0
-    for end in range(at,len(source)):
-        if source[end]=='{':depth+=1
-        elif source[end]=='}':
+    for end in range(at,len(owner)):
+        if owner[end]=='{':depth+=1
+        elif owner[end]=='}':
             depth-=1
-            if depth==0:return source[start:end+1]
+            if depth==0:return owner[start:end+1]
     raise AssertionError('unbalanced source')
 multiplier=actual_function('constexpr u64 GpuClockMultiplier(')
 get_ticks=actual_function('[[nodiscard]] u64 GetTicks() const {')
+portable_ticks=actual_function('[[nodiscard]] u64 GetTicks() const {', vulkan)
+assert portable_guard in portable_ticks and native_guard not in portable_ticks
 assert '#if defined(PS5_NATIVE) && defined(EDEN_NS2_GUEST_COUNTER)' in get_ticks
 assert get_ticks.count('GetGlobalTimeNs()')==1 and get_ticks.count('GetGPUTicks()')==1
 
@@ -139,7 +143,7 @@ int main(){
  );
 }
 '''
-CPP=CPP.replace('__MULT__',multiplier).replace('__TICKS__',get_ticks)
+CPP=CPP.replace('__MULT__',multiplier)
 compilers=list(dict.fromkeys(filter(None,[shutil.which('clang++'),shutil.which('g++')])))
 assert compilers
 env=dict(os.environ)
@@ -147,14 +151,18 @@ sdk=Path('/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk')
 if sdk.is_dir():env['SDKROOT']=str(sdk)
 with tempfile.TemporaryDirectory(prefix='encore-native-gpu-time-') as tmp:
     src=Path(tmp)/'main.cpp'
-    src.write_text(CPP)
     for compiler in compilers:
         for opt in ('-O0','-O2'):
-            for mode in ('native','legacy','without_ps5'):
-                defs=['-DPS5_NATIVE=1','-DEDEN_NS2_GUEST_COUNTER=1',
-                      '-DEXPECT_AMPERE=1'] if mode=='native' else (
-                    ['-DPS5_NATIVE=1'] if mode=='legacy' else
-                    ['-DEDEN_NS2_GUEST_COUNTER=1'])
+            for mode in ('native','legacy','without_ps5','portable','portable_legacy'):
+                src.write_text(CPP.replace('__TICKS__',
+                    portable_ticks if mode.startswith('portable') else get_ticks))
+                defs={
+                    'native':['-DPS5_NATIVE=1','-DEDEN_NS2_GUEST_COUNTER=1','-DEXPECT_AMPERE=1'],
+                    'legacy':['-DPS5_NATIVE=1'],
+                    'without_ps5':['-DEDEN_NS2_GUEST_COUNTER=1'],
+                    'portable':['-DEDEN_NS2_GUEST_COUNTER=1','-DEXPECT_AMPERE=1'],
+                    'portable_legacy':[],
+                }[mode]
                 exe=Path(tmp)/(Path(compiler).name+opt+mode)
                 args=[compiler,'-std=c++20',opt,'-Wall','-Wextra','-Werror',
                       '-fsanitize=undefined','-fno-sanitize-recover=all',

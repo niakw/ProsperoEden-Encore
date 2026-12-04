@@ -3419,6 +3419,24 @@ if(EDEN_SHARED_NS2_GUEST_COUNTER)
         target_include_directories(${n76_target} BEFORE PRIVATE
             "${EDEN_N76_CLOCK_ROOT}/include")
     endforeach()
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The canonical Linux runtime executes the same guest architecture.
+    # Publish the clock definition through common: inline WallClock methods
+    # must have one definition in every linked consumer, not just core.
+    set(EDEN_N76_CLOCK_ROOT "${PORT_ROOT}/vendor/encore-active/eden")
+    set(EDEN_N76_GUEST_COUNTER_HEADER
+        "${EDEN_N76_CLOCK_ROOT}/include/encore/guest_counter_policy.h")
+    if(NOT EXISTS "${EDEN_N76_GUEST_COUNTER_HEADER}")
+        message(FATAL_ERROR "Missing portable N76 guest counter policy")
+    endif()
+    configure_file("${EDEN_N76_GUEST_COUNTER_HEADER}"
+        "${PORT_BUILD_DIR}/include/encore/guest_counter_policy.h" COPYONLY)
+    target_include_directories(common BEFORE PUBLIC "${PORT_BUILD_DIR}/include")
+    target_compile_definitions(common PUBLIC EDEN_NS2_GUEST_COUNTER=1)
+    foreach(n76_host_target IN ITEMS core eden-headless video_core)
+        target_compile_definitions(${n76_host_target} PRIVATE EDEN_NS2_GUEST_COUNTER=1)
+        target_include_directories(${n76_host_target} BEFORE PRIVATE "${PORT_BUILD_DIR}/include")
+    endforeach()
 endif()
 
 option(EDEN_HOST_ASAN "Instrument host emulator code for memory diagnostics" OFF)

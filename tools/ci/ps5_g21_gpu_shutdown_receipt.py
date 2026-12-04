@@ -90,6 +90,15 @@ def normalize_g21_shutdown_source(filename: str, source: str) -> tuple[str, bool
     """Accept EXACT old or new Git blob and reconstruct prior byte-for-byte."""
     if filename not in OLD:
         raise AssertionError(("Unrecognized G21 source owner", filename))
+    # The portable Vulkan owner now shares the N76 clock domain. Normalize
+    # exactly its two guard lines before applying the historical receipt,
+    # and require the precise reviewed predecessor (not an arbitrary diff).
+    if filename == "gpu_vulkan.cpp" and "#if defined(EDEN_NS2_GUEST_COUNTER)\n" in source:
+        portable_guard = "#if defined(EDEN_NS2_GUEST_COUNTER)\n"
+        assert source.count(portable_guard) == 2, filename
+        source = source.replace(portable_guard,
+            "#if defined(PS5_NATIVE) && defined(EDEN_NS2_GUEST_COUNTER)\n")
+        assert git_blob(source) == "0199daca5ee1f5223e9dcc963c5573d932a540da", filename
     # Portable GPU shutdown now uses the existing renderer mapping lease.
     # Reverse only the three reviewed additions on the historical audit copy.
     portable_successors = {

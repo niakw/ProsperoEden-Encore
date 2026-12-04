@@ -29,6 +29,10 @@ syncpoint_dest=Path(ioctl_temp.name)/'video_core/host1x/syncpoint_manager.h'
 syncpoint_dest.parent.mkdir(parents=True,exist_ok=True)
 shutil.copyfile(syncpoint,syncpoint_dest)
 inc=[Path(ioctl_temp.name),*[r/i for i in inc],*list((deps/'boost/boost-1.90.0/libs').glob('*/include'))]
+# Puller now uses the shared GPU failure owner on Linux as well as PS5.
+# Match the real headless include graph without introducing a mock header.
+assert (r/'headless/gpu_failure.h').is_file()
+inc.insert(1, r/'headless')
 # The PS5 native NVDRV/AM owners instantiate a large C++20 template graph.
 # Ubuntu's Clang 18 frontend has repeatedly crashed while parsing it, even
 # when compiled serially. Keep the full six-owner syntax proof on Linux

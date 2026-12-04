@@ -93,6 +93,19 @@ if(PS5_NATIVE)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
         "${EDEN_MAINTAINED_THREAD_WORKER_HEADER}")
     message(STATUS "PS5 ThreadWorker: reviewed lost-wake override selected")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The lost-wakeup fix is portable. Stage only this header, not the native
+    # include tree, so all host consumers share one definition without ABI drift.
+    set(EDEN_MAINTAINED_THREAD_WORKER_HEADER
+        "${PORT_ROOT}/vendor/encore-active/eden/src/common/thread_worker.h")
+    if(NOT EXISTS "${EDEN_MAINTAINED_THREAD_WORKER_HEADER}")
+        message(FATAL_ERROR "Missing maintained Linux ThreadWorker lost-wake fix")
+    endif()
+    configure_file("${EDEN_MAINTAINED_THREAD_WORKER_HEADER}"
+        "${PORT_BUILD_DIR}/include/common/thread_worker.h" COPYONLY)
+    target_include_directories(common BEFORE PUBLIC "${PORT_BUILD_DIR}/include")
+    target_include_directories(core BEFORE PRIVATE "${PORT_BUILD_DIR}/include")
+    target_include_directories(video_core BEFORE PRIVATE "${PORT_BUILD_DIR}/include")
 endif()
 file(GLOB overlay_inputs CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/*.inc")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${overlay_inputs})
@@ -823,7 +836,7 @@ list(APPEND core_sources "${EDEN_MAINTAINED_SVC_IPC_STANDARD}")
 # NS1 cache SVC: operate on the validated guest process memory, not a
 # success-only stub or the caller's memory when targeting another process.
 # Preserve the original Eden source for parity and select exactly one TU.
-if(PS5_NATIVE)
+if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(EDEN_NS1_SVC_CACHE
         "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/kernel/svc/svc_cache.cpp")
     if(NOT EXISTS "${EDEN_NS1_SVC_CACHE}")

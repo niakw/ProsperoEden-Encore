@@ -25,7 +25,7 @@ int main() {
     legacy[0x44]=0x80; legacy[0x48]=40; legacy[0x50]=0x55;
     for (const auto [raw,size,sm,channel] :
          {std::array<u32,4>{0xc0e04705,0xd0,0x808,0x1d},
-          std::array<u32,4>{0xc0e84705,0xd8,0x808,0x1f}}) {
+          std::array<u32,4>{0xc0e84705,0xd8,0x808,0x20}}) {
         std::array<u8, 0x110> input{},output{},inline_output{};
         input.fill(0xab);output.fill(0xcd);inline_output.fill(0xef);
         const auto packet_size=size+0x10;
@@ -63,7 +63,28 @@ int main() {
         assert((le64(output.data()+0x10+0x50)&((1ULL<<8)|(1ULL<<22)))==
                ((1ULL<<8)|(1ULL<<22)));
         assert(le32(output.data()+0x10+0xb4)==64);
+        assert((le32(output.data()+0x10+0x70)&0xffffU)==(extended ? 0x1fU : 0x1cU));
+        assert((le32(output.data()+0x10+0x72)&0xffffU)==0xb);
         assert((le32(output.data()+0x10+0x76)&0xffffU)==channel);
+        // OunceVK f5afcd27 native_channel_open checks these interface floors
+        // before any allocation ioctl. Preserve the older D0 contract.
+        const auto channel_admitted = [](const u8* q) {
+            return (le32(q+0x70)&0xffffU)>=0x1f &&
+                   (le32(q+0x72)&0xffffU)>=0xb &&
+                   (le32(q+0x76)&0xffffU)>=0x20 &&
+                   (le64(q+0x50)&(1ULL<<8))!=0;
+        };
+        assert(channel_admitted(inline_output.data())==extended);
+        if (extended) {
+            auto old = inline_output;
+            old[0x70]=0x1c;
+            old[0x76]=0x1f;
+            assert(!channel_admitted(old.data()));
+            old[0x70]=0x1f;
+            assert(!channel_admitted(old.data()));
+            old[0x76]=0x20;
+            assert(channel_admitted(old.data()));
+        }
         assert(std::memcmp(output.data()+0x10,inline_output.data(),size)==0);
         assert(output[packet_size]==0xcd && output[packet_size+1]==0xcd);
         assert(inline_output[size]==0xef && inline_output[size+1]==0xef);
@@ -71,6 +92,8 @@ int main() {
         assert(ApplyNativeGpuProfile(std::span<u8>(inline_output.data(),size),0x808));
         assert(le32(inline_output.data()+0x3c)==0x808);
         assert(le32(inline_output.data()+0x40)==(extended ? 0x806U : 0x808U));
+        assert(channel_admitted(inline_output.data())==extended);
+        assert((le32(inline_output.data()+0x76)&0xffffU)==(extended ? 0x20U : 0x1fU));
         // Truncated in/out/inline buffers: reject WITHOUT mutating outputs.
         for(int which=0;which<3;++which){
             output.fill(0xcd);inline_output.fill(0xef);

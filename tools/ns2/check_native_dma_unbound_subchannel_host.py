@@ -43,13 +43,23 @@ struct NativeGpuChannelRegistry {
 };
 }
 // The shipping normal DMA owner additionally validates Kepler registers.
-// Keep that real call in the extracted TU and model only its success path.
-inline bool IsKeplerRegisterMethodValid(u32, u32) { return true; }
+// Reject macro offsets in the legacy route, as the real Compute bound does.
+inline bool IsKeplerRegisterMethodValid(u32, u32 method) { return method < 0xe00; }
 class DmaPusher;
 namespace Engines {
 struct Puller {
     struct MethodCall {u32 method, argument, subchannel, count;};
-    unsigned calls{}, multi_calls{};
+    unsigned calls{}, multi_calls{}, ampere_singles{}, ampere_multiples{};
+    bool ampere{};
+    bool UsesAmpereEngine(u32 subchannel) const { return ampere && subchannel == 7; }
+    void CallEngineMethod(DmaPusher&, MethodCall call) {
+        assert(call.method == 0xe00 && call.argument == 0xab && call.subchannel == 7 && call.count == 2);
+        ++ampere_singles;
+    }
+    void CallEngineMultiMethod(DmaPusher&, u32 method, u32 subchannel, const u32* words, u32 amount, u32 pending) {
+        assert(method == 0xe01 && subchannel == 7 && words[0] == 0xab && amount == 2 && pending == 2);
+        ++ampere_multiples;
+    }
     void CallPullerMethod(DmaPusher&, MethodCall) { ++calls; }
     void CallMultiMethod(DmaPusher&, u32, u32, const u32*, u32, u32) { ++multi_calls; }
 };
@@ -137,6 +147,24 @@ int main() {
 #endif
     assert(dma.puller.calls == 1 && dma.puller.multi_calls == 1 &&
            errors == expected_errors);
+    if constexpr (__NATIVE_ROUTE__) {
+        auto& registry = Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance();
+        registry.native = true;
+        dma.puller.ampere = true;
+        dma.dma_state.method = 0xe00;
+        engine.method_sink.emplace_back(0x100, 0xab);
+        dma.CallMethod(words[0]);
+        assert(dma.puller.ampere_singles == 1 && engine.method_sink.empty());
+        assert(engine.singles == 1 && engine.consumed == 3 && engine.current_dma_segment == 112);
+        dma.dma_state.method = 0xe01;
+        dma.CallMultiMethod(words, 2);
+        assert(dma.puller.ampere_multiples == 1 && engine.multiples == 1);
+        registry.native = false;
+        unsigned stale{};
+        try { dma.CallMethod(words[0]); } catch (const std::runtime_error&) { ++stale; }
+        try { dma.CallMultiMethod(words, 2); } catch (const std::runtime_error&) { ++stale; }
+        assert(stale == 2 && dma.puller.ampere_singles == 1 && dma.puller.ampere_multiples == 1);
+    }
     std::puts("P2_7_DMA_UNBOUND_GUEST_METHOD_GUARD_PASS");
 }
 '''
@@ -166,7 +194,7 @@ def source_methods(name: str) -> str:
         assert 'NativeGpuChannelRegistry::Instance().ReportFault(&channel_state);' in helper
         assert 'std::rethrow_exception(error);' in helper
         assert 'throw std::runtime_error(message);' in helper
-    assert methods.count('subchannel->ConsumeSink(system);') == 2, name
+    assert methods.count('subchannel->ConsumeSink(system);') == (4 if name == 'dma_pusher.cpp' else 2), name
     return methods
 
 
@@ -202,7 +230,8 @@ def main() -> None:
         for owner_name, methods in (('normal', normal), ('dev', dev)):
             expected_faults = '2' if owner_name == 'normal' else '0'
             test_src.write_text(cpp.replace('__REAL_METHODS__', methods).replace(
-                '__EXPECTED_NATIVE_FAULTS__', expected_faults))
+                '__EXPECTED_NATIVE_FAULTS__', expected_faults).replace(
+                '__NATIVE_ROUTE__', 'true' if owner_name == 'normal' else 'false'))
             for compiler in dict.fromkeys(compilers):
                 for opt in (0, 2):
                     for ps5 in (False, True):

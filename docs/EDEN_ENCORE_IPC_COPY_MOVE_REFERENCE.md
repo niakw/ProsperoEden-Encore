@@ -304,3 +304,22 @@ La [Fast Gate 47438581768](https://github.com/niakw/ProsperoEden-Encore/actions/
 ### Suite ciblée
 
 Les six marqueurs de restitution des buffers et le correctif du reçu historique TIR sont préparés dans les candidats vendor `76dfe1306dc2796e755f23248ad54487ada2be68` et moteur `1496c75e81546435acb60e22ca2bb5f61ede010e`. À la rédaction, le Source Preflight 47438581387 est toujours actif ; les candidats ne sont pas publiés. La nouvelle frontière doit distinguer libération du buffer, restitution de disponibilité et reprise invitée. Aucun build PS5, aucun résultat console, aucune nouvelle modification fonctionnelle de COPY/MOVE. Les écarts TIC, BufferCache et ASTC restent ouverts ; aucun candidat supplémentaire de l'autre conversation n'a été retrouvé pour ces trois domaines.
+
+## 15. Restitution VI2 — correction runtime et résultat intégré
+
+Le run [47434626856 tentative 4](https://github.com/niakw/Encore-TestBench/blob/main/reports/audit-47434626856-4.md), moteur `6ddf13306e8069d4e23603d7069d1615c2bacac1`, vendor `76dfe1306dc2796e755f23248ad54487ada2be68`, établit que le buffer est libéré puis détaché, mais jamais rendu disponible par VI2.
+
+Le correctif runtime publié dans le couple moteur `fa5eb498f7370db4eed801107be3e02dae53c4a8` / vendor `bcce46b9919941658a566b171d4e96e1e1cc45b0` utilise le compteur GPU de retraite effectif pour la restitution VI2, sans changer les autres requêtes NVDRV. Il conserve les contrôles de validité et de réservation et le contrôle de tous les fences. Le [témoin vendor 47448425492](https://github.com/niakw/Prospero.Eden-Encore-vendor/actions/runs/47448425492), job 145443725461, confirme quatre exécutions GCC/Clang O0/O2 sous UBSan et le maintien du contrôle de bornes de Fence.
+
+| Marqueur NCES | Avant normal | Avant replay | Après normal | Après replay |
+|---|---:|---:|---:|---:|
+| Buffer libéré | 1 | 1 | 1 | 1 |
+| Buffer détaché | 1 | 1 | 1 | 1 |
+| Poll de restitution en attente | 24238 | 23943 | 66 | 84 |
+| Disponibilité restituée | 0 | 0 | 1 | 1 |
+| Lecture des notifications | 0 | 0 | 0 | 0 |
+| Demande de présentation | 1 | 1 | 1 | 1 |
+
+La [tentative 5](https://github.com/niakw/Encore-TestBench/blob/main/reports/audit-47434626856-5.md) et son [archive 15901284686](https://github.com/niakw/Encore-TestBench/actions/runs/47434626856/artifacts/15901284686) démontrent la correction du sous-contrat de restitution. Les 12 flux disponibles ont une empreinte conforme et ne sont pas tronqués par TestBench. Le témoin NS1 2048 produit une image non uniforme, NCES reste TIMEOUT. La reprise du rendu invité n'est pas démontrée ; la présentation suivante n'est pas demandée dans les marqueurs. Ne pas confondre signalement de disponibilité côté service et consommation de la notification par l'invité.
+
+Les cinq workflows vendor et le CodeQL sont verts sur ce couple. Le Source Preflight moteur échoue uniquement dans un ancien témoin C++ de réservation qui extrait une méthode supplémentaire ; son environnement simulé est adapté pour conserver les contrôles de mutex existants et exercer la nouvelle méthode. Aucun nouveau résultat console. Le choix COPY/MOVE n'est pas modifié ; aucune nouvelle campagne identique TestBench n'est nécessaire pour une modification de témoin uniquement.

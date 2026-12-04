@@ -4,6 +4,7 @@
 Source-extracted maintained puller is executed with two independent channels.
 The release is implemented as a real vkCmdFillBuffer + vkQueueSubmit + VkFence
 against a coherent guest semaphore word, not a synthetic CompleteGpuFence().
+The GMMU admission and linked-remap entry points reuse this exact fixture.
 This DOES NOT execute native QMD3 nor prove PS5 guest queue completion.
 """
 from pathlib import Path
@@ -44,6 +45,7 @@ fixture=r"""
 #include <exception>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include "video_core/engines/native_ampere_semaphore.h"
@@ -201,16 +203,22 @@ struct MemoryManager {
     bool mapped{true};
     bool cpu_alias{true};
     bool fail_read{};
+    mutable u64 cpu_address{0x9000};
+    mutable bool remap_during_read{};
     bool IsFullyMappedRange(GPUVAddr address,std::size_t bytes) const {
         return mapped && address==0x1000 && bytes==4;
     }
     std::optional<u64> GpuToCpuAddress(GPUVAddr address,std::size_t bytes) const {
         return cpu_alias && IsFullyMappedRange(address,bytes)
-            ?std::optional<u64>{0x9000}:std::nullopt;
+            ?std::optional<u64>{cpu_address}:std::nullopt;
     }
     template<class T> T Read(GPUVAddr address) const {
         if(fail_read)throw std::runtime_error("injected coherent read failure");
         Check(IsFullyMappedRange(address,sizeof(T)),"guest semaphore read");
+        if(remap_during_read) {
+            cpu_address+=0x1000;
+            remap_during_read=false;
+        }
         return static_cast<T>(guest.Get());
     }
     u32* GetPointer(GPUVAddr address) const {
@@ -291,7 +299,9 @@ struct Puller{
 };
 __REAL_HELPER__
 __REAL_OWNER__
-int main() {
+int main(int argc,char** argv) {
+    const std::string_view scenario=argc==2?argv[1]:"vulkan";
+    assert(scenario=="vulkan" || scenario=="admission" || scenario=="linked");
     VulkanGuestWord guest;
     MemoryManager memory{guest};
     Rasterizer gpu{guest};
@@ -313,6 +323,120 @@ int main() {
         p->regs.reg_array[0x17]=0x1000;
         p->regs.reg_array[0x18]=0;
         p->regs.reg_array[0x19]=17;
+    }
+    if(scenario=="admission" || scenario=="linked") {
+        auto rejected=[&](Puller& puller,DmaPusher& pusher,u32 control,
+                          std::string_view reason) {
+            try { puller.ProcessNativeSemaphoreExecute(pusher,control); }
+            catch(const std::runtime_error& error) {
+                assert(std::string_view{error.what()}.find(reason)!=std::string_view::npos);
+                return true;
+            }
+            return false;
+        };
+        auto cleanup=[&] {
+            channels.Unbind(&a.channel_state);
+            channels.Unbind(&b.channel_state);
+            processes.Unregister(&process);
+        };
+        if(scenario=="admission") {
+            memory.mapped=false;
+            assert(rejected(channel_b,b,1,"invalid/unmapped GPU address"));
+            assert(rejected(channel_b,b,0,"invalid/unmapped GPU address"));
+            memory.mapped=true;
+            channel_b.regs.reg_array[0x17]=0x2000;
+            assert(rejected(channel_b,b,1,"invalid/unmapped GPU address"));
+            channel_b.regs.reg_array[0x17]=0x1000;
+            memory.cpu_alias=false;
+            assert(rejected(channel_b,b,1,"release has no CPU backing"));
+            memory.cpu_alias=true;
+            assert(rejected(channel_b,b,6,"unknown acquire operation"));
+            assert(rejected(channel_b,b,7,"unknown acquire operation"));
+            assert(!gpu.completion && gpu.queries==0 && gpu.release_fences==0 &&
+                   !channel_b.pending_native_acquire && guest.Get()==2);
+            assert(!processes.HasPendingGpuSemaphoreRelease(*ticket,0x1000,0x9000));
+            Eden::fatal={};
+
+            channel_b.regs.reg_array[0x19]=7;
+            channel_b.ProcessNativeSemaphoreExecute(b,1);
+            assert(gpu.queries==1 && gpu.completion && guest.Get()==2);
+            gpu.CompleteQueuedVulkanWork();
+            assert(guest.Get()==7 && !Eden::fatal && !gpu.completion);
+            channel_b.ProcessNativeSemaphoreExecute(b,0);
+            assert(!channel_b.pending_native_acquire);
+            guest.Set(6);
+            channel_b.ProcessNativeSemaphoreExecute(b,2);
+            assert(channel_b.pending_native_acquire &&
+                   channel_b.pending_native_acquire->operation==2 &&
+                   channel_b.pending_native_acquire->address==0x1000 &&
+                   channel_b.pending_native_acquire->cpu_address==0x9000);
+            guest.Set(7);
+            assert(channel_b.ResumeNativeAcquire(b));
+            assert(!channel_b.pending_native_acquire && gpu.release_fences==0);
+            cleanup();
+            std::puts("G10_REAL_NATIVE_SEM_GMMU_ADMISSION_PASS"
+                      " mapped_release=1 invalid_release=refused"
+                      " missing_cpu_alias=refused invalid_control=refused"
+                      " no_fake_fence=1 real_vk_retirement=1");
+            return 0;
+        }
+
+        // Two real maintained owners and a real Vulkan fence: never consume
+        // a queued release before the completion callback has retired.
+        channel_a.ProcessNativeSemaphoreExecute(a,0);
+        assert(channel_a.pending_native_acquire && !channel_a.ResumeNativeAcquire(a));
+        channel_b.ProcessNativeSemaphoreExecute(b,1);
+        assert(gpu.queries==1 && gpu.completion && guest.Get()==2);
+        assert(!channel_a.ResumeNativeAcquire(a));
+        gpu.CompleteQueuedVulkanWork();
+        assert(guest.Get()==17 && channel_a.ResumeNativeAcquire(a));
+        assert(!channel_a.pending_native_acquire && a.gpu_resolved);
+        assert(channel_a.ResumeNativeAcquire(a));
+
+        guest.Set(2);
+        channel_a.regs.reg_array[0x19]=50;
+        channel_a.ProcessNativeSemaphoreExecute(a,2);
+        assert(channel_a.pending_native_acquire);
+        const auto flushes_before=gpu.release_fences;
+        memory.cpu_address=0xa000;
+        guest.Set(50);
+        bool refused=false;
+        try {(void)channel_a.ResumeNativeAcquire(a);}
+        catch(const std::runtime_error& error) {
+            refused=std::string_view{error.what()}.find("parked acquire backing remapped")!=
+                    std::string_view::npos;
+        }
+        assert(refused && channel_a.pending_native_acquire &&
+               gpu.release_fences==flushes_before);
+        memory.cpu_address=0x9000;
+        Eden::fatal={};
+        assert(channel_a.ResumeNativeAcquire(a) && !channel_a.pending_native_acquire);
+
+        guest.Set(77);
+        channel_a.regs.reg_array[0x19]=77;
+        memory.remap_during_read=true;
+        assert(rejected(channel_a,a,0,"acquire page remapped during read"));
+        assert(!channel_a.pending_native_acquire);
+        memory.cpu_address=0x9000;
+        Eden::fatal={};
+
+        const auto writes_before=gpu.queries;
+        memory.cpu_alias=false;
+        assert(rejected(channel_b,b,1,"release has no CPU backing"));
+        memory.cpu_alias=true;
+        assert(rejected(channel_b,b,6,"unknown acquire operation"));
+        assert(rejected(channel_b,b,7,"unknown acquire operation"));
+        memory.mapped=false;
+        assert(rejected(channel_b,b,1,"invalid/unmapped GPU address"));
+        assert(rejected(channel_b,b,0,"invalid/unmapped GPU address"));
+        assert(gpu.queries==writes_before && gpu.release_fences==flushes_before &&
+               !gpu.completion && !channel_b.pending_native_acquire);
+        cleanup();
+        std::puts("G10_REAL_PARKED_SEMAPHORE_OWNER_PASS channels=2"
+                  " release_before_gpu_retire=not_completed resume_after_gpu_retire=1"
+                  " page_rebind=refused mid_read_rebind=refused cpu_alias_missing=refused"
+                  " invalid=refused real_vk_retirement=1 QMD3_dispatch=not_exercised");
+        return 0;
     }
     channel_a.ProcessNativeSemaphoreExecute(a,0); // pending wait
     assert(channel_a.pending_native_acquire && guest.Get()==2);
@@ -411,28 +535,39 @@ int main() {
               " QMD3_dispatch=not_exercised PS5=not_exercised");
 }
 """.replace("__REAL_HELPER__",helper).replace("__REAL_OWNER__",owner)
-compilers=list(dict.fromkeys(x for x in
-   (shutil.which("clang++"),shutil.which("g++")) if x))
-assert compilers
-with tempfile.TemporaryDirectory(prefix="eden-g10-vulkan-semaphore-") as tmp:
-    cpp=Path(tmp)/"owner.cpp";cpp.write_text(fixture)
-    # The sharded P0-P4 job can launch several host Vulkan consumers in
-    # parallel. Force Mesa's real software ICD and limit its worker threads;
-    # do not fabricate a passing result if instance creation still fails.
-    env=os.environ.copy()
-    icd=Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")
-    if icd.is_file():
-        env["VK_ICD_FILENAMES"]=str(icd)
-        env["LP_NUM_THREADS"]="2"
-    for cc in compilers:
-        exe=Path(tmp)/Path(cc).name.replace("+","p")
-        cmd=[cc,"-std=c++20","-O1","-DPS5_NATIVE=1","-Wall","-Wextra","-Werror",
-             "-Wno-missing-field-initializers","-pthread",
-             "-I"+str(NATIVE),str(cpp),"-o",str(exe),"-lvulkan"]
-        result=subprocess.run(cmd,capture_output=True,text=True,
-                              timeout=80,env=env)
-        assert result.returncode==0,(cc,result.stderr[-6500:])
-        run=subprocess.run([str(exe)],capture_output=True,text=True,
-                           timeout=45,env=env)
-        assert run.returncode==0,(cc,run.stderr[-6000:])
-        print(Path(cc).name,run.stdout.strip(),flush=True)
+def run(scenario="all"):
+    assert scenario in ("all", "vulkan", "admission", "linked")
+    modes=("vulkan","admission","linked") if scenario=="all" else (scenario,)
+    compilers=list(dict.fromkeys(x for x in
+       (shutil.which("clang++"),shutil.which("g++")) if x))
+    assert compilers
+    with tempfile.TemporaryDirectory(prefix="eden-g10-vulkan-semaphore-") as tmp:
+        cpp=Path(tmp)/"owner.cpp";cpp.write_text(fixture)
+        env=os.environ.copy()
+        icd=Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json")
+        if icd.is_file():
+            env["VK_ICD_FILENAMES"]=str(icd)
+            env["LP_NUM_THREADS"]="2"
+        # Preserve the old negative witnesses' Clang/GCC O0/O2 UBSan matrix.
+        # The existing full Vulkan scenario keeps its original O1 matrix.
+        opts=("-O1",) if scenario in ("all","vulkan") else ("-O0","-O2")
+        for cc in compilers:
+            for opt in opts:
+                exe=Path(tmp)/(Path(cc).name.replace("+","p")+opt)
+                cmd=[cc,"-std=c++20",opt,"-DPS5_NATIVE=1","-Wall","-Wextra","-Werror",
+                     "-Wno-missing-field-initializers","-pthread",
+                     "-I"+str(NATIVE),str(cpp),"-o",str(exe),"-lvulkan"]
+                if scenario not in ("all","vulkan"):
+                    cmd.extend(("-fsanitize=undefined","-fno-sanitize-recover=all"))
+                result=subprocess.run(cmd,capture_output=True,text=True,
+                                      timeout=80,env=env)
+                assert result.returncode==0,(cc,result.stderr[-6500:])
+                for mode in modes:
+                    test=subprocess.run([str(exe),mode],capture_output=True,text=True,
+                                       timeout=45,env=env)
+                    assert test.returncode==0,(cc,mode,test.stderr[-6000:])
+                    print(Path(cc).name,opt,mode,test.stdout.strip(),flush=True)
+
+
+if __name__=="__main__":
+    run()

@@ -18,7 +18,7 @@ import zlib
 from build_fc27_synthetic_nsp import unpack
 
 ROOT = Path(__file__).resolve().parents[2]
-SRC = ROOT / "vendor/sources/eden/src/core"
+SRC = ROOT / "vendor/encore-active/eden/src/core"
 PARTITION = SRC / "file_sys/partition_filesystem.cpp"
 CONTENT = SRC / "file_sys/content_archive.h"
 NSP = SRC / "file_sys/submission_package.cpp"
@@ -70,6 +70,7 @@ HOST_PREFIX = r"""
 #include <map>
 #include <memory>
 #include <stdexcept>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -77,6 +78,8 @@ HOST_PREFIX = r"""
 
 using u8 = std::uint8_t;
 using u16 = std::uint16_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 using u32_le = std::uint32_t;
 using u64_le = std::uint64_t;
 
@@ -244,6 +247,13 @@ static void Validate(const char* nsp_name, const char* nso_name,
         std::make_shared<FileSys::MemoryFile>(std::move(truncated), "truncated.nsp"));
     Check(invalid->GetStatus() == Loader::ResultStatus::ErrorIncorrectPFSFileSize,
           "real PFS0 parser accepted truncated table");
+    auto incomplete_payload = bytes;
+    incomplete_payload.pop_back();
+    invalid = std::make_shared<FileSys::PartitionFilesystem>(
+        std::make_shared<FileSys::MemoryFile>(std::move(incomplete_payload), "incomplete-payload.nsp"));
+    Check(invalid->GetStatus() == Loader::ResultStatus::ErrorIncorrectPFSFileSize &&
+          invalid->GetFiles().empty() && invalid->offsets.empty() && invalid->sizes.empty(),
+          "active PFS0 parser accepted incomplete member or retained partial listing");
     auto wrong_exefs = bytes;
     // All valid offsets unchanged; only rewrite the first entry's filename.
     const std::uint32_t entry_count =
@@ -260,7 +270,7 @@ static void Validate(const char* nsp_name, const char* nso_name,
     std::cout << "REAL_ENCORE_EXTRACTED_NSP_PFS0_PASS "
               << "members=6 valid_exefs=1 ns2_public_main_bytes="
               << nso.size() << " npdm_bytes=" << npdm.size()
-              << " bad_magic_rejected=1 truncated_table_rejected=1"
+              << " bad_magic_rejected=1 truncated_table_rejected=1 incomplete_payload_rejected=1"
               << " missing_main_rejected=1 full_texture_crc_verified=3"
               << " source=maintained_PartitionFilesystem_and_IsDirectoryExeFS"
               << " full_NSP_and_KProcess_not_executed=1\n";

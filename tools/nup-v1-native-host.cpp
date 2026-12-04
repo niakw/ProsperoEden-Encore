@@ -107,7 +107,7 @@ std::unique_ptr<AppLoader> GetLoader(
 } // namespace Loader
 
 int main(int argc, char** argv) {
-    assert(argc >= 21 && argc <= 30);
+    assert(argc >= 21 && argc <= 32);
     auto input = std::make_shared<MemoryFile>(Load(argv[1]));
     // File recognition must be based on the superblock, not .nup extension.
     // This cheap probe does not replace the full archive validation.
@@ -920,5 +920,17 @@ int main(int argc, char** argv) {
     assert(large_file->Read(small.data(), small.size(), 0) == small.size());
     assert(small[0] == 'A'); // unaffected, independently hashed block
     std::cout << "NUP raw cache: 6 MiB full verification, bounded block reads and post-mount mutation rejection OK\n";
+    if (argc >= 32) {
+        for (int i = 30; i < 32; ++i) {
+            error.clear();
+            auto selected = Eden::NupV1::Native::NupAppLoader::Open(
+                std::make_shared<MemoryFile>(Load(argv[i])), &error);
+            assert(selected && error.empty());
+            FileSys::NACP selected_control;
+            assert(selected->ReadControlData(selected_control) ==
+                   Loader::ResultStatus::Success);
+            assert(selected_control.IsValidForHostTest());
+        }
+    }
     std::cout << "NUP native VFS adapter: lifetime, overlay, AoC isolation, mutable hash checks OK\n";
 }

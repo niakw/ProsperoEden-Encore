@@ -182,6 +182,22 @@ def main():
              "files": {"romfs/foreign.bin": b"foreign-addon",
                        "romfs/System/AoCUpgradeVersion.txt": b"99"}},
         ]))
+        alternate_control = temp / "alternate-control.nup"
+        alternate_control.write_bytes(content_module.build([
+            {"title_id": 0x0100123400000000, "version": 1, "kind": 0,
+             "files": {"exefs/main": b"synthetic-main",
+                       "exefs/main.npdm": b"latest-npdm",
+                       "exefs/application.nacp": bytes(0x4000)}},
+        ]))
+        embedded_control = temp / "embedded-control.nup"
+        embedded_control.write_bytes(content_module.build([
+            {"title_id": 0x0100123400000800, "version": 7, "kind": 1,
+             "files": {"exefs/main": b"legacy-main",
+                       "exefs/main.npdm": b"latest-npdm",
+                       "program1/exefs/main": b"native-main",
+                       "program1/exefs/main.npdm": b"switch2-npdm",
+                       "program1/exefs/control.nacp": bytes(0x4000)}},
+        ]))
         completed = subprocess.run(
             [str(binary), str(addon), str(standalone),
              str(executable), str(foreign_update), str(foreign_npdm),
@@ -193,7 +209,7 @@ def main():
              str(oversized_icon), str(large_raw), str(edition), str(paired_edition), str(native_only_edition), str(mixed_edition),
              str(native_base_legacy_update), str(update_nacp),
              str(wrapped_edition), str(inverse), str(inverse_foreign),
-             str(inverse_wrong_index)],
+             str(inverse_wrong_index), str(alternate_control), str(embedded_control)],
             check=False, capture_output=True, text=True)
         # Preserve the fail-closed exit but expose the C++ assertion that
         # selected the aborting fixture; CalledProcessError previously hid it.

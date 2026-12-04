@@ -62,6 +62,28 @@ bool SafeNacpLanguageData(std::span<const u8> bytes) {
            stream.total_out % RecordBytes == 0 &&
            stream.total_out <= expanded.size();
 }
+// Match the extracted loader's sidecar selection, including its legacy
+// extension fallback, without changing application-wide control precedence.
+FileSys::VirtualFile FindExecutableControl(const FileSys::VirtualDir& exefs) {
+    if (!exefs) return {};
+    if (auto control = exefs->GetFile("control.nacp")) return control;
+    for (const auto& member : exefs->GetFiles()) {
+        if (member && member->GetName().ends_with(".nacp")) return member;
+    }
+    return {};
+}
+
+const char* ReadValidatedControl(const FileSys::VirtualFile& control,
+                                 std::vector<u8>& bytes) {
+    if (control->GetSize() != sizeof(FileSys::RawNACP))
+        return "NUP control.nacp has invalid size";
+    bytes.resize(sizeof(FileSys::RawNACP));
+    if (control->Read(bytes.data(), bytes.size(), 0) != bytes.size())
+        return "NUP control.nacp integrity failure";
+    if (!SafeNacpLanguageData(bytes))
+        return "NUP unsafe control.nacp language metadata";
+    return nullptr;
+}
 } // namespace
 
 NupAppLoader::NupAppLoader(FileSys::VirtualFile source)
@@ -122,6 +144,14 @@ std::unique_ptr<NupAppLoader> NupAppLoader::Open(FileSys::VirtualFile source,
         return {};
     }
 
+    const auto selected_exefs = loader->content_->ExeFS();
+    const auto main_file = selected_exefs ? selected_exefs->GetFile("main") : nullptr;
+    const auto metadata_dir = main_file ? main_file->GetContainingDirectory() : nullptr;
+    if (!main_file || !metadata_dir) {
+        if (error) *error = "NUP selected ExeFS is unavailable";
+        return {};
+    }
+
     std::optional<std::uint64_t> aoc_base;
     constexpr auto aoc_offset = offsetof(FileSys::RawNACP, dlc_base_title_id);
     static_assert(sizeof(FileSys::RawNACP) == 0x4000);
@@ -145,21 +175,21 @@ std::unique_ptr<NupAppLoader> NupAppLoader::Open(FileSys::VirtualFile source,
     const auto control =
         control_exefs ? control_exefs->GetFile("control.nacp") : nullptr;
     if (control) {
-        if (control->GetSize() != sizeof(FileSys::RawNACP)) {
-            if (error) *error = "NUP control.nacp has invalid size";
-            return {};
-        }
-        extracted_nacp.resize(sizeof(FileSys::RawNACP));
-        if (control->Read(extracted_nacp.data(), extracted_nacp.size(), 0) !=
-            extracted_nacp.size()) {
-            if (error) *error = "NUP control.nacp integrity failure";
-            return {};
-        }
-        if (!SafeNacpLanguageData(extracted_nacp)) {
-            if (error) *error = "NUP unsafe control.nacp language metadata";
+        if (const auto reason = ReadValidatedControl(control, extracted_nacp)) {
+            if (error) *error = reason;
             return {};
         }
         if (!nacp_data) nacp_data = &extracted_nacp;
+    }
+    // The main-file delegate may select an alternate sidecar or the
+    // embedded program1 ExeFS, neither of which is the effective root view.
+    std::vector<u8> executable_nacp;
+    if (const auto sidecar = FindExecutableControl(metadata_dir)) {
+        if (const auto reason = ReadValidatedControl(sidecar, executable_nacp)) {
+            if (error) *error = reason;
+            return {};
+        }
+        if (!nacp_data) nacp_data = &executable_nacp;
     }
     if (nacp_data && !SafeNacpLanguageData(*nacp_data)) {
         if (error) *error = "NUP unsafe control.nacp language metadata";
@@ -181,8 +211,8 @@ std::unique_ptr<NupAppLoader> NupAppLoader::Open(FileSys::VirtualFile source,
     // its constructor. Refuse oversized image candidates before invoking it;
     // TLV icons are already limited by the package metadata parser.
     constexpr std::size_t MaxExtractedIconBytes = 4U * 1024U * 1024U;
-    if (const auto exefs = loader->content_->ExeFS()) {
-        for (const auto& candidate : exefs->GetFiles()) {
+    {
+        for (const auto& candidate : metadata_dir->GetFiles()) {
             if (!candidate) continue;
             const auto name = candidate->GetName();
             const bool named_icon = name.starts_with("icon_") && name.ends_with(".dat");
@@ -203,7 +233,6 @@ std::unique_ptr<NupAppLoader> NupAppLoader::Open(FileSys::VirtualFile source,
     // The main-file constructor initializes title/icon/control metadata,
     // unlike the directory-only overload in the pinned extracted loader.
     // Our NativeFile retains its containing ExeFS directory across reads.
-    const auto main_file = loader->content_->ExeFS()->GetFile("main");
     // Preserve the main-file metadata parser, but boot through the directory
     // overload: the package, not a standalone loose ExeFS, owns RomFS.
     loader->metadata_loader_ =
@@ -211,7 +240,7 @@ std::unique_ptr<NupAppLoader> NupAppLoader::Open(FileSys::VirtualFile source,
             main_file, false);
     loader->extracted_loader_ =
         std::make_unique<Loader::AppLoader_DeconstructedRomDirectory>(
-            loader->content_->ExeFS(), false);
+            selected_exefs, false);
     // Merely inspecting NUP metadata for the game catalogue must NOT expose
     // add-ons to a running game's services. Publish only after Load succeeds.
     return loader;
@@ -389,8 +418,9 @@ Loader::ResultStatus NupAppLoader::ReadControlData(FileSys::NACP& out_control) {
         // control.nacp. NUP control remains base-owned unless an update
         // explicitly replaces it, so use the verified update->base view.
         const auto control_exefs = mount_->Effective(ContentView::ExeFS);
-        const auto nacp =
+        auto nacp =
             control_exefs ? control_exefs->GetFile("control.nacp") : nullptr;
+        if (!nacp) nacp = FindExecutableControl(content_->ExeFS());
         if (!nacp) return Loader::ResultStatus::ErrorNoControl;
         if (nacp->GetSize() != sizeof(FileSys::RawNACP))
             return Loader::ResultStatus::ErrorNoControl;

@@ -84,6 +84,13 @@ assert 'file->GetName() == "main"' in identify
 assert identify.count("IdentifyFileLoader<AppLoader_DeconstructedRomDirectory>(file)") == 1
 assert identify.index("IdentifyFileLoader<AppLoader_DeconstructedRomDirectory>(file)") < identify.index("IdentifyFileLoader<AppLoader_NSO>(file)")
 assert 'return *nso_type;' in identify  # bare NSOs must still load as NSO
+# Standalone NSO must not enter the encrypted NCA probe; NUP owns its RomFS.
+assert identify.index("IdentifyFileLoader<AppLoader_NSO>(file)") < identify.index("IdentifyFileLoader<AppLoader_NCA>(file)")
+manual_route = main.split("game_contents.ClearAllEntries();", 1)[1].split("system.RegisterContentProvider(", 1)[0]
+assert manual_route.index("HasNupV1Header(selected_file)") < manual_route.index("game_contents.AddEntriesFromContainer(")
+assert manual_route.index("AppLoader_NSO::IdentifyType(") < manual_route.index("game_contents.AddEntriesFromContainer(")
+assert "kind=nup manual_nca=not_applicable" in manual_route
+assert "kind=nso manual_nca=not_applicable" in manual_route
 
 # The real launcher must read the owning NPDM for extracted program identity,
 # rather than claiming the 20-40 MiB 'main' executable is a complete game.

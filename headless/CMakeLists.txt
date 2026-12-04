@@ -1493,13 +1493,15 @@ if(PS5_NATIVE)
 endif()
 
 
-# NS1 R23 #64: visible HWC composition must preserve waited buffer
-# retirement. Select exactly one full maintained native HWC source owner.
-if(PS5_NATIVE)
+# R23 #64 / FC27: Linux Vulkan and PS5 must execute the same reviewed HWC.
+# Retain a framebuffer only while the consumer owns it; a released image
+# must never be resampled when another layer supplies a fresh frame.
+# Linux Vulkan is selected below from this same platform predicate.
+if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(EDEN_R23_HWC_SOURCE
         "${PORT_ROOT}/vendor/encore-active/eden/src/core/hle/service/nvnflinger/hardware_composer.cpp")
     if(NOT EXISTS "${EDEN_R23_HWC_SOURCE}")
-        message(FATAL_ERROR "R23 #64 native HWC visibility source missing")
+        message(FATAL_ERROR "R23 #64 maintained HWC visibility source missing")
     endif()
     get_target_property(eden_r23_hwc_units core SOURCES)
     list(FIND eden_r23_hwc_units

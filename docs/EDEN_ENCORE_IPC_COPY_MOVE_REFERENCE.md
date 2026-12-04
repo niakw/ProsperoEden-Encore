@@ -274,3 +274,33 @@ Les 20 observations supplémentaires concernent cinq scénarios de durée de vie
 [Rapport 47402888754, tentative 2](https://github.com/niakw/Encore-TestBench/blob/main/reports/audit-47402888754-2.md) : même couple moteur/vendor que ci-dessus. Liaison du runtime Linux, exécution invitée SM/FS, arrêt propre et image Vulkan non uniforme du témoin 2048 NS1 réussis. NCES NS2 : timeout de 30 secondes ; cause non établie. Les autres jeux sont hors périmètre de cette passe. La compatibilité des jeux commerciaux et du matériel PS5 demeure non validée.
 
 Décision : conserver les contrats par fonction et éviter une conversion COPY/MOVE globale. Ne pas répéter le même audit sans changement pertinent ni attribuer le blocage graphique à COPY/MOVE en l'absence de preuve. Prochaine validation utile : distinguer, dans le runtime réel, la production, la composition et la capture d'une image NS2. Aucun nouveau résultat console.
+
+## 14. Qualification graphique intégrée — F07 et frontière de restitution
+
+La qualification IPC reste à 60/60 observations hôtes. Le nouveau témoin moteur GPU 12 a également fourni quatre résultats positifs dans le run 47432948456 ; ces résultats redondants ne sont pas ajoutés au total. Le témoin GPU 22 a nécessité la suppression d'une constante inutilisée (Clang -Werror) ; sa nouvelle exécution complète n'est pas encore confirmée.
+
+### Preuves réelles avant/après F07
+
+- Avant F07 : moteur `2f890ce814ce598f559c56a977a241405e54bbd3`, vendor `d04cd7a6aaf5965d3c775223d1d13e42c951819e`. [Rapport tentative 2](https://github.com/niakw/Encore-TestBench/blob/main/reports/audit-47434626856-2.md) ; [artefact 15894063559](https://github.com/niakw/Encore-TestBench/actions/runs/47434626856/artifacts/15894063559).
+- Après F07 : moteur `724ed5ae876fd981b6c143aa6a8faa085aa140d3`, vendor `0eccabc2be80d62cff528a93a72c99b1989c2bc6`. [Rapport tentative 3](https://github.com/niakw/Encore-TestBench/blob/main/reports/audit-47434626856-3.md) ; [artefact 15896474373](https://github.com/niakw/Encore-TestBench/actions/runs/47434626856/artifacts/15896474373).
+- Vérification locale des manifestes : 12/12 empreintes SHA-256 concordantes par archive, sans troncature par TestBench pour ces flux. Les limites de production du logger et les arrêts brutaux demeurent distincts de la conservation des fichiers.
+
+| Marqueur effectivement observé | Avant : normal | Avant : replay | Après : normal | Après : replay |
+|---|---:|---:|---:|---:|
+| Activations VSync du compositeur | 1766 | 1756 | 1766 | 1756 |
+| Demande VI2 / buffer accepté | 1 | 1 | 1 | 1 |
+| Framebuffer acquis | 1 | 1 | 1 | 1 |
+| Attente précédente entrée / retour | 1454 / 1454 | 1446 / 1446 | 1452 / 1452 | 1441 / 1441 |
+| Présentation swapchain retournée | 1 | 1 | 1 | 1 |
+| Demandes de capture | 2 | 2 | 2 | 2 |
+| Callback capture, pixels RGB uniformes | 1 | 1 | 1 | 1 |
+| Composition sans nouveau buffer | 1453 | 1445 | 1451 | 1440 |
+| Réponses IPC journalisées (plafond 256) | 256 | 189 | 188 | 256 |
+
+Une présentation Vulkan est effectivement retournée, mais aucun framebuffer invité non uniforme n'est attesté. La capture NCES reste TIMEOUT ; le témoin NS1 2048 réussit avant et après. Les 542 erreurs de création de périphérique caméra sont également présentes dans le témoin NS1 réussi : elles ne discriminent pas le blocage. Les 13 commandes VI2 observées sont identiques dans les quatre flux IPC ; aucune seconde demande de présentation, ni lecture ultérieure de disponibilité/notification n'est enregistrée. Les traces IPC bornées ne démontrent pas l'absence exhaustive d'appels.
+
+La [Fast Gate 47438581768](https://github.com/niakw/ProsperoEden-Encore/actions/runs/47438581768), job 145410053590, confirme 8/8 observations F07 (fraîcheur et repli en cas de handle Vulkan invalide, O0/O2 sous les configurations portable et native simulée). Ne pas les assimiler à des validations PS5. Conserver F07, qui aligne les contrats de fraîcheur sans prouver un gain NCES.
+
+### Suite ciblée
+
+Les six marqueurs de restitution des buffers et le correctif du reçu historique TIR sont préparés dans les candidats vendor `76dfe1306dc2796e755f23248ad54487ada2be68` et moteur `1496c75e81546435acb60e22ca2bb5f61ede010e`. À la rédaction, le Source Preflight 47438581387 est toujours actif ; les candidats ne sont pas publiés. La nouvelle frontière doit distinguer libération du buffer, restitution de disponibilité et reprise invitée. Aucun build PS5, aucun résultat console, aucune nouvelle modification fonctionnelle de COPY/MOVE. Les écarts TIC, BufferCache et ASTC restent ouverts ; aucun candidat supplémentaire de l'autre conversation n'a été retrouvé pour ces trois domaines.

@@ -995,7 +995,7 @@ endif()
 # NS1 Maxwell FP64 condition codes: select the reviewed DADD/DMUL translators.
 # The maintained sources update only Z/N for .CC and preserve C/O, matching
 # the measured Maxwell/Tesla floating condition-code relation to zero.
-if(PS5_NATIVE)
+if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(EDEN_NS1_FP64_CC_ROOT
         "${PORT_ROOT}/vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl")
     foreach(eden_ns1_fp64_cc_unit IN ITEMS double_add.cpp double_multiply.cpp)
@@ -1019,7 +1019,7 @@ endif()
 
 # NS1 Maxwell FP32 condition codes: select the reviewed FADD/FMUL translators.
 # These sources set Z/N from the final post-SAT/FMZ value and preserve C/O.
-if(PS5_NATIVE)
+if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(EDEN_NS1_FP32_CC_ROOT
         "${PORT_ROOT}/vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl")
     foreach(eden_ns1_fp32_cc_unit IN ITEMS floating_point_add.cpp floating_point_multiply.cpp)
@@ -1044,7 +1044,7 @@ endif()
 # NS1 Maxwell fused/min-max condition codes: select the reviewed FFMA,
 # DFMA and FMNMX translators. DMNMX.CC intentionally remains fail-closed:
 # current hardware evidence only covers a bounded set of exact words/cubes.
-if(PS5_NATIVE)
+if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(EDEN_NS1_FLOAT_CC_EXTRA_ROOT
         "${PORT_ROOT}/vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl")
     foreach(eden_ns1_float_cc_unit IN ITEMS
@@ -2423,7 +2423,7 @@ get_target_property(video_sources video_core SOURCES)
 # Runtime-selected index-buffer dirty flags must follow macro draw arguments
 # (first/count), not only Maxwell register writes. Keep the single maintained
 # override in encore-active, and never build the pinned source alongside it.
-if(PS5_NATIVE)
+if(PS5_NATIVE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(EDEN_MAINTAINED_DRAW_MANAGER
         "${PORT_ROOT}/vendor/encore-active/eden/src/video_core/engines/draw_manager.cpp")
     if(NOT EXISTS "${EDEN_MAINTAINED_DRAW_MANAGER}")

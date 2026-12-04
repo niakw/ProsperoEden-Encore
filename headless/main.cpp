@@ -2596,6 +2596,7 @@ int main(int argc, char** argv) {
                         ++completion->capture_attempts;
                         completion->capture_in_flight = true;
                         completion->next_capture = now + std::chrono::seconds(1);
+                        std::fputs("EDEN_HOST_FRAME stage=capture_request\n", stderr);
                         renderer->RequestScreenshot(host_pixels->data(),
                             [completion, host_pixels](bool invert_y) {
                                 // The renderer has completed its GPU copy.
@@ -2611,6 +2612,7 @@ int main(int argc, char** argv) {
                                 }
                                 std::lock_guard lock(completion->mutex);
                                 completion->capture_in_flight = false;
+                                std::fprintf(stderr, "EDEN_HOST_FRAME stage=capture_callback varied=%u\n", static_cast<unsigned>(varied));
                                 if (varied || completion->capture_attempts >= max_capture_attempts) {
                                     // Even the final uniform capture is written
                                     // unchanged; TestBench still rejects it.

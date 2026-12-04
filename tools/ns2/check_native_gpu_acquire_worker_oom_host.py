@@ -33,7 +33,7 @@ using u32 = std::uint32_t;
 struct Result { u32 raw; bool IsSuccess() const { return raw == 0; } };
 constexpr Result ResultSuccess{0};
 namespace Kernel {
-constexpr Result ResultInvalidCombination{1}, ResultInvalidArgument{2},
+constexpr Result ResultInvalidCombination{1},
                  ResultOutOfResource{3}, ResultInvalidState{4};
 struct Ref {
     unsigned refs{1};

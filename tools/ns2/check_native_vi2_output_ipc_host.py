@@ -34,6 +34,10 @@ members = {
     "Validate": method("    Result ValidateDisplayStatus(HLERequestContext& ctx, u32 command) const {"),
     "Max": method("    void MaxResolution(HLERequestContext& ctx) {"),
     "Encoding": method("    void Encoding(HLERequestContext& ctx) {"),
+    "Limit": method("    void Limit(HLERequestContext& ctx) {"),
+    "Event": method("    void Event(HLERequestContext& ctx) {"),
+    "NotificationLimit": next(line for line in source.splitlines()
+                              if "static constexpr u32 Vi2NotificationLimit =" in line),
 }
 assert source.count("{106,&IVi2Session::MaxResolution,\"GetBufferMaxResolution\"}") == 1
 assert source.count("{351,&IVi2Session::Encoding,\"SetClientOutputEncoding\"}") == 1
@@ -50,6 +54,7 @@ code = r"""
 #include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <vector>
@@ -67,19 +72,48 @@ inline constexpr Result ResultInvalidCombination{11};
 inline constexpr Result ResultNotImplemented{12};
 inline constexpr Result ResultNotFound{13};
 inline constexpr Result ResultInvalidState{14};
+inline constexpr Result ResultOutOfResource{15};
 }
+struct FakeReadable {
+    unsigned refs{1};
+    bool Open(int&) { if (!refs) return false; ++refs; return true; }
+    void Close(int&) { assert(refs); --refs; }
+};
+struct FakeEvent {
+    FakeReadable readable{};
+    bool signaled{};
+    FakeReadable& GetReadableEvent() { return readable; }
+    void Signal(int&) { signaled = true; }
+};
+struct FakeContext {
+    FakeEvent event{};
+    bool fail{};
+    FakeEvent* CreateEvent(const char*) { return fail ? nullptr : &event; }
+};
 struct HLERequestContext {
     std::array<u32,16> words{};
     std::vector<u32> reply{};
-    size_t response_words{};
+    size_t response_words{}, copy_handles{}, move_handles{};
+    bool fail_move{};
+    u32 GetCommand() const { return words[0] - 16; }
     const u32* CommandBuffer() const { return words.data(); }
 };
 namespace IPC {
 struct ResponseBuilder {
     HLERequestContext& ctx;
-    ResponseBuilder(HLERequestContext& c, size_t words): ctx{c} {
+    ResponseBuilder(HLERequestContext& c, size_t words, size_t copies=0,
+                    size_t moves=0): ctx{c} {
         ctx.reply.clear();
         ctx.response_words=words;
+        ctx.copy_handles=copies;
+        ctx.move_handles=moves;
+    }
+    void PushCopyObjects(HLERequestContext&, FakeReadable& object) {
+        assert(ctx.copy_handles==1 && ctx.move_handles==0 && object.refs);
+    }
+    void PushMoveObjects(HLERequestContext&, FakeReadable& object) {
+        assert(ctx.copy_handles==0 && ctx.move_handles==1 && object.refs>=2);
+        if (ctx.fail_move) throw std::bad_alloc{};
     }
     template<typename T> void Push(T v) {
         if constexpr(sizeof(T) == 8) {
@@ -111,6 +145,13 @@ public:
     FakeVi* m_vi{};
     std::optional<u64> m_display{};
     std::vector<Client> m_clients{};
+    int kernel{};
+    FakeContext m_context{};
+    FakeEvent* m_event{};
+    std::array<u32,32> m_notes{};
+__NOTIFICATIONLIMIT__
+__LIMIT__
+__EVENT__
 
 __W__
 __FIND__
@@ -184,7 +225,33 @@ int main() {
     ctx.words[0]=0x16f;ctx.words[1]=2;
     service.Encoding(ctx);
     assert(ctx.reply[0]==Kernel::ResultInvalidCombination.raw);
-    std::puts("H04_REAL_VI2_IPC_OWNER_PASS maxres=2 live_rejections=5 encoding=0x14 only unknown_client=refused malformed=refused");
+    ctx.words.fill(0);
+    ctx.words[0]=17; service.Limit(ctx);
+    const auto notification_limit=ctx.reply.at(1);
+    assert(ctx.reply[0]==0 && notification_limit==31);
+    // libounce reserves zero; one display and a layer require three indices.
+    assert(notification_limit>=3 && notification_limit<32);
+    ctx.words[0]=19; service.Limit(ctx); assert(ctx.reply[1]==1);
+    ctx.words[0]=21; service.Limit(ctx); assert(ctx.reply[1]==7);
+    ctx.words[1]=1; service.Limit(ctx);
+    assert(ctx.reply[0]==Kernel::ResultInvalidCombination.raw && ctx.reply[1]==0);
+    ctx.words.fill(0);
+    ctx.words[0]=27; ctx.words[1]=1; ctx.words[2]=notification_limit;
+    service.m_context.fail=true; service.Event(ctx);
+    assert(ctx.reply[0]==Kernel::ResultOutOfResource.raw && !service.m_event);
+    service.m_context.fail=false; service.Event(ctx);
+    assert(ctx.reply[0]==0 && ctx.move_handles==1 && ctx.copy_handles==0);
+    assert(service.m_event->readable.refs==2 && !service.m_event->signaled);
+    service.m_event->readable.Close(service.kernel); // response releases its reference
+    ctx.fail_move=true; service.Event(ctx);
+    assert(ctx.reply[0]==Kernel::ResultOutOfResource.raw &&
+           ctx.move_handles==0 && ctx.copy_handles==0 && service.m_event->readable.refs==1);
+    ctx.fail_move=false;
+    ctx.words[1]=2; ctx.words[2]=1; ctx.words[3]=1; // legacy SDK COPY
+    service.m_notes[0]=4; service.Event(ctx);
+    assert(ctx.reply[0]==0 && ctx.copy_handles==1 && ctx.move_handles==0 &&
+           service.m_event->readable.refs==1 && service.m_event->signaled);
+    std::puts("H04_REAL_VI2_IPC_OWNER_PASS maxres=2 encoding=0x14 notification_limit=31 move=1 copy=1 move_oom_rollback=1");
 }
 """
 for key, value in members.items():

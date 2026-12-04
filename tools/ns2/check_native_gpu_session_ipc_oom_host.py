@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Execute actual GSV notification COPY owner and pre-import VA queries.
+"""Execute actual GSV notification MOVE owner and pre-import VA queries.
 The event allocation and outgoing handle queue can fail independently."""
 from pathlib import Path
 import os
@@ -15,9 +15,9 @@ def extract(begin,end):
     return begin+owner.split(begin,1)[1].split(end,1)[0]
 event=extract("void IGpuSession::GetNotificationEvent(","std::shared_ptr<Nvidia::Devices::nvhost_as_gpu>\nIGpuSession::ResolveOpenedAddressSpace(")
 partition=extract("void IGpuSession::GetUserPartition(","void IGpuSession::CreateGraphicsDevice(")
-assert "ctx.AddCopyObject(readable);" in event
-assert "ctx.AddMoveObject(" not in event and "readable->Open(" not in event
-assert "IPC::ResponseBuilder rb{ctx, 2, 1, 0};" in event
+assert "ctx.AddMoveObject(readable);" in event
+assert "readable->Open(" in event
+assert "IPC::ResponseBuilder rb{ctx, 2, 0, 1};" in event
 assert "ResolveOpenedAddressSpace" not in partition and "m_module->Ioctl" not in partition
 harness=r"""
 #include <array>
@@ -35,27 +35,43 @@ struct Result {u32 raw{};constexpr bool IsSuccess()const{return raw==0;}};
 inline constexpr Result ResultSuccess{0};
 namespace Kernel {
 inline constexpr Result ResultInvalidCombination{1},ResultNotFound{2},ResultOutOfResource{3},ResultInvalidState{4};
-struct KReadableEvent { unsigned refs{1}; };
+struct Ref {
+    unsigned refs{1};
+    bool fail_open{};
+    bool Open(int&) {
+        if (fail_open || !refs) return false;
+        ++refs;
+        return true;
+    }
+    void Close(int&) { assert(refs); --refs; }
+};
+struct KReadableEvent : Ref {};
 struct KEvent {KReadableEvent readable;KReadableEvent& GetReadableEvent(){return readable;}};
 }
 struct HLERequestContext {
     std::array<u32,3> packet{};
     std::vector<u64> reply{};
-    unsigned words{},copies{},response_copies{};
-    bool fail_copy{};
+    unsigned words{},moves{},response_copies{},response_moves{};
+    bool fail_move{};
+    Kernel::KReadableEvent* queued{};
     const u32* CommandBuffer()const{return packet.data();}
-    void AddCopyObject(Kernel::KReadableEvent* p){
-        // A COPY descriptor does not relinquish the service's event owner.
-        assert(p&&p->refs==1);
-        if(fail_copy)throw std::bad_alloc{};
-        ++copies;
+    void AddMoveObject(Kernel::KReadableEvent* p){
+        assert(p&&p->refs&&!queued);
+        if(fail_move)throw std::bad_alloc{};
+        queued=p;
+        ++moves;
+    }
+    Kernel::KReadableEvent* Take(){
+        assert(words==2&&reply[0]==0&&response_copies==0&&response_moves==1&&queued);
+        auto* p=queued;queued=nullptr;return p;
     }
 };
 namespace IPC {
 struct ResponseBuilder {
     HLERequestContext& ctx;
     ResponseBuilder(HLERequestContext& c,unsigned words,unsigned copies=0,unsigned moves=0):ctx(c){
-        assert(moves==0&&copies<=1);ctx.words=words;ctx.reply.clear();ctx.response_copies=copies;
+        assert(copies==0&&moves<=1);ctx.words=words;ctx.reply.clear();
+        ctx.response_copies=copies;ctx.response_moves=moves;
     }
     template<class T>void Push(T x){ctx.reply.push_back(u64(x));}
     template<class T,std::size_t N>void PushRaw(const std::array<T,N>& a){for(auto x:a)Push(x);}
@@ -101,14 +117,20 @@ int main(){
     HLERequestContext req{{0x1c,1,3}};
     ctx.fail_oom=true;s.GetNotificationEvent(req);
     assert(req.words==2&&req.reply[0]==Kernel::ResultOutOfResource.raw&&!s.m_shared->events[3]);
-    ctx.fail_oom=false;req.fail_copy=true;s.GetNotificationEvent(req);
+    ctx.fail_oom=false;
+    ctx.item.readable.fail_open=true;s.GetNotificationEvent(req);
+    assert(req.reply[0]==Kernel::ResultInvalidState.raw&&ctx.item.readable.refs==1
+           &&req.response_moves==0&&!req.queued);
+    ctx.item.readable.fail_open=false;req.fail_move=true;s.GetNotificationEvent(req);
     assert(req.reply[0]==Kernel::ResultOutOfResource.raw&&ctx.item.readable.refs==1
-           &&req.response_copies==0&&req.copies==0&&ctx.calls==2);
-    req.fail_copy=false;s.GetNotificationEvent(req);
-    assert(req.reply[0]==0&&req.response_copies==1&&req.copies==1&&ctx.calls==2);
-    assert(ctx.item.readable.refs==1); // source event remains service-owned
+           &&req.response_copies==0&&req.response_moves==0&&req.moves==0&&!req.queued&&ctx.calls==2);
+    req.fail_move=false;s.GetNotificationEvent(req);
+    auto* a=req.Take();
     s.GetNotificationEvent(req);
-    assert(req.reply[0]==0&&req.copies==2&&ctx.calls==2&&ctx.item.readable.refs==1);
+    auto* b=req.Take();
+    assert(a==&ctx.item.readable&&b==a&&req.moves==2&&ctx.calls==2&&a->refs==3);
+    a->Close(s.kernel);b->Close(s.kernel);
+    assert(ctx.item.readable.refs==1);
     auto& slots=s.m_shared->address_spaces;
     assert(slots.Add(9)==Service::AM::GP::Status::Success);
     assert(!slots.Registered(9)); // no NVDRV import required
@@ -150,4 +172,4 @@ with tempfile.TemporaryDirectory(prefix="eden-h06-ipc-resource-") as d:
             run=subprocess.run([str(exe)],capture_output=True,text=True,timeout=20)
             assert run.returncode==0,run.stderr[-5000:]
             print("H06_REAL_GPU_IPC_EVENT_PARTITION_OOM_PASS",Path(compiler).name,opt,
-                  "copy_event=1 oom_no_handle=1 copy_rollback=1 owner_retained=1 pre_import_partition=1 malformed=refused",flush=True)
+                  "move_event=1 oom_no_handle=1 move_rollback=1 owner_retained=1 pre_import_partition=1 malformed=refused",flush=True)

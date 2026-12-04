@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""H06: execute actual GPU TIPC 22 COPY-handle owner and OOM reply.
+"""H06: execute actual GPU TIPC 22 MOVE-handle owner and OOM reply.
 
-A copied client-session handle must keep the retained worker reference stable.
-An outgoing COPY descriptor allocation failure must publish no guest handle.
+A returned client-session handle must preserve the correct worker lifetime.
+Reuses the qualified TestBench v2/v4 method scenarios; kernel objects are simulated.
 """
 from pathlib import Path
 import os
@@ -17,113 +17,161 @@ begin="void IGpuSession::AcquireWorker("
 end="void IGpuSession::GetNotificationRange("
 assert source.count(begin)==source.count(end)==1
 owner=begin+source.split(begin,1)[1].split(end,1)[0]
-assert "ctx.AddCopyObject(m_worker);" in owner
-assert "ctx.AddMoveObject(" not in owner
-assert "client->Open(kernel);" not in owner
-assert "client->Close(kernel);" not in owner
-assert owner.index("ctx.AddCopyObject(m_worker);") < owner.index("result = ResultSuccess;")
-assert owner.index("ctx.AddCopyObject(m_worker);") < owner.index("IPC::ResponseBuilder rb{ctx, 2, 1, 0};")
-assert 'catch (const std::bad_alloc&)' in owner
-assert "IPC::ResponseBuilder rb{ctx, 2};" in owner
+assert "ctx.AddMoveObject(" in owner
+assert "IPC::ResponseBuilder rb{ctx, 2, 0, 1};" in owner
 
 harness=r"""
 #include <array>
 #include <cassert>
 #include <cstdint>
+#include <iostream>
+#include <memory>
 #include <mutex>
 #include <new>
-#include <span>
 #include "core/hle/service/am/service/gpu_session_protocol.h"
-using u32=std::uint32_t;
-struct Result {
-    u32 raw{};
-    constexpr bool IsSuccess() const noexcept {return raw==0;}
-};
-inline constexpr Result ResultSuccess{0};
+using u32 = std::uint32_t;
+struct Result { u32 raw; bool IsSuccess() const { return raw == 0; } };
+constexpr Result ResultSuccess{0};
 namespace Kernel {
-inline constexpr Result ResultInvalidCombination{1},
-    ResultInvalidState{2}, ResultOutOfResource{3};
-struct KClientSession {
-    unsigned owned_refs{1};
+constexpr Result ResultInvalidCombination{1}, ResultInvalidArgument{2},
+                 ResultOutOfResource{3}, ResultInvalidState{4};
+struct Ref {
+    unsigned refs{1};
+    bool fail_open{};
+    bool Open(int&) {
+        if (fail_open || !refs) return false;
+        ++refs;
+        return true;
+    }
+    void Close(int&) { assert(refs); --refs; }
+};
+struct KReadableEvent : Ref {};
+struct KClientSession : Ref {};
+struct KEvent {
+    KReadableEvent readable;
+    KReadableEvent& GetReadableEvent() { return readable; }
 };
 }
 struct HLERequestContext {
-    std::array<u32,2> command{};
-    bool fail_copy{};
-    Kernel::KClientSession* copied{};
-    unsigned copies{}, reply_copies{}, reply_moves{}, reply_words{};
-    u32 reply_code{~u32{0}};
-    const u32* CommandBuffer() const {return command.data();}
-    void AddCopyObject(Kernel::KClientSession* object) {
-        assert(object);
-        if (fail_copy) throw std::bad_alloc{};
-        copied=object;
-        ++copies;
+    explicit HLERequestContext(std::array<u32,3> p) : packet(p) {}
+    std::array<u32,3> packet;
+    bool fail_queue{};
+    unsigned words{}, copies{}, moves{};
+    u32 result{999};
+    Kernel::Ref* queued{};
+    const u32* CommandBuffer() const { return packet.data(); }
+    void AddMoveObject(Kernel::Ref* p) {
+        assert(p && p->refs && !queued);
+        if (fail_queue) throw std::bad_alloc{};
+        queued = p;
+    }
+    void AddCopyObject(Kernel::Ref* p) {
+        assert(p && p->refs && !queued);
+        if (fail_queue) throw std::bad_alloc{};
+        queued = p;
+    }
+    Kernel::Ref* Take() {
+        assert(result == 0 && words == 2 && moves == 1 && copies == 0 && queued);
+        auto* p = queued;
+        queued = nullptr;
+        return p;
+    }
+    void Error(Result r) const {
+        assert(result == r.raw && words == 2 && !copies && !moves && !queued);
     }
 };
 namespace IPC {
 struct ResponseBuilder {
     HLERequestContext& ctx;
-    ResponseBuilder(HLERequestContext& c,unsigned words,
-                    unsigned ncopy=0,unsigned nmove=0):ctx{c} {
-        assert(words==2 && ncopy<=1 && nmove==0);
-        ctx.reply_words=words;
-        ctx.reply_copies=ncopy;
-        ctx.reply_moves=nmove;
-    }
-    void Push(u32 value) {ctx.reply_code=value;}
+    ResponseBuilder(HLERequestContext& c, unsigned w, unsigned cp=0, unsigned mv=0)
+        : ctx(c) { ctx.words=w; ctx.copies=cp; ctx.moves=mv; }
+    void Push(u32 value) { ctx.result=value; }
 };
 }
+struct MockSystem {
+    int k{};
+    bool fail_create{};
+    unsigned created{};
+    std::array<Kernel::KClientSession,8> pool{};
+    int& Kernel() { return k; }
+};
 namespace Service::AM {
 namespace GP=GpuSessionProtocol;
+Result CreateWorkerKernelSession(MockSystem& system, HLERequestContext&,
+                                 const std::shared_ptr<int>& handler,
+                                 Kernel::KClientSession** out) {
+    assert(handler);
+    if (system.fail_create) return Kernel::ResultOutOfResource;
+    *out = &system.pool.at(system.created++);
+    assert((*out)->refs==1);
+    return ResultSuccess;
+}
 struct IGpuSession {
-    std::mutex m_lock{};
-    Kernel::KClientSession* m_worker{};
+    MockSystem system;
+    int kernel{};
+    std::mutex m_lock;
+    unsigned m_protocol_version{2};
+    Kernel::KClientSession* m_legacy_worker{};
+    std::shared_ptr<int> m_worker;
     void AcquireWorker(HLERequestContext&);
 };
 __OWNER__
 }
 int main() {
     using Service::AM::IGpuSession;
-    IGpuSession owner;
-    Kernel::KClientSession client;
     {
-        HLERequestContext ctx{{0x25,0}};
-        owner.AcquireWorker(ctx);
-        assert(ctx.reply_code==Kernel::ResultInvalidCombination.raw);
-        assert(ctx.reply_words==2 && ctx.reply_copies==0 && ctx.reply_moves==0);
-        assert(ctx.copies==0 && client.owned_refs==1);
-    }
-    {
-        HLERequestContext ctx{{0x26,0}};
-        owner.AcquireWorker(ctx);
-        assert(ctx.reply_code==Kernel::ResultInvalidState.raw);
-        assert(ctx.reply_copies==0 && ctx.copies==0);
-    }
-    owner.m_worker=&client;
-    {
-        HLERequestContext ctx{{0x26,0},true};
-        owner.AcquireWorker(ctx);
-        assert(ctx.reply_code==Kernel::ResultOutOfResource.raw);
-        assert(ctx.reply_copies==0 && ctx.reply_moves==0);
-        assert(ctx.copied==nullptr && ctx.copies==0 && client.owned_refs==1);
-    }
-    for (unsigned iteration=0;iteration<2;++iteration) {
-        HLERequestContext ctx{{0x26,0}};
-        owner.AcquireWorker(ctx);
-        assert(ctx.reply_code==ResultSuccess.raw);
-        assert(ctx.reply_words==2 && ctx.reply_copies==1 && ctx.reply_moves==0);
-        assert(ctx.copied==&client && ctx.copies==1);
-        // The retained worker owns the reference. The IPC writer adds the
-        // independent guest handle later, with no extra owner Open().
-        assert(client.owned_refs==1);
-    }
-    {
-        HLERequestContext ctx{{0x26,1}};
-        owner.AcquireWorker(ctx);
-        assert(ctx.reply_code==Kernel::ResultInvalidCombination.raw);
-        assert(ctx.reply_copies==0 && ctx.copies==0);
-        assert(client.owned_refs==1);
+        IGpuSession s;
+        Kernel::KClientSession legacy;
+        HLERequestContext wrong_command({0x25,0,0});
+        s.AcquireWorker(wrong_command);
+        wrong_command.Error(Kernel::ResultInvalidCombination);
+        HLERequestContext bad({0x26,1,0});
+        s.AcquireWorker(bad);
+        bad.Error(Kernel::ResultInvalidCombination);
+        HLERequestContext req({0x26,0,0});
+        s.AcquireWorker(req);
+        req.Error(Kernel::ResultInvalidState);
+        s.m_legacy_worker=&legacy;
+        legacy.fail_open=true;
+        s.AcquireWorker(req);
+        req.Error(Kernel::ResultInvalidState);
+        assert(legacy.refs==1);
+        legacy.fail_open=false;
+        req.fail_queue=true;
+        s.AcquireWorker(req);
+        req.Error(Kernel::ResultOutOfResource);
+        assert(legacy.refs==1);
+        req.fail_queue=false;
+        s.AcquireWorker(req);
+        auto* a=req.Take();
+        s.AcquireWorker(req);
+        auto* b=req.Take();
+        assert(a==&legacy && a==b && legacy.refs==3);
+        a->Close(s.kernel); b->Close(s.kernel);
+        assert(legacy.refs==1);
+        std::cout << "GPU22_V2_METHOD_PASS repeated_transfer owner_retained open_failure queue_rollback\n";
+        s.m_protocol_version=4;
+        s.AcquireWorker(req);
+        req.Error(Kernel::ResultInvalidState);
+        s.m_worker=std::make_shared<int>(1);
+        s.system.fail_create=true;
+        s.AcquireWorker(req);
+        req.Error(Kernel::ResultOutOfResource);
+        assert(s.system.created==0);
+        s.system.fail_create=false;
+        req.fail_queue=true;
+        s.AcquireWorker(req);
+        req.Error(Kernel::ResultOutOfResource);
+        assert(s.system.created==1 && s.system.pool[0].refs==0);
+        req.fail_queue=false;
+        s.AcquireWorker(req);
+        auto* c=req.Take();
+        s.AcquireWorker(req);
+        auto* d=req.Take();
+        assert(c!=d && c->refs==1 && d->refs==1);
+        c->Close(s.kernel); d->Close(s.kernel);
+        assert(c->refs==0 && d->refs==0 && s.m_worker && legacy.refs==1);
+        std::cout << "GPU22_V4_METHOD_PASS separate_session creation_failure queue_rollback transfer_release\n";
     }
 }
 """.replace("__OWNER__",owner)
@@ -142,6 +190,5 @@ with tempfile.TemporaryDirectory(prefix="eden-h06-acquire-worker-") as d:
             assert built.returncode==0,built.stderr[-5500:]
             done=subprocess.run([str(exe)],text=True,capture_output=True,timeout=20)
             assert done.returncode==0,done.stderr[-5500:]
-            print("H06_GPU_ACQUIRE_WORKER_COPY_OOM_PASS",Path(cc).name,opt,
-                  "invalid=refused no_worker=refused oom=no_copy"
-                  " success=stable_copy_owner invalid_packet=refused",flush=True)
+            print("H06_GPU_ACQUIRE_WORKER_MOVE_OOM_PASS",Path(cc).name,opt,
+                  "protocol_v2_v4=qualified",flush=True)

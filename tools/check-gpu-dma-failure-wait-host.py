@@ -28,7 +28,9 @@ def extract(src: str) -> str:
     assert snippet.count("::Eden::PeekGpuFailure()") == 2
     assert snippet.count("std::rethrow_exception(failure);") == 2
     native_lease = "require_native_submission_lease();" in snippet
-    assert snippet.count("#ifdef PS5_NATIVE") == (3 if native_lease else 2)
+    # The shipping wait/lease is now common to Linux and PS5; DEV stays guarded.
+    assert snippet.count("#ifdef PS5_NATIVE") == (0 if native_lease else 2)
+    assert snippet.count("#endif") == (0 if native_lease else 2)
     if native_lease:
         assert snippet.count("require_native_submission_lease();") == 1
         assert snippet.index("require_native_submission_lease();") > snippet.index("sync_cv.wait_for")
@@ -75,7 +77,7 @@ struct Dma {
     std::atomic<unsigned> acknowledges{0};
     std::atomic<bool> lease_current{true};
     bool Go() {
-#if defined(PS5_NATIVE)
+#if defined(TEST_LEASE_RECHECK)
         [[maybe_unused]] const auto require_native_submission_lease = [this] {
             if (!lease_current.load(std::memory_order_acquire))
                 throw std::runtime_error("native lease retired");
@@ -119,7 +121,7 @@ int main() {
         assert(!d.Go() && d.acknowledges==0 && d.signal_sync);
         waiter.join();
     }
-#if defined(PS5_NATIVE)
+#if defined(PS5_NATIVE) || defined(TEST_SHARED_WAIT)
     {
         Dma d;
         Eden::RecordGpuFailure(std::make_exception_ptr(std::runtime_error("fatal GPU")));
@@ -178,8 +180,8 @@ with tempfile.TemporaryDirectory(prefix="eden-gpu-dma-failed-fence-") as tmp:
         source = p / (label + ".cpp")
         source.write_text(CPP.replace("INJECT", snippet))
         for target_name, flags in (("host", []), ("native", ["-DPS5_NATIVE=1"])):
-            if target_name == "native" and label == "quiet":
-                flags = [*flags, "-DTEST_LEASE_RECHECK=1"]
+            if label == "quiet":
+                flags = [*flags, "-DTEST_LEASE_RECHECK=1", "-DTEST_SHARED_WAIT=1"]
             exe = p / (label + "-" + target_name)
             subprocess.run(
                 [compiler, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror",
@@ -188,4 +190,4 @@ with tempfile.TemporaryDirectory(prefix="eden-gpu-dma-failed-fence-") as tmp:
                 check=True, capture_output=True, text=True, timeout=75)
             result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
             assert result.returncode == 0, (label, target_name, result.stdout[-900:], result.stderr[-1800:])
-print("ENCORE_GPU_DMA_FATAL_WAIT_PASS actual_source=1 variants=4 native_failure=1 shutdown=1 signaled=1 asan_ubsan=1")
+print("ENCORE_GPU_DMA_FATAL_WAIT_PASS actual_source=1 variants=4 shared_failure=1 shared_lease=1 shutdown=1 signaled=1 asan_ubsan=1")

@@ -395,6 +395,12 @@ with tempfile.TemporaryDirectory(prefix="encore-c04-display-handle-") as d:
 raw_start = layer.index("        // The raw fallback must observe GPU-owned bytes")
 raw_end = layer.index("        Tegra::Texture::UnswizzleTexture(", raw_start)
 raw_fragment = layer[raw_start:raw_end]
+portable = (root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/present/layer.cpp").read_text()
+portable_begin = portable.index("        // The raw fallback must observe GPU-owned bytes")
+portable_end = portable.index("        Tegra::Texture::UnswizzleTexture(", portable_begin)
+assert portable[portable_begin:portable_end] in raw_fragment, "Portable raw readback diverges from qualified native source"
+assert "UpdateRawImage(rasterizer, framebuffer, image_index);" in portable
+assert "tiled_size <= address_limit - framebuffer_addr" in portable
 raw_cpp = r'''
 #include <algorithm>
 #include <array>

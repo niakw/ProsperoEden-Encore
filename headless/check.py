@@ -96,8 +96,11 @@ def integration(log, cycles):
             ('THREAD_COUNT', [40000]), ('THREAD_SUM', [799980000]),
             ('THREAD_CORES', [i << 32 | i for i in range(4)])):
         assert re.findall(r'EDEN_GUEST_' + field + r'=([0-9a-f]{16})', log) == [f'{v:016x}' for v in expected] * cycles, field
-    # Each guest FP result is checked bit-for-bit before FP_PASS can be emitted.
-    assert len(re.findall(r'EDEN_GUEST_FP_RESULT=[0-9a-f]{16}', log)) == 42 * cycles
+    # core-fp.inc checks 18 scalar, 8 rounding, 16 vector and 8 mixed
+    # scalar/vector results bit-for-bit before FP_PASS can be emitted.
+    fp_results = re.findall(r'EDEN_GUEST_FP_RESULT=[0-9a-f]{16}', log)
+    expected_fp_results = (18 + 8 + 16 + 8) * cycles
+    assert len(fp_results) == expected_fp_results, f'FP results: {len(fp_results)} != {expected_fp_results}'
 
 
 def services(log, cycles):
@@ -196,7 +199,9 @@ if __name__ == '__main__':
         if '--integration' in flags:
             integration(log, cycles)
             for bad in (log.replace('EDEN_GUEST_STATE_PASS', ''),
-                        log.replace('EDEN_GUEST_THREAD_COUNT=0000000000009c40', 'EDEN_GUEST_THREAD_COUNT=0000000000009c3f')):
+                        log.replace('EDEN_GUEST_THREAD_COUNT=0000000000009c40', 'EDEN_GUEST_THREAD_COUNT=0000000000009c3f'),
+                        re.sub(r'EDEN_GUEST_FP_RESULT=[0-9a-f]{16}', '', log, count=1),
+                        log + 'EDEN_GUEST_FP_RESULT=0000000000000000'):
                 try:
                     integration(bad, cycles)
                 except AssertionError:

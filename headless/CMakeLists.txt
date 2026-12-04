@@ -3840,6 +3840,11 @@ if(PS5_NATIVE AND EDEN_REVIEWED_DUAL_NPDM AND
     target_compile_definitions(core PRIVATE EDEN_NS2_PROCESS_RUN_GUARD=1)
     target_include_directories(core BEFORE PRIVATE
         "${PORT_ROOT}/vendor/encore-active/eden/src")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The canonical staged host already owns Process, KProcess and the
+    # filesystem controller. Propagate actual NS2 startup rejection and
+    # roll back only the failed process, just as on native PS5.
+    target_compile_definitions(core PRIVATE EDEN_NS2_PROCESS_RUN_GUARD=1)
 endif()
 
 # P0.2: production A64 v8.1-v8.5 promotion for the unified PS5 JIT.

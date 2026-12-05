@@ -1318,6 +1318,74 @@ static void VerifyNativeByteAddressedStore(const std::string& prefix) {
     std::puts("REAL_NATIVE_B32_BYTE_ADDRESSED_STORE_EMITTED");
 }
 
+// Round-trip a native formatted surface read into a write using the real
+// shared compiler. The descriptor reflects both directions and the actual
+// dimension. Host pixel contents are not executed by this witness.
+static void VerifyNativeFormattedSurface(const std::string& prefix) {
+    constexpr u32 pred = 7U << 12;
+    std::array<u8, 0x50> header{};
+    struct Case { u32 dimension, mask; Shader::TextureType type; const char* name; };
+    const std::array cases{
+        Case{0, 1, Shader::TextureType::Color1D, "1d-r"},
+        Case{1, 3, Shader::TextureType::Buffer, "buffer-rg"},
+        Case{3, 3, Shader::TextureType::Color2D, "2d-rg"},
+        Case{4, 15, Shader::TextureType::ColorArray2D, "array-rgba"},
+        Case{5, 1, Shader::TextureType::Color3D, "3d-r"},
+    };
+    for (const auto& test : cases) {
+        std::vector<u8> code;
+        for (u32 reg = 8; reg < 11; ++reg)
+            Emit(code, pred | 0x802U | (reg << 16), 0U, 15U << 8);
+        Emit(code, pred | 0xb97U | (4U << 16) | (8U << 24),
+             test.dimension << 29, 0x001e0000U | (test.mask << 8));
+        Emit(code, pred | 0xb9bU | (8U << 24),
+             4U | (test.dimension << 29), 0x00100000U | (test.mask << 8));
+        Emit(code, pred | 0x94dU, 0, 7U << 23);
+        auto image = BuildMaxwellShaderImage(header, code, static_cast<u32>(Shader::Stage::Compute));
+        Require(image.ValidForCompiler(), "native formatted surface lowering missing");
+        auto source = std::make_unique<SyntheticSource>(Shader::Stage::Compute);
+        source->texture_type = test.type;
+        auto env = NativeMaxwellEnvironment::CreateComputeOwned(std::move(source), std::move(image));
+        Require(bool(env), "native formatted surface environment missing");
+        Shader::HostTranslateInfo host{};
+        host.min_ssbo_alignment = 64;
+        Shader::Profile profile{};
+        profile.supported_spirv = 0x00010500;
+        profile.unified_descriptor_binding = true;
+        profile.support_typeless_image_loads = true;
+        const auto compiled = CompileReviewedNativeComputeSpirv(*env, host, profile, Shader::RuntimeInfo{});
+        Require(compiled.ComputeMetadataReady(), "native formatted surface compilation failed");
+        if (test.type == Shader::TextureType::Buffer) {
+            Require(compiled.info->image_buffer_descriptors.size() == 1 &&
+                    compiled.info->image_buffer_descriptors.front().is_read &&
+                    compiled.info->image_buffer_descriptors.front().is_written &&
+                    compiled.info->image_descriptors.empty(), "native formatted texel reflection mismatch");
+        } else {
+            Require(compiled.info->image_descriptors.size() == 1 &&
+                    compiled.info->image_descriptors.front().type == test.type &&
+                    compiled.info->image_descriptors.front().is_read &&
+                    compiled.info->image_descriptors.front().is_written,
+                    "native formatted storage image reflection mismatch");
+        }
+        u32 reads{}, writes{};
+        for (std::size_t at = 5; at < compiled.words.size();) {
+            const u32 n = compiled.words[at] >> 16;
+            Require(n && n <= compiled.words.size() - at, "formatted surface malformed SPIR-V");
+            const u32 op = compiled.words[at] & 0xffffU;
+            reads += op == static_cast<u32>(spv::Op::OpImageRead);
+            writes += op == static_cast<u32>(spv::Op::OpImageWrite);
+            at += n;
+        }
+        Require(reads == 1 && writes == 1, "native formatted surface read/write optimized away");
+        std::ofstream file{prefix + "-surface-" + test.name + ".spv", std::ios::binary | std::ios::trunc};
+        Require(bool(file), "cannot open formatted surface module");
+        file.write(reinterpret_cast<const char*>(compiled.words.data()),
+                   static_cast<std::streamsize>(compiled.words.size() * sizeof(u32)));
+        Require(bool(file), "cannot write formatted surface module");
+    }
+    std::puts("REAL_NATIVE_FORMATTED_SURFACE_MODULES_EMITTED");
+}
+
 int main(int argc,char** argv) {
     Require(argc==2,"missing output prefix");
     CheckNativeQmdIndirectCbufIR();
@@ -1332,6 +1400,7 @@ int main(int argc,char** argv) {
     VerifyRealTextureBufferArraySpirv(argv[1]);
     VerifyNativeTexelSsboSpirv(argv[1]);
     VerifyNativeByteAddressedStore(argv[1]);
+    VerifyNativeFormattedSurface(argv[1]);
     VerifyRealTransformFeedbackSpirv(argv[1]);
     VerifyRealTessPatchSpirv(argv[1]);
     std::array<u8,0x50> header{};

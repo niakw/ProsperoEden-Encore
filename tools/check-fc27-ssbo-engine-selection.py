@@ -91,7 +91,7 @@ active_ctx=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_
 pinned_ctx=V/"sources/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
 assert blob(active_mem)=="6e6994343df4a1e3930495f8fd575c4329bfa8c4"
 assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
-assert blob(active_ctx)=="f9224eaee9cd69ac6df49560653085c50240dcb1"
+assert blob(active_ctx)=="39815d9f92ab5bbacebf72fe89c9f6face510591"
 assert blob(pinned_ctx)=="ef1f3f2ee83d3d44a571c03f19399dbe0697dd7e"
 
 for needle in (
@@ -121,6 +121,14 @@ assert "std::array<Id, 4> words;" in ctx_text
 assert "OpCompositeConstruct(type, std::span{words}.first(count))" in ctx_text
 assert "callback(ssbo_pointer, ssbo_id, ssbo_index);" in ctx_text
 assert ns1_split not in pinned_ctx_text
+# NVN mask bits identify guest records; reflected vectors may be sparse.
+info_header=(V/"encore-active/eden/src/shader_recompiler/shader_info.h").read_text()
+assert "desc.cbuf_index != 0" in info_header
+assert "desc.cbuf_offset - info.nvn_buffer_base" in info_header
+assert "info.nvn_buffer_used.test(slot)" in info_header
+assert "IsNvnStorageBufferUsed(info, ssbo)" in ctx_text
+assert "program.stage == Stage::Compute" in ctx_text
+
 # Reviewed current dual-vertex stage merge: both sets of local descriptor
 # indices must be joined and remapped before dead-code elimination.
 translate=(V/"encore-active/eden/src/shader_recompiler/frontend/maxwell/translate_program.cpp")

@@ -1133,6 +1133,14 @@ assert hashlib.sha1(b"blob "+str(len(_sync_prior)).encode()+bytes([0])+_sync_pri
 print("NS1_HOST1X_THROWING_ACTION_EXACT_REVERSE_PASS prior_blob=103ed91c running_cleanup=1")
 sync_hdr_blob=blob(SYNC_HDR)
 sync_receipt_header=SYNC_HDR.read_text()
+if sync_hdr_blob=="87363a7369ae46136b909733e96beb740dfbf0ed":
+    # Reverse only the reviewed retirement publication hook on the audit copy.
+    for newer,older in [["    // Publish the guest counter before relinquishing an external submission\n    // lease. The hook must only release that lease and notify its waiters;\n    // it runs under the syncpoint guard, before any guest action callback.\n    void IncrementGuest(u32 syncpoint_id, const std::function<void()>& on_published);\n",""],["                   std::list<RegisteredAction>* wrapping_storage = nullptr,\n                   const std::function<void()>& on_published = {});","                   std::list<RegisteredAction>* wrapping_storage = nullptr);"]]:
+        assert sync_receipt_header.count(newer)==1
+        sync_receipt_header=sync_receipt_header.replace(newer,older,1)
+    raw=sync_receipt_header.encode()
+    assert hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()=="81207803e87e9bbab933a5353d41cea83db19c34"
+    sync_hdr_blob="81207803e87e9bbab933a5353d41cea83db19c34"
 if sync_hdr_blob=="81207803e87e9bbab933a5353d41cea83db19c34":
     for begin, end_marker in (
         ("    // VI2 uses class-0x11 display release counters", "    // Keep an ID unavailable to NVDRV"),

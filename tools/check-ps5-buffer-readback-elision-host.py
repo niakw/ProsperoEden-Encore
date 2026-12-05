@@ -284,3 +284,76 @@ with tempfile.TemporaryDirectory(prefix="encore-ns1-cpu-read-") as td:
                        check=True,timeout=55)
         subprocess.run([str(exe)],check=True,timeout=20)
         print("NS1_BUFFER_CPU_READ_DIRTY_HOST_PASS",opt)
+
+# The GPU worker must apply collected CPU writes before the dirty readback.
+# Compile the actual selected OnCPURead method for each G21 owner; the
+# small rasterizer fixture only supplies the boundary and records ordering.
+sync_begin = "    VideoCore::RasterizerDownloadArea OnCPURead(DAddr addr, u64 size) {"
+sync_end = "\n    /// Notify rasterizer that any caches of the specified region should be invalidated"
+sync_cpp = r"""
+#include <cassert>
+#include <cstdint>
+#include <functional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+using u64=std::uint64_t;
+using DAddr=u64;
+namespace VideoCore {struct RasterizerDownloadArea {DAddr start_address,end_address;bool preemtive;};}
+struct Raster {
+    bool clean{}, fail_flush{};
+    std::vector<unsigned> order;
+    VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr,u64 size) {
+        order.push_back(1);return {addr,addr+size,clean};
+    }
+    void FlushRegion(DAddr addr,u64 size) {
+        assert(addr==4096 && size==128);
+        order.push_back(3);
+        if(fail_flush) throw std::runtime_error("readback failed");
+    }
+};
+struct Renderer {Raster raster;Raster* ReadRasterizer(){return &raster;}};
+struct GPU {
+    Renderer backing;Renderer* renderer=&backing;
+    std::function<void()> pending;
+    bool is_async=true, fail_invalidation=false;
+    struct Worker {GPU* gpu;void TickGPU(bool){gpu->backing.raster.order.push_back(4);}} gpu_thread{this};
+    void InvalidateGPUCache(){
+        backing.raster.order.push_back(2);
+        if(fail_invalidation) throw std::runtime_error("invalidation failed");
+    }
+    template<class F> u64 RequestSyncOperation(F&& f){pending=std::forward<F>(f);return 1;}
+    void WaitForSyncOperation(u64 fence){
+        assert(fence==1);pending();backing.raster.order.push_back(5);
+    }
+__READ__
+};
+int main(){
+    GPU dirty;
+    auto area=dirty.OnCPURead(4096,128);
+    assert(area.preemtive && area.start_address==4096 && area.end_address==4224);
+    assert((dirty.backing.raster.order==std::vector<unsigned>{1,4,2,3,5}));
+    GPU clean;clean.backing.raster.clean=true;
+    area=clean.OnCPURead(4096,128);
+    assert(area.preemtive && (clean.backing.raster.order==std::vector<unsigned>{1}));
+    GPU failed;failed.fail_invalidation=true;
+    bool caught=false;
+    try{(void)failed.OnCPURead(4096,128);}catch(const std::runtime_error&){caught=true;}
+    assert(caught && (failed.backing.raster.order==std::vector<unsigned>{1,4,2}));
+    GPU readback_failed;readback_failed.backing.raster.fail_flush=true;caught=false;
+    try{(void)readback_failed.OnCPURead(4096,128);}catch(const std::runtime_error&){caught=true;}
+    assert(caught && (readback_failed.backing.raster.order==std::vector<unsigned>{1,4,2,3}));
+}
+"""
+for owner in ("gpu_gl_native.cpp", "gpu_gl_host.cpp", "gpu_vulkan.cpp"):
+    gpu_source=read("vendor/encore-active/eden/src/video_core/"+owner)
+    start=gpu_source.index(sync_begin)
+    method=gpu_source[start:gpu_source.index(sync_end,start)]
+    with tempfile.TemporaryDirectory(prefix="encore-gpu-read-order-") as td:
+        src=Path(td)/"test.cpp";exe=Path(td)/"test"
+        src.write_text(sync_cpp.replace("__READ__",method))
+        subprocess.run([cxx,"-std=c++20","-O1","-Wall","-Wextra","-Werror",
+                        "-fsanitize=address,undefined","-fno-sanitize-recover=all",
+                        str(src),"-o",str(exe)],check=True,timeout=55)
+        subprocess.run([str(exe)],check=True,timeout=20)
+    print("G21_CPU_WRITE_BEFORE_READBACK_HOST_PASS",owner)

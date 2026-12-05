@@ -59,7 +59,7 @@ bfs=V/"encore-active/eden/src/shader_recompiler/frontend/ir/breadth_first_search
 active=V/"encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp"
 pinned=V/"sources/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp"
 assert blob(bfs)=="fa5e7572ef99bba3db17154c63f60dddba7a87c6"
-assert blob(active)=="602d45b4d2ad872b138d62ce05f379b5e1103602"
+assert blob(active)=="9c9cf988fa7c1e30a33c1b9d6aa664fd6a89968d"
 assert blob(pinned)=="4ce1ff6c19c4937855d4460a515aec6a8a1e07e0"
 
 # R23 #58 already stages the maintained BFS header. This integration must
@@ -91,7 +91,7 @@ active_ctx=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_
 pinned_ctx=V/"sources/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
 assert blob(active_mem)=="6e6994343df4a1e3930495f8fd575c4329bfa8c4"
 assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
-assert blob(active_ctx)=="0e14a042ab272f701da90a5b62fdeeb626032188"
+assert blob(active_ctx)=="f9224eaee9cd69ac6df49560653085c50240dcb1"
 assert blob(pinned_ctx)=="ef1f3f2ee83d3d44a571c03f19399dbe0697dd7e"
 
 for needle in (
@@ -121,6 +121,23 @@ assert "std::array<Id, 4> words;" in ctx_text
 assert "OpCompositeConstruct(type, std::span{words}.first(count))" in ctx_text
 assert "callback(ssbo_pointer, ssbo_id, ssbo_index);" in ctx_text
 assert ns1_split not in pinned_ctx_text
+# Reviewed current dual-vertex stage merge: both sets of local descriptor
+# indices must be joined and remapped before dead-code elimination.
+translate=(V/"encore-active/eden/src/shader_recompiler/frontend/maxwell/translate_program.cpp")
+texture=(V/"encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp")
+merged=translate.read_text().split("IR::Program MergeDualVertexPrograms(",1)[1].split("void ConvertLegacyToGeneric(",1)[0]
+for required in (
+    "Optimization::JoinStorageInfo(result.info, vertex_b.info)",
+    "Optimization::JoinTextureInfo(result.info, vertex_b.info)",
+    "Optimization::RemapStorageBindings(vertex_b, storage_bindings)",
+    "Optimization::RemapTextureDescriptors(vertex_b, texture_bindings)",
+):
+    assert required in merged
+    assert merged.index(required) < merged.index("Optimization::DeadCodeEliminationPass(result)")
+assert "bindings.push_back(first + element);" in source
+assert "inst.SetArg(0, IR::Value{bindings[binding.U32()]});" in source
+assert "flags.descriptor_index.Assign(remap(indices, flags.descriptor_index));" in texture.read_text()
+
 
 # Decision table used by the actual helper.
 def vector_exact(aliasing, immediate, offset, alignment, size):
@@ -162,10 +179,10 @@ includes.extend(sorted(boost.glob("*/include")))
 cmd=[compiler,"-std=c++20","-fsyntax-only","-Wno-unused-parameter",
      "-DPS5_NATIVE=1","-DFMT_HEADER_ONLY","-DCANNOT_EXPLICITLY_INSTANTIATE",
      *["-I"+str(inc) for inc in includes]]
-for source_file in (active_mem,active_ctx):
+for source_file in (active_mem,active_ctx,active,texture,translate):
     proc=subprocess.run(cmd+[str(source_file)],capture_output=True,text=True,timeout=120)
     assert proc.returncode==0,(source_file,proc.stderr[-6000:])
-print("NS1_GPU53_SSBO_ALIGNMENT_PASS direct=64+128 global=maxwell_only pinned_immutable=1 syntax=2")
+print("NS1_GPU53_SSBO_ALIGNMENT_PASS direct=64+128 global=maxwell_only pinned_immutable=1 syntax=5")
 
 subprocess.run(["python3","-B",str(V/"tests/fc27_ssbo_search_pruning_host.py")],
                check=True,timeout=180)

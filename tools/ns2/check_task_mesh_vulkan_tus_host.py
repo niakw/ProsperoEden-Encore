@@ -91,6 +91,16 @@ assert 'NativeMeshRegisterPipelineKey(' in (
 ).read_text()
 cache_owner = (ACTIVE / "vk_pipeline_cache_cost.cpp").read_text()
 assert cache_owner.count("NativeMeshSlotCbufBank(stage, has_task)") == 3
+# The actual native and portable builders must capture, construct and replay
+# the per-stage C797 absolute address rather than the Maxwell base+offset.
+portable_owner = (ACTIVE / "vk_pipeline_cache.cpp").read_text()
+for owner in (cache_owner, portable_owner):
+    assert owner.count("NativeGraphicsProgramAddress(") == 3
+    assert "program.reserved[0], program.reserved[1]" in owner
+    assert "static_cast<Maxwell::ShaderType>(i), address, 0)" in owner
+    assert "base + captured_offsets[i]" not in owner
+assert "*gpu_memory, captured_addresses[i]," in cache_owner
+assert "*gpu_memory, addresses[i], static_cast<u32>(stage)," in portable_owner
 assert cache_owner.count("NativeMeshGraphicsStageMaskSupported(") == 2
 assert "virtual bool DispatchNativeCompute(" in (
     ROOT / "vendor/encore-active/eden/src/video_core/rasterizer_interface.h"

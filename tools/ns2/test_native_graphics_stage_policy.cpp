@@ -4,6 +4,19 @@
 #include "shader_recompiler/frontend/ampere/native_graphics_stage_policy.h"
 int main() {
     using Shader::Ampere::IsStandaloneNativeGraphicsStage;
+    using Shader::Ampere::NativeGraphicsProgramAddress;
+    // C797 uses per-stage absolute 40-bit address A/B. The legacy
+    // PROGRAM_REGION and offset may both be zero for a mapped shader.
+    for (u32 high = 0; high < 256; ++high) {
+        for (u32 low : {0U, 0x80U, 0x12345680U, 0xffffff80U}) {
+            const u64 expected = (u64{high} << 32) + low;
+            assert(NativeGraphicsProgramAddress(high, low) == expected);
+            assert(NativeGraphicsProgramAddress(high | 0xffffff00U, low) == expected);
+            assert(NativeGraphicsProgramAddress(high ^ 1U, low) != expected);
+            assert(NativeGraphicsProgramAddress(high, low ^ 0x80U) != expected);
+            assert(Shader::Ampere::NativeMeshPrimitiveHeaderAddress(high, low) == expected);
+        }
+    }
     using Shader::Ampere::RequiresNativeVertexMerge;
     using Shader::Stage;
     assert(IsStandaloneNativeGraphicsStage(Stage::VertexB));

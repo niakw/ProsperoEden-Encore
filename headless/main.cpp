@@ -138,8 +138,12 @@ extern "C" int sceNetInit();
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-private-field"
 #include "core/hle/kernel/k_process.h"  // every build: the game's code address (jit_list.h)
-#ifdef PS5_NATIVE
+#if defined(PS5_NATIVE) || defined(EDEN_HOST_VULKAN)
 #include "core/hle/kernel/k_thread.h"
+#endif
+#if defined(EDEN_HOST_VULKAN) && !defined(PS5_NATIVE)
+#include <array>
+#include "core/hle/kernel/k_scheduler.h"
 #endif
 #pragma clang diagnostic pop
 #if EDEN_SHARED_JIT_AVAILABLE
@@ -3086,6 +3090,65 @@ int main(int argc, char** argv) {
                         // Diagnostic builds own guest-PC sampling and performance snapshots.
                         completion->wake.wait(lock, completed);
 #endif
+                    } else
+#endif
+#if defined(EDEN_HOST_VULKAN) && !defined(PS5_NATIVE)
+                    // The external graphical witness expires at 30 s. Its
+                    // host backtrace cannot identify a parked guest thread.
+                    // Take one bounded scheduler snapshot before that deadline;
+                    // retain the original observation deadline and exit oracle.
+                    if (host_vulkan && game && wait_ms > 15'000) {
+                        const auto deadline = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds(wait_ms);
+                        if (!completion->wake.wait_for(lock, std::chrono::seconds(15), completed)) {
+                            struct GuestWait {
+                                u64 id{};
+                                u64 key{};
+                                unsigned state{};
+                                unsigned reason{};
+                                int core{};
+                                int priority{};
+                            };
+                            std::array<GuestWait, 128> snapshot{};
+                            std::size_t count = 0;
+                            std::size_t total = 0;
+                            lock.unlock();
+                            if (auto* process = system.ApplicationProcess()) {
+                                // Match the existing debugger's process-list
+                                // then scheduler lock order. No allocation,
+                                // guest-memory reads or logging under these locks.
+                                Kernel::KScopedLightLock list_lock{process->GetListLock()};
+                                Kernel::KScopedSchedulerLock scheduler_lock{system.Kernel()};
+                                using Reason = Kernel::ThreadWaitReasonForDebugging;
+                                for (const auto& thread : process->GetThreadList()) {
+                                    ++total;
+                                    if (count == snapshot.size()) continue;
+                                    const auto reason = thread.GetState() == Kernel::ThreadState::Waiting
+                                        ? thread.GetWaitReasonForDebugging() : Reason::None;
+                                    const u64 key = reason == Reason::ConditionVar
+                                        ? thread.GetConditionVariableKey()
+                                        : reason == Reason::Arbitration ? thread.GetAddressArbiterKey() : 0;
+                                    snapshot[count++] = {
+                                        thread.GetThreadId(), key,
+                                        static_cast<unsigned>(thread.GetRawState()),
+                                        static_cast<unsigned>(reason),
+                                        thread.GetActiveCore(), thread.GetPriority()};
+                                }
+                            }
+                            std::fprintf(stderr,
+                                "EDEN_HOST_GUEST_WAIT total=%zu captured=%zu reason_enum=0:none,1:sleep,2:ipc,3:sync,4:condvar,5:arbitration,6:suspended\n",
+                                total, count);
+                            for (std::size_t i = 0; i < count; ++i) {
+                                const auto& thread = snapshot[i];
+                                std::fprintf(stderr,
+                                    "EDEN_HOST_GUEST_WAIT tid=%llu state=%#x reason=%u core=%d priority=%d key=%#llx\n",
+                                    static_cast<unsigned long long>(thread.id), thread.state,
+                                    thread.reason, thread.core, thread.priority,
+                                    static_cast<unsigned long long>(thread.key));
+                            }
+                            lock.lock();
+                        }
+                        completion->wake.wait_until(lock, deadline, completed);
                     } else
 #endif
                     completion->wake.wait_for(lock, std::chrono::milliseconds(wait_ms), completed);

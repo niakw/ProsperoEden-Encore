@@ -299,10 +299,18 @@ sync_cpp = r"""
 #include <vector>
 using u64=std::uint64_t;
 using DAddr=u64;
+using PAddr=u64;
 namespace VideoCore {struct RasterizerDownloadArea {DAddr start_address,end_address;bool preemtive;};}
 struct Raster {
-    bool clean{}, fail_flush{};
+    bool clean{}, fail_flush{}, fail_invalidation{};
+    bool* gathering{};
     std::vector<unsigned> order;
+    void OnCacheInvalidations(const std::vector<std::pair<DAddr,u64>>& writes) {
+        assert(gathering && !*gathering);
+        assert((writes==std::vector<std::pair<DAddr,u64>>{{4096,64},{8192,64}}));
+        order.push_back(2);
+        if(fail_invalidation) throw std::runtime_error("invalidation failed");
+    }
     VideoCore::RasterizerDownloadArea GetFlushArea(DAddr addr,u64 size) {
         order.push_back(1);return {addr,addr+size,clean};
     }
@@ -313,15 +321,30 @@ struct Raster {
     }
 };
 struct Renderer {Raster raster;Raster* ReadRasterizer(){return &raster;}};
-struct GPU {
-    Renderer backing;Renderer* renderer=&backing;
-    std::function<void()> pending;
-    bool is_async=true, fail_invalidation=false;
-    struct Worker {GPU* gpu;void TickGPU(bool){gpu->backing.raster.order.push_back(4);}} gpu_thread{this};
-    void InvalidateGPUCache(){
-        backing.raster.order.push_back(2);
-        if(fail_invalidation) throw std::runtime_error("invalidation failed");
+struct Manager {
+    std::vector<std::pair<DAddr,u64>> ranges;
+    bool MayHavePending() const {return !ranges.empty();}
+    void ForEachPending(const std::function<void(DAddr,size_t)>& f) {
+        for(const auto& [addr,size]:ranges) f(addr,size);
     }
+};
+struct System {
+    bool gathering=false;
+    std::vector<Manager> managers{{{{4096,64}}},{{{8192,64}}}};
+    auto& GetGPUDirtyMemoryManager(){return managers;}
+    void GatherGPUDirtyMemory(std::function<void(PAddr,size_t)>& f) {
+        gathering=true;
+        for(auto& m:managers){m.ForEachPending(f);m.ranges.clear();}
+        gathering=false;
+    }
+};
+struct GPU {
+    System system;Renderer backing;Renderer* renderer=&backing;
+    GPU(){backing.raster.gathering=&system.gathering;}
+    std::function<void()> pending;
+    bool is_async=true;
+    struct Worker {GPU* gpu;void TickGPU(bool){gpu->backing.raster.order.push_back(4);}} gpu_thread{this};
+__INVALIDATE__
     template<class F> u64 RequestSyncOperation(F&& f){pending=std::forward<F>(f);return 1;}
     void WaitForSyncOperation(u64 fence){
         assert(fence==1);pending();backing.raster.order.push_back(5);
@@ -333,10 +356,20 @@ int main(){
     auto area=dirty.OnCPURead(4096,128);
     assert(area.preemtive && area.start_address==4096 && area.end_address==4224);
     assert((dirty.backing.raster.order==std::vector<unsigned>{1,4,2,3,5}));
+    unsigned pending_count=0;
+    dirty.ForEachPendingCpuWrite([&](DAddr,size_t){++pending_count;});
+    assert(pending_count==0);
+    dirty.InvalidateGPUCache();
+    assert((dirty.backing.raster.order==std::vector<unsigned>{1,4,2,3,5}));
+    GPU initial;
+    initial.ForEachPendingCpuWrite([&](DAddr addr,size_t size){
+        assert(size==64 && addr==(++pending_count==1?4096u:8192u));
+    });
+    assert(pending_count==2);
     GPU clean;clean.backing.raster.clean=true;
     area=clean.OnCPURead(4096,128);
     assert(area.preemtive && (clean.backing.raster.order==std::vector<unsigned>{1}));
-    GPU failed;failed.fail_invalidation=true;
+    GPU failed;failed.backing.raster.fail_invalidation=true;
     bool caught=false;
     try{(void)failed.OnCPURead(4096,128);}catch(const std::runtime_error&){caught=true;}
     assert(caught && (failed.backing.raster.order==std::vector<unsigned>{1,4,2}));
@@ -351,9 +384,13 @@ for owner in ("gpu_gl_native.cpp", "gpu_gl_host.cpp", "gpu_vulkan.cpp"):
     method=gpu_source[start:gpu_source.index(sync_end,start)]
     with tempfile.TemporaryDirectory(prefix="encore-gpu-read-order-") as td:
         src=Path(td)/"test.cpp";exe=Path(td)/"test"
-        src.write_text(sync_cpp.replace("__READ__",method))
+        invalidate_start=gpu_source.index("    void InvalidateGPUCache() {")
+        invalidate_end=gpu_source.index("    /// Signal the ending of command list.",invalidate_start)
+        invalidate_method=gpu_source[invalidate_start:invalidate_end]
+        src.write_text(sync_cpp.replace("__READ__",method).replace("__INVALIDATE__",invalidate_method))
         subprocess.run([cxx,"-std=c++20","-O1","-Wall","-Wextra","-Werror",
                         "-fsanitize=address,undefined","-fno-sanitize-recover=all",
+                        *( ["-DPS5_NATIVE"] if owner=="gpu_gl_native.cpp" else [] ),
                         str(src),"-o",str(exe)],check=True,timeout=55)
         subprocess.run([str(exe)],check=True,timeout=20)
     print("G21_CPU_WRITE_BEFORE_READBACK_HOST_PASS",owner)

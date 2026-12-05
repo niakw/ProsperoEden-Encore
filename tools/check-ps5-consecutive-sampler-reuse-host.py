@@ -301,3 +301,95 @@ with tempfile.TemporaryDirectory(prefix="encore-gfx-memo-") as temp:
         print(budget.group(0), opt, flush=True)
         print(selection, opt, flush=True)
         print("GPU_PER_DRAW_SAMPLER_MEMO_PASS", opt, flush=True)
+
+
+# The shader texture pass permits one dynamic primary table combined with
+# a fixed secondary sampler word. Exercise the actual read_handle lambda in
+# all four Vulkan owners, not a separately implemented address calculation.
+owner_dir = root / "vendor/encore-active/eden/src/video_core/renderer_vulkan"
+handle_fixture = r"""
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <type_traits>
+using u32 = std::uint32_t;
+using GPUVAddr = std::uint64_t;
+#define ASSERT(x) assert(x)
+namespace Shader {
+constexpr u32 ATTRIBUTE_HANDLE_CBUF_INDEX = 0xffffffffu;
+struct TextureDescriptor {
+    u32 cbuf_index{}, cbuf_offset{}, size_shift{}, shift_left{};
+    bool has_secondary{};
+    u32 secondary_cbuf_index{}, secondary_cbuf_offset{}, secondary_shift_left{};
+};
+struct TextureBufferDescriptor : TextureDescriptor {};
+}
+struct Buffer {
+    GPUVAddr address{};
+    bool enabled{true};
+    GPUVAddr Address() const { return address; }
+};
+struct Memory {
+    std::array<u32, 32> words{};
+    template<typename T> T Read(GPUVAddr addr) {
+        assert(addr % 4 == 0);
+        return static_cast<T>(words.at(addr / 4));
+    }
+};
+static u32 TexturePair(u32 raw, bool) { return raw; }
+int main() {
+    const std::array<Buffer, 2> cbufs{{{0,true},{64,true}}};
+    [[maybe_unused]] const struct { u32 const_buffer_enable_mask; } qmd{3};
+    [[maybe_unused]] const u32 attribute_handle = 42;
+    const bool via_header_index = false;
+    Memory memory;
+    memory.words[1] = 1;
+    memory.words[3] = 2;
+    memory.words[5] = 3;
+    memory.words[18] = 0x10; // fixed sampler at 64 + 8
+    memory.words[20] = 0x22; // deliberately different neighboring words
+    memory.words[22] = 0x33;
+    memory.words[12] = 0x44; // fixed sampler in primary bank
+    __MEMORY_BINDING__
+    __READ_HANDLE__
+    const auto verify = [&](auto desc) {
+        desc.cbuf_index = 0;
+        desc.cbuf_offset = 4;
+        desc.size_shift = 3;
+        desc.shift_left = 1;
+        desc.has_secondary = true;
+        desc.secondary_cbuf_index = 1;
+        desc.secondary_cbuf_offset = 8;
+        desc.secondary_shift_left = 8;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == (0x1000u | ((i + 1) << 1)));
+        desc.secondary_cbuf_index = 0;
+        desc.secondary_cbuf_offset = 48;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == (0x4400u | ((i + 1) << 1)));
+        desc.has_secondary = false;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == i + 1);
+    };
+    verify(Shader::TextureDescriptor{});
+    verify(Shader::TextureBufferDescriptor{});
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
+    for kind in ("graphics", "compute"):
+        for suffix in ("", "_cost"):
+            owner = owner_dir / f"vk_{kind}_pipeline{suffix}.cpp"
+            source = owner.read_text()
+            start = source.index("const auto read_handle{[&](const auto& desc, u32 index)")
+            end = source.index("}};", start) + len("}};")
+            handle = source[start:end]
+            binding = "auto* gpu_memory = &memory;" if kind == "graphics" else "auto& gpu_memory = memory;"
+            fixture = handle_fixture.replace("__MEMORY_BINDING__", binding).replace("__READ_HANDLE__", handle)
+            cpp = Path(temp) / f"{kind}{suffix}.cpp"
+            exe = Path(temp) / f"{kind}{suffix}"
+            cpp.write_text(fixture)
+            subprocess.run([compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                            str(cpp), "-o", str(exe)], check=True, timeout=45)
+            subprocess.run([str(exe)], check=True, timeout=20)
+            print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=2 cases=18", flush=True)

@@ -25,7 +25,8 @@ assert selected[selected.index(start):selected.index(end, selected.index(start))
     "selected NS1/NS2 texture decode lifetime regressed against reviewed F07 owner")
 old_method = pinned[pinned.index(start):pinned.index(end, pinned.index(start))]
 assert "lock.unlock();" not in old_method  # original reproducible lifetime hazard
-assert method.count("lock.unlock();") == 4
+assert method.count("lock.unlock();") == 5
+assert method.index("if (async_decode->cancelled)") < method.index("Image& image = slot_images[async_decode->image_id];")
 assert "kMaxCompletedDecodesPerTick = 4" in method
 assert "F07 skip idle native async texture decode completion machinery" in generator
 assert "if (async_decodes.empty()) {" in method
@@ -48,7 +49,7 @@ assert queue.count('LOG_INFO(HW_GPU, "Queuing async texture decode");') == 2
 assert queue.index("::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed)") < queue.index('LOG_INFO(HW_GPU, "Queuing async texture decode");')
 assert queue.index("#ifdef PS5_NATIVE") < queue.index("#else") < queue.index("#endif")
 
-assert method.count("i = async_decodes.erase(i);") == 4
+assert method.count("i = async_decodes.erase(i);") == 5
 assert "F07 async decoded staging allocation failure and short span recovery" in generator
 assert "F07 async decoded Vulkan submission failure recovery" in generator
 assert method.index("image.UploadMemory(staging,") < method.index("} catch (...) {", method.index("image.UploadMemory(staging,"))
@@ -79,7 +80,14 @@ for delta in ("F07 async texture revision length guard",
               "F07 discard same-size async texture after guest remap"):
     assert delta in generator
 
+cancel_start = "template <class P>\nvoid TextureCache<P>::CancelImageAsyncWork(ImageId image_id) {"
+cancel_end = "\ntemplate <class P>\nvoid TextureCache<P>::DeleteImage("
+cancel = active[active.index(cancel_start):active.index(cancel_end, active.index(cancel_start))]
+deletion = active[active.index(cancel_end):].split("\ntemplate <class P>", 2)[1]
+assert deletion.index("CancelImageAsyncWork(image_id);") < deletion.index("slot_images.erase(image_id);")
+
 cpp = r"""
+#include <deque>
 #include <atomic>
 #include <array>
 #include <cassert>
@@ -134,9 +142,16 @@ struct AsyncDecodeContext{
     std::vector<int> copies;
     CheckedMutex mutex;
     std::atomic_bool complete{false};
+    bool cancelled{};
+};
+struct PendingUnswizzle {
+    ImageId image_id{};
+    bool initialized{};
+    bool staging_buffer{};
 };
 struct Runtime{
-    unsigned staging_calls{},barriers{};
+    unsigned staging_calls{},barriers{},deferred_frees{};
+    void FreeDeferredStagingBuffer(bool& staging) { assert(staging); staging=false; ++deferred_frees; }
     unsigned reject_on_call{},short_on_call{},null_on_call{};
     bool fail_barrier{};
     Staging UploadStagingBuffer(std::size_t n){
@@ -154,6 +169,8 @@ struct Runtime{
 const std::vector<int>& FixSmallVectorADL(const std::vector<int>& v){return v;}
 template<class P>struct TextureCache{
     std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
+    std::deque<PendingUnswizzle> unswizzle_queue;
+    unsigned current_unswizzle_frame{};
     std::vector<Image> slot_images;
     Runtime runtime;
     unsigned untracked{};
@@ -164,9 +181,40 @@ template<class P>struct TextureCache{
         ++untracked;
     }
     void TickAsyncDecode();
+    void CancelImageAsyncWork(ImageId);
 };
-""" + method + r"""
+""" + method + cancel + r"""
 int main(){
+    TextureCache<int> retired;
+    retired.slot_images.resize(1);
+    retired.slot_images[0].size=4;
+    retired.slot_images[0].flags|=ImageFlagBits::IsDecoding;
+    auto stale=std::make_unique<AsyncDecodeContext>();
+    stale->image_id=0;
+    stale->decoded_data={9,9,9,9};
+    auto* still_running=stale.get();
+    retired.async_decodes.push_back(std::move(stale));
+    auto duplicate=std::make_unique<AsyncDecodeContext>();
+    duplicate->image_id=0; duplicate->complete=true;
+    duplicate->decoded_data={8,8,8,8};
+    retired.async_decodes.push_back(std::move(duplicate));
+    retired.unswizzle_queue={{0,true,true},{1,true,true},{0,false,false}};
+    retired.current_unswizzle_frame=3;
+    retired.CancelImageAsyncWork(0);
+    assert(still_running->cancelled && retired.async_decodes[1]->cancelled);
+    assert(retired.unswizzle_queue.size()==1 && retired.unswizzle_queue.front().image_id==1);
+    assert(retired.runtime.deferred_frees==1 && retired.current_unswizzle_frame==0);
+    retired.TickAsyncDecode();
+    assert(retired.async_decodes.size()==1 && retired.slot_images[0].uploads==0);
+    still_running->complete.store(true,std::memory_order_release);
+    retired.slot_images[0].flags.bits=0;
+    retired.TickAsyncDecode();
+    assert(retired.async_decodes.empty() && retired.slot_images[0].uploads==0);
+    assert(retired.slot_images[0].flags.bits==0 && retired.runtime.staging_calls==0);
+    assert(retired.runtime.barriers==0);
+    retired.CancelImageAsyncWork(0);
+    assert(retired.runtime.deferred_frees==1);
+
 #ifdef PS5_NATIVE
     // Completion can become visible while the worker still holds its mutex.
     // The GPU owner must not wait while holding the entire texture cache.

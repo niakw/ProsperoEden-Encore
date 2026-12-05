@@ -669,11 +669,12 @@ void Layer::UpdateRawImage([[maybe_unused]] RasterizerVulkan& rasterizer,
         }
         // NvDisp marks only a live NS2 NvMap owner as native_tiling.
         // Preserve that authenticated GOB layout through the actual PS5 R24
-        // presenter; NS1 keeps the default false Maxwell ordering.
+        // presenter; NS1 keeps the default false Maxwell ordering. VI2's
+        // actual padded GOB pitch is decoded before the Vulkan row crop.
         Tegra::Texture::UnswizzleTexture(
             linear_span, std::span(source, tiled_size),
-            bytes_per_pixel, framebuffer.width, framebuffer.height, 1,
-            block_height_log2, 0, 1, framebuffer.native_tiling);
+            bytes_per_pixel, framebuffer.native_tiling ? framebuffer.stride : framebuffer.width,
+            framebuffer.height, 1, block_height_log2, 0, 1, framebuffer.native_tiling);
 #else
     const u64 tiled_size{Tegra::Texture::CalculateSize(
         true, bytes_per_pixel, framebuffer.stride, framebuffer.height, 1, block_height_log2, 0)};
@@ -681,7 +682,8 @@ void Layer::UpdateRawImage([[maybe_unused]] RasterizerVulkan& rasterizer,
     if (host_ptr) {
         Tegra::Texture::UnswizzleTexture(
             linear_span, std::span(host_ptr, tiled_size),
-            bytes_per_pixel, framebuffer.width, framebuffer.height, 1, block_height_log2, 0);
+            bytes_per_pixel, framebuffer.native_tiling ? framebuffer.stride : framebuffer.width,
+            framebuffer.height, 1, block_height_log2, 0, 1, framebuffer.native_tiling);
 #endif
     } else {
         // Never upload stale staging bytes if the guest framebuffer is missing.
@@ -691,7 +693,7 @@ void Layer::UpdateRawImage([[maybe_unused]] RasterizerVulkan& rasterizer,
 
     const VkBufferImageCopy copy{
         .bufferOffset = image_offset,
-        .bufferRowLength = 0,
+        .bufferRowLength = framebuffer.native_tiling ? framebuffer.stride : 0,
         .bufferImageHeight = 0,
         .imageSubresource =
             {

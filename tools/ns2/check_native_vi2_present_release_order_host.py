@@ -27,6 +27,7 @@ assert present.index(start)<present.index('native=std::make_shared<android::NvGr
 assert present.count('c->producer->QueueBuffer(')==1
 assert present.count('if(!m_poll)')==0
 assert 'std::try_to_lock' in arm and 'guard.owns_lock()' in arm
+assert 'self->Release(true);' in arm
 assert 'self->LockService()' not in arm
 teardown=source.split('~IVi2Session() override {',1)[1].split(
     'Result HandleSyncRequest(',1)[0]
@@ -100,7 +101,7 @@ struct IVi2Session:std::enable_shared_from_this<IVi2Session> {
     std::shared_ptr<Core::Timing::EventType> m_poll;
     std::mutex lock_service;
     unsigned published{},released{};
-    void Release() {++released;}
+    void Release(bool nonblocking = false) {assert(nonblocking); ++released;}
     Result QueueOne() {
         Result result=ResultSuccess;
 __ARM__

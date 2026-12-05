@@ -57,7 +57,8 @@ assert "lock.unlock();\n            buffer_wait_event->Signal(service_context.ke
 assert "    }\n    buffer_wait_event->Signal(service_context.kernel);\n" in selected_count
 assert "std::unique_lock lock{core->mutex};" in selected_single
 assert "lock.unlock();\n    buffer_wait_event->Signal(service_context.kernel);" in selected_single
-assert "std::unique_lock lock{core->mutex};" in selected
+assert "std::unique_lock lock{core->mutex, std::defer_lock};" in selected
+assert "if (!lock.try_lock() || core->is_allocating)" in selected
 assert "lock.unlock();\n    buffer_wait_event->Signal(service_context.kernel);" in selected
 
 def check_producer_unlocked_method(begin, end, before_signal):
@@ -147,6 +148,7 @@ struct BufferQueueCore {
     std::mutex mutex{};
     std::array<BufferSlot, BufferQueueDefs::NUM_BUFFER_SLOTS> slots{};
     bool is_abandoned{};
+    bool is_allocating{};
     s32 override_max_buffer_count{};
     std::shared_ptr<IConsumerListener> consumer_listener{};
     std::condition_variable dequeue_condition{};
@@ -208,13 +210,49 @@ struct BufferQueueProducer {
         event.queue_mutex = &c.mutex;
     }
     Status AttachBuffer(s32*, const std::shared_ptr<GraphicBuffer>&);
-    Status DetachNextBuffer(std::shared_ptr<GraphicBuffer>* out_buffer, Fence* out_fence);
+    Status DetachNextBuffer(std::shared_ptr<GraphicBuffer>* out_buffer, Fence* out_fence,
+                            bool nonblocking = false);
     Status DetachBuffer(s32 slot);
     Status SetBufferCount(s32 count);
     void CancelBuffer(s32 slot, const Fence& fence);
 };
 """ + "\n" + core_methods + "\n" + selected_single + "\n" + selected_count + "\n" + selected + "\n" + selected_attach + "\n" + selected_cancel + r"""
 int main() {
+    // Real selected detach method: a timing poll must return while another
+    // thread owns the queue mutex, without freeing any slot or fence.
+    {
+        BufferQueueCore busy{};
+        BufferQueueProducer poll(busy);
+        auto retained = std::make_shared<GraphicBuffer>(GraphicBuffer{42});
+        busy.slots[0].graphic_buffer = retained;
+        busy.slots[0].fence = Fence{19};
+        std::shared_ptr<GraphicBuffer> output;
+        Fence fence{77};
+        std::atomic<bool> done{};
+        Status result = Status::NoError;
+        std::unique_lock held{busy.mutex};
+        std::thread worker([&] {
+            result = poll.DetachNextBuffer(&output, &fence, true);
+            done.store(true, std::memory_order_release);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!done.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        const bool returned_while_locked = done.load(std::memory_order_acquire);
+        held.unlock();
+        worker.join();
+        assert(returned_while_locked && result == Status::WouldBlock);
+        assert(!output && fence.sequence == 77 && busy.slots[0].graphic_buffer == retained);
+        assert(busy.dequeue_epoch.load() == 0 && poll.event.signals.load() == 0);
+        busy.is_allocating = true;
+        assert(poll.DetachNextBuffer(&output, &fence, true) == Status::WouldBlock);
+        assert(!output && fence.sequence == 77 && busy.slots[0].graphic_buffer == retained);
+        assert(busy.dequeue_epoch.load() == 0 && poll.event.signals.load() == 0);
+        busy.is_allocating = false;
+        assert(poll.DetachNextBuffer(&output, &fence, true) == Status::NoError);
+        assert(output == retained && fence.sequence == 19);
+        assert(busy.dequeue_epoch.load() == 1 && poll.event.signals.load() == 1);
+    }
     // The consumer releases A after the VI2 poll but before attaching B.
     // The old A identity/fence must remain available to DetachNextBuffer.
     {

@@ -91,7 +91,7 @@ active_ctx=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_
 pinned_ctx=V/"sources/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
 assert blob(active_mem)=="6e6994343df4a1e3930495f8fd575c4329bfa8c4"
 assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
-assert blob(active_ctx)=="20390e4148eff5816d3032587d45bc3683bb9ae6"
+assert blob(active_ctx)=="254de143686f19019350175fb161a17dfa11b197"
 assert blob(pinned_ctx)=="ef1f3f2ee83d3d44a571c03f19399dbe0697dd7e"
 
 for needle in (

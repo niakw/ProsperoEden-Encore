@@ -306,6 +306,97 @@ static void VerifyNativeGraphicsCbufBanks(const std::string& prefix) {
     std::puts("NS2 native graphics CBUF bank ABI: PASS");
 }
 
+// Exercise the real indirect accessor for both native stage layouts.
+static void VerifyNativeIndirectCbufSelectors(const std::string& prefix) {
+    using Shader::IR::Opcode;
+    using Shader::IR::Value;
+    const auto emit = [&](Shader::Stage stage, u32 mask, const char* name) {
+        Shader::ObjectPool<Shader::IR::Inst> pool{16};
+        Shader::IR::Block block{pool};
+        Shader::IR::Program program{};
+        program.stage = stage;
+        program.workgroup_size = {1, 1, 1};
+        program.blocks.push_back(&block);
+        program.info.uses_cbuf_indirect = true;
+        program.info.used_indirect_cbuf_types = Shader::IR::Type::U32;
+        program.info.constant_buffer_mask = mask;
+        for (u32 bank = 0; bank < Shader::Info::MAX_INDIRECT_CBUFS; ++bank) {
+            if (!(mask & (1U << bank))) continue;
+            program.info.constant_buffer_descriptors.push_back({bank, 1});
+            program.info.constant_buffer_used_sizes[bank] = 0x10000U;
+        }
+        block.AppendNewInst(Opcode::IAdd32, {Value{u32{0}}, Value{u32{3}}});
+        const Value bank{&block.back()};
+        block.AppendNewInst(Opcode::IAdd32, {Value{u32{0}}, Value{u32{16}}});
+        const Value offset{&block.back()};
+        block.AppendNewInst(Opcode::GetCbufU32, {bank, offset});
+        auto& node = program.syntax_list.emplace_back();
+        node.type = Shader::IR::AbstractSyntaxNode::Type::Block;
+        node.data.block = &block;
+        program.syntax_list.emplace_back().type =
+            Shader::IR::AbstractSyntaxNode::Type::Return;
+        Shader::Profile profile{};
+        profile.supported_spirv = 0x00010500;
+        profile.support_descriptor_aliasing = false;
+        Shader::Backend::Bindings bindings{};
+        std::vector<u32> words;
+        {
+            NativeSpirvCbufBoundsScope scope;
+            words = Shader::Backend::SPIRV::EmitSPIRV(
+                profile, Shader::RuntimeInfo{}, program, bindings);
+        }
+        Require(words.size() > 5 && words[0] == 0x07230203U,
+                "native indirect CBUF module missing");
+        u32 selector{}, default_label{}, seen{}, current_label{};
+        bool guarded_selector = false, default_returns = false;
+        for (size_t i = 5; i < words.size();) {
+            const u32 count = words[i] >> 16;
+            const auto op = static_cast<spv::Op>(words[i] & 0xffffU);
+            Require(count && count <= words.size() - i, "malformed indirect CBUF module");
+            if (op == spv::Op::OpSwitch) {
+                Require(count >= 3 && ((count - 3) % 2 == 0) && !selector,
+                        "unexpected indirect CBUF switch");
+                selector = words[i + 1];
+                default_label = words[i + 2];
+                for (u32 j = 3; j < count; j += 2) {
+                    const u32 literal = words[i + j];
+                    Require(literal < 32 && !(seen & (1U << literal)),
+                            "invalid indirect CBUF case");
+                    seen |= 1U << literal;
+                    Require(words[i + j + 1] != default_label,
+                            "default incorrectly aliases a valid CBUF bank");
+                }
+            } else if (op == spv::Op::OpLabel && count == 2) {
+                current_label = words[i + 1];
+            } else if (op == spv::Op::OpReturnValue && current_label == default_label &&
+                       default_label != 0) {
+                default_returns = true;
+            }
+            i += count;
+        }
+        for (size_t i = 5; i < words.size();) {
+            const u32 count = words[i] >> 16;
+            if ((words[i] & 0xffffU) == static_cast<u32>(spv::Op::OpSelect) &&
+                count == 6 && words[i + 2] == selector)
+                guarded_selector = true;
+            i += count;
+        }
+        Require(selector && seen == mask && guarded_selector && default_returns,
+                "native indirect CBUF selector contract mismatch");
+        std::ofstream file{prefix + "-" + name + ".spv",
+                           std::ios::binary | std::ios::trunc};
+        Require(bool(file), "native indirect CBUF output unavailable");
+        file.write(reinterpret_cast<const char*>(words.data()),
+                   static_cast<std::streamsize>(words.size()*sizeof(u32)));
+        Require(bool(file), "native indirect CBUF output write failed");
+    };
+    emit(Shader::Stage::VertexB, (1U << Shader::Info::MAX_INDIRECT_CBUFS) - 1U,
+         "graphics-indirect-cbuf");
+    emit(Shader::Stage::Compute, (1U << 0) | (1U << 3) | (1U << 7),
+         "compute-indirect-cbuf");
+    std::puts("NS2 native indirect CBUF selector layout: PASS");
+}
+
 // G06: source-executed negative proof for actual native global CAS routing.
 // An SSBO selector beyond the historical 16-bit route mask, a physical
 // CBUF index beyond the 18 bank array, and a missing declared CBUF must
@@ -1171,6 +1262,7 @@ int main(int argc,char** argv) {
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);
+    VerifyNativeIndirectCbufSelectors(argv[1]);
     VerifyRealGlobalCasInvalidDescriptors();
     VerifyRealGlobalCasSpirv(argv[1]);
     VerifyRealFloatCasSpirv(argv[1]);

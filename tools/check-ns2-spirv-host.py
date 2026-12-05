@@ -167,7 +167,8 @@ def main():
     # reaches the actual Maxwell CFG/IR/Sirit loop+conditional dispatch.
     # Validate the executable-structure SPIR-V modules, not only headers or
     # reflected descriptor plans. No PS5 GPU work is submitted here.
-    for mode in ("direct", "dispatcher", "fragment", "merged", "compute", "cbuf0", "cbuf7", "brx"):
+    for mode in ("direct", "dispatcher", "fragment", "merged", "compute", "cbuf0", "cbuf7",
+                 "graphics-cbuf8", "graphics-cbuf17", "brx"):
         path = OUT / f"synthetic-{mode}.spv"
         print(run([validator, "--target-env", "spv1.5", str(path)]).stdout, end="")
         print(f"spirv-val SPIR-V 1.5 {mode}: PASS")

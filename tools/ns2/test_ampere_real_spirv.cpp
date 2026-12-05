@@ -249,6 +249,63 @@ static void VerifyNativeCbufBankRefusal() {
     }
 }
 
+// Native graphics and native QMD3 share the emitter but not the bank ABI.
+static void VerifyNativeGraphicsCbufBanks(const std::string& prefix) {
+    using Shader::IR::Opcode;
+    using Shader::IR::Value;
+    const auto emit = [&](u32 bank, bool reflected, bool accepted) {
+        Shader::ObjectPool<Shader::IR::Inst> pool{16};
+        Shader::IR::Block block{pool};
+        Shader::IR::Program program{};
+        program.stage = Shader::Stage::VertexB;
+        program.blocks.push_back(&block);
+        const u32 reflected_bank = reflected ? bank : 0U;
+        program.info.constant_buffer_mask = 1U << reflected_bank;
+        program.info.constant_buffer_descriptors.push_back({reflected_bank, 1});
+        program.info.constant_buffer_used_sizes[reflected_bank] = 16;
+        program.info.used_constant_buffer_types = Shader::IR::Type::U32;
+        block.AppendNewInst(Opcode::GetCbufU32, {Value{bank}, Value{u32{0}}});
+        auto& node = program.syntax_list.emplace_back();
+        node.type = Shader::IR::AbstractSyntaxNode::Type::Block;
+        node.data.block = &block;
+        program.syntax_list.emplace_back().type =
+            Shader::IR::AbstractSyntaxNode::Type::Return;
+        Shader::Profile profile{};
+        profile.supported_spirv = 0x00010500;
+        Shader::Backend::Bindings bindings{};
+        std::vector<u32> words;
+        bool rejected = false;
+        {
+            NativeSpirvCbufBoundsScope native;
+            try {
+                words = Shader::Backend::SPIRV::EmitSPIRV(
+                    profile, Shader::RuntimeInfo{}, program, bindings);
+            } catch (const std::exception& error) {
+                rejected = std::string{error.what()}.find(
+                    "Native graphics CBUF bank") != std::string::npos;
+                if (!rejected) throw;
+            }
+        }
+        Require(!NativeSpirvCbufBoundsActive(), "graphics CBUF scope leaked");
+        Require(accepted != rejected, "native graphics CBUF bank admission mismatch");
+        if (!accepted) return;
+        Require(words.size() > 5 && words[0] == 0x07230203U,
+                "native graphics CBUF module missing");
+        std::ofstream file{prefix + "-graphics-cbuf" + std::to_string(bank) + ".spv",
+                           std::ios::binary | std::ios::trunc};
+        Require(bool(file), "native graphics CBUF module output unavailable");
+        file.write(reinterpret_cast<const char*>(words.data()),
+                   static_cast<std::streamsize>(words.size()*sizeof(u32)));
+        Require(bool(file), "native graphics CBUF module write failed");
+    };
+    emit(8, true, true);
+    emit(17, true, true);
+    emit(17, false, false);
+    emit(18, false, false);
+    emit(255, false, false);
+    std::puts("NS2 native graphics CBUF bank ABI: PASS");
+}
+
 // G06: source-executed negative proof for actual native global CAS routing.
 // An SSBO selector beyond the historical 16-bit route mask, a physical
 // CBUF index beyond the 18 bank array, and a missing declared CBUF must
@@ -1113,6 +1170,7 @@ int main(int argc,char** argv) {
     Require(argc==2,"missing output prefix");
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
+    VerifyNativeGraphicsCbufBanks(argv[1]);
     VerifyRealGlobalCasInvalidDescriptors();
     VerifyRealGlobalCasSpirv(argv[1]);
     VerifyRealFloatCasSpirv(argv[1]);

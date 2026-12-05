@@ -91,7 +91,7 @@ active_ctx=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_
 pinned_ctx=V/"sources/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
 assert blob(active_mem)=="6e6994343df4a1e3930495f8fd575c4329bfa8c4"
 assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
-assert blob(active_ctx)=="39815d9f92ab5bbacebf72fe89c9f6face510591"
+assert blob(active_ctx)=="20390e4148eff5816d3032587d45bc3683bb9ae6"
 assert blob(pinned_ctx)=="ef1f3f2ee83d3d44a571c03f19399dbe0697dd7e"
 
 for needle in (
@@ -128,6 +128,7 @@ assert "desc.cbuf_offset - info.nvn_buffer_base" in info_header
 assert "info.nvn_buffer_used.test(slot)" in info_header
 assert "IsNvnStorageBufferUsed(info, ssbo)" in ctx_text
 assert "program.stage == Stage::Compute" in ctx_text
+assert "HasCompleteNvnStorageRoutes(info)" in ctx_text
 
 # Reviewed current dual-vertex stage merge: both sets of local descriptor
 # indices must be joined and remapped before dead-code elimination.

@@ -686,6 +686,35 @@ int main() {
                write_plan->HasResolvedGpuBufferBindings());
         assert(Shader::Ampere::NativeQmdGlobalMemoryLayoutMatches(
             stores_only, *write_plan, 64));
+        // Compact reflection positions 0 and 1 map to real NVN slots 1 and 3.
+        auto sparse_global = stores_only;
+        sparse_global.nvn_buffer_used.reset();
+        sparse_global.nvn_buffer_used.set(1);
+        sparse_global.nvn_buffer_used.set(3);
+        sparse_global.storage_buffers_descriptors[0].cbuf_offset = 0x320;
+        sparse_global.storage_buffers_descriptors.push_back({0,0x340,1,true});
+        sparse_global.constant_buffer_used_sizes[0] = 0x350;
+        for (u32 i = 0; i < 4; ++i) {
+            store_memory.words[0x320/sizeof(u32) + i] = memory.words[i];
+            store_memory.words[0x340/sizeof(u32) + i] = memory.words[i];
+        }
+        store_memory.words[0x340/sizeof(u32)] += 0x1000U;
+        const auto sparse_global_plan = store_env.BuildResourcePlan(sparse_global);
+        assert(sparse_global_plan && sparse_global_plan->storage_buffers.size() == 2);
+        assert(sparse_global_plan->storage_buffers[0].gpu_address + 0x1000U ==
+               sparse_global_plan->storage_buffers[1].gpu_address);
+        assert(Shader::Ampere::NativeQmdGlobalMemoryLayoutMatches(
+            sparse_global, *sparse_global_plan, 64));
+        auto short_global_bank = *sparse_global_plan;
+        short_global_bank.uniform_buffers[0].bytes = 0x34f;
+        assert(!Shader::Ampere::NativeQmdGlobalMemoryLayoutMatches(
+            sparse_global, short_global_bank, 64));
+        auto missing_global_route = sparse_global;
+        missing_global_route.nvn_buffer_used.set(2);
+        assert(!store_env.BuildResourcePlan(missing_global_route));
+        auto duplicate_global_route = sparse_global;
+        duplicate_global_route.storage_buffers_descriptors[1].cbuf_offset = 0x320;
+        assert(!store_env.BuildResourcePlan(duplicate_global_route));
         auto not_writable = *write_plan;
         not_writable.storage_buffers[0].is_written = false;
         assert(!Shader::Ampere::NativeQmdGlobalMemoryLayoutMatches(

@@ -276,6 +276,7 @@ static void VerifyRealGlobalCasInvalidDescriptors() {
         info.uses_global_memory=true;
         info.uses_int64=true;
         info.used_storage_buffer_types=Shader::IR::Type::U32;
+        info.nvn_buffer_base=0x100U;
         info.nvn_buffer_used[0]=used;
         for(u32 i=0;i<count;++i)
             info.storage_buffers_descriptors.push_back(
@@ -341,7 +342,10 @@ static void VerifyRealGlobalCasSpirv(const std::string& prefix) {
         Shader::IR::Type::U32 | Shader::IR::Type::U32x2;
     info.constant_buffer_descriptors.push_back({.index=0,.count=1});
     info.constant_buffer_used_sizes[0]=0x110;
-    info.nvn_buffer_used[0]=true;
+    // A compact binding at position 0 can represent guest slot 1.
+    // Keep the existing Vulkan fixture's CBUF record at byte 0x100.
+    info.nvn_buffer_base=0xf0U;
+    info.nvn_buffer_used[1]=true;
     info.storage_buffers_descriptors.push_back(
         {.cbuf_index=0,.cbuf_offset=0x100U,.count=1,.is_written=true});
     Shader::Profile profile{};

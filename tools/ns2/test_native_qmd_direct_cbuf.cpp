@@ -514,14 +514,24 @@ int main() {
         auto gaps = missing_pin;
         gaps.nvn_buffer_used.reset();
         gaps.nvn_buffer_used.set(1);
-        assert(!NormalizeNativeQmdGlobalStoreOnlyInfo(gaps, 1));
-        assert(gaps.storage_buffers_descriptors.empty());
-        gaps.nvn_buffer_used.set(0);
-        gaps.nvn_buffer_used.set(3); // Deliberate hole at slot 2.
-        assert(!NormalizeNativeQmdGlobalStoreOnlyInfo(gaps, 1));
-        assert(gaps.storage_buffers_descriptors.empty());
-        gaps.nvn_buffer_used.reset();
-        assert(!NormalizeNativeQmdGlobalStoreOnlyInfo(gaps, 1));
+        gaps.nvn_buffer_used.set(3);
+        assert(NormalizeNativeQmdGlobalStoreOnlyInfo(gaps, 1));
+        assert(gaps.storage_buffers_descriptors.size() == 2);
+        assert(gaps.storage_buffers_descriptors[0].cbuf_offset == 0x320U);
+        assert(gaps.storage_buffers_descriptors[1].cbuf_offset == 0x340U);
+        assert(gaps.constant_buffer_used_sizes[0] == 0x350U);
+        assert(Shader::HasCompleteNvnStorageRoutes(gaps));
+        auto absent_route = gaps;
+        absent_route.storage_buffers_descriptors.pop_back();
+        assert(!Shader::HasCompleteNvnStorageRoutes(absent_route));
+        auto duplicate_route = gaps;
+        duplicate_route.storage_buffers_descriptors.push_back(
+            duplicate_route.storage_buffers_descriptors[0]);
+        assert(!Shader::HasCompleteNvnStorageRoutes(duplicate_route));
+        auto empty_routes = missing_pin;
+        empty_routes.nvn_buffer_used.reset();
+        assert(!NormalizeNativeQmdGlobalStoreOnlyInfo(empty_routes, 1));
+        assert(empty_routes.storage_buffers_descriptors.empty());
         auto collision = missing_pin;
         collision.storage_buffers_descriptors.push_back({0, 0x310, 1, true});
         assert(!NormalizeNativeQmdGlobalStoreOnlyInfo(collision, 1));

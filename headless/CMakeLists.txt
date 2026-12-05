@@ -5479,6 +5479,51 @@ if(PS5_NATIVE)
     message(STATUS "Encore final native GPU/BCAT source owners verified")
 endif()
 
+# The Linux qualification renderer uses the same maintained native Ampere
+# capture/lowering units as the PS5 build, not a Maxwell-only shader reader.
+# Keep the portable Vulkan builder/WSI and the native PS5 ABI independent.
+if(EDEN_HOST_VULKAN AND NOT PS5_NATIVE)
+    set(eden_host_ampere_root "${PORT_ROOT}/vendor/encore-active/eden/src")
+    get_target_property(eden_host_shader_units shader_recompiler SOURCES)
+    foreach(eden_host_ampere_unit IN ITEMS probe lower_bridge maxwell_image
+            capture translation_cache maxwell_environment ir_bridge)
+        set(eden_host_ampere_relative "frontend/ampere/${eden_host_ampere_unit}.cpp")
+        set(eden_host_ampere_source
+            "${eden_host_ampere_root}/shader_recompiler/${eden_host_ampere_relative}")
+        if(NOT EXISTS "${eden_host_ampere_source}")
+            message(FATAL_ERROR "Missing portable native shader owner: ${eden_host_ampere_relative}")
+        endif()
+        foreach(eden_host_existing IN LISTS eden_host_shader_units)
+            if(eden_host_existing MATCHES "(^|/)${eden_host_ampere_relative}$")
+                message(FATAL_ERROR "Duplicate portable native shader owner: ${eden_host_existing}")
+            endif()
+        endforeach()
+        target_sources(shader_recompiler PRIVATE "${eden_host_ampere_source}")
+    endforeach()
+    get_target_property(eden_host_video_units video_core SOURCES)
+    set(eden_host_pipeline_relative "renderer_vulkan/vk_pipeline_cache.cpp")
+    if(NOT eden_host_pipeline_relative IN_LIST eden_host_video_units)
+        message(FATAL_ERROR "Portable Vulkan pipeline owner changed")
+    endif()
+    set(eden_host_pipeline_source
+        "${eden_host_ampere_root}/video_core/${eden_host_pipeline_relative}")
+    set(eden_host_capture_source
+        "${eden_host_ampere_root}/video_core/native_shader_capture.cpp")
+    if(NOT EXISTS "${eden_host_pipeline_source}" OR NOT EXISTS "${eden_host_capture_source}")
+        message(FATAL_ERROR "Missing maintained portable graphics shader owners")
+    endif()
+    foreach(eden_host_existing IN LISTS eden_host_video_units)
+        if(eden_host_existing MATCHES "(^|/)native_shader_capture[.]cpp$")
+            message(FATAL_ERROR "Duplicate portable native GMMU capture")
+        endif()
+    endforeach()
+    list(REMOVE_ITEM eden_host_video_units "${eden_host_pipeline_relative}")
+    list(APPEND eden_host_video_units "${eden_host_pipeline_source}" "${eden_host_capture_source}")
+    set_property(TARGET video_core PROPERTY SOURCES "${eden_host_video_units}")
+    set_property(SOURCE "${eden_host_pipeline_source}" "${eden_host_capture_source}"
+        TARGET_DIRECTORY video_core APPEND PROPERTY COMPILE_DEFINITIONS EDEN_HOST_VULKAN=1)
+endif()
+
 # TestBench graphical stage receipts are enabled only on the canonical Linux
 # runtime. Select the actual translation units rather than instrumenting the
 # native PS5 renderer or enabling a second runtime path.

@@ -938,7 +938,8 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
         f.image_format = format;
         f.image_view_format = format;
         f.image =
-            CreateWrappedImage(memory_allocator, VkExtent2D{layout.width, layout.height}, format);
+            CreateWrappedImage(memory_allocator, VkExtent2D{layout.width, layout.height}, format,
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         f.image_view = CreateWrappedImageView(device, f.image, format);
         f.framebuffer = blit_capture.CreateFramebuffer(device, layout, *f.image_view, format);
         return f;
@@ -1023,7 +1024,8 @@ void RendererVulkan::RenderAppletCaptureLayer(
         capture.height = CaptureImageSize.height;
         capture.image_format = CaptureFormat;
         capture.image_view_format = CaptureFormat;
-        capture.image = CreateWrappedImage(memory_allocator, CaptureImageSize, CaptureFormat);
+        capture.image = CreateWrappedImage(memory_allocator, CaptureImageSize, CaptureFormat,
+                                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
         capture.image_view = CreateWrappedImageView(device, capture.image, CaptureFormat);
         capture.framebuffer = blit_applet.CreateFramebuffer(device,
             VideoCore::Capture::Layout, *capture.image_view, CaptureFormat);

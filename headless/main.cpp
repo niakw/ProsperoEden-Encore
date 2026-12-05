@@ -1603,6 +1603,10 @@ int main(int argc, char** argv) {
 #elif defined(EDEN_HOST_VULKAN)
         Settings::values.renderer_backend = host_vulkan ? Settings::RendererBackend::Vulkan :
                                                           Settings::RendererBackend::Null;
+        // Reuse the existing shader-dump owner only for isolated host diagnostics.
+        // The native PS5 path and ordinary Linux observations remain unchanged.
+        Settings::values.gpu_log_shader_dumps.SetValue(
+            host_vulkan && std::getenv("EDEN_HOST_SPIRV_DUMP") != nullptr);
 #else
         Settings::values.renderer_backend = Settings::RendererBackend::Null;
 #endif

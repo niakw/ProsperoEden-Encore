@@ -9,6 +9,12 @@ native = native_path.read_text()
 begin = native.index("void RasterizerVulkan::InnerInvalidation(")
 end = native.index("\nbool RasterizerVulkan::OnCPUWrite(", begin)
 method = native[begin:end]
+portable = native_path.with_name("vk_rasterizer.cpp").read_text()
+portable_begin = portable.index("void RasterizerVulkan::InnerInvalidation(")
+portable_end = portable.index("\nbool RasterizerVulkan::OnCPUWrite(", portable_begin)
+portable_method = portable[portable_begin:portable_end]
+assert portable_method.count("buffer_cache.ClaimCpuWrites(sequences);") == 1
+assert portable_method.index("texture_cache.WriteMemory") < portable_method.index("buffer_cache.ClaimCpuWrites(sequences);") < portable_method.index("buffer_cache.WriteMemory") < portable_method.index("query_cache.InvalidateRegion")
 assert "bool buffer_may_overlap = false;" in method
 assert "if (texture_may_overlap && buffer_may_overlap) break;" in method
 preflight = method.split("bool texture_may_overlap = false;", 1)[1].split("if (texture_may_overlap) {", 1)[0]

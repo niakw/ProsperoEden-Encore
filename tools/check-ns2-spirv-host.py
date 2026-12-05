@@ -213,6 +213,9 @@ def main():
         for env in ("spv1.5", "vulkan1.2"):
             run([validator, "--target-env", env, str(OUT / f"synthetic-surface-{mode}.spv")])
             print(f"REAL_NATIVE_FORMATTED_SURFACE_VALIDATED {mode} {env}", flush=True)
+    for env in ("spv1.5", "vulkan1.2"):
+        run([validator, "--target-env", env, str(OUT / "synthetic-late-sampled-budget.spv")])
+        print(f"REAL_FINAL_SAMPLED_BUDGET_SPIRV_VALIDATED {env}", flush=True)
     # G07: real native image-buffer reads are committed to an SSBO and
     # verified with Vulkan host dispatch + a completion fence (not PS5).
     g07_module = OUT / "synthetic-g07-texel-ssbo.spv"

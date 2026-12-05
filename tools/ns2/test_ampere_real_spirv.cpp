@@ -24,6 +24,7 @@
 #include "core/hle/service/nvdrv/devices/native_gpu_process_registry.h"
 #include "shader_recompiler/frontend/ampere/ir_bridge.h"
 #include "shader_recompiler/host_translate_info.h"
+#include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/runtime_info.h"
 
@@ -1386,6 +1387,108 @@ static void VerifyNativeFormattedSurface(const std::string& prefix) {
     std::puts("REAL_NATIVE_FORMATTED_SURFACE_MODULES_EMITTED");
 }
 
+// Exercise the real late IR budget pass on multiple reflected programs.
+static void VerifyFinalSampledBudget(const std::string& prefix) {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    ObjectPool<IR::Inst> pool{32};
+    IR::Block block{pool};
+    IR::Program first{}, second{};
+    first.stage = Stage::Compute;
+    first.workgroup_size = {1, 1, 1};
+    first.blocks.push_back(&block);
+    first.post_order_blocks.push_back(&block);
+    auto& node = first.syntax_list.emplace_back();
+    node.type = IR::AbstractSyntaxNode::Type::Block;
+    node.data.block = &block;
+    first.syntax_list.emplace_back().type = IR::AbstractSyntaxNode::Type::Return;
+    second.stage = Stage::Fragment;
+    const auto add = [](Info& info, u32 count, u32 offset) {
+        TextureDescriptor desc{};
+        desc.type = TextureType::Color2D;
+        desc.count = count;
+        desc.cbuf_offset = offset;
+        desc.size_shift = 2;
+        info.texture_descriptors.push_back(desc);
+    };
+    add(first.info, 9, 0);
+    add(first.info, 3, 64);
+    add(second.info, 8, 0);
+    add(second.info, 1, 64);
+    TextureBufferDescriptor texel{};
+    texel.count = 2;
+    second.info.texture_buffer_descriptors.push_back(texel);
+    first.info.storage_buffers_descriptors.push_back({0, 0, 1, false});
+    first.info.used_storage_buffer_types = IR::Type::U32;
+    block.AppendNewInst(Opcode::LoadStorage32, {Value{0U}, Value{0U}});
+    const Value runtime_index{&block.back()};
+    block.AppendNewInst(Opcode::CompositeConstructU32x2, {Value{0U}, Value{0U}});
+    const Value coords{&block.back()};
+    const auto fetch = [&](u32 index) {
+        block.AppendNewInst(Opcode::ImageFetch,
+                            {runtime_index, coords, Value{}, Value{0U}, Value{}});
+        IR::TextureInstInfo flags{};
+        flags.type.Assign(TextureType::Color2D);
+        flags.descriptor_index.Assign(index);
+        block.back().SetFlags(flags);
+        return &block.back();
+    };
+    auto* a = fetch(0);
+    auto* b = fetch(1);
+    // Pre-existing bounds are part of the production texture pass contract.
+    // The test uses an explicit literal for the unshrunk second descriptor.
+    b->SetArg(0, Value{2U});
+    HostTranslateInfo host{};
+    host.max_per_stage_descriptor_samplers = 16;
+    host.max_per_stage_descriptor_sampled_images = 16;
+    host.max_per_stage_resources = 16;
+    host.max_descriptor_set_samplers = 12;
+    host.max_descriptor_set_sampled_images = 14;
+    const std::array programs{&first, &second};
+    Optimization::LimitPipelineSampledTextureArrays(programs, host);
+    Require(first.info.texture_descriptors[0].count == 4 &&
+            first.info.texture_descriptors[1].count == 3 &&
+            second.info.texture_descriptors[0].count == 4 &&
+            second.info.texture_descriptors[1].count == 1 &&
+            second.info.texture_buffer_descriptors[0].count == 2,
+            "late budget failed to preserve small arrays and fixed descriptors");
+    Require(a->Arg(0).InstRecursive()->GetOpcode() == Opcode::UMin32 &&
+            a->Arg(0).InstRecursive()->Arg(1).U32() == 3 &&
+            b->Arg(0).IsImmediate() && b->Arg(0).U32() == 2,
+            "late budget failed to rewrite actual sampled array consumer");
+    Profile profile{};
+    profile.supported_spirv = 0x00010500;
+    profile.unified_descriptor_binding = true;
+    profile.support_descriptor_aliasing = true;
+    profile.support_sampled_image_array_nonuniform_indexing = true;
+    Backend::Bindings bindings{};
+    NativeSpirvCbufBoundsScope native_bounds;
+    const auto words = Backend::SPIRV::EmitSPIRV(profile, RuntimeInfo{}, first, bindings);
+    Require(words.size() > 5 && words[0] == 0x07230203U, "late budget SPIR-V missing");
+    std::ofstream file{prefix + "-late-sampled-budget.spv", std::ios::binary | std::ios::trunc};
+    file.write(reinterpret_cast<const char*>(words.data()),
+               static_cast<std::streamsize>(words.size() * sizeof(u32)));
+    Require(bool(file), "late budget export failed");
+    host.max_descriptor_set_samplers = 4;
+    host.max_descriptor_set_sampled_images = 6;
+    Optimization::LimitPipelineSampledTextureArrays(programs, host);
+    Require(a->Arg(0).IsEmpty() && b->Arg(0).IsEmpty() &&
+            first.info.texture_descriptors[0].count == 1 &&
+            first.info.texture_descriptors[1].count == 1,
+            "late budget singleton consumers retain stale array indices");
+    host.max_descriptor_set_samplers = 3;
+    bool refused{};
+    try {
+        Optimization::LimitPipelineSampledTextureArrays(programs, host);
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    Require(refused && second.info.texture_buffer_descriptors[0].count == 2,
+            "late budget silently discarded fixed resources");
+    std::puts("REAL_FINAL_SAMPLED_BUDGET_IR_PASS");
+}
+
 int main(int argc,char** argv) {
     Require(argc==2,"missing output prefix");
     CheckNativeQmdIndirectCbufIR();
@@ -1401,6 +1504,7 @@ int main(int argc,char** argv) {
     VerifyNativeTexelSsboSpirv(argv[1]);
     VerifyNativeByteAddressedStore(argv[1]);
     VerifyNativeFormattedSurface(argv[1]);
+    VerifyFinalSampledBudget(argv[1]);
     VerifyRealTransformFeedbackSpirv(argv[1]);
     VerifyRealTessPatchSpirv(argv[1]);
     std::array<u8,0x50> header{};

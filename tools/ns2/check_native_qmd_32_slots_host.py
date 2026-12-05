@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""P0.2: real native 32-slot QMD3->Vulkan staging host witness.
+"""P0.2: real native 64-slot QMD3->Vulkan staging host witness.
 
-Compiles/runs the maintained QMD3 environment fixture; it tests 32 real
-descriptor records, strict refusal of 33, last-slot unmap, and rollback.
+Compiles/runs the maintained QMD3 environment fixture; it tests 64 real
+descriptor records, strict refusal of 65, last-slot unmap, and rollback.
 No PS5 SDK, CMake build, Vulkan device or console needed.
 """
 from pathlib import Path
@@ -14,19 +14,21 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 fixture = ROOT / "tools/ns2/test_native_qmd_compute_environment.cpp"
 source = fixture.read_text()
-assert "wide_info.storage_buffers_descriptors.push_back({0,0,32,true});" in source
-assert "wide->storage_buffers.size() == 32" in source
-assert "wide_info.storage_buffers_descriptors[0].count = 33;" in source
+assert "wide_info.storage_buffers_descriptors.push_back({0,0,64,true});" in source
+assert "wide->storage_buffers.size() == 64" in source
+assert "wide_info.storage_buffers_descriptors[0].count = 65;" in source
 assert "forged.storage_buffers.push_back(forged.storage_buffers.back());" in source
-assert "wide_bindings == 31 && rollback_count == 1" in source
+assert "wide_bindings == 63 && rollback_count == 1" in source
 assert "wide_bindings == 0 && rollback_count == 1" in source
 
 native = (ROOT / "vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h").read_text()
 vulkan = (ROOT / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pipeline_cost.cpp").read_text()
 legacy = (ROOT / "vendor/sources/eden/src/video_core/buffer_cache/buffer_cache_base.h").read_text()
 selected = (ROOT / "vendor/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h").read_text()
-assert "storage_buffers.size() > 32" in native
-assert "desc.count > 32 - result.storage_buffers.size()" in native
+assert "storage_buffers.size() > kNativeQmdStorageSlots" in native
+assert "desc.count > kNativeQmdStorageSlots - result.storage_buffers.size()" in native
+assert "std::array<Mapping, 8 + kNativeQmdStorageSlots> bound{};" in native
+assert "snapshot.count == 65" in source
 assert "bool ComputePipeline::ConfigureNative(" in vulkan
 native_method = vulkan.split("bool ComputePipeline::ConfigureNative(",1)[1]
 assert "resources.StageVulkanBufferBindings(" in native_method
@@ -57,7 +59,7 @@ for compiler in ("clang++", "g++"):
     binary = shutil.which(compiler)
     assert binary, f"Missing compiler: {compiler}"
     for optimization in ("-O0", "-O2"):
-        output = build / f"p02-qmd32-{compiler.replace('+','p')}-{optimization[1:]}"
+        output = build / f"p02-qmd64-{compiler.replace('+','p')}-{optimization[1:]}"
         cmd = [
             binary, "-std=c++20", optimization,
             "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
@@ -71,5 +73,5 @@ for compiler in ("clang++", "g++"):
                                 env=environment, timeout=90)
         assert result.returncode == 0, (
             compiler, optimization, result.stdout[-2000:], result.stderr[-4000:])
-        print(f"P0_2_QMD32_REAL_STAGING_PASS {compiler} {optimization}", flush=True)
-print("P0_2_QMD32_SHARED_ABI_PASS valid=32 refused=33 owner=ObtainBuffer selected=32 pinned_snapshot=16")
+        print(f"P0_2_QMD64_REAL_STAGING_PASS {compiler} {optimization}", flush=True)
+print("P0_2_QMD64_SHARED_ABI_PASS valid=64 refused=65 owner=ObtainBuffer selected=64 snapshot_capacity=72")

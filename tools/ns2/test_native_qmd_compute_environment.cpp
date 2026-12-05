@@ -1164,22 +1164,22 @@ int main() {
     assert(array_binds == 2);
     // Native QMD3 stages the COMPLETE flattened list directly into the
     // maintained Vulkan buffer owner through ObtainBuffer. It does NOT
-    // index the legacy NS1 BufferCacheChannelInfo 16-slot SSBO array.
+    // index the legacy NS1 BufferCacheChannelInfo SSBO array.
     // Prove the actual BuildResourcePlan + StageVulkanBufferBindings
-    // handling of slot 16 and the last valid slot 31, with strict rejection
-    // of 33 descriptors and one-shot rollback on a late bind failure.
+    // handling of slots 16, 32 and 63, with strict rejection
+    // of 65 descriptors and one-shot rollback on a late bind failure.
     {
         auto wide_launch = array_launch;
-        wide_launch.constant_buffers[0].size = 32 * 16;
+        wide_launch.constant_buffers[0].size = 64 * 16;
         auto wide_info = array_info;
-        wide_info.constant_buffer_used_sizes[0] = 32 * 16;
+        wide_info.constant_buffer_used_sizes[0] = 64 * 16;
         wide_info.storage_buffers_descriptors.clear();
-        wide_info.storage_buffers_descriptors.push_back({0,0,32,true});
+        wide_info.storage_buffers_descriptors.push_back({0,0,64,true});
         auto wide_memory = memory;
         wide_memory.words.fill(0);
-        wide_memory.accessible_bytes = 32 * 16;
+        wide_memory.accessible_bytes = 64 * 16;
         constexpr u64 guest_prefix = u64{0x10000} << 32;
-        for (u32 index = 0; index < 32; ++index) {
+        for (u32 index = 0; index < 64; ++index) {
             wide_memory.words[index * 4 + 0] = 0x12345000U + index * 0x1000;
             wide_memory.words[index * 4 + 1] = 0x10000U;
             wide_memory.words[index * 4 + 2] = 0x40;
@@ -1189,24 +1189,35 @@ int main() {
             wide_launch, Read, &wide_memory, std::make_unique<TextureMetadata>()};
         const auto wide = wide_env.BuildResourcePlan(wide_info);
         assert(wide && wide->HasResolvedBufferBindings() &&
-               wide->storage_buffers.size() == 32);
+               wide->storage_buffers.size() == 64);
+        // Physical capture must retain all 65 buffers (one CBUF + 64 SSBOs).
+        Shader::Ampere::NativeQmdPhysicalBufferSnapshot snapshot{};
+        const auto physical = [](u64 address) -> std::optional<u64> {
+            return address;
+        };
+        assert(snapshot.Capture(*wide, physical));
+        assert(snapshot.count == 65 && snapshot.Matches(*wide, physical));
+        assert(!snapshot.Matches(*wide, [&](u64 address) -> std::optional<u64> {
+            const u64 last = guest_prefix + 0x12345000U + u64{63} * 0x1000;
+            return address == last ? std::nullopt : std::optional<u64>{address};
+        }));
         const auto all_mapped = [](u64, u32) { return true; };
         unsigned mapped_count{};
         assert(wide->ValidateGpuBufferMappings([&](u64 address,u32 bytes) {
             ++mapped_count;
-            return bytes == (mapped_count == 1 ? 32U*16U : 0x40U) &&
+            return bytes == (mapped_count == 1 ? 64U*16U : 0x40U) &&
                    address == (mapped_count == 1
                        ? wide_memory.address
                        : guest_prefix + 0x12345000U +
                          u64{mapped_count - 2} * 0x1000);
         }));
-        assert(mapped_count == 33);
+        assert(mapped_count == 65);
         unsigned wide_bindings{}, rollback_count{};
         const auto uniform_ok = [](u32 index,u32 bank,u64 addr,u32 bytes) {
-            return index == 0 && bank == 0 && addr != 0 && bytes == 32*16;
+            return index == 0 && bank == 0 && addr != 0 && bytes == 64*16;
         };
         const auto storage_ok = [&](u32 index,u64 addr,u32 bytes,bool written) {
-            assert(index == wide_bindings && index < 32 &&
+            assert(index == wide_bindings && index < 64 &&
                    addr == guest_prefix + 0x12345000U +
                            u64{index} * 0x1000 &&
                    bytes == 0x40 && written);
@@ -1216,16 +1227,16 @@ int main() {
         const auto rollback = [&] { ++rollback_count; };
         assert(wide->StageVulkanBufferBindings(
             all_mapped, uniform_ok, storage_ok, rollback));
-        assert(wide_bindings == 32 && rollback_count == 0);
+        assert(wide_bindings == 64 && rollback_count == 0);
         wide_bindings = 0;
         assert(!wide->StageVulkanBufferBindings(
             all_mapped, uniform_ok,
             [&](u32 index,u64 addr,u32 bytes,bool written) {
-                if (index == 31) return false;
+                if (index == 63) return false;
                 return storage_ok(index,addr,bytes,written);
             }, rollback));
-        assert(wide_bindings == 31 && rollback_count == 1);
-        // A detached plan cannot bypass the hard 32-slot admission.
+        assert(wide_bindings == 63 && rollback_count == 1);
+        // A detached plan cannot bypass the hard 64-slot admission.
         auto forged = *wide;
         forged.storage_buffers.push_back(forged.storage_buffers.back());
         assert(!forged.HasResolvedBufferBindings() &&
@@ -1238,11 +1249,11 @@ int main() {
         assert(!wide->StageVulkanBufferBindings(
             [&](u64 address,u32) {
                 return address != guest_prefix + 0x12345000U +
-                                  u64{31} * 0x1000;
+                                  u64{63} * 0x1000;
             }, uniform_ok, storage_ok, rollback));
         assert(wide_bindings == 0 && rollback_count == 1);
-        // A 33rd reflected record is beyond QMD3's 32-slot budget.
-        wide_info.storage_buffers_descriptors[0].count = 33;
+        // A 65th reflected record is beyond the shared reflection budget.
+        wide_info.storage_buffers_descriptors[0].count = 65;
         assert(!wide_env.BuildResourcePlan(wide_info));
     }
     auto short_launch = array_launch;
@@ -1251,7 +1262,7 @@ int main() {
         short_launch,Read,&memory,std::make_unique<TextureMetadata>()};
     array_info.constant_buffer_used_sizes[0] = 16;
     assert(!short_env.BuildResourcePlan(array_info));
-    array_info.storage_buffers_descriptors[0].count = 33;
+    array_info.storage_buffers_descriptors[0].count = 65;
     assert(!array_env.BuildResourcePlan(array_info));
     memory.words = {0x12345000U,0x10000U,0x40U,0U};
     memory.words[3]=1;

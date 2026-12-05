@@ -80,6 +80,7 @@ def main():
         "frontend/maxwell/translate/impl/internal_stage_buffer_entry_read.cpp",
         "frontend/maxwell/translate_program.cpp",
         "ir_opt/collect_shader_info_pass.cpp",
+        "ir_opt/constant_propagation_pass.cpp",
     )
     for name in mesh_owners:
         if name in native_owners:

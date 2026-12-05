@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <initializer_list>
 #include <memory>
 #include <string>
 #include <spirv/unified1/spirv.hpp>
@@ -1489,8 +1490,45 @@ static void VerifyFinalSampledBudget(const std::string& prefix) {
     std::puts("REAL_FINAL_SAMPLED_BUDGET_IR_PASS");
 }
 
+// Run the actual selected constant propagation pass on guest bitfield IR.
+// Shared NS1/NS2 compiler semantics; no copied arithmetic model.
+static void VerifyConstantFoldImmediates() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    const auto check = [](Opcode op, std::initializer_list<Value> args, u32 expected) {
+        ObjectPool<IR::Inst> pool{32};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        block.AppendNewInst(op, args);
+        const Value result{&block.back()};
+        SyntheticSource env;
+        Optimization::ConstantPropagationPass(env, program);
+        const auto folded = result.Resolve();
+        Require(folded.IsImmediate() && folded.U32() == expected,
+                "guest immediate bitfield/shift constant folding mismatch");
+    };
+    check(Opcode::BitFieldInsert, {Value{0U}, Value{0xffffffffU}, Value{8U}, Value{4U}}, 0xf00U);
+    check(Opcode::BitFieldInsert, {Value{0x12345678U}, Value{0xffffffffU}, Value{12U}, Value{0U}}, 0x12345678U);
+    check(Opcode::BitFieldInsert, {Value{0x12345678U}, Value{0x9abcdef0U}, Value{0U}, Value{32U}}, 0x9abcdef0U);
+    check(Opcode::BitFieldInsert, {Value{0x12345678U}, Value{0xffffffffU}, Value{32U}, Value{8U}}, 0x12345678U);
+    check(Opcode::BitFieldInsert, {Value{0U}, Value{0xffffffffU}, Value{28U}, Value{8U}}, 0xf0000000U);
+    check(Opcode::BitFieldUExtract, {Value{0xabcd1234U}, Value{28U}, Value{8U}}, 0xaU);
+    check(Opcode::BitFieldUExtract, {Value{0xabcd1234U}, Value{32U}, Value{4U}}, 0U);
+    check(Opcode::BitFieldUExtract, {Value{0xabcd1234U}, Value{0U}, Value{40U}}, 0xabcd1234U);
+    check(Opcode::BitFieldSExtract, {Value{0x80000000U}, Value{28U}, Value{8U}}, 0xfffffff8U);
+    check(Opcode::BitFieldSExtract, {Value{0xffffffffU}, Value{4U}, Value{0U}}, 0U);
+    check(Opcode::BitFieldSExtract, {Value{0x80000000U}, Value{32U}, Value{4U}}, 0xffffffffU);
+    check(Opcode::ShiftRightArithmetic32, {Value{0x80000000U}, Value{0xfffffff0U}}, 0xffffffffU);
+    check(Opcode::ShiftRightArithmetic32, {Value{0x7fffffffU}, Value{40U}}, 0U);
+    std::puts("REAL_GUEST_CONSTANT_FOLD_IMMEDIATES_PASS");
+}
+
 int main(int argc,char** argv) {
     Require(argc==2,"missing output prefix");
+    VerifyConstantFoldImmediates();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);

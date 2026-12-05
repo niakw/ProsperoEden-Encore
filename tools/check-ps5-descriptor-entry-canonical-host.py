@@ -106,3 +106,95 @@ with tempfile.TemporaryDirectory(prefix="encore-descriptor-entry-canonical-") as
             # not enforced on the unchanged non-native path.
             pass
 print("DESCRIPTOR_ENTRY_CANONICAL_HOST_PASS byte_stable=4 copy_stable=4 native_writers=5 nonbuffer_semantics=1")
+
+
+# Compile the actual queue count accessor and all three maintained admission
+# guards. Check that the guard precedes descriptor consumption in each owner.
+count_start = header.index("    [[nodiscard]] size_t UpdateCount()")
+count_end = header.index("\n    }", count_start) + len("\n    }")
+count_method = header[count_start:count_end]
+owner_dir = root / "vendor/encore-active/eden/src/video_core/renderer_vulkan"
+guards = {}
+for filename, expected in (
+    ("vk_graphics_pipeline.cpp", 1), ("vk_graphics_pipeline_cost.cpp", 1),
+    ("vk_compute_pipeline.cpp", 1), ("vk_compute_pipeline_cost.cpp", 2),
+):
+    text = (owner_dir / filename).read_text()
+    anchor = "    if (guest_descriptor_queue.UpdateCount() != num_descriptor_entries) {"
+    assert text.count(anchor) == expected, filename
+    start = 0
+    for _ in range(expected):
+        start = text.index(anchor, start)
+        end = text.index("\n    }", start) + len("\n    }")
+        block = text[start:end]
+        label = block.split('LOG_CRITICAL(Render_Vulkan, "', 1)[1].split(" descriptor count mismatch", 1)[0]
+        if label in guards:
+            assert block == guards[label], filename
+        guards[label] = block
+        assert end < text.index("guest_descriptor_queue.UpdateData()", end)
+        start = end
+assert set(guards) == {"Graphics", "Compute", "Native compute"}
+count_cpp = r"""
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+using std::size_t;
+using DescriptorUpdateEntry=std::uint64_t;
+struct Queue {
+    DescriptorUpdateEntry storage[32]{};
+    DescriptorUpdateEntry* payload_cursor{storage};
+    const DescriptorUpdateEntry* upload_start{storage};
+__COUNT__
+    void Acquire(size_t offset) { payload_cursor=storage+offset; upload_start=payload_cursor; }
+    void Append(size_t count) { payload_cursor+=count; }
+};
+#define LOG_CRITICAL(...) (++errors)
+struct Probe {
+    Queue guest_descriptor_queue;
+    size_t num_descriptor_entries{};
+    unsigned errors{}, consumed{};
+    bool Graphics() {
+__GRAPHICS__
+        ++consumed; return true;
+    }
+    bool Compute() {
+__COMPUTE__
+        ++consumed; return true;
+    }
+    bool NativeCompute() {
+__NATIVE__
+        ++consumed; return true;
+    }
+};
+int main(){
+    using Method=bool (Probe::*)();
+    for (Method method : {&Probe::Graphics,&Probe::Compute,&Probe::NativeCompute}) {
+        Probe p;
+        p.guest_descriptor_queue.Acquire(5);
+        assert((p.*method)());
+        p.num_descriptor_entries=3;
+        assert(!(p.*method)());
+        p.guest_descriptor_queue.Append(2);
+        assert(!(p.*method)());
+        p.guest_descriptor_queue.Append(1);
+        assert((p.*method)());
+        p.guest_descriptor_queue.Append(1);
+        assert(!(p.*method)());
+        p.guest_descriptor_queue.Acquire(12);
+        p.guest_descriptor_queue.Append(3);
+        assert((p.*method)());
+        assert(p.errors==3 && p.consumed==3);
+    }
+}
+""".replace("__COUNT__",count_method).replace("__GRAPHICS__",guards["Graphics"]).replace("__COMPUTE__",guards["Compute"]).replace("__NATIVE__",guards["Native compute"])
+count_cpp = count_cpp.replace("#include <cstdint>", "#include <cstdint>\n#include <initializer_list>")
+with tempfile.TemporaryDirectory(prefix="encore-descriptor-count-") as tmp:
+    source=Path(tmp)/"count.cpp"
+    source.write_text(count_cpp)
+    for opt in ("-O0","-O2"):
+        exe=Path(tmp)/("count"+opt[1:])
+        subprocess.run([cc,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                        "-fsanitize=address,undefined","-fno-sanitize-recover=all",
+                        str(source),"-o",str(exe)],check=True,timeout=45)
+        subprocess.run([str(exe)],check=True,timeout=20)
+print("DESCRIPTOR_COUNT_CONTRACT_PASS owners=4 consumers=5 scenarios=18 O0_O2=1 gpu_execution=0")

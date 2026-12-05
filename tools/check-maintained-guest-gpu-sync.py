@@ -1010,7 +1010,305 @@ assert git_blob(DMA_FROZEN) == "2417659f09fb0c0a0d7f5c1d95e1fa10e0e04138"
 DMA = replay_exact_hunks(DMA_FROZEN, DMA_ARCHIVED_BACKPORT_HUNKS)
 assert git_blob(DMA) == "2c0ba007ef1fa45d5ffa3ced0a3e881c4ad433d1"
 
+# Restore the reviewed shared host/native Puller and combined draw successor
+# only on the historical audit copy. Both complete blobs remain sealed.
+PULLER_SHARED_COMBINED_REVERSE = [
+  {
+    "at": 7,
+    "removed": [
+      "#include \"gpu_failure.h\""
+    ],
+    "added": [
+      "#ifdef PS5_NATIVE",
+      "#include \"gpu_failure.h\"",
+      "#endif"
+    ]
+  },
+  {
+    "at": 38,
+    "removed": [
+      "#include \"video_core/native_combined_draw.h\""
+    ],
+    "added": []
+  },
+  {
+    "at": 337,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 344,
+    "removed": [],
+    "added": [
+      "#endif"
+    ]
+  },
+  {
+    "at": 359,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 371,
+    "removed": [],
+    "added": [
+      "#endif"
+    ]
+  },
+  {
+    "at": 374,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 378,
+    "removed": [],
+    "added": [
+      "#endif"
+    ]
+  },
+  {
+    "at": 467,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 484,
+    "removed": [],
+    "added": [
+      "#endif"
+    ]
+  },
+  {
+    "at": 494,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 505,
+    "removed": [],
+    "added": [
+      "#else",
+      "    return false;",
+      "#endif"
+    ]
+  },
+  {
+    "at": 513,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 519,
+    "removed": [
+      "    const auto& pending = *pending_native_acquire;"
+    ],
+    "added": [
+      "#endif",
+      "    const auto& pending = *pending_native_acquire;",
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 529,
+    "removed": [],
+    "added": [
+      "#endif"
+    ]
+  },
+  {
+    "at": 534,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 547,
+    "removed": [],
+    "added": [
+      "#endif"
+    ]
+  },
+  {
+    "at": 563,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 566,
+    "removed": [],
+    "added": [
+      "#endif"
+    ]
+  },
+  {
+    "at": 574,
+    "removed": [
+      "// QMD3 completion. Every native write requires a real backend fence."
+    ],
+    "added": [
+      "// QMD3 completion. On PS5 native, every write requires a real backend fence;",
+      "// the non-PS5 host fallback retains the pre-existing generic policy."
+    ]
+  },
+  {
+    "at": 623,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 629,
+    "removed": [],
+    "added": [
+      "#else",
+      "        pusher.rasterizer->SignalFence(std::move(completion));",
+      "        return true;",
+      "#endif"
+    ]
+  },
+  {
+    "at": 662,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 739,
+    "removed": [],
+    "added": [
+      "#else",
+      "        // Desktop/NS1 legacy QueryCache semantics remain unchanged.",
+      "        dma_pusher.rasterizer->Query(",
+      "            address, VideoCommon::QueryType::Payload,",
+      "            VideoCommon::QueryPropertiesFlags::IsAFence, value, 0);",
+      "#endif"
+    ]
+  },
+  {
+    "at": 757,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 788,
+    "removed": [
+      "    const auto observed = ReadCoherentNativeSemaphore(dma_pusher, address);"
+    ],
+    "added": [
+      "#endif",
+      "    const auto observed = ReadCoherentNativeSemaphore(dma_pusher, address);",
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 793,
+    "removed": [],
+    "added": [
+      "#endif"
+    ]
+  },
+  {
+    "at": 801,
+    "removed": [],
+    "added": [
+      "#ifdef PS5_NATIVE"
+    ]
+  },
+  {
+    "at": 806,
+    "removed": [],
+    "added": [
+      "#else",
+      "        pending_native_acquire = PendingNativeAcquire{",
+      "            address, value, operation, observed.cpu_address};",
+      "#endif"
+    ]
+  },
+  {
+    "at": 959,
+    "removed": [
+      "    // All authenticated C797 register writes, including the MME commit",
+      "    // stream, share the same final draw trigger. These six registers are",
+      "    // padding in the legacy Maxwell register layout; only the B/count",
+      "    // method executes a draw. Ordinary NS1 never reaches this owner.",
+      "    const auto write_native_register = [&](u32 addr, u32 value, bool final) {",
+      "        engine.CallMethod(pusher.system, addr, value, final);",
+      "        using Combined = Tegra::NativeCombinedDraw;",
+      "        if (!Combined::IsTrigger(addr)) return;",
+      "        const auto& regs = engine.regs;",
+      "        const auto& words = regs.reg_array;",
+      "        const auto draw = Combined::Decode(",
+      "            addr, words[Combined::ControlA], words[Combined::ControlB],",
+      "            words[addr - 1], words[addr],",
+      "            regs.global_base_vertex_index, regs.global_base_instance_index);",
+      "        if (!draw.valid) {",
+      "            fail(\"unsupported native combined draw control\");",
+      "            return;",
+      "        }",
+      "        auto& manager = engine.draw_manager;",
+      "        manager.DrawDeferred(engine);",
+      "        auto& state = manager.draw_state;",
+      "        state.draw_mode = Tegra::Engines::Maxwell3D::DrawManager::DrawMode::General;",
+      "        state.instance_count = 0;",
+      "        state.draw_indexed = false;",
+      "        if (!draw.count || !draw.instances) return;",
+      "        const auto topology =",
+      "            static_cast<Tegra::Engines::Maxwell3D::Regs::PrimitiveTopology>(draw.topology);",
+      "        if (draw.indexed) {",
+      "            manager.DrawIndex(engine, topology, draw.first, draw.count,",
+      "                              draw.base_vertex, draw.base_instance, draw.instances);",
+      "        } else {",
+      "            manager.DrawArray(engine, topology, draw.first, draw.count,",
+      "                              draw.base_instance, draw.instances);",
+      "        }",
+      "    };"
+    ],
+    "added": []
+  },
+  {
+    "at": 1057,
+    "removed": [
+      "            write_native_register(addr, value, true);"
+    ],
+    "added": [
+      "            engine.CallMethod(pusher.system, addr, value, true);"
+    ]
+  },
+  {
+    "at": 1136,
+    "removed": [
+      "        write_native_register(method,values[i],last && i+1==values.size());"
+    ],
+    "added": [
+      "        engine.CallMethod(pusher.system,method,values[i],last && i+1==values.size());"
+    ]
+  }
+]
+
 def reverse_shipping_puller(source):
+    if git_blob(source) == "e800fa9038c285c8bd5f925322b15cf5a51eda86":
+        source = replay_exact_hunks(source, PULLER_SHARED_COMBINED_REVERSE)
+        assert git_blob(source) == "dbea902ae6a97875c4114d60492f71e93031857b"
     if git_blob(source) == "dbea902ae6a97875c4114d60492f71e93031857b":
         source = replay_exact_hunks(source, PULLER_LEASE_SUCCESSOR_REVERSE)
         assert git_blob(source) == "4698b1e657ee6a31ab889d1104282f4598bc91ff"
@@ -1450,6 +1748,7 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             actual_owner = replay_exact_hunks(actual_owner, DMA_SNAPSHOT_SUCCESSOR_REVERSE)
             assert git_blob(actual_owner) == "76eb30a7e58f17852069a05e2c12cd3c6521967f"
         if path == "engines/puller.cpp" and git_blob(actual_owner) in {
+            "e800fa9038c285c8bd5f925322b15cf5a51eda86",
             "dbea902ae6a97875c4114d60492f71e93031857b", "4698b1e657ee6a31ab889d1104282f4598bc91ff", "60bf69e1c81a5dc1464bc7413dce02b4e4d0b51f",
         }:
             reverse_shipping_puller(actual_owner)

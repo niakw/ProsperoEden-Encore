@@ -40,9 +40,9 @@ pinned_buffer=(ROOT/"vendor/sources/eden/src/video_core/buffer_cache/buffer_cach
 selected_buffer=(ROOT/"vendor/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h").read_text()
 alternate_buffer=(ROOT/"vendor/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h").read_text()
 assert "NUM_STORAGE_BUFFERS = 16" in pinned_buffer
-assert "NUM_STORAGE_BUFFERS = 32" in selected_buffer
-assert 'static_assert(NUM_STORAGE_BUFFERS <= 32, "storage-buffer bitmasks must fit u32");' in selected_buffer
-assert "NUM_STORAGE_BUFFERS = 32" in alternate_buffer
+assert "NUM_STORAGE_BUFFERS = static_cast<u32>(Shader::Info::MAX_SSBOS)" in selected_buffer
+assert 'static_assert(NUM_STORAGE_BUFFERS <= 64, "storage-buffer bitmasks must fit u64");' in selected_buffer
+assert "NUM_STORAGE_BUFFERS = static_cast<u32>(Shader::Info::MAX_SSBOS)" in alternate_buffer
 
 selector=section[section.index('set(EDEN_SHARED_NS2_AMPERE_CORE OFF)'):section.index(
     'if(EDEN_SHARED_NS2_AMPERE_CORE)')]

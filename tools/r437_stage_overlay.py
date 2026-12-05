@@ -205,6 +205,15 @@ def restore_r437_without_production_r2(path: Path) -> str:
     actual = subprocess.check_output(
         ["git", "hash-object", str(path)], text=True).strip()
     source = path.read_text()
+    if actual == "f2cab1fe3faedbba5dd0463e7cd5828058f5a532":
+        # Reverse only the six reviewed shared SSBO mask changes on the
+        # historical verifier copy. The compiled owner remains 64-bit.
+        for revised, historical in [["Reject excess shader slots before shifting a u64 mask","Reject excess shader slots before shifting a u32 mask"],["enabled_storage_buffers[stage] |= u64{1} << ssbo_index","enabled_storage_buffers[stage] |= 1U << ssbo_index"],["written_storage_buffers[stage] |= u64{is_written ? 1U : 0U} << ssbo_index","written_storage_buffers[stage] |= (is_written ? 1U : 0U) << ssbo_index"],["enabled_compute_storage_buffers |= u64{1} << ssbo_index","enabled_compute_storage_buffers |= 1U << ssbo_index"],["written_compute_storage_buffers |= u64{is_written ? 1U : 0U} << ssbo_index","written_compute_storage_buffers |= (is_written ? 1U : 0U) << ssbo_index"],["written_compute_storage_buffers &= ~(u64{1} << ssbo_index)","written_compute_storage_buffers &= ~(1U << ssbo_index)"]]:
+            assert source.count(revised) == 1, "Shared SSBO width hunk drift"
+            source = source.replace(revised, historical, 1)
+        raw = source.encode("utf-8")
+        actual = hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest()
+        assert actual == "a9dd4cd0ec26bab535b262a17ec396a432bcd007", actual
     if actual == _FC27_STAGE_FAST_GUARD_BUFFER_BLOB:
         # 27 Nov FC27 P1: reverse only the nine reviewed idempotent stage
         # fast-guards on the audit copy. Runtime source remains untouched.

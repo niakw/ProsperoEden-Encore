@@ -164,7 +164,7 @@
       "implemented": true,
       "owners": {
         "vendor/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h": [
-          "NUM_STORAGE_BUFFERS = 32"
+          "NUM_STORAGE_BUFFERS = static_cast<u32>(Shader::Info::MAX_SSBOS)"
         ],
         "vendor/sources/eden/src/video_core/buffer_cache/buffer_cache_base.h": [
           "NUM_STORAGE_BUFFERS = 16"

@@ -11,8 +11,13 @@ base = (root / "vendor/sources/eden/src/video_core/buffer_cache/buffer_cache.h")
 base_hdr = (root / "vendor/sources/eden/src/video_core/buffer_cache/buffer_cache_base.h").read_text()
 selected_base_hdr = (root / "vendor/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h").read_text()
 assert "constexpr u32 NUM_STORAGE_BUFFERS = 16;" in base_hdr
-assert "constexpr u32 NUM_STORAGE_BUFFERS = 32;" in selected_base_hdr
-assert 'static_assert(NUM_STORAGE_BUFFERS <= 32, "storage-buffer bitmasks must fit u32");' in selected_base_hdr
+assert "constexpr u32 NUM_STORAGE_BUFFERS = static_cast<u32>(Shader::Info::MAX_SSBOS);" in selected_base_hdr
+assert 'static_assert(NUM_STORAGE_BUFFERS <= 64, "storage-buffer bitmasks must fit u64");' in selected_base_hdr
+selected_shader_info = (root / "vendor/encore-active/eden/src/shader_recompiler/shader_info.h").read_text()
+capacity = int(selected_shader_info.split("MAX_SSBOS{", 1)[1].split("}", 1)[0])
+assert capacity == 64
+iterator_start = selected_base_hdr.index("    template <typename Mask, typename Func>\n    static void ForEachEnabledBit(")
+iterator = selected_base_hdr[iterator_start:selected_base_hdr.index("\n    }", iterator_start) + len("\n    }")]
 assert "constexpr u32 NUM_TEXTURE_BUFFERS = 32;" in base_hdr
 assert "constexpr u32 NUM_STAGES = 5;" in base_hdr
 
@@ -40,11 +45,15 @@ assert "cbuf_index >= maxwell3d->state.shader_stages[stage].const_buffers.size()
 assert "cbuf_index >= kepler_compute->launch_description.const_buffer_config.size()" in sections[2]
 assert sections[2].index("cbuf_index >= kepler_compute") < sections[2].index(">> cbuf_index")
 assert "channel_state->compute_storage_buffers[ssbo_index] = NULL_BINDING;" in sections[2]
-assert "written_compute_storage_buffers &= ~(1U << ssbo_index)" in sections[2]
+assert "written_compute_storage_buffers &= ~(u64{1} << ssbo_index)" in sections[2]
 assert sections[0].index("ssbo_index >= NUM_STORAGE_BUFFERS") < sections[0].index(">> ssbo_index")
 assert sections[1].index("tbo_index >= NUM_TEXTURE_BUFFERS") < sections[1].index("<< tbo_index")
+sections.extend(grab(current, signature) for signature in (
+    "void BufferCache<P>::UnbindGraphicsStorageBuffers(size_t",
+    "void BufferCache<P>::UnbindComputeStorageBuffers()",
+))
 
-program = r"""
+program = f"#define ACTIVE_STORAGE_SLOTS {capacity}\n" + r"""
 #include <array>
 #include <bit>
 #include <cassert>
@@ -53,21 +62,25 @@ program = r"""
 #include <cstdio>
 #include <initializer_list>
 using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 using GPUVAddr = std::uint64_t;
 constexpr size_t NUM_STAGES = 5;
-constexpr size_t NUM_STORAGE_BUFFERS = 16;
+constexpr size_t NUM_STORAGE_BUFFERS = ACTIVE_STORAGE_SLOTS;
 constexpr size_t NUM_TEXTURE_BUFFERS = 32;
 enum class PixelFormat { R8 };
 #define LOG_ERROR(...) (void)0
 #define LOG_WARNING(...) (void)0
 struct StorageBinding {
     u32 buffer_id{};
+    GPUVAddr address{};
+    u32 bank{};
+    bool writable{};
 };
 constexpr StorageBinding NULL_BINDING{};
 struct TextureBinding {
     u32 buffer_id{};
 };
-struct ConstBuffer { GPUVAddr address{100}; };
+struct ConstBuffer { GPUVAddr address{100}; bool enabled{true}; };
 struct ShaderStage { std::array<ConstBuffer, 18> const_buffers{}; };
 struct StageState { std::array<ShaderStage, NUM_STAGES> shader_stages{}; };
 struct Maxwell { StageState state; };
@@ -79,23 +92,25 @@ struct LaunchDescription {
 struct Kepler { LaunchDescription launch_description{}; };
 #define ASSERT(cond) assert(cond)
 struct State {
-    std::array<u32, NUM_STAGES> enabled_storage_buffers{};
-    std::array<u32, NUM_STAGES> written_storage_buffers{};
+    std::array<u64, NUM_STAGES> enabled_storage_buffers{};
+    std::array<u64, NUM_STAGES> written_storage_buffers{};
     std::array<u32, NUM_STAGES> enabled_texture_buffers{};
     std::array<u32, NUM_STAGES> written_texture_buffers{};
     std::array<u32, NUM_STAGES> image_texture_buffers{};
     std::array<std::array<StorageBinding, NUM_STORAGE_BUFFERS>, NUM_STAGES> storage_buffers{};
     std::array<std::array<TextureBinding, NUM_TEXTURE_BUFFERS>, NUM_STAGES> texture_buffers{};
     u32 total_graphics_storage_buffers{};
-    u32 enabled_compute_storage_buffers{};
-    u32 written_compute_storage_buffers{};
+    u64 enabled_compute_storage_buffers{};
+    u64 written_compute_storage_buffers{};
     u32 total_compute_storage_buffers{};
+    u32 image_compute_texture_buffers{};
     std::array<StorageBinding, NUM_STORAGE_BUFFERS> compute_storage_buffers{};
 };
 struct Runtime {
     bool limit{};
+    u32 max_bindings{16};
     bool ShouldLimitDynamicStorageBuffers() const { return limit; }
-    u32 GetMaxDynamicStorageBuffers() const { return 16; }
+    u32 GetMaxDynamicStorageBuffers() const { return max_bindings; }
 };
 constexpr u32 NULL_BUFFER_ID = 0;
 template <class P> struct BufferCache {
@@ -104,14 +119,21 @@ template <class P> struct BufferCache {
     Maxwell* maxwell3d{};
     Kepler* kepler_compute{};
     Runtime runtime{};
-    StorageBinding StorageBufferBinding(GPUVAddr, u32, bool) { return {1}; }
+    unsigned storage_reads{};
+    StorageBinding StorageBufferBinding(GPUVAddr address, u32 bank, bool writable) {
+        ++storage_reads;
+        return {1, address, bank, writable};
+    }
     TextureBinding GetTextureBufferBinding(GPUVAddr, u32, PixelFormat) { return {1}; }
+""" + iterator + r"""
     bool BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, u32 cbuf_index,
                                    u32 cbuf_offset, bool is_written);
     void BindGraphicsTextureBuffer(size_t stage, size_t tbo_index, GPUVAddr gpu_addr,
                                    u32 size, PixelFormat format, bool is_written, bool is_image);
     void BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
                                   u32 cbuf_offset, bool is_written);
+    void UnbindGraphicsStorageBuffers(size_t stage);
+    void UnbindComputeStorageBuffers();
 };
 """ + "\n\n".join("template <class P>\n"+v for v in sections) + r"""
 int main() {
@@ -122,6 +144,55 @@ int main() {
     cache.kepler_compute = &compute;
     cache.channel_state = &state;
     cache.maxwell3d = &maxwell;
+    // NS1 direct descriptors must retain bank, byte offset, order and
+    // read/write semantics across a complete bind/unbind cycle.
+    {
+        State direct{};
+        BufferCache<void> legacy{};
+        legacy.channel_state = &direct;
+        legacy.maxwell3d = &maxwell;
+        legacy.kepler_compute = &compute;
+        legacy.runtime.limit = true;
+        for (u32 slot = 0; slot < 16; ++slot) {
+            const bool writable = (slot % 2) != 0;
+            assert(legacy.BindGraphicsStorageBuffer(4, slot, slot, 16 * slot, writable));
+            const auto graphics = direct.storage_buffers[4][slot];
+            assert(graphics.address == 100 + 16 * slot && graphics.bank == slot &&
+                   graphics.writable == writable);
+            legacy.BindComputeStorageBuffer(slot, slot % 8, 16 * slot, writable);
+            const auto comp = direct.compute_storage_buffers[slot];
+            assert(comp.address == 100 + 16 * slot && comp.bank == slot % 8 &&
+                   comp.writable == writable);
+        }
+        assert(direct.enabled_storage_buffers[4] == 0xffff &&
+               direct.written_storage_buffers[4] == 0xaaaa);
+        assert(direct.enabled_compute_storage_buffers == 0xffff &&
+               direct.written_compute_storage_buffers == 0xaaaa);
+        assert(direct.total_graphics_storage_buffers == 16 &&
+               direct.total_compute_storage_buffers == 16);
+        const auto reads = legacy.storage_reads;
+        assert(!legacy.BindGraphicsStorageBuffer(4, 16, 0, 0, true));
+        legacy.BindComputeStorageBuffer(16, 0, 0, true);
+        assert(legacy.storage_reads == reads);
+        legacy.UnbindGraphicsStorageBuffers(4);
+        legacy.UnbindComputeStorageBuffers();
+        assert(!direct.enabled_storage_buffers[4] && !direct.written_storage_buffers[4] &&
+               !direct.enabled_compute_storage_buffers && !direct.written_compute_storage_buffers);
+        assert(!direct.total_graphics_storage_buffers && !direct.total_compute_storage_buffers);
+        // High bits must count as real bindings and retire exactly once.
+        legacy.runtime.max_bindings = 64;
+        for (u32 slot : {3U, 31U, 32U, 63U}) {
+            assert(legacy.BindGraphicsStorageBuffer(1, slot, 5, 12, true));
+            legacy.BindComputeStorageBuffer(slot, 7, 12, true);
+        }
+        assert(direct.total_graphics_storage_buffers == 4 &&
+               direct.total_compute_storage_buffers == 4);
+        legacy.UnbindGraphicsStorageBuffers(1);
+        legacy.UnbindComputeStorageBuffers();
+        assert(!direct.enabled_storage_buffers[1] && !direct.written_storage_buffers[1] &&
+               !direct.enabled_compute_storage_buffers && !direct.written_compute_storage_buffers);
+        assert(!direct.total_graphics_storage_buffers && !direct.total_compute_storage_buffers);
+    }
     // Valid endpoints must keep their masks and exact descriptor slots.
     assert(cache.BindGraphicsStorageBuffer(4, 15, 0, 2, true));
     assert(state.enabled_storage_buffers[4] == (u32{1} << 15));
@@ -131,11 +202,33 @@ int main() {
     assert(state.enabled_texture_buffers[4] == (u32{1} << 31));
     assert(state.written_texture_buffers[4] == (u32{1} << 31));
     assert(state.texture_buffers[4][31].buffer_id == 1);
+    for (size_t slot : {size_t{16}, size_t{31}, size_t{32}, size_t{63}}) {
+        assert(cache.BindGraphicsStorageBuffer(4, slot, 0, 2, true));
+        assert(state.storage_buffers[4][slot].buffer_id == 1);
+    }
+    const u64 expected = (u64{1} << 15) | (u64{1} << 16) | (u64{1} << 31) |
+                         (u64{1} << 32) | (u64{1} << 63);
+    assert(state.enabled_storage_buffers[4] == expected);
+    assert(state.written_storage_buffers[4] == expected);
+    std::array<u32, 5> visited{};
+    size_t visits{};
+    BufferCache<void>::ForEachEnabledBit(expected, [&](u32 index) {
+        assert(visits < visited.size());
+        visited[visits++] = index;
+    });
+    const std::array<u32, 5> expected_indices{15, 16, 31, 32, 63};
+    assert(visits == visited.size() && visited == expected_indices);
+    visits = 0;
+    BufferCache<void>::ForEachEnabledBit(u32{1} << 31, [&](u32 index) {
+        assert(index == 31);
+        ++visits;
+    });
+    assert(visits == 1);
     const auto saved_storage = state.enabled_storage_buffers[4];
     const auto saved_texture = state.enabled_texture_buffers[4];
     const auto saved_total = state.total_graphics_storage_buffers;
     // Reject first overflowing index and arbitrary large index.
-    for (size_t bad : {size_t{16}, size_t{32}, size_t{1024}}) {
+    for (size_t bad : {size_t{64}, size_t{1024}}) {
         assert(!cache.BindGraphicsStorageBuffer(4, bad, 0, 2, true));
     }
     for (size_t bad : {size_t{32}, size_t{1024}}) {
@@ -151,14 +244,44 @@ int main() {
     cache.runtime.limit = true;
     assert(cache.BindGraphicsStorageBuffer(2, 0, 0, 2, false));
     assert(state.total_graphics_storage_buffers == saved_total + 1);
+    for (size_t slot = 1; slot < 16; ++slot) {
+        assert(cache.BindGraphicsStorageBuffer(2, slot, 0, 2, false));
+    }
+    assert(state.total_graphics_storage_buffers == saved_total + 16);
     assert(!cache.BindGraphicsStorageBuffer(2, 16, 0, 2, false));
-    assert(state.total_graphics_storage_buffers == saved_total + 1);
+    assert(state.total_graphics_storage_buffers == saved_total + 16);
+    cache.runtime.limit = false;
     // Graphics shader constant-buffer array has 18 entries, 0..17 inclusive.
     assert(cache.BindGraphicsStorageBuffer(0, 1, 17, 0, false));
     const auto gfx_before = state.enabled_storage_buffers[0];
     assert(!cache.BindGraphicsStorageBuffer(0, 2, 18, 0, true));
     assert(!cache.BindGraphicsStorageBuffer(0, 2, 1000, 0, true));
     assert(state.enabled_storage_buffers[0] == gfx_before);
+    // A disabled graphics CBUF retains its descriptor position at both
+    // sides of the old 32-bit boundary, without reading its stale address.
+    for (size_t slot : {size_t{3}, size_t{32}, size_t{63}}) {
+        const u64 mask = u64{1} << slot;
+        assert(cache.BindGraphicsStorageBuffer(1, slot, 5, 0, true));
+        assert(state.storage_buffers[1][slot].buffer_id == 1);
+        assert((state.written_storage_buffers[1] & mask) != 0);
+        const auto reads_before = cache.storage_reads;
+        const auto total_before = state.total_graphics_storage_buffers;
+        maxwell.state.shader_stages[1].const_buffers[5].enabled = false;
+        assert(!cache.BindGraphicsStorageBuffer(1, slot, 5, 0, true));
+        assert(cache.storage_reads == reads_before);
+        assert(state.storage_buffers[1][slot].buffer_id == 0);
+        assert((state.enabled_storage_buffers[1] & mask) != 0);
+        assert((state.written_storage_buffers[1] & mask) == 0);
+        assert(state.total_graphics_storage_buffers == total_before);
+        maxwell.state.shader_stages[1].const_buffers[5].enabled = true;
+        assert(cache.BindGraphicsStorageBuffer(1, slot, 5, 0, true));
+        assert(cache.storage_reads == reads_before + 1);
+        assert(state.storage_buffers[1][slot].buffer_id == 1);
+        assert((state.written_storage_buffers[1] & mask) != 0);
+    }
+    assert(state.enabled_storage_buffers[1] ==
+           ((u64{1} << 3) | (u64{1} << 32) | (u64{1} << 63)));
+    assert(state.written_storage_buffers[1] == state.enabled_storage_buffers[1]);
     // Compute constant-buffer enable mask and its table only cover 0..7.
     cache.BindComputeStorageBuffer(0, 7, 0, true);
     assert(state.enabled_compute_storage_buffers == 1U);
@@ -180,6 +303,21 @@ int main() {
     assert((state.written_compute_storage_buffers & (1U << 2)) == 0);
     // The descriptor slot stays occupied to preserve host binding indices.
     assert((state.enabled_compute_storage_buffers & (1U << 2)) != 0);
+    compute.launch_description.const_buffer_enable_mask = 0xff;
+    cache.BindComputeStorageBuffer(32, 7, 0, true);
+    cache.BindComputeStorageBuffer(63, 7, 0, true);
+    assert(state.compute_storage_buffers[32].buffer_id == 1);
+    assert(state.compute_storage_buffers[63].buffer_id == 1);
+    assert((state.enabled_compute_storage_buffers & (u64{1} << 63)) != 0);
+    assert((state.written_compute_storage_buffers & (u64{1} << 63)) != 0);
+    const auto compute_mask = state.enabled_compute_storage_buffers;
+    cache.BindComputeStorageBuffer(64, 7, 0, true);
+    assert(state.enabled_compute_storage_buffers == compute_mask);
+    compute.launch_description.const_buffer_enable_mask = 0;
+    cache.BindComputeStorageBuffer(63, 7, 0, true);
+    assert(state.compute_storage_buffers[63].buffer_id == 0);
+    assert((state.written_compute_storage_buffers & (u64{1} << 63)) == 0);
+    assert((state.enabled_compute_storage_buffers & (u64{1} << 63)) != 0);
 }
 """
 compiler = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")

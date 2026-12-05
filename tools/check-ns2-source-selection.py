@@ -280,10 +280,10 @@ constexpr size_t MaxOpenFiles = 8192;
     selected=read('vendor/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h')
     ampere=read('vendor/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h')
     require('NUM_STORAGE_BUFFERS = 16;' in pinned and
-            'NUM_STORAGE_BUFFERS = 32;' in selected and
-            'NUM_STORAGE_BUFFERS = 32;' in ampere and
-            'static_assert(NUM_STORAGE_BUFFERS <= 32' in selected,
-            'selected shared PS5 storage ABI is not the reviewed 32-slot layout')
+            'NUM_STORAGE_BUFFERS = static_cast<u32>(Shader::Info::MAX_SSBOS);' in selected and
+            'NUM_STORAGE_BUFFERS = static_cast<u32>(Shader::Info::MAX_SSBOS);' in ampere and
+            'static_assert(NUM_STORAGE_BUFFERS <= 64' in selected,
+            'selected shared PS5 storage ABI is not the reviewed shared 64-slot layout')
     read('tools/ns2/check_unified_native_gpu_graph_host.py')
     read('tools/ns2/check_unified_jit_cpu6_baseline_host.py')
 

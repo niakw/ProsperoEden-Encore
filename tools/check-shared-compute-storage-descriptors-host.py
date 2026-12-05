@@ -14,7 +14,7 @@ GENERATOR = (ROOT / "tools/prepare-vulkan-port.py").read_text()
 assert HEADER.exists(), "pinned vendor lacks shared Compute storage layout"
 assert CPP.count("ComputeStorageLayout::ForEach(") == 3
 assert "ASSERT(desc.count == 1)" not in CPP
-assert "const u32 max_storage_slots = num_descriptor_entries > 32" in CPP
+assert "const u32 max_storage_slots = num_descriptor_entries > VideoCommon::NUM_STORAGE_BUFFERS" in CPP
 assert CPP.count("max_storage_slots,") == 2
 assert "max_storage_slots" in GENERATOR
 assert '#include "video_core/renderer_vulkan/vk_compute_storage_layout.h"' in CPP
@@ -75,6 +75,14 @@ int main() {
         ++visited; return true;
     }));
     assert(visited == 1); // Caller preflights before mutating guest binding.
+    const std::array<Desc,1> wide{{{0,0,64,true}}};
+    visited = 0;
+    assert(ForEach(wide, 64, [&](auto f, auto b, auto o, bool w) {
+        assert(f == visited++ && b == 0 && o == f * 16U && w);
+        return true;
+    }));
+    assert(visited == 64);
+    assert(!ForEach(wide, 63, collect));
     const std::array<Desc,1> zero{{{0,0,0,false}}};
     assert(!ForEach(zero, 32, collect));
     const std::array<Desc,1> unaligned{{{0,2,1,false}}};

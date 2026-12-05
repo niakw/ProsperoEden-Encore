@@ -33,10 +33,10 @@ assert "resources.StageVulkanBufferBindings(" in native_method
 assert "buffer_cache.ObtainBuffer(" in native_method
 assert "buffer_cache.BindComputeStorageBuffer(" not in native_method
 assert "constexpr u32 NUM_STORAGE_BUFFERS = 16;" in legacy
-assert "constexpr u32 NUM_STORAGE_BUFFERS = 32;" in selected
-assert 'static_assert(NUM_STORAGE_BUFFERS <= 32, "storage-buffer bitmasks must fit u32");' in selected
-assert "u32 enabled_compute_storage_buffers = 0;" in selected
-assert "u32 written_compute_storage_buffers = 0;" in selected
+assert "constexpr u32 NUM_STORAGE_BUFFERS = static_cast<u32>(Shader::Info::MAX_SSBOS);" in selected
+assert 'static_assert(NUM_STORAGE_BUFFERS <= 64, "storage-buffer bitmasks must fit u64");' in selected
+assert "u64 enabled_compute_storage_buffers = 0;" in selected
+assert "u64 written_compute_storage_buffers = 0;" in selected
 
 base = ROOT / "vendor/sources/eden-cpm"
 includes = [

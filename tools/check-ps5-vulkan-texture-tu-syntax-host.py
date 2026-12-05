@@ -31,6 +31,19 @@ def require_dir(path: Path) -> Path:
 def run() -> None:
     require_file(OWNER)
     source = OWNER.read_text()
+    # Typed and typeless storage views must preserve both format and dimension.
+    # Check the two active owners and their shared header before parsing.
+    header = OWNER.with_name("vk_texture_cache.h").read_text()
+    assert "std::vector<StorageViewEntry> storage_views;" in header
+    assert "typeless_storage_view" not in header
+    for implementation in (source, OWNER.with_name("vk_texture_cache.cpp").read_text()):
+        storage = implementation.split("VkImageView ImageView::StorageView(", 1)[1].split("bool ImageView::IsRescaled()", 1)[0]
+        assert "entry.format == vk_format && entry.type == texture_type" in storage
+        assert "storage_views.push_back({vk_format, texture_type, std::move(view)});" in storage
+        assert "storage_views->signeds" not in storage
+    helper = OWNER.with_name("pipeline_helper.h").read_text()
+    assert "stage_samplers > device->GetMaxPerStageDescriptorSamplers()" in helper
+    assert "stage_sampled > sampled_limit - sampled_descriptors" in helper
     required = (
         "const bool dual_planes = src_both && dst_both;",
         "from_stencil.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;",

@@ -349,6 +349,18 @@ assert "ctrl_source" not in c and "ctrl_old" not in c
 dequeue_rel = "core/hle/service/nvnflinger/buffer_queue_producer.cpp"
 dequeue_pinned = (sources / "eden/src" / dequeue_rel).read_text()
 dequeue_maintained = (active / "eden/src" / dequeue_rel).read_text()
+# VI2 external images must survive Free until DetachNextBuffer retrieves
+# their identity and fence. Preserve the exact predecessor for the
+# historical NS1 producer-dequeue checks; no other source changes allowed.
+def queue_blob(source):
+    raw = source.encode()
+    return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+if queue_blob(dequeue_maintained) == "6d0ea89645af4da5c17c958f76c11a7d1f34215b":
+    attach_start = dequeue_maintained.index("Status BufferQueueProducer::AttachBuffer(")
+    attach_end = dequeue_maintained.index("\nStatus BufferQueueProducer::QueueBuffer(", attach_start)
+    attach_before = "Status BufferQueueProducer::AttachBuffer(s32* out_slot,\n                                         const std::shared_ptr<GraphicBuffer>& buffer) {\n    if (out_slot == nullptr) {\n        LOG_ERROR(Service_Nvnflinger, \"out_slot must not be nullptr\");\n        return Status::BadValue;\n    } else if (buffer == nullptr) {\n        LOG_ERROR(Service_Nvnflinger, \"Cannot attach nullptr buffer\");\n        return Status::BadValue;\n    }\n\n    std::unique_lock lock{core->mutex};\n    core->WaitWhileAllocatingLocked();\n\n    Status return_flags = Status::NoError;\n    s32 found{};\n\n    const auto status = WaitForFreeSlotThenRelock(false, &found, &return_flags, lock);\n    if (status != Status::NoError) {\n        return status;\n    }\n\n    // This should not happen\n    if (found == BufferQueueCore::INVALID_BUFFER_SLOT) {\n        LOG_ERROR(Service_Nvnflinger, \"No available buffer slots\");\n        return Status::Busy;\n    }\n\n    *out_slot = found;\n\n    LOG_DEBUG(Service_Nvnflinger, \"Returning slot {} flags={}\", *out_slot, return_flags);\n\n    slots[*out_slot].graphic_buffer = buffer;\n    slots[*out_slot].buffer_state = BufferState::Dequeued;\n    slots[*out_slot].fence = Fence::NoFence();\n    slots[*out_slot].request_buffer_called = true;\n\n    return return_flags;\n}\n"
+    dequeue_maintained = dequeue_maintained[:attach_start] + attach_before + dequeue_maintained[attach_end:]
+    assert queue_blob(dequeue_maintained) == "0b2045993b5143b369c5df7190b8b2980e11ebc0"
 dequeue_old = "        Status status = WaitForFreeSlotThenRelock(async, &found, &return_flags, lock);"
 dequeue_new = """#ifdef EDEN_NVNF_DEQUEUE_PROFILE
         const auto dequeue_start = ::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed) ? ::Eden::Performance::NowNs() : 0;

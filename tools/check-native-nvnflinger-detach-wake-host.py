@@ -28,6 +28,12 @@ def method(src):
     end = src.index("\nStatus BufferQueueProducer::AttachBuffer(", start)
     return src[start:end].rstrip()
 selected = method(active)
+attach_begin = "Status BufferQueueProducer::AttachBuffer("
+attach_end = "Status BufferQueueProducer::QueueBuffer("
+selected_attach = active[active.index(attach_begin):active.index(attach_end)].rstrip()
+assert "WaitForFreeSlotThenRelock(" not in selected_attach
+assert "!slots[slot].graphic_buffer" in selected_attach
+assert "return Status::WouldBlock;" in selected_attach
 single_begin = "Status BufferQueueProducer::DetachBuffer("
 single_end = "Status BufferQueueProducer::DetachNextBuffer("
 assert active.count(single_begin) == 1 and active.count(single_end) == 1
@@ -116,9 +122,9 @@ fixture = r"""
 #include <thread>
 using s32 = int;
 using u32 = std::uint32_t;
-enum class Status { NoError, BadValue, NoInit, NoMemory };
+enum class Status { NoError, BadValue, NoInit, NoMemory, WouldBlock };
 enum class BufferState { Free, Dequeued, Acquired };
-struct Fence { int sequence{}; };
+struct Fence { int sequence{}; static Fence NoFence() { return {}; } };
 struct GraphicBuffer { int payload{}; };
 struct BufferQueueDefs { static constexpr s32 NUM_BUFFER_SLOTS = 4; };
 #define LOG_ERROR(...) (void)0
@@ -134,6 +140,7 @@ struct BufferSlot {
     Fence fence{};
     bool request_buffer_called{};
     bool is_preallocated{};
+    bool needs_cleanup_on_release{};
 };
 struct BufferQueueCore {
     static constexpr s32 INVALID_BUFFER_SLOT = -1;
@@ -146,6 +153,7 @@ struct BufferQueueCore {
     std::atomic<std::uint64_t> dequeue_epoch{};
     void WaitWhileAllocatingLocked() const {}
     s32 GetMinMaxBufferCountLocked(bool) const { return 1; }
+    s32 GetMaxBufferCountLocked(bool) const { return override_max_buffer_count ? override_max_buffer_count : BufferQueueDefs::NUM_BUFFER_SLOTS; }
     s32 GetPreallocatedBufferCountLocked() const { return 0; }
     void FreeAllBuffersLocked() {
         for (s32 i = 0; i < BufferQueueDefs::NUM_BUFFER_SLOTS; ++i) FreeBufferLocked(i);
@@ -199,13 +207,44 @@ struct BufferQueueProducer {
     explicit BufferQueueProducer(BufferQueueCore& c) : core(&c), slots(c.slots) {
         event.queue_mutex = &c.mutex;
     }
+    Status AttachBuffer(s32*, const std::shared_ptr<GraphicBuffer>&);
     Status DetachNextBuffer(std::shared_ptr<GraphicBuffer>* out_buffer, Fence* out_fence);
     Status DetachBuffer(s32 slot);
     Status SetBufferCount(s32 count);
     void CancelBuffer(s32 slot, const Fence& fence);
 };
-""" + "\n" + core_methods + "\n" + selected_single + "\n" + selected_count + "\n" + selected + "\n" + selected_cancel + r"""
+""" + "\n" + core_methods + "\n" + selected_single + "\n" + selected_count + "\n" + selected + "\n" + selected_attach + "\n" + selected_cancel + r"""
 int main() {
+    // The consumer releases A after the VI2 poll but before attaching B.
+    // The old A identity/fence must remain available to DetachNextBuffer.
+    {
+        BufferQueueCore racing{};
+        BufferQueueProducer producer(racing);
+        auto a=std::make_shared<GraphicBuffer>(GraphicBuffer{1});
+        auto b=std::make_shared<GraphicBuffer>(GraphicBuffer{2});
+        racing.slots[0].graphic_buffer=a;
+        racing.slots[0].frame_number=1;
+        racing.slots[0].fence=Fence{123};
+        racing.slots[1].needs_cleanup_on_release=true;
+        s32 slot=-1;
+        assert(producer.AttachBuffer(&slot,b)==Status::NoError);
+        assert(slot==2 && racing.slots[0].graphic_buffer==a);
+        assert(racing.slots[0].fence.sequence==123);
+        assert(racing.slots[2].graphic_buffer==b && racing.slots[2].request_buffer_called);
+        std::shared_ptr<GraphicBuffer> released;
+        Fence release{};
+        assert(producer.DetachNextBuffer(&released,&release)==Status::NoError);
+        assert(released==a && release.sequence==123);
+        assert(producer.AttachBuffer(&slot,a)==Status::NoError && slot==0);
+        racing.slots[3].graphic_buffer=b; // free but awaiting detach
+        const auto previous=slot;
+        assert(producer.AttachBuffer(&slot,b)==Status::WouldBlock && slot==previous);
+        assert(racing.slots[3].graphic_buffer==b);
+        assert(producer.AttachBuffer(nullptr,b)==Status::BadValue);
+        assert(producer.AttachBuffer(&slot,{})==Status::BadValue);
+        racing.is_abandoned=true;
+        assert(producer.AttachBuffer(&slot,b)==Status::NoInit);
+    }
     BufferQueueCore core{};
     BufferQueueProducer p(core);
     std::shared_ptr<GraphicBuffer> output;

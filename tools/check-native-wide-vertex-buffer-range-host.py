@@ -17,7 +17,18 @@ def extract(s):
 body=extract(native)
 old=extract(backport)
 assert "const u64 address_size" in body
-assert "gpu_addr_end > gpu_addr_begin" in body
+assert "maxwell3d->GetVertexStreamByteSize(index)" in body
+owner=(root/"vendor/encore-active/eden/src/video_core/engines/maxwell_3d.cpp").read_text()
+header=(root/"vendor/encore-active/eden/src/video_core/engines/maxwell_3d.h").read_text()
+size_start="u64 Maxwell3D::GetVertexStreamByteSize(size_t index) const {"
+assert owner.count(size_start)==1
+size_body=owner[owner.index(size_start):owner.index("\nu32 Maxwell3D::GetMaxCurrentVertices()",owner.index(size_start))]
+assert "last >= begin" in size_body and "last - begin + 1" in size_body
+assert "DecodeNativeVertexSize" in size_body
+helper_start="    static constexpr u32 NativeVertexSizeMethodBase"
+helper_end="    u64 GetVertexStreamByteSize(size_t index) const;"
+helpers=header[header.index(helper_start):header.index(helper_end)+len(helper_end)]
+assert "CaptureGraphicsTicket(this)" in size_body
 assert "static_cast<u64>(~u32{0})" in body
 assert "if (size == 0)" in body
 assert "const u32 address_size = static_cast<u32>(gpu_addr_end - gpu_addr_begin)" in old
@@ -29,6 +40,7 @@ fixture=r"""
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <limits>
 #include <type_traits>
 using u32=std::uint32_t;
 using u64=std::uint64_t;
@@ -51,11 +63,26 @@ struct Stream {
 struct GPURegs {
     std::array<Stream,2> vertex_streams{};
     std::array<Stream,2> vertex_stream_limits{};
+    std::array<u32,0xe00> reg_array{};
+    static constexpr u32 NumVertexArrays=32;
 };
-struct GPUState {
+struct Maxwell3D {
+    using Regs=GPURegs;
     GPURegs regs{};
+    bool native{};
     struct {std::array<bool,2> flags{true,true};} dirty{};
+""" + helpers + r"""
 };
+using GPUState=Maxwell3D;
+namespace Service::Nvidia::Devices {
+struct NativeGpuChannelRegistry {
+    static NativeGpuChannelRegistry& Instance() {
+        static NativeGpuChannelRegistry r; return r;
+    }
+    bool CaptureGraphicsTicket(const Maxwell3D* p) const {return p->native;}
+};
+}
+""" + size_body + r"""
 struct Channel {std::array<Binding,2> vertex_buffers{};};
 struct Memory {
     bool mapped{true},inside{true};
@@ -159,10 +186,26 @@ int main() {
     set(0x2000,4096);
     cache.UpdateVertexBuffer(0);
     assert(channel.vertex_buffers[0].size==0 && cache.finds==3);
+    // C797 consumes its own byte count, not the legacy end address.
+    mem.mapped=true; mem.max_bytes=2*1024*1024;
+    regs.native=true;
+    regs.regs.vertex_streams[0].address=0x2000;
+    regs.regs.vertex_stream_limits[0].address=0;
+    auto base=GPUState::NativeVertexSizeMethodBase;
+    regs.regs.reg_array[base+1]=4096;
+    cache.UpdateVertexBuffer(0);
+    assert(channel.vertex_buffers[0].size==4096 && cache.finds==4);
+    regs.regs.reg_array[base]=1;
+    regs.regs.reg_array[base+1]=0;
+    cache.UpdateVertexBuffer(0);
+    assert(channel.vertex_buffers[0].size==2*1024*1024 && cache.finds==5);
+    regs.regs.reg_array[base]=0;
+    cache.UpdateVertexBuffer(0);
+    assert(channel.vertex_buffers[0].size==0 && cache.finds==5);
     // Non-dirty ranges must not alter the state.
     regs.dirty.flags[0]=false;
     cache.UpdateVertexBuffer(0);
-    assert(cache.finds==3);
+    assert(cache.finds==5);
 }
 """
 compiler=shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")

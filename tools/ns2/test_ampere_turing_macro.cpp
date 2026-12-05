@@ -10,6 +10,7 @@
 #include <vector>
 #include "video_core/macro_turing.h"
 #include "video_core/native_ampere_macro_state.h"
+#include "video_core/native_combined_draw.h"
 
 using I=Tegra::TuringMacroInterpreter;
 using W=std::uint32_t;
@@ -71,6 +72,35 @@ static std::array<W,3> RegisterReadInsn(W index) {
     return {bits[2],bits[1],bits[0]};
 }
 int main(){
+    // Actual C797 method offsets from NVIDIA clc797.h and NVK's
+    // nvk_mme_build_draw[_indexed]_loop (OunceVK f5afcd2).
+    {
+        using D=Tegra::NativeCombinedDraw;
+        static_assert(D::ControlA==0x98 && D::ControlB==0x99);
+        static_assert(D::IndexFirst==0x9a && D::IndexCount==0x9b);
+        static_assert(D::VertexFirst==0x9c && D::VertexCount==0x9d);
+        assert(!D::IsTrigger(D::ControlA) && !D::IsTrigger(D::ControlB));
+        assert(!D::IsTrigger(D::VertexFirst) && !D::IsTrigger(D::IndexFirst));
+        const auto array=D::Decode(D::VertexCount,0x204,3,7,9,0,11);
+        assert(array.valid && !array.indexed && array.topology==4);
+        assert(array.first==7 && array.count==9 && array.instances==3);
+        assert(array.base_vertex==0 && array.base_instance==11);
+        const auto index=D::Decode(D::IndexCount,0x204,2,6,12,0xfffffffc,13);
+        assert(index.valid && index.indexed && index.topology==4);
+        assert(index.first==6 && index.count==12 && index.instances==2);
+        assert(index.base_vertex==0xfffffffc && index.base_instance==13);
+        const auto ignored=D::Decode(D::IndexCount,0xe04,5,1,2,3,4);
+        assert(ignored.valid && ignored.base_vertex==0 && ignored.base_instance==0);
+        const auto one=D::Decode(D::VertexCount,4,0,1,2,0,3);
+        assert(one.valid && one.instances==1);
+        assert(D::Decode(D::VertexCount,0x204,0,0,5,0,0).instances==0);
+        assert(D::Decode(D::IndexCount,0x204,1,0,0,0,0).count==0);
+        for(W flag:{0x10U,0x20U,0x40U,0x80U,0x100U})
+            assert(!D::Decode(D::IndexCount,0x204|flag,1,0,1,0,0).valid);
+        assert(!D::Decode(D::VertexCount,0x20f,1,0,1,0,0).valid);
+        assert(!D::Decode(D::VertexCount,0x204,1,0,1,5,0).valid);
+        assert(!D::Decode(D::VertexFirst,0x204,1,0,1,0,0).valid);
+    }
     std::vector<W> code;
     Append(code,Insn(0x230,0x9876,false,true));
     Append(code,Insn(0,0,false,false,false));

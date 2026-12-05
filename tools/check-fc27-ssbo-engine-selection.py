@@ -59,7 +59,7 @@ bfs=V/"encore-active/eden/src/shader_recompiler/frontend/ir/breadth_first_search
 active=V/"encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp"
 pinned=V/"sources/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp"
 assert blob(bfs)=="fa5e7572ef99bba3db17154c63f60dddba7a87c6"
-assert blob(active)=="9c9cf988fa7c1e30a33c1b9d6aa664fd6a89968d"
+assert blob(active)=="91f8b99278624d6dfb10bbc45531cf9301ef112c"
 assert blob(pinned)=="4ce1ff6c19c4937855d4460a515aec6a8a1e07e0"
 
 # R23 #58 already stages the maintained BFS header. This integration must
@@ -143,6 +143,12 @@ for required in (
     assert required in merged
     assert merged.index(required) < merged.index("Optimization::DeadCodeEliminationPass(result)")
 assert "bindings.push_back(first + element);" in source
+assert "info.set.size() > limit" in source
+assert "NVN storage fallback exceeds device capacity" in translate.read_text()
+layout=(V/"encore-active/eden/src/video_core/renderer_vulkan/pipeline_helper.h").read_text()
+assert "device->GetMaxPerStageDescriptorStorageBuffers()" in layout
+assert "stage_storage > set_limit - storage_descriptors" in layout
+
 assert "inst.SetArg(0, IR::Value{bindings[binding.U32()]});" in source
 assert "flags.descriptor_index.Assign(remap(indices, flags.descriptor_index));" in texture.read_text()
 

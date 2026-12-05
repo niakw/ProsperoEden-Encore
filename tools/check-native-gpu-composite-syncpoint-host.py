@@ -57,7 +57,7 @@ assert SYNC.index("wait_cv.notify_all();") < SYNC.index("due->pending.splice(")
 
 sync_methods = "\n".join(extract(SYNC, marker) for marker in (
     "SyncpointManager::ActionHandle SyncpointManager::RegisterAction(",
-    "void SyncpointManager::IncrementGuest(",
+    "void SyncpointManager::IncrementGuest(u32 id) {",
     "void SyncpointManager::Increment(",
 ))
 assert "system.GPU().RequestComposite(std::move(output_layers), std::move(output_fences));" in nv_methods
@@ -176,7 +176,8 @@ public:
 private:
     void Increment(std::atomic<u32>&,std::condition_variable&,
                    std::list<RegisteredAction>&,std::optional<u32> = std::nullopt,
-                   std::list<RegisteredAction>* = nullptr);
+                   std::list<RegisteredAction>* = nullptr,
+                   const std::function<void()>& = {});
     struct DueActions : Common::IntrusiveListBaseNode<DueActions> {
         std::list<RegisteredAction> pending;
         ActionHandle running{};

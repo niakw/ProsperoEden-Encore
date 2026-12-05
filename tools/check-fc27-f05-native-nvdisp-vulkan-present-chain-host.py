@@ -76,7 +76,7 @@ assert SYNC.index("due.emplace();") < SYNC.index("syncpoint.fetch_add(")
 assert "action_done_cv.notify_all();" in SYNC
 syncmethods="\n".join(native(SYNC,signature) for signature in (
     "SyncpointManager::ActionHandle SyncpointManager::RegisterAction(",
-    "void SyncpointManager::IncrementGuest(",
+    "void SyncpointManager::IncrementGuest(u32 id) {",
     "void SyncpointManager::Increment(",
 ))
 host=once(host,"__NV_METHODS__",nvmethods,"nvdisp")

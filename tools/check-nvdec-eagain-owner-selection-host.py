@@ -973,6 +973,14 @@ CTRL_HDR=V/"encore-active/eden/src/video_core/host1x/control.h"
 sync_blob=blob(SYNC_CPP)
 SYNC_SOURCE=SYNC_CPP.read_text()
 sync_receipt_source=SYNC_SOURCE
+if sync_blob=="b72050a91992fa58ab8d1ebb19daffa789681194":
+    # Reverse only the reviewed retirement handoff on the historical audit copy.
+    for newer,older in [["void SyncpointManager::IncrementGuest(u32 id, const std::function<void()>& on_published) {\n    if (id >= NUM_MAX_SYNCPOINTS) {\n        LOG_ERROR(HW_GPU, \"Ignoring increment of invalid syncpoint {:#x}\", id);\n        return;\n    }\n    Increment(syncpoints_guest[id], wait_guest_cv, guest_action_storage[id],\n              std::nullopt, &wrapping_guest_actions[id], on_published);\n}\n",""],["                                 std::list<RegisteredAction>* wrapping_storage,\n                                 const std::function<void()>& on_published) {","                                 std::list<RegisteredAction>* wrapping_storage) {"],["    // No action callback may execute while the submitting owner still holds\n    // its external retirement lease. The counter is already visible here.\n    if (on_published) on_published();\n",""]]:
+        assert sync_receipt_source.count(newer)==1
+        sync_receipt_source=sync_receipt_source.replace(newer,older,1)
+    raw=sync_receipt_source.encode()
+    assert hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()=="32f67b9d8231746182d6cfd0004327501a94bbb8"
+    sync_blob="32f67b9d8231746182d6cfd0004327501a94bbb8"
 # Reverse only the dedicated VI2 timeline addition on the historical audit
 # copy. The compiled active TU still uses the new display release owner.
 if sync_blob=="32f67b9d8231746182d6cfd0004327501a94bbb8":

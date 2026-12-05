@@ -933,6 +933,10 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
                                           VkDeviceSize buffer_size) {
     auto frame = [&]() {
         Frame f{};
+        f.width = layout.width;
+        f.height = layout.height;
+        f.image_format = format;
+        f.image_view_format = format;
         f.image =
             CreateWrappedImage(memory_allocator, VkExtent2D{layout.width, layout.height}, format);
         f.image_view = CreateWrappedImageView(device, f.image, format);
@@ -941,7 +945,8 @@ vk::Buffer RendererVulkan::RenderToBuffer(std::span<const Tegra::FramebufferConf
     }();
 
     auto dst_buffer = CreateWrappedBuffer(memory_allocator, buffer_size, MemoryUsage::Download);
-    blit_capture.DrawToFrame(device, rasterizer, &frame, framebuffers, layout, 1, format, true);
+    blit_capture.DrawToFrame(device, rasterizer, &frame, framebuffers, layout, 1, format, true,
+                             BlitScreen::FrameTarget::Capture);
 
     scheduler.RequestOutsideRenderPassOperationContext();
     scheduler.Record([&](vk::CommandBuffer cmdbuf) {
@@ -1012,15 +1017,22 @@ void RendererVulkan::RenderAppletCaptureLayer(
         return;
 
     if (!applet_frame.image) {
-        applet_frame.image = CreateWrappedImage(memory_allocator, CaptureImageSize, CaptureFormat);
-        applet_frame.image_view = CreateWrappedImageView(device, applet_frame.image, CaptureFormat);
-        applet_frame.framebuffer = blit_applet.CreateFramebuffer(device,
-            VideoCore::Capture::Layout, *applet_frame.image_view, CaptureFormat);
+        // Publish only a complete, correctly sized offscreen owner.
+        Frame capture{};
+        capture.width = CaptureImageSize.width;
+        capture.height = CaptureImageSize.height;
+        capture.image_format = CaptureFormat;
+        capture.image_view_format = CaptureFormat;
+        capture.image = CreateWrappedImage(memory_allocator, CaptureImageSize, CaptureFormat);
+        capture.image_view = CreateWrappedImageView(device, capture.image, CaptureFormat);
+        capture.framebuffer = blit_applet.CreateFramebuffer(device,
+            VideoCore::Capture::Layout, *capture.image_view, CaptureFormat);
+        applet_frame = std::move(capture);
     }
 
     scheduler.RequestOutsideRenderPassOperationContext();
     blit_applet.DrawToFrame(device, rasterizer, &applet_frame, capture_layers, VideoCore::Capture::Layout, 1,
-                            CaptureFormat);
+                            CaptureFormat, false, BlitScreen::FrameTarget::Capture);
 }
 
 } // namespace Vulkan

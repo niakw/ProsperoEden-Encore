@@ -123,12 +123,15 @@ void BlitScreen::DrawToFrame(const Device& device, RasterizerVulkan& rasterizer,
                              std::span<const Tegra::FramebufferConfig> framebuffers,
                              const Layout::FramebufferLayout& layout,
                              size_t current_swapchain_image_count,
-                             VkFormat current_swapchain_view_format, bool draw_hud) {
+                             VkFormat current_swapchain_view_format, bool draw_hud,
+                             FrameTarget target) {
     bool resource_update_required = false;
+    // Offscreen capture owns its storage and is independent of WSI format.
     const bool presentation_recreate_required =
-        layout.width != frame->width || layout.height != frame->height ||
-        frame->image_format != present_manager.SwapchainImageFormat() ||
-        frame->image_view_format != current_swapchain_view_format;
+        target == FrameTarget::Swapchain &&
+        (layout.width != frame->width || layout.height != frame->height ||
+         frame->image_format != present_manager.SwapchainImageFormat() ||
+         frame->image_view_format != current_swapchain_view_format);
 
     if (!window_adapt || scaling_filter != filters.get_scaling_filter()) {
         resource_update_required = true;
@@ -237,7 +240,10 @@ vk::Framebuffer BlitScreen::CreateFramebuffer(const Device& device, const Layout
     swapchain_view_format = current_view_format;
 
     if (!window_adapt || scaling_filter != filters.get_scaling_filter() || format_updated) {
-        WaitIdle(device);
+        // First creation has no old pass, descriptors or layers to retire.
+        if (window_adapt) {
+            WaitIdle(device);
+        }
         SetWindowAdaptPass(device);
         image_index = 0;
     }

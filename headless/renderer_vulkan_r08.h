@@ -137,7 +137,7 @@ private:
     bool loading_artwork_unavailable{};
 #endif
     bool loading_boot_trace{true};
-    Frame applet_frame;
+    Frame applet_frame{};
 };
 
 } // namespace Vulkan

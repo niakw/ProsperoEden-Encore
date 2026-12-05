@@ -56,6 +56,8 @@ struct FramebufferTextureInfo {
 
 class BlitScreen {
 public:
+    enum class FrameTarget { Swapchain, Capture };
+
     explicit BlitScreen(Tegra::MaxwellDeviceMemoryManager& device_memory, const Device& device,
                         MemoryAllocator& memory_allocator, PresentManager& present_manager,
                         Scheduler& scheduler, const PresentFilters& filters);
@@ -64,7 +66,8 @@ public:
     void DrawToFrame(const Device& device, RasterizerVulkan& rasterizer, Frame* frame,
                      std::span<const Tegra::FramebufferConfig> framebuffers,
                      const Layout::FramebufferLayout& layout, size_t current_swapchain_image_count,
-                     VkFormat current_swapchain_view_format, bool draw_hud = false);
+                     VkFormat current_swapchain_view_format, bool draw_hud = false,
+                     FrameTarget target = FrameTarget::Swapchain);
 
     // Overlay already composed images after interpolation, without
     // rerendering game layers or touching the guest simulation.

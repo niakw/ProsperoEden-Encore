@@ -224,6 +224,7 @@ slot_code = r"""
 #include <cassert>
 #include <cstddef>
 using VkFormat = int;
+enum class FrameTarget { Swapchain, Capture };
 struct Device {};
 struct Layout { unsigned width, height; };
 struct Frame { unsigned width{}, height{}; VkFormat image_format{}, image_view_format{}; };
@@ -251,7 +252,8 @@ struct Screen {
         window_adapt=&adapt; scaling_filter=filters.mode; ++rebuilds;
     }
     void Draw(const Device& device, Frame* frame, const Layout& layout,
-              std::size_t current_swapchain_image_count, VkFormat current_swapchain_view_format) {
+              std::size_t current_swapchain_image_count, VkFormat current_swapchain_view_format,
+              FrameTarget target = FrameTarget::Swapchain) {
 __SLOT_DECISION__
     }
 };
@@ -279,6 +281,21 @@ int main() {
     assert(s.rebuilds==3 && s.present_manager.recreated==12 && s.drains==13);
     s.Draw(device,&slots[0],{1920,1080},4,2);
     assert(s.rebuilds==4 && s.present_manager.recreated==12 && s.drains==14);
+    // Capture storage survives differing WSI format and a changed capture pass.
+    Screen capture;
+    capture.window_adapt=&capture.adapt;
+    capture.image_count=1;
+    capture.swapchain_view_format=7;
+    Frame offscreen{1280,720,7,7};
+    capture.Draw(device,&offscreen,{1280,720},1,7,FrameTarget::Capture);
+    assert(capture.drains==0 && capture.present_manager.recreated==0);
+    capture.present_manager.image_format=9;
+    capture.Draw(device,&offscreen,{1280,720},1,7,FrameTarget::Capture);
+    assert(capture.drains==0 && capture.present_manager.recreated==0);
+    capture.filters.mode=1;
+    capture.Draw(device,&offscreen,{1280,720},1,7,FrameTarget::Capture);
+    assert(capture.drains==1 && capture.rebuilds==1 && capture.present_manager.recreated==0);
+    assert(offscreen.image_format==7 && offscreen.image_view_format==7);
 }
 """.replace("__SLOT_DECISION__",slot_decision)
 with tempfile.TemporaryDirectory(prefix="f07-present-slot-") as d:

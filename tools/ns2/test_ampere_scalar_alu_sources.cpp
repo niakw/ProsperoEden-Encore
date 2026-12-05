@@ -122,6 +122,39 @@ int main() {
                 ((word>>20)&255)==expected,
                 "F2F uses protected uniform register source");
     }
+    // Exact NCES fragment instruction from TestBench 47451457904-9,
+    // plus register, predicate, and rejection controls. The real bridge
+    // must emit a numeric F16 -> F32 conversion, not a MOV of packed bits.
+    const Instruction captured_f2f{{0x00027304U, 0x00000002U,
+                                    0x00101000U, 0x000e0200U}};
+    Require(Reviewed(captured_f2f), "captured F2F.F32.F16 ISA recognized");
+    for (const u32 pred : {0U, 3U, 7U, 8U, 11U}) {
+        for (const u32 source : {0U, 2U, 17U, 127U, 255U}) {
+            Instruction inst = captured_f2f;
+            inst.words[0] = (5U << 16) | (pred << 12) | 0x304U;
+            inst.words[1] = source;
+            const auto out = Bridge(inst);
+            Require(out.Ready(), out.reason.data());
+            const u64 word = out.maxwell_instructions[out.source_instruction_offsets[0]];
+            Require((word >> 52) == 0x5ca && (word & 255) == 5 &&
+                    ((word >> 16) & 15) == pred &&
+                    ((word >> 20) & 255) == source &&
+                    ((word >> 8) & 3) == 2 && ((word >> 10) & 3) == 1 &&
+                    ((word >> 41) & 1) == 0,
+                    "canonical F2F widening preserves GPR, predicate and low-half conversion");
+        }
+    }
+    const auto exact_widen = Bridge(captured_f2f);
+    Require(exact_widen.Ready() &&
+            exact_widen.maxwell_instructions[exact_widen.source_instruction_offsets[0]] ==
+                0x5ca8000000270602ULL,
+            "exact observed F2F lowers to Maxwell F32.F16 R2,R2");
+    auto unsupported_widen = captured_f2f;
+    unsupported_widen.words[2] |= 1U << 16; // native FTZ not admitted
+    Require(!Bridge(unsupported_widen).Ready(), "unqualified widening FTZ refused");
+    unsupported_widen = captured_f2f;
+    unsupported_widen.words[0] = (unsupported_widen.words[0] & ~0xfffU) | 0x904U;
+    Require(!Bridge(unsupported_widen).Ready(), "unqualified widening immediate refused");
     const Instruction invalid_f2f{{(7U<<12)|0xb04U|(5U<<16),
                            (3U<<6)|(7U<<22),0x00200800U,0x000fe200U}};
     Require(!Bridge(invalid_f2f).Ready(),"F2F refuses unaligned CBUF bytes");

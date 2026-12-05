@@ -21,6 +21,19 @@ assert '#include "video_core/renderer_vulkan/vk_compute_storage_layout.h"' in CP
 assert "ComputeStorageLayout::ForEach(" in GENERATOR
 assert CPP.index("const auto valid_storage_layout =") < CPP.index("guest_descriptor_queue.Acquire(")
 assert "resources.storage_buffers[index].is_written == writable" in CPP
+# Portable Maxwell must use the same validated flattened direct-SSBO layout,
+# not assert count==1 and then publish one binding for an entire array.
+PORTABLE = (VENDOR / "vk_compute_pipeline.cpp").read_text()
+assert '#include "video_core/renderer_vulkan/vk_compute_storage_layout.h"' in PORTABLE
+assert PORTABLE.count("ComputeStorageLayout::ForEach(") == 2
+assert "ASSERT(desc.count == 1)" not in PORTABLE
+assert PORTABLE.index("const auto valid_storage_layout =") < PORTABLE.index("guest_descriptor_queue.Acquire(")
+for begin, end in (
+    ("    const u32 max_storage_slots", "    if (!valid_storage_layout) return false;"),
+    ("    const bool bound_storage", "    if (!bound_storage) return false;"),
+):
+    active = CPP[CPP.index(begin):CPP.index(end) + len(end)]
+    assert active in PORTABLE, ("portable/native SSBO layout drift", begin)
 SOURCE = r"""
 #include <array>
 #include <cassert>

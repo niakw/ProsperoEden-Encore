@@ -316,7 +316,7 @@ using u32 = std::uint32_t;
 using GPUVAddr = std::uint64_t;
 #define ASSERT(x) assert(x)
 namespace Shader {
-constexpr u32 ATTRIBUTE_HANDLE_CBUF_INDEX = 0xffffffffu;
+[[maybe_unused]] constexpr u32 ATTRIBUTE_HANDLE_CBUF_INDEX = 0xffffffffu;
 struct TextureDescriptor {
     u32 cbuf_index{}, cbuf_offset{}, size_shift{}, shift_left{};
     bool has_secondary{};

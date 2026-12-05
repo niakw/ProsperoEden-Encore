@@ -202,7 +202,7 @@ static void CheckNativeGlobalAtomicResultValue(bool cas = false) {
 // The real NVN descriptor table is flattened: CBUF bank zero can own
 // multiple distinct SSBOs at 0x310, 0x320, ... . Never use the CBUF bank
 // number as the SPIR-V binding: here the source pointer belongs to slot ONE.
-static void CheckNativeGlobalAtomicSecondSlot(bool swapped, bool accepted) {
+static void CheckNativeGlobalAtomicSecondSlot(bool swapped, bool accepted, bool sparse = false) {
     Shader::ObjectPool<Shader::IR::Inst> pool{24};
     Shader::IR::Block block{pool};
     Shader::IR::Program program{};
@@ -210,21 +210,23 @@ static void CheckNativeGlobalAtomicSecondSlot(bool swapped, bool accepted) {
     program.blocks.push_back(&block);
     program.info.constant_buffer_mask=1;
     program.info.constant_buffer_descriptors.push_back({0,1});
-    program.info.constant_buffer_used_sizes[0]=0x340;
+    program.info.constant_buffer_used_sizes[0]=0x350;
+    const u32 first = sparse ? 0x320U : 0x310U;
+    const u32 second = sparse ? 0x340U : 0x320U;
     program.info.nvn_buffer_base=0x310;
-    program.info.nvn_buffer_used.set(0);
-    program.info.nvn_buffer_used.set(1);
+    program.info.nvn_buffer_used.set(sparse ? 1 : 0);
+    program.info.nvn_buffer_used.set(sparse ? 3 : 1);
     program.info.storage_buffers_descriptors.push_back({
-        .cbuf_index=0,.cbuf_offset=swapped ? 0x320U : 0x310U,
+        .cbuf_index=0,.cbuf_offset=swapped ? second : first,
         .count=1,.is_written=true});
     program.info.storage_buffers_descriptors.push_back({
-        .cbuf_index=0,.cbuf_offset=swapped ? 0x310U : 0x320U,
+        .cbuf_index=0,.cbuf_offset=swapped ? first : second,
         .count=1,.is_written=true});
     block.AppendNewInst(Opcode::GetCbufU32,
-        {Value{u32{0}},Value{u32{0x320}}});
+        {Value{u32{0}},Value{second}});
     const Value low{&block.back()};
     block.AppendNewInst(Opcode::GetCbufU32,
-        {Value{u32{0}},Value{u32{0x324}}});
+        {Value{u32{0}},Value{second + 4U}});
     const Value high{&block.back()};
     block.AppendNewInst(Opcode::CompositeConstructU32x2,{low,high});
     block.AppendNewInst(Opcode::PackUint2x32,{Value{&block.back()}});
@@ -241,6 +243,10 @@ static void CheckNativeGlobalAtomicSecondSlot(bool swapped, bool accepted) {
         assert(inst.Arg(1).IsImmediate() && inst.Arg(1).U32()==0);
     }
     assert(found);
+    assert(Shader::IsOrderedNvnStorageBinding(program.info, 1));
+    auto duplicate = program.info;
+    duplicate.storage_buffers_descriptors.push_back(duplicate.storage_buffers_descriptors[1]);
+    assert(!Shader::IsOrderedNvnStorageBinding(duplicate, 1));
     assert(Shader::Ampere::NativeQmdAtomicStorageIRAdmissible(
         program,Shader::Profile{}));
     const auto spans=Shader::Ampere::CollectNativeQmdAtomicSpans(program);
@@ -714,6 +720,8 @@ int main() {
     CheckNativeGlobalAtomicResultValue(true); // CAS returns old guest value
     CheckNativeGlobalAtomicSecondSlot(false,true);
     CheckNativeGlobalAtomicSecondSlot(true,false);
+    CheckNativeGlobalAtomicSecondSlot(false,true,true);
+    CheckNativeGlobalAtomicSecondSlot(true,false,true);
     // The actual Maxwell translator can construct a 64-bit pointer
     // from two scalar CBUF loads (low at 0x310, high at 0x314).
     CheckNativeGlobalAtomicPointer(Opcode::GlobalAtomicIAdd32,true,

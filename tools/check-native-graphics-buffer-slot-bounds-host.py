@@ -75,6 +75,7 @@ struct StorageBinding {
     GPUVAddr address{};
     u32 bank{};
     bool writable{};
+    u32 size{};
 };
 constexpr StorageBinding NULL_BINDING{};
 struct TextureBinding {
@@ -120,9 +121,11 @@ template <class P> struct BufferCache {
     Kepler* kepler_compute{};
     Runtime runtime{};
     unsigned storage_reads{};
+    bool missing_storage{};
     StorageBinding StorageBufferBinding(GPUVAddr address, u32 bank, bool writable) {
         ++storage_reads;
-        return {1, address, bank, writable};
+        if (missing_storage) return NULL_BINDING;
+        return {1, address, bank, writable, 64};
     }
     TextureBinding GetTextureBufferBinding(GPUVAddr, u32, PixelFormat) { return {1}; }
 """ + iterator + r"""
@@ -192,6 +195,32 @@ int main() {
         assert(!direct.enabled_storage_buffers[1] && !direct.written_storage_buffers[1] &&
                !direct.enabled_compute_storage_buffers && !direct.written_compute_storage_buffers);
         assert(!direct.total_graphics_storage_buffers && !direct.total_compute_storage_buffers);
+    }
+    // An enabled CBUF may point to a missing storage resource. A null
+    // descriptor must retain its index but never dirty the dummy buffer.
+    {
+        State null_state{};
+        BufferCache<void> null_cache{};
+        null_cache.channel_state = &null_state;
+        null_cache.maxwell3d = &maxwell;
+        null_cache.kepler_compute = &compute;
+        for (u32 slot : {3U, 63U}) {
+            const u64 mask = u64{1} << slot;
+            null_cache.missing_storage = true;
+            assert(!null_cache.BindGraphicsStorageBuffer(1, slot, 5, 0, true));
+            null_cache.BindComputeStorageBuffer(slot, 7, 0, true);
+            assert(null_state.storage_buffers[1][slot].size == 0);
+            assert(null_state.compute_storage_buffers[slot].size == 0);
+            assert((null_state.enabled_storage_buffers[1] & mask) != 0);
+            assert((null_state.enabled_compute_storage_buffers & mask) != 0);
+            assert((null_state.written_storage_buffers[1] & mask) == 0);
+            assert((null_state.written_compute_storage_buffers & mask) == 0);
+            null_cache.missing_storage = false;
+            assert(null_cache.BindGraphicsStorageBuffer(1, slot, 5, 0, true));
+            null_cache.BindComputeStorageBuffer(slot, 7, 0, true);
+            assert((null_state.written_storage_buffers[1] & mask) != 0);
+            assert((null_state.written_compute_storage_buffers & mask) != 0);
+        }
     }
     // Valid endpoints must keep their masks and exact descriptor slots.
     assert(cache.BindGraphicsStorageBuffer(4, 15, 0, 2, true));

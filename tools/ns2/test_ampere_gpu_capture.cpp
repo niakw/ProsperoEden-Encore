@@ -221,6 +221,7 @@ int main() {
         linear_shader.base,4,ReadMutatingGpu,&linear_code);
     Require(stale_code.status==NativeCaptureStatus::TranslationFailed &&
             stale_code.first_error_offset==0x80U &&
+            !stale_code.failed_lowering_instruction.has_value() &&
             stale_code.image.code.empty() && linear_code.watch_hits==2,
             "non-BRX shader mutation rejected before GPU pipeline publication");
     MutatingGpuRead linear_header{&linear_shader,linear_shader.base,0x80U};
@@ -679,8 +680,13 @@ int main() {
     mem.mapped_bytes=mem.data.size();
     auto unsupported=CaptureNativeGraphicsShader(mem.base,4,Read,&mem);
     Require(unsupported.status==NativeCaptureStatus::TranslationFailed &&
-            unsupported.image.code.empty(),
-            "unrecognized native opcodes fail closed after capture");
+            unsupported.image.code.empty() &&
+            unsupported.failed_lowering_instruction.has_value() &&
+            (*unsupported.failed_lowering_instruction)[0] == (pred_true|0xfff) &&
+            (*unsupported.failed_lowering_instruction)[1] == 0 &&
+            (*unsupported.failed_lowering_instruction)[2] == 0 &&
+            (*unsupported.failed_lowering_instruction)[3] == 0,
+            "unrecognized native opcodes fail closed with original instruction");
 
     // P2.4: the *real GMMU capture* must admit a legal Compute shader
     // crossing the former 4096-instruction clamp, reauthenticate its

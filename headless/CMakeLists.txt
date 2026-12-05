@@ -4805,7 +4805,9 @@ if(EDEN_SHARED_NS2_SPIRV_COMPILER)
         shader_recompiler/backend/glsl/emit_glsl_instructions.h
         shader_recompiler/backend/spirv/emit_spirv_instructions.h
         shader_recompiler/backend/spirv/spirv_emit_context.h
+        shader_recompiler/byte_addressed_image.h
         shader_recompiler/environment.h
+        shader_recompiler/frontend/ir/modifiers.h
         shader_recompiler/frontend/ir/ir_emitter.h
         shader_recompiler/frontend/ir/opcodes.h
         shader_recompiler/frontend/ir/opcodes.inc
@@ -4825,6 +4827,10 @@ if(EDEN_SHARED_NS2_SPIRV_COMPILER)
     endif()
     set(eden_mesh_source_paths
         backend/spirv/emit_spirv.cpp
+        # The maintained surface translator and coherent image barrier must
+        # share the native Ampere/Maxwell compiler, not a dormant vendor copy.
+        backend/spirv/emit_spirv_barriers.cpp
+        frontend/maxwell/translate/impl/surface_load_store.cpp
         backend/spirv/emit_spirv_special.cpp
         frontend/ir/ir_emitter.cpp
         frontend/ir/microinstruction.cpp

@@ -66,6 +66,9 @@ def main():
             ROOT / "vendor/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp",
     }
     mesh_owners = (
+        "backend/spirv/emit_spirv_barriers.cpp",
+        "frontend/maxwell/translate/impl/surface_load_store.cpp",
+        "ir_opt/texture_pass.cpp",
         "backend/spirv/emit_spirv.cpp",
         "backend/spirv/emit_spirv_special.cpp",
         "frontend/ir/ir_emitter.cpp",
@@ -84,6 +87,15 @@ def main():
         native_owners[name] = mesh_root / "shader_recompiler" / name
     if any(shaders.count(name) != 1 for name in native_owners):
         raise RuntimeError("pinned SPIR-V/Task/Mesh source owner changed")
+    cmake = (ROOT / "headless/CMakeLists.txt").read_text()
+    native_surface_sources = (
+        "frontend/maxwell/translate/impl/surface_load_store.cpp",
+        "backend/spirv/emit_spirv_barriers.cpp",
+        "ir_opt/texture_pass.cpp",
+    )
+    for name in native_surface_sources:
+        if name not in cmake or native_owners[name] != mesh_root / "shader_recompiler" / name:
+            raise RuntimeError("surface compiler fixture does not match maintained PS5 owner: " + name)
     # All three opcode owners must use the same table. An extra pseudo-opcode
     # shifts subsequent enum values, so mixing old names or decoder is unsafe.
     opcode_root = mesh_root / "shader_recompiler/frontend/maxwell"

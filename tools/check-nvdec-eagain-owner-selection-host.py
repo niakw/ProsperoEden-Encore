@@ -971,9 +971,21 @@ SYNC_HDR=V/"encore-active/eden/src/video_core/host1x/syncpoint_manager.h"
 CTRL_CPP=V/"encore-active/eden/src/video_core/host1x/control.cpp"
 CTRL_HDR=V/"encore-active/eden/src/video_core/host1x/control.h"
 sync_blob=blob(SYNC_CPP)
-assert sync_blob in {"eb5e2ea63652f020b6e14497080ba3339a9c983c", "59ac07af5eab89e78b7089d1db58918f2506aafe", "abe89b570a18508123a5c14c49cf5a43935f620c", "91b6600f302c7a1326c45ac151b60b19ca41c2c7", "c57be885565ff43214d0a7e8871c2b37dc8b79a6", "31c52fea2eeb83c19d4727ce4f058ff43ba11b23"}
 SYNC_SOURCE=SYNC_CPP.read_text()
 sync_receipt_source=SYNC_SOURCE
+# Reverse only the dedicated VI2 timeline addition on the historical audit
+# copy. The compiled active TU still uses the new display release owner.
+if sync_blob=="32f67b9d8231746182d6cfd0004327501a94bbb8":
+    start=sync_receipt_source.index("std::optional<u32> SyncpointManager::TryAllocateNativeDisplayRelease()")
+    end=sync_receipt_source.index("void SyncpointManager::WaitGuest(u32 id, u32 expected)",start)
+    sync_receipt_source=sync_receipt_source[:start]+sync_receipt_source[end:]
+    assert sync_receipt_source.count("NativeSyncpointCount")==2
+    sync_receipt_source=sync_receipt_source.replace("NativeSyncpointCount","NUM_MAX_SYNCPOINTS")
+    raw=sync_receipt_source.encode()
+    assert hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()=="31c52fea2eeb83c19d4727ce4f058ff43ba11b23"
+    sync_blob="31c52fea2eeb83c19d4727ce4f058ff43ba11b23"
+    print("NS1_HOST1X_VI2_RELEASE_EXACT_REVERSE_PASS prior_blob=31c52fea")
+assert sync_blob in {"eb5e2ea63652f020b6e14497080ba3339a9c983c", "59ac07af5eab89e78b7089d1db58918f2506aafe", "abe89b570a18508123a5c14c49cf5a43935f620c", "91b6600f302c7a1326c45ac151b60b19ca41c2c7", "c57be885565ff43214d0a7e8871c2b37dc8b79a6", "31c52fea2eeb83c19d4727ce4f058ff43ba11b23"}
 if sync_blob=="31c52fea2eeb83c19d4727ce4f058ff43ba11b23":
     # Reverse only Lichii #2729 on the audit copy. The result must be the
     # immediately preceding reviewed Encore owner before older receipts run.
@@ -1112,10 +1124,25 @@ assert hashlib.sha1(b"blob "+str(len(_sync_prior)).encode()+bytes([0])+_sync_pri
        "103ed91c68bae0238f2a2ce181e3e292845c19c1"
 print("NS1_HOST1X_THROWING_ACTION_EXACT_REVERSE_PASS prior_blob=103ed91c running_cleanup=1")
 sync_hdr_blob=blob(SYNC_HDR)
+sync_receipt_header=SYNC_HDR.read_text()
+if sync_hdr_blob=="81207803e87e9bbab933a5353d41cea83db19c34":
+    for begin, end_marker in (
+        ("    // VI2 uses class-0x11 display release counters", "    // Keep an ID unavailable to NVDRV"),
+        ("    // The virtual NS2 GPU shim exposes", "    static constexpr bool IsNativeGuestActionReady("),
+        ("    std::array<bool, NativeDisplayReleaseCount>", "    std::array<std::list<RegisteredAction>, NUM_MAX_SYNCPOINTS> wrapping_guest_actions;"),
+    ):
+        start=sync_receipt_header.index(begin)
+        end=sync_receipt_header.index(end_marker,start)
+        sync_receipt_header=sync_receipt_header[:start]+sync_receipt_header[end:]
+    assert sync_receipt_header.count("NativeSyncpointCount")==3
+    sync_receipt_header=sync_receipt_header.replace("NativeSyncpointCount","NUM_MAX_SYNCPOINTS")
+    raw=sync_receipt_header.encode()
+    assert hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()=="c97918bac1ed2d9dab03b0ba27f1d3e2b800463f"
+    sync_hdr_blob="c97918bac1ed2d9dab03b0ba27f1d3e2b800463f"
 if sync_hdr_blob=="c97918bac1ed2d9dab03b0ba27f1d3e2b800463f":
     # Reverse exactly the reviewed GPU retirement lease addition, not an
     # arbitrary header change. The runtime header stays untouched.
-    receipt=SYNC_HDR.read_text()
+    receipt=sync_receipt_header
     start=receipt.index("    // Keep an ID unavailable to NVDRV")
     end=receipt.index("    u32 GetGuestSyncpointValue(",start)
     receipt=receipt[:start]+receipt[end:]
@@ -1155,7 +1182,7 @@ if sync_hdr_blob in {"989c0bce8f615174d395413960cbdf9ce4c1fd5f",
         "std::array<std::atomic<u64>, NUM_MAX_SYNCPOINTS> native_guest_counts{};",
         "std::array<std::list<RegisteredAction>, NUM_MAX_SYNCPOINTS> wrapping_guest_actions;",
     ):
-        assert marker in SYNC_HEADER, marker
+        assert marker in sync_receipt_header, marker
 CTRL_SOURCE=CTRL_CPP.read_text()
 CTRL_HEADER=CTRL_HDR.read_text()
 assert "void WaitHost(u32 syncpoint_id, u32 expected_value, std::stop_token stop);" in SYNC_HEADER

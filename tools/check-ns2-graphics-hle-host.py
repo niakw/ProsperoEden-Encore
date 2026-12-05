@@ -187,7 +187,7 @@ def main()->int:
         'c.producer->DetachNextBuffer(',
         'c.release_fences[slot]=release_fence',
         'const std::size_t fence_count = fence.num_fences;',
-        'if (fence_count > fence.fences.size()) continue;',
+        'if (fence_count > fence.fences.size()) break;',
         'for (std::size_t i=0;i<fence_count;++i) {',
         'if (point.id == -1) continue;',
         'if(!image||!image->window_pool||!m_native_module)return {}',
@@ -241,10 +241,15 @@ def main()->int:
     # per-slot syncpoint and retain queued GPU backing while work is pending.
     fence_guard = text.split("const std::size_t fence_count = fence.num_fences;", 1)[1].split(
         "c.queued[slot].reset();", 1)[0]
-    assert fence_guard.index("if (fence_count > fence.fences.size()) continue;") < (
+    assert fence_guard.index("if (fence_count > fence.fences.size()) break;") < (
         fence_guard.index("const auto& point=fence.fences[i];"))
-    assert "if (!done) continue;" in fence_guard
+    assert "if (!done) break;" in fence_guard
     assert "fence.num_fences < 0" not in fence_guard
+    assert fence_guard.index("if (!done) break;") < fence_guard.index("IncrementNativeDisplayRelease(")
+    assert fence_guard.index("IncrementNativeDisplayRelease(") < fence_guard.index("c.releases.Retire(slot)")
+    assert vi2_present.index("c->releases.CanIssue(slot)") < vi2_present.index("c->producer->QueueBuffer(")
+    assert vi2_present.index("c->producer->QueueBuffer(") < vi2_present.index("c->releases.Issue(slot)")
+    assert "dependency={~*c->release_counter, 1U," in vi2_present
 
     for command, method in (
         (901, "InitializeVideoCodecContext"),

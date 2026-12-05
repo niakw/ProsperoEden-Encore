@@ -22,6 +22,16 @@ def blob(content: str) -> str:
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
 def recover_prior_memory_manager(actual: str) -> str:
+    # VI2 extends only the native virtual counter window and its read
+    # source. Keep all previously audited mapping/invalidation bytes exact.
+    if blob(actual) == "db9cbd0c84ea7b6b25f6c544d8493cf1732399a3":
+        for newer, older in (
+            ("u64{NumNativeShimSyncpoints} * stride", "u64{NumShimSyncpoints} * stride"),
+            (".GetNativeShimSyncpointValue(", ".GetGuestSyncpointValue("),
+        ):
+            assert actual.count(newer) == 2, "VI2 shim owner drift"
+            actual = actual.replace(newer, older)
+        assert blob(actual) == "888a6300b70f6601ef9df3d2fc82f6fe77dbe6d9"
     # Imported VM v5 page-strided syncpoint view: preserve prior exact owner
     # on the historical audit copy, without relaxing any earlier check.
     if blob(actual) == "888a6300b70f6601ef9df3d2fc82f6fe77dbe6d9":

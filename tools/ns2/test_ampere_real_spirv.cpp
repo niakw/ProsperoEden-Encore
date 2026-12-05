@@ -36,8 +36,10 @@ struct SyntheticSource final : Shader::Environment {
     explicit SyntheticSource(Shader::Stage stage_=Shader::Stage::VertexB) { stage=stage_; start_address=0; }
     u64 ReadInstruction(u32) override { std::abort(); }
     u32 ReadCbufValue(u32,u32) override { return 0; }
-    Shader::TextureType ReadTextureType(u32) override { return {}; }
-    Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override { return {}; }
+    Shader::TextureType texture_type{};
+    Shader::TexturePixelFormat texture_format{};
+    Shader::TextureType ReadTextureType(u32) override { return texture_type; }
+    Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override { return texture_format; }
     bool IsTexturePixelFormatInteger(u32) override { return false; }
     u32 ReadViewportTransformState() override { return 0; }
     u32 TextureBoundBuffer() const override { return 0; }
@@ -1257,6 +1259,65 @@ static void VerifyRealTessPatchSpirv(const std::string& prefix) {
     }
 }
 
+// Exercise a genuine native SUST.BA.B32 instruction, not hand-built image IR.
+static void VerifyNativeByteAddressedStore(const std::string& prefix) {
+    std::array<u8, 0x50> header{};
+    constexpr u32 pred = 7U << 12;
+    std::vector<u8> code;
+    Emit(code, pred | 0x802U | (1U << 16), 0x12345678U, 15U << 8);
+    Emit(code, pred | 0x802U | (2U << 16), 8U, 15U << 8);
+    Emit(code, pred | 0x802U | (3U << 16), 1U, 15U << 8);
+    Emit(code, pred | 0xb9dU | (2U << 24), 1U | (3U << 29), 0x0010a900U);
+    Emit(code, pred | 0x94dU, 0, 7U << 23);
+    const auto compile = [&](Shader::TexturePixelFormat format, Shader::TextureType type) {
+        auto image = BuildMaxwellShaderImage(header, code, static_cast<u32>(Shader::Stage::Compute));
+        Require(image.ValidForCompiler(), "native byte-addressed SUST lowering missing");
+        auto source = std::make_unique<SyntheticSource>(Shader::Stage::Compute);
+        source->texture_type = type;
+        source->texture_format = format;
+        Require(!source->HasNativeInstructions(), "ordinary Maxwell environment marked native");
+        auto env = NativeMaxwellEnvironment::CreateComputeOwned(std::move(source), std::move(image));
+        Require(env && env->HasNativeInstructions(), "native SUST environment missing");
+        Shader::HostTranslateInfo host{};
+        host.min_ssbo_alignment = 64;
+        Shader::Profile profile{};
+        profile.supported_spirv = 0x00010500;
+        profile.unified_descriptor_binding = true;
+        return CompileReviewedNativeComputeSpirv(*env, host, profile, Shader::RuntimeInfo{});
+    };
+    const auto compiled = compile(Shader::TexturePixelFormat::R32_UINT, Shader::TextureType::Color2D);
+    Require(compiled.ComputeMetadataReady() && compiled.info->image_descriptors.size() == 1,
+            "B32 SUST real compiler reflection absent");
+    const auto& desc = compiled.info->image_descriptors.front();
+    Require(desc.is_byte_addressed && desc.is_integer && desc.is_written &&
+            desc.type == Shader::TextureType::Color2D &&
+            desc.format == Shader::ImageFormat::R32_UINT && desc.count == 1,
+            "B32 SUST lost physical R32_UINT storage contract");
+    u32 writes{}, coherent{};
+    for (std::size_t at = 5; at < compiled.words.size();) {
+        const u32 n = compiled.words[at] >> 16;
+        Require(n && n <= compiled.words.size() - at, "B32 malformed SPIR-V");
+        const u32 op = compiled.words[at] & 0xffffU;
+        writes += op == static_cast<u32>(spv::Op::OpImageWrite);
+        coherent += op == static_cast<u32>(spv::Op::OpDecorate) && n >= 3 &&
+                    compiled.words[at + 2] == static_cast<u32>(spv::Decoration::Coherent);
+        at += n;
+    }
+    Require(writes == 1 && coherent >= 1, "B32 SUST lost coherent image write");
+    const auto packed = compile(Shader::TexturePixelFormat::R16_FLOAT, Shader::TextureType::Color2D);
+    Require(packed.status == NativeSpirvStatus::CompilationFailed && packed.words.empty(),
+            "B32 store incorrectly accepted packed R16");
+    const auto wrong_type = compile(Shader::TexturePixelFormat::R32_UINT, Shader::TextureType::Color1D);
+    Require(wrong_type.status == NativeSpirvStatus::CompilationFailed && wrong_type.words.empty(),
+            "B32 store incorrectly accepted a non-2D texture");
+    std::ofstream file{prefix + "-byte-addressed-b32.spv", std::ios::binary | std::ios::trunc};
+    Require(bool(file), "cannot open B32 SPIR-V output");
+    file.write(reinterpret_cast<const char*>(compiled.words.data()),
+               static_cast<std::streamsize>(compiled.words.size() * sizeof(u32)));
+    Require(bool(file), "cannot write B32 SPIR-V output");
+    std::puts("REAL_NATIVE_B32_BYTE_ADDRESSED_STORE_EMITTED");
+}
+
 int main(int argc,char** argv) {
     Require(argc==2,"missing output prefix");
     CheckNativeQmdIndirectCbufIR();
@@ -1270,6 +1331,7 @@ int main(int argc,char** argv) {
     VerifyTaskMeshInvalidDimensions();
     VerifyRealTextureBufferArraySpirv(argv[1]);
     VerifyNativeTexelSsboSpirv(argv[1]);
+    VerifyNativeByteAddressedStore(argv[1]);
     VerifyRealTransformFeedbackSpirv(argv[1]);
     VerifyRealTessPatchSpirv(argv[1]);
     std::array<u8,0x50> header{};

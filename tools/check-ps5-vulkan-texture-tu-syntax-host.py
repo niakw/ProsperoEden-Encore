@@ -41,6 +41,10 @@ def run() -> None:
         assert "entry.format == vk_format && entry.type == texture_type" in storage
         assert "storage_views.push_back({vk_format, texture_type, std::move(view)});" in storage
         assert "storage_views->signeds" not in storage
+        assert "bool is_byte_addressed" in storage
+        assert "IsByteAddressed32BitColorFormat" in storage
+        assert "!slot_images || IsRescaled()" in storage
+        assert "VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT" in storage
     helper = OWNER.with_name("pipeline_helper.h").read_text()
     assert "stage_samplers > device->GetMaxPerStageDescriptorSamplers()" in helper
     assert "stage_sampled > sampled_limit - sampled_descriptors" in helper

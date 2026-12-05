@@ -206,6 +206,9 @@ def main():
         run([validator, "--target-env", env,
              str(OUT / "synthetic-texbuf-array.spv")])
         print(f"P2_2C_REAL_TEXTURE_BUFFER_ARRAY_VALIDATED {env}", flush=True)
+    for env in ("spv1.5", "vulkan1.2"):
+        run([validator, "--target-env", env, str(OUT / "synthetic-byte-addressed-b32.spv")])
+        print(f"REAL_NATIVE_B32_BYTE_ADDRESSED_STORE_VALIDATED {env}", flush=True)
     # G07: real native image-buffer reads are committed to an SSBO and
     # verified with Vulkan host dispatch + a completion fence (not PS5).
     g07_module = OUT / "synthetic-g07-texel-ssbo.spv"

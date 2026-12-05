@@ -510,3 +510,81 @@ with tempfile.TemporaryDirectory(prefix="eden-null-buffer-descriptor-") as folde
     run=subprocess.run([str(exe)],capture_output=True,text=True,timeout=20)
     assert run.returncode==0,run.stderr[-3600:]
 print("VULKAN_PHYSICAL_NULL_DESCRIPTOR_CONTRACT_PASS owners=3 host_binding_cases=9 gpu_execution=0")
+
+
+# The real command producer uses vkCmdBindVertexBuffers2EXT with pStrides
+# on EDS devices, including full dynamic vertex input. The consumer must
+# declare both states in that case (NCES validation VUID 08608).
+# Extract the complete dynamic state list, including maximum EDS3 options
+# and the mesh exclusions, rather than recoding the selection.
+import re
+for owner in stride_owners:
+    source = owner.read_text()
+    begin = source.index("    static_vector<VkDynamicState, 34> dynamic_states{")
+    end = source.index("    const VkPipelineDynamicStateCreateInfo dynamic_state_ci", begin)
+    body = source[begin:end]
+    enums = sorted(set(re.findall(r"VK_DYNAMIC_STATE_[A-Z0-9_]+", body)))
+    methods = sorted(set(re.findall(r"device\.(Supports\w+)\(\)", body)))
+    fixture = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <vector>
+enum VkDynamicState { __ENUMS__ };
+template<class T, std::size_t N> using static_vector = std::vector<T>;
+struct Device {
+    __METHODS__
+};
+struct Pipeline {
+    struct {
+        bool extended_dynamic_state{}, dynamic_vertex_input{};
+        bool extended_dynamic_state_2{}, extended_dynamic_state_2_logic_op{};
+        bool extended_dynamic_state_3_blend{}, color_write_enable_dynamic{};
+        bool extended_dynamic_state_3_enables{};
+    } state;
+};
+std::vector<VkDynamicState> states(Pipeline key, [[maybe_unused]] bool mesh) {
+    Device device;
+    [[maybe_unused]] auto IsMeshPipeline = [mesh] { return mesh; };
+__BODY__
+    assert(dynamic_states.size() <= 34);
+    auto sorted = dynamic_states;
+    std::sort(sorted.begin(), sorted.end());
+    assert(std::adjacent_find(sorted.begin(), sorted.end()) == sorted.end());
+    return dynamic_states;
+}
+int main() {
+    for (bool eds : {false,true}) for (bool vids : {false,true}) {
+        Pipeline p;
+        p.state.extended_dynamic_state=eds;
+        p.state.dynamic_vertex_input=vids;
+        for (bool extras : {false,true}) {
+            p.state.extended_dynamic_state_2=extras;
+            p.state.extended_dynamic_state_2_logic_op=extras;
+            p.state.extended_dynamic_state_3_blend=extras;
+            p.state.color_write_enable_dynamic=true;
+            p.state.extended_dynamic_state_3_enables=extras;
+            const auto v = states(p,false);
+            assert(std::count(v.begin(),v.end(),VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT)==eds);
+            assert(std::count(v.begin(),v.end(),VK_DYNAMIC_STATE_VERTEX_INPUT_EXT)==vids);
+            if (__HAS_MESH__) {
+                const auto mesh = states(p,true);
+                assert(std::count(mesh.begin(),mesh.end(),VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE_EXT)==0);
+                assert(std::count(mesh.begin(),mesh.end(),VK_DYNAMIC_STATE_VERTEX_INPUT_EXT)==0);
+            }
+        }
+    }
+}
+""".replace("__ENUMS__",", ".join(enums)).replace("__METHODS__","\n".join(
+        "bool "+name+"() const { return true; }" for name in methods)).replace("__BODY__",body).replace(
+        "__HAS_MESH__","true" if "IsMeshPipeline()" in body else "false")
+    with tempfile.TemporaryDirectory(prefix="encore-vertex-dynamic-state-") as directory:
+        cpp = Path(directory)/"states.cpp"
+        exe = Path(directory)/"states"
+        cpp.write_text(fixture)
+        subprocess.run([clang,"-std=c++20","-O2","-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined","-fno-sanitize-recover=all",
+                        str(cpp),"-o",str(exe)],check=True,timeout=45)
+        subprocess.run([str(exe)],check=True,timeout=20)
+    print(f"VERTEX_DYNAMIC_STATE_CONTRACT_PASS owner={owner.name} EDS_VIDS=4 maximal_layout=1")

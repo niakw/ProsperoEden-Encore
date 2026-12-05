@@ -113,6 +113,18 @@ assert (
 ).is_file()
 assert "DrawMeshTasksEXT(" in (ACTIVE / "vulkan_rasterizer.cpp").read_text()
 assert "StageFlag(const Shader::Info&" in (ACTIVE / "vk_graphics_pipeline_cost.cpp").read_text()
+# Vulkan ALL_GRAPHICS excludes task and mesh. The active native layout and
+# all three push commands must use the same reflection-derived stage mask.
+mesh_pipeline = (ACTIVE / "vk_graphics_pipeline_cost.cpp").read_text()
+helper = (ACTIVE / "pipeline_helper.h").read_text()
+stage_mask = helper.split("inline VkShaderStageFlags GraphicsPushConstantStages(", 1)[1].split("class DescriptorLayoutBuilder", 1)[0]
+assert "VkShaderStageFlags stages = VK_SHADER_STAGE_ALL_GRAPHICS;" in stage_mask
+assert "if (info.is_task) stages |= VK_SHADER_STAGE_TASK_BIT_EXT;" in stage_mask
+assert "if (info.is_mesh) stages |= VK_SHADER_STAGE_MESH_BIT_EXT;" in stage_mask
+assert "is_compute ? VK_SHADER_STAGE_COMPUTE_BIT : graphics_stages" in helper
+assert mesh_pipeline.count("GraphicsPushConstantStages(stage_infos)")==2
+assert mesh_pipeline.count("cmdbuf.PushConstants(*pipeline_layout, push_stages,")==3
+assert "cmdbuf.PushConstants(*pipeline_layout, VK_SHADER_STAGE_ALL_GRAPHICS," not in mesh_pipeline
 
 includes = [
     ROOT / "headless",

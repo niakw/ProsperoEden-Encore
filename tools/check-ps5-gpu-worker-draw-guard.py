@@ -59,6 +59,25 @@ guard='''            if (!pipeline || !pipeline->CanExecuteRecordedDraw()) {
                 return;
             }'''
 assert guard in raster
+
+# The portable owner also records asynchronous draws. Check every consumer,
+# not just the native callbacks covered by the executable fixture below.
+portable_raster=(root/'vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer.cpp').read_text()
+portable_pipeline=(root/'vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp').read_text()
+assert portable_raster.count("if (!pipeline->CanExecuteRecordedDraw()) return;")==4
+for name in ("Draw(", "DrawIndirectByteCountEXT(", "DrawIndexedIndirectCount(", "DrawIndexedIndirect("):
+    index=portable_raster.index("cmdbuf."+name)
+    relevant=portable_raster[portable_raster[:index].rfind("scheduler.Record(["):index]
+    assert "pipeline" in relevant
+    assert "if (!pipeline->CanExecuteRecordedDraw()) return;" in relevant, name
+assert "if (IsBuilt() && !CanExecuteDraw())" in portable_pipeline
+portable_record=portable_pipeline.split("render_area_data = render_area.words](vk::CommandBuffer cmdbuf) {",1)[1]
+assert portable_record.index("cmdbuf.BindDescriptorBuffersEXT") < portable_record.index("if (!CanExecuteDraw())") < portable_record.index("cmdbuf.BindPipeline")
+assert "if (update_rescaling || bind_pipeline)" in portable_record
+# A late optimized success must publish state that a previous failed callback
+# could have skipped, even when the owner-side key did not change.
+assert "if (update_rescaling || bind_pipeline || (use_optimized != optimized_at_record))" in pipeline_cpp
+assert "else if (update_descriptors || (use_optimized != optimized_at_record))" in pipeline_cpp
 program = r"""
 #include <atomic>
 #include <cassert>

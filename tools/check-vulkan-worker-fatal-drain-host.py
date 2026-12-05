@@ -598,6 +598,9 @@ assert "std::queue<PendingFence> fences;" in fences and "pending_operations" not
 assert "current_operations.swap(fences.front().operations);" in fences
 assert "force_wait || entry.strict || ShouldWait()" in fences
 assert strict_native.count("syncpoint_manager.IncrementHost(value)") == 1
+assert strict_native.index("fences.emplace(") < strict_native.index("syncpoint_manager.IncrementGuest(value, [&]")
+handoff = strict_native.split("syncpoint_manager.IncrementGuest(value, [&] {",1)[1].split("});",1)[0]
+assert "queue_lock.unlock();" in handoff and "cv.notify_all();" in handoff
 assert "lease = syncpoint_manager.CaptureGpuRetirement(value)" in strict_native
 assert fences.count("lease = syncpoint_manager.CaptureGpuRetirement(value)") == 2
 assert "::Eden::RecordGpuFailure(std::current_exception());" in strict_native
@@ -679,6 +682,7 @@ __LEASE__
 __MEMBER__
     std::atomic<unsigned> guest{},host{};
     void IncrementGuest(u32){++guest;}
+    void IncrementGuest(u32,const std::function<void()>& published){++guest; published();}
     void IncrementHost(u32){++host;}
 };
 struct Host {SyncpointManager sync;SyncpointManager& GetSyncpointManager(){return sync;}};
@@ -852,6 +856,7 @@ __LEASE__
 __MEMBER__
     unsigned guest{},host{};
     void IncrementGuest(u32){++guest;}
+    void IncrementGuest(u32,const std::function<void()>& published){++guest; published();}
     void IncrementHost(u32){++host;}
 };
 struct Test {

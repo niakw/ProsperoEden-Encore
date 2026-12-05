@@ -488,16 +488,51 @@ dynamic_method=fragment(raster,"void RasterizerVulkan::UpdateDynamicStates() {",
                         "\nvoid RasterizerVulkan::HandleTransformFeedback(")
 assert "UpdateBlending(regs, prepared_pipeline);" in dynamic_method
 
+# The Linux integration renderer must consume the same collected color
+# components as the PS5-selected cost pipeline, without a second lookup
+# under the paired cache locks.
+portable_gp=(root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp").read_text()
+portable_rast=(root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer.cpp").read_text()
+for token in (
+    "color_output_mask |= u32{stage_infos[NUM_STAGES - 1].frag_color_components[rt]}",
+    "write_mask &= ColorOutputMask(index);",
+):
+    assert token in portable_gp, token
+portable_dynamic=fragment(portable_rast,
+    "void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* prepared_pipeline) {",
+    "\nvoid RasterizerVulkan::HandleTransformFeedback(")
+assert "UpdateDynamicStates(pipeline);" in portable_rast
+assert "UpdateBlending(regs, prepared_pipeline);" in portable_dynamic
+assert "prepared_pipeline->HasDynamicVertexInput()" in portable_dynamic
+assert "pipeline_cache.CurrentGraphicsPipeline()" not in portable_dynamic
+for method in ("UpdateAlphaToCoverageEnable", "UpdateAlphaToOneEnable"):
+    assert f"{method}(regs, prepared_pipeline);" in portable_dynamic
+    assert "pipeline_cache.CurrentGraphicsPipeline()" not in portable_rast.split(
+        f"void RasterizerVulkan::{method}(",1)[1].split("\nvoid RasterizerVulkan::",1)[0]
+pack_start="    for (size_t rt = 0; rt < Maxwell::NumRenderTargets; ++rt) {"
+pack_end="\n    }"
+def pack_owner(source):
+    start=source.index(pack_start,source.index("fragment_has_color0_output ="))
+    return source[start:source.index(pack_end,start)+len(pack_end)]
+packed_loop=pack_owner(portable_gp)
+assert packed_loop == pack_owner(gp_source)
+
 mask_cpp=r"""
 #include <array>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
+using std::size_t;
 using u32=std::uint32_t; using u8=std::uint8_t;
+namespace Maxwell { constexpr std::size_t NumRenderTargets=8; }
+constexpr std::size_t NUM_STAGES=5;
+struct StageInfo {std::array<u8,8> frag_color_components{};};
 u32 Pack(const std::array<u8,8>& components) {
-    u32 mask=0;
-    for(std::size_t rt=0;rt<components.size();++rt)
-        mask |= u32{components[rt]} << (rt*4);
-    return mask;
+    std::array<StageInfo,NUM_STAGES> stage_infos{};
+    stage_infos.back().frag_color_components=components;
+    u32 color_output_mask=0;
+""" + packed_loop + r"""
+    return color_output_mask;
 }
 u32 StaticMask(u32 guest,u32 packed,std::size_t rt) {
     return guest & ((packed >> (rt*4)) & 0xF);

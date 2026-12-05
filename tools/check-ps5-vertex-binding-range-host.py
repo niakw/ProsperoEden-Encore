@@ -344,3 +344,53 @@ for mode in (False,True):
             run=subprocess.run([str(exe)],capture_output=True,text=True,timeout=20)
             assert run.returncode==0,(mode,opt,run.stderr[-3600:])
 print("F07_NATIVE_NULL_INDEX_OFFSET_PASS native_offset_reset=1 real_index_unchanged=1 desktop_original=1 O0=1 O2=1")
+
+
+# Dynamic vertex input without EDS consumes stride through SetVertexInputEXT.
+# Preserve the invalidation before the actual BufferCache clears VertexBuffers.
+stride_owners = [
+    root/"vendor/encore-active/eden/src/video_core/renderer_vulkan"/name
+    for name in ("vk_graphics_pipeline.cpp", "vk_graphics_pipeline_cost.cpp")
+]
+guard_start = "    if (key.state.dynamic_vertex_input && !key.state.extended_dynamic_state &&"
+guards = []
+for path in stride_owners:
+    source = path.read_text()
+    assert source.count(guard_start) == 1
+    begin = source.index(guard_start)
+    end = source.index("\n    }", begin) + len("\n    }")
+    guard = source[begin:end]
+    assert begin < source.index("buffer_cache.UpdateGraphicsBuffers(is_indexed)")
+    guards.append(guard)
+assert guards[0] == guards[1]
+stride_cpp = r"""
+#include <cassert>
+#include <array>
+namespace VideoCommon::Dirty {constexpr unsigned VertexBuffers=0;}
+namespace Dirty {constexpr unsigned VertexInput=1;}
+struct Maxwell {struct {std::array<bool,2> flags{};} dirty;};
+struct Pipeline {struct {bool dynamic_vertex_input,extended_dynamic_state;} state;};
+void Preserve(Pipeline key,Maxwell* maxwell3d) {
+""" + guards[0] + r"""
+}
+int main() {
+    for (unsigned mask=0;mask<16;++mask) {
+        const bool dynamic=mask&1,eds=mask&2,buffer=mask&4,input=mask&8;
+        Maxwell m{{{buffer,input}}};
+        Preserve({{dynamic,eds}},&m);
+        assert(m.dirty.flags[0]==buffer);
+        m.dirty.flags[0]=false; // Geometry update consumes this flag.
+        assert(m.dirty.flags[1]==(input||(dynamic&&!eds&&buffer)));
+    }
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-vertex-stride-") as tmp:
+    src=Path(tmp)/"stride.cpp"
+    src.write_text(stride_cpp)
+    for opt in ("-O0","-O2"):
+        binary=Path(tmp)/("stride"+opt)
+        subprocess.run([clang,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined","-fno-sanitize-recover=all",
+                        str(src),"-o",str(binary)],check=True,timeout=45)
+        subprocess.run([str(binary)],check=True,timeout=20)
+print("VERTEX_STRIDE_INVALIDATION_PASS combinations=16 O0_O2=1")

@@ -5060,7 +5060,7 @@ apply_reviewed_delta("vk_buffer_cache_cost.cpp",
 # F07: a lost/null guest index buffer uses the four-byte substitute. Keep its
 # offset inside that substitute, like the existing null vertex/TFB bindings.
 apply_reviewed_delta("vk_buffer_cache_cost.cpp",
-    "    if (vk_buffer == VK_NULL_HANDLE) {\n        // Vulkan doesn't support null index buffers. Replace it with our own null buffer.\n        ReserveNullBuffer();\n        vk_buffer = *null_buffer;\n    }", "    if (vk_buffer == VK_NULL_HANDLE) {\n        // Vulkan doesn't support null index buffers. Replace it with our own null buffer.\n        ReserveNullBuffer();\n        vk_buffer = *null_buffer;\n#ifdef PS5_NATIVE\n        // The fallback buffer is only four bytes. A stale guest index\n        // offset must not survive the handle substitution or Vulkan may\n        // bind beyond that allocation (same rule as null vertex/TFB).\n        vk_offset = 0;\n#endif\n    }",
+    "    if (vk_buffer == VK_NULL_HANDLE) {\n        // Vulkan doesn't support null index buffers. Replace it with our own null buffer.\n        ReserveNullBuffer();\n        vk_buffer = *null_buffer;\n    }", "    if (vk_buffer == VK_NULL_HANDLE) {\n        // Vulkan doesn't support null index buffers. Replace it with our own null buffer.\n        ReserveNullBuffer();\n        vk_buffer = *null_buffer;\n#ifdef PS5_NATIVE\n        // The fallback buffer is small. A stale guest index\n        // offset must not survive the handle substitution or Vulkan may\n        // bind beyond that allocation (same rule as null vertex/TFB).\n        vk_offset = 0;\n#endif\n    }",
     "F07 reset native null index fallback byte offset")
 
 

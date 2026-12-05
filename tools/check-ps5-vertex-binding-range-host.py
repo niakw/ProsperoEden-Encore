@@ -394,3 +394,119 @@ with tempfile.TemporaryDirectory(prefix="encore-vertex-stride-") as tmp:
                         str(src),"-o",str(binary)],check=True,timeout=45)
         subprocess.run([str(binary)],check=True,timeout=20)
 print("VERTEX_STRIDE_INVALIDATION_PASS combinations=16 O0_O2=1")
+
+
+# Physical null-buffer substitute: keep allocation, view and descriptor contracts
+# identical in the three maintained owners. Compile the actual header binding
+# functions, with a recording descriptor queue (not a Vulkan execution test).
+fallback_header = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_buffer_cache.h").read_text()
+fallback_owners = [
+    root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_buffer_cache.cpp",
+    root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_buffer_cache_cost.cpp",
+    root / "headless/vk_buffer_cache_shutdown_ps5.cpp",
+]
+for owner in fallback_owners:
+    source = owner.read_text()
+    allocation = source.split("vk::Buffer BufferCacheRuntime::CreateNullBuffer() {", 1)[1]
+    assert ".size = FALLBACK_BUFFER_SIZE," in allocation, owner
+    for usage in ("UNIFORM_BUFFER", "STORAGE_BUFFER", "UNIFORM_TEXEL_BUFFER", "STORAGE_TEXEL_BUFFER", "TRANSFER_SRC"):
+        assert "VK_BUFFER_USAGE_" + usage + "_BIT" in allocation, (owner, usage)
+    assert allocation.index("cmdbuf.FillBuffer(") < allocation.index("cmdbuf.PipelineBarrier("), owner
+    assert "VK_ACCESS_TRANSFER_WRITE_BIT" in allocation and "VK_PIPELINE_STAGE_ALL_COMMANDS_BIT" in allocation
+    view = source.split("VkBufferView Buffer::View(", 1)[1].split("\n}", 1)[0]
+    assert "size = FALLBACK_BUFFER_SIZE;" in view
+    assert ".range = is_null ? VK_WHOLE_SIZE : static_cast<VkDeviceSize>(size)" in view
+    assert "PixelFormat::R8_UNORM" in view
+constant = fallback_header.split("inline constexpr u32 FALLBACK_BUFFER_SIZE = ", 1)[1].split(";", 1)[0]
+bind_buffer = "    void BindBuffer(" + fallback_header.split("    void BindBuffer(", 1)[1].split("\n    }", 1)[0] + "\n    }"
+bind_texture = "    void BindTextureBuffer(" + fallback_header.split("    void BindTextureBuffer(", 1)[1].split("\n    }", 1)[0] + "\n    }"
+fallback_cpp = r"""
+#include <cassert>
+#include <cstdint>
+using u32=std::uint32_t;
+using VkDeviceSize=std::uint64_t;
+using VkDeviceAddress=std::uint64_t;
+using VkBuffer=std::uint64_t;
+using VkFormat=int;
+constexpr VkBuffer VK_NULL_HANDLE=0;
+constexpr VkDeviceSize VK_WHOLE_SIZE=~VkDeviceSize{0};
+constexpr VkFormat VK_FORMAT_UNDEFINED=0;
+constexpr u32 FALLBACK_BUFFER_SIZE=__SIZE__;
+namespace VideoCore::Surface { enum class PixelFormat { Invalid, R8_UNORM, RGBA32 }; }
+using Format=VideoCore::Surface::PixelFormat;
+struct Buffer {
+    VkBuffer handle{};
+    VkDeviceAddress address{};
+    bool fallback{};
+    u32 view_offset{},view_size{};
+    Format view_format{};
+    VkBuffer Handle() const { return handle; }
+    VkDeviceAddress DeviceAddress() const { return address; }
+    bool IsFallback() const { return fallback; }
+    VkBuffer View(u32 offset,u32 size,Format format) {
+        view_offset=offset;view_size=size;view_format=format;
+        return handle ? 77 : 0;
+    }
+};
+struct Queue {
+    bool descriptor_buffer{};
+    VkBuffer handle{};
+    VkDeviceAddress address{};
+    VkDeviceSize offset{},size{};
+    VkFormat format{};
+    bool UsesDescriptorBuffer() const { return descriptor_buffer; }
+    void AddBuffer(VkBuffer h,VkDeviceAddress a,VkDeviceSize o,VkDeviceSize s) {
+        handle=h;address=a;offset=o;size=s;
+    }
+    void AddTexelBuffer(VkBuffer h,VkDeviceAddress a,VkDeviceSize o,VkDeviceSize s,VkFormat f) {
+        AddBuffer(h,a,o,s);format=f;
+    }
+    void AddTexelBuffer(VkBuffer h) { handle=h; }
+};
+struct Runtime {
+    Queue guest_descriptor_queue;
+    VkFormat TexelBufferFormat(Format format) const {
+        assert(format!=Format::Invalid);
+        return static_cast<int>(format);
+    }
+__BIND_BUFFER__
+__BIND_TEXTURE__
+};
+int main(){
+    Runtime runtime{};
+    Buffer null{};
+    Buffer fallback{3,4096,true};
+    Buffer guest{4,8192,false};
+    auto& q=runtime.guest_descriptor_queue;
+    runtime.BindBuffer(null,999,0);
+    assert(q.handle==0 && q.address==0 && q.offset==0 && q.size==VK_WHOLE_SIZE);
+    runtime.BindBuffer(fallback,999,0);
+    assert(q.handle==3 && q.address==4096 && q.offset==0 && q.size==16);
+    runtime.BindBuffer(guest,32,64);
+    assert(q.handle==4 && q.address==8192 && q.offset==32 && q.size==64);
+    q.descriptor_buffer=true;
+    runtime.BindTextureBuffer(fallback,999,0,Format::Invalid);
+    assert(q.address==4096 && q.offset==0 && q.size==16 && q.format==1);
+    runtime.BindTextureBuffer(fallback,999,128,Format::RGBA32);
+    assert(q.address==4096 && q.offset==0 && q.size==16 && q.format==2);
+    runtime.BindTextureBuffer(null,999,0,Format::Invalid);
+    assert(q.address==0 && q.format==VK_FORMAT_UNDEFINED);
+    runtime.BindTextureBuffer(guest,32,64,Format::RGBA32);
+    assert(q.address==8192 && q.offset==32 && q.size==64 && q.format==2);
+    q.descriptor_buffer=false;
+    runtime.BindTextureBuffer(fallback,999,0,Format::Invalid);
+    assert(q.handle==77 && fallback.view_offset==0 && fallback.view_size==16 && fallback.view_format==Format::R8_UNORM);
+    runtime.BindTextureBuffer(guest,32,64,Format::RGBA32);
+    assert(guest.view_offset==32 && guest.view_size==64 && guest.view_format==Format::RGBA32);
+}
+""".replace("__SIZE__",constant).replace("__BIND_BUFFER__",bind_buffer).replace("__BIND_TEXTURE__",bind_texture)
+with tempfile.TemporaryDirectory(prefix="eden-null-buffer-descriptor-") as folder:
+    path=Path(folder)/"fallback.cpp";exe=Path(folder)/"fallback"
+    path.write_text(fallback_cpp)
+    built=subprocess.run([clang,"-std=c++20","-O2","-Wall","-Wextra","-Werror",
+                          "-fsanitize=undefined","-fno-sanitize-recover=all",str(path),"-o",str(exe)],
+                         capture_output=True,text=True,timeout=45)
+    assert built.returncode==0,built.stderr[-3600:]
+    run=subprocess.run([str(exe)],capture_output=True,text=True,timeout=20)
+    assert run.returncode==0,run.stderr[-3600:]
+print("VULKAN_PHYSICAL_NULL_DESCRIPTOR_CONTRACT_PASS owners=3 host_binding_cases=9 gpu_execution=0")

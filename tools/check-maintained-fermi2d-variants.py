@@ -14,6 +14,11 @@ import hashlib as _fermi_hashlib
 def _fermi_blob(data: str) -> str:
     raw = data.encode("utf-8")
     return _fermi_hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest()
+# Only reverse the reviewed empty-surface guard on the historical audit copy.
+assert _fermi_blob(standard) == "dda1eaa40d2dc314a2659ca3ea8af4c9df96d5ed", "Fermi active surface admission drift"
+_empty_surface_guard = "    // Reject empty backing surfaces before either GPU delegation or software\n    // conversion. A pitch-linear width register may exceed the row pitch;\n    // preserve that supported alignment path, but require one complete pixel.\n    const auto valid_surface = [](const Surface& surface, u32 bpp) {\n        return bpp != 0 && surface.height != 0 &&\n               (surface.linear == MemoryLayout::Pitch ? surface.pitch >= bpp\n                                                      : surface.width != 0);\n    };\n    const auto dst_bytes_per_pixel =\n        BytesPerBlock(PixelFormatFromRenderTargetFormat(regs.dst.format));\n    if (!valid_surface(src, bytes_per_pixel) ||\n        !valid_surface(regs.dst, dst_bytes_per_pixel) ||\n        args.dst_width == 0 || args.dst_height == 0) {\n        return;\n    }\n"
+assert standard.count(_empty_surface_guard) == 1
+standard = standard.replace(_empty_surface_guard, "", 1)
 assert _fermi_blob(standard) == "4be53f7b3ec2daf06b54dacc4d77dc4b75e9db05", "GPU-44 active Fermi source drift"
 # NV50 DST_LAYER successor: authenticate the shipping source, then reverse
 # only the reviewed destination-volume delta on this in-memory receipt copy.

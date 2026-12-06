@@ -399,3 +399,75 @@ print("FERMI2D_NS1_VOLUME_SLICE_HOST_PASS upstream_853=1 active_owner=1 "
       "ns2_native_tiling_excluded=1 exact_fallback=1 depth1_software=1 "
       "base_layer_software_fallback=1 nonzero_slice_failclosed=1 cached_slice=1 ambiguous_rejected=1 "
       "O0_O2=2 ASan_UBSan=1")
+
+# Lichii e785ba48: execute the real entry guard in both active owners.
+def empty_surface_guard(name):
+    source = (engines / name).read_text()
+    start = source.index("    const auto valid_surface =")
+    end = source.index("    const bool delegate_to_gpu", start)
+    assert source.index("    memory_manager.FlushCaching();", end) > end
+    return source[start:end]
+admission = empty_surface_guard("fermi_2d_observed.cpp")
+assert admission == empty_surface_guard("fermi_2d.cpp")
+admission_cpp = r"""
+#include <cassert>
+#include <cstdint>
+using u32=std::uint32_t;
+enum class MemoryLayout {Pitch,BlockLinear};
+struct Surface {MemoryLayout linear; u32 width,height,pitch,format;};
+u32 PixelFormatFromRenderTargetFormat(u32 f) {return f;}
+u32 BytesPerBlock(u32 f) {return f;}
+struct Args {u32 dst_width,dst_height;};
+struct Regs {Surface dst;};
+unsigned dispatched{};
+void Admit(Surface src, Regs regs, Args args) {
+    const auto bytes_per_pixel = BytesPerBlock(PixelFormatFromRenderTargetFormat(src.format));
+__ADMISSION__
+    ++dispatched;
+}
+int main() {
+    Surface pitch{MemoryLayout::Pitch,128,4,512,4};
+    Surface block{MemoryLayout::BlockLinear,128,4,0,4};
+    Args args{32,4};
+    Admit(pitch,{block},args);
+    assert(dispatched==1);
+    Admit(block,{pitch},args);
+    assert(dispatched==2);
+    // Pitch width is not authoritative, including width larger than pitch.
+    auto special=pitch; special.width=0; special.pitch=4;
+    Admit(special,{pitch},args);
+    special.width=1024;
+    Admit(special,{pitch},args);
+    assert(dispatched==4);
+    for (unsigned side=0; side<2; ++side) {
+        for (auto good : {pitch,block}) {
+            for (unsigned mode=0; mode<3; ++mode) {
+                auto bad=good;
+                if(mode==0) bad.height=0;
+                if(mode==1) {
+                    if(bad.linear==MemoryLayout::Pitch) bad.pitch=bad.format-1;
+                    else bad.width=0;
+                }
+                if(mode==2) bad.format=0;
+                if(side==0) Admit(bad,{pitch},args);
+                else Admit(pitch,{bad},args);
+                assert(dispatched==4);
+            }
+        }
+    }
+    Admit(pitch,{pitch},{0,4});
+    Admit(pitch,{pitch},{32,0});
+    assert(dispatched==4);
+}
+""".replace("__ADMISSION__", admission)
+with tempfile.TemporaryDirectory(prefix="encore-fermi2d-surface-admission-") as tmp:
+    source = Path(tmp) / "admission.cpp"
+    source.write_text(admission_cpp)
+    for opt in ("-O0", "-O2"):
+        output = Path(tmp) / ("admission" + opt[1:])
+        subprocess.run([clang, "-std=c++20", opt, "-Wall", "-Wextra", "-Werror",
+                        "-include", "initializer_list", "-fsanitize=address,undefined",
+                        "-fno-sanitize-recover=all", str(source), "-o", str(output)],
+                       check=True, timeout=45)
+        subprocess.run([str(output)], check=True, timeout=20)
+print("FERMI2D_SURFACE_ADMISSION_HOST_PASS active_owners=2 empty_surfaces=1 short_pitch=1 zero_area=1 pitch_width_compatibility=1")

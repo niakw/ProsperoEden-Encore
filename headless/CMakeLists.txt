@@ -5433,27 +5433,44 @@ endif()
 # ownership for the declaration/definition mismatches exposed by run
 # 46329077745.
 
-# Shared Maxwell integer translators: select each reviewed owner once in
-# both the native PS5 and portable builds. The manifest is a layout contract,
-# not a source selector; do not silently keep an immutable mirrored TU.
-set(eden_integer_shader_root "${PORT_ROOT}/vendor/encore-active/eden/src/shader_recompiler")
-get_target_property(eden_integer_shader_sources shader_recompiler SOURCES)
-foreach(unit IN ITEMS bitfield_extract bitfield_insert integer_shift_left integer_shift_right)
-    set(relative "frontend/maxwell/translate/impl/${unit}.cpp")
-    set(maintained "${eden_integer_shader_root}/${relative}")
-    if(NOT EXISTS "${maintained}")
-        message(FATAL_ERROR "Missing reviewed integer shader owner: ${relative}")
+# Select the complete reviewed shared compiler chains (integer bounds,
+# numeric FP/TANH and coherent native LDG), not an unrestricted source sweep.
+# Both native and portable targets must compile exactly one owner per unit.
+set(eden_reviewed_shader_root "${PORT_ROOT}/vendor/encore-active/eden/src/shader_recompiler")
+set(eden_reviewed_shader_units
+    frontend/maxwell/translate/impl/bitfield_extract
+    frontend/maxwell/translate/impl/bitfield_insert
+    frontend/maxwell/translate/impl/integer_shift_left
+    frontend/maxwell/translate/impl/integer_shift_right
+    frontend/maxwell/translate/impl/floating_point_multi_function
+    frontend/maxwell/translate/impl/load_store_memory
+    frontend/ir/ir_emitter
+    ir_opt/collect_shader_info_pass
+    ir_opt/global_memory_to_storage_buffer_pass
+    backend/spirv/emit_spirv_barriers
+    backend/spirv/emit_spirv_floating_point
+    backend/spirv/spirv_emit_context)
+if(ENABLE_OPENGL)
+    list(APPEND eden_reviewed_shader_units
+        backend/glasm/emit_glasm_floating_point
+        backend/glsl/emit_glsl_floating_point)
+endif()
+get_target_property(eden_reviewed_shader_sources shader_recompiler SOURCES)
+foreach(eden_reviewed_unit IN LISTS eden_reviewed_shader_units)
+    set(eden_reviewed_maintained "${eden_reviewed_shader_root}/${eden_reviewed_unit}.cpp")
+    if(NOT EXISTS "${eden_reviewed_maintained}")
+        message(FATAL_ERROR "Missing reviewed shader owner: ${eden_reviewed_unit}")
     endif()
-    set(matches "${eden_integer_shader_sources}")
-    list(FILTER matches INCLUDE REGEX "(^|/)frontend/maxwell/translate/impl/${unit}[.]cpp$")
-    list(LENGTH matches owner_count)
-    if(NOT owner_count EQUAL 1)
-        message(FATAL_ERROR "Expected one integer shader owner for ${relative}: ${matches}")
+    set(eden_reviewed_matches "${eden_reviewed_shader_sources}")
+    list(FILTER eden_reviewed_matches INCLUDE REGEX "(^|/)${eden_reviewed_unit}[.]cpp$")
+    list(LENGTH eden_reviewed_matches eden_reviewed_count)
+    if(NOT eden_reviewed_count EQUAL 1)
+        message(FATAL_ERROR "Expected one shader owner for ${eden_reviewed_unit}: ${eden_reviewed_matches}")
     endif()
-    list(REMOVE_ITEM eden_integer_shader_sources "${matches}")
-    list(APPEND eden_integer_shader_sources "${maintained}")
+    list(REMOVE_ITEM eden_reviewed_shader_sources "${eden_reviewed_matches}")
+    list(APPEND eden_reviewed_shader_sources "${eden_reviewed_maintained}")
 endforeach()
-set_property(TARGET shader_recompiler PROPERTY SOURCES "${eden_integer_shader_sources}")
+set_property(TARGET shader_recompiler PROPERTY SOURCES "${eden_reviewed_shader_sources}")
 
 # Final shipping owner check: run AFTER every encore-active replacement.
 # The launcher uses GL even when the guest uses RADV; G21 is a shared owner.

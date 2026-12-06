@@ -312,6 +312,10 @@ helper_start = "template <typename Descriptor, typename Offset>\n[[nodiscard]] c
 assert shader_info.count(helper_start) == 1
 at = shader_info.index(helper_start)
 helper = shader_info[at:shader_info.index("\n}", at) + 2]
+sentinels = "\n".join("[[maybe_unused]] " + line for line in shader_info.splitlines()
+                      if line.startswith("constexpr u32 ") and "_HANDLE_CBUF_INDEX = " in line)
+assert "ATTRIBUTE_HANDLE_CBUF_INDEX = " in sentinels
+assert "IMMEDIATE_HANDLE_CBUF_INDEX = " in sentinels
 handle_fixture = r"""
 #include <array>
 #include <cassert>
@@ -321,9 +325,9 @@ using u32 = std::uint32_t;
 using GPUVAddr = std::uint64_t;
 #define ASSERT(x) assert(x)
 namespace Shader {
-[[maybe_unused]] constexpr u32 ATTRIBUTE_HANDLE_CBUF_INDEX = 0xffffffffu;
+__HANDLE_SENTINELS__
 struct TextureDescriptor {
-    u32 cbuf_index{}, cbuf_offset{}, size_shift{}, shift_left{};
+    u32 cbuf_index{}, cbuf_offset{}, size_shift{}, shift_left{}, count{1};
     bool has_secondary{};
     u32 secondary_cbuf_index{}, secondary_cbuf_offset{}, secondary_shift_left{};
     bool secondary_is_dynamic{};
@@ -384,6 +388,11 @@ int main() {
         desc.has_secondary = false;
         for (u32 i = 0; i < 3; ++i)
             assert(read_handle(desc, i) == i + 1);
+        desc.cbuf_index = Shader::IMMEDIATE_HANDLE_CBUF_INDEX;
+        for (const u32 raw : std::array<u32, 3>{0U, 0x12345003U, 0xffffffffU}) {
+            desc.cbuf_offset = raw;
+            assert(read_handle(desc, 0) == raw);
+        }
     };
     verify(Shader::TextureDescriptor{});
     verify(Shader::TextureBufferDescriptor{});
@@ -400,7 +409,8 @@ with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
         end = source.index("}};", start) + len("}};")
         handle = source[start:end]
         binding = "auto* gpu_memory = &memory;" if pointer else "auto& gpu_memory = memory;"
-        fixture = handle_fixture.replace("__SECONDARY_OFFSET_HELPER__", helper).replace(
+        fixture = handle_fixture.replace("__HANDLE_SENTINELS__", sentinels).replace(
+            "__SECONDARY_OFFSET_HELPER__", helper).replace(
             "__MEMORY_BINDING__", binding).replace("__READ_HANDLE__", handle)
         cpp = Path(temp) / (owner.stem + ".cpp")
         exe = Path(temp) / owner.stem
@@ -409,4 +419,4 @@ with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         str(cpp), "-o", str(exe)], check=True, timeout=45)
         subprocess.run([str(exe)], check=True, timeout=20)
-        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=2 cases=24 shared_index=1", flush=True)
+        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=2 cases=30 shared_index=1 immediate=1", flush=True)

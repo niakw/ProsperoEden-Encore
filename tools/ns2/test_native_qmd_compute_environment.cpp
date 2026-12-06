@@ -960,6 +960,44 @@ int main() {
         image.is_written = true;
         textured.image_descriptors.push_back(image);
         const auto storage_image = env.BuildResourcePlan(textured);
+        // Literal handles have no CBUF address or alignment restriction.
+        auto literal = shader_info;
+        const auto immediate = [](auto& desc, u32 raw) {
+            desc.cbuf_index = Shader::IMMEDIATE_HANDLE_CBUF_INDEX;
+            desc.cbuf_offset = raw;
+            desc.count = 1;
+            desc.size_shift = 3;
+        };
+        Shader::TextureBufferDescriptor literal_buffer{};
+        immediate(literal_buffer, 0x12345003U);
+        literal.texture_buffer_descriptors.push_back(literal_buffer);
+        Shader::ImageBufferDescriptor literal_image_buffer{};
+        immediate(literal_image_buffer, 0U);
+        literal_image_buffer.is_written = true;
+        literal.image_buffer_descriptors.push_back(literal_image_buffer);
+        Shader::TextureDescriptor literal_sample{};
+        immediate(literal_sample, 0xFFFFFFFFU);
+        literal.texture_descriptors.push_back(literal_sample);
+        Shader::ImageDescriptor literal_image{};
+        immediate(literal_image, 7U);
+        literal_image.is_written = true;
+        literal.image_descriptors.push_back(literal_image);
+        const auto literal_plan = env.BuildResourcePlan(literal);
+        assert(literal_plan && literal_plan->image_handles.size() == 4 &&
+               literal_plan->image_handles[0].primary_word == 0x12345003U &&
+               literal_plan->image_handles[1].primary_word == 0U &&
+               literal_plan->image_handles[1].is_written &&
+               literal_plan->image_handles[2].primary_word == 0xFFFFFFFFU &&
+               literal_plan->image_handles[3].primary_word == 7U &&
+               literal_plan->image_handles[3].is_written);
+        literal.texture_descriptors[0].count = 2;
+        assert(!env.BuildResourcePlan(literal));
+        literal.texture_descriptors[0].count = 1;
+        literal.texture_descriptors[0].has_secondary = true;
+        assert(!env.BuildResourcePlan(literal));
+        literal.texture_descriptors[0].has_secondary = false;
+        literal.texture_descriptors[0].shift_left = 1;
+        assert(!env.BuildResourcePlan(literal));
         assert(storage_image && storage_image->image_handles.size() == 1 &&
                storage_image->image_handles[0].kind ==
                    Shader::Ampere::NativeQmdImageKind::StorageImage &&

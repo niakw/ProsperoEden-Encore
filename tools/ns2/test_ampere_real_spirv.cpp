@@ -43,7 +43,9 @@ struct SyntheticSource final : Shader::Environment {
     }
     u64 ReadInstruction(u32) override { std::abort(); }
     bool distinguish_texture_handles{};
+    bool reject_cbuf_reads{};
     u32 ReadCbufValue(u32,u32 offset) override {
+        Require(!reject_cbuf_reads, "literal texture handle read from a CBUF");
         return distinguish_texture_handles ? offset : 0;
     }
     Shader::TextureType texture_type{};
@@ -2107,6 +2109,66 @@ static void VerifySharedIndexDynamicTextureHandles() {
     std::puts("REAL_SHARED_INDEX_TEXTURE_HANDLE_PASS NS1_NS2=1 independent_rejected=1 stride_rejected=1");
 }
 
+// A fully folded bindless handle is a raw descriptor value, not a CBUF
+// address. Cover all four descriptor families with the real TexturePass.
+static void VerifyImmediateTextureHandles() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false, true}) {
+        ObjectPool<IR::Inst> pool{96};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.stage = Stage::Fragment;
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        SyntheticSource env{Stage::Fragment, native};
+        env.texture_type = TextureType::Color2D;
+        env.distinguish_texture_handles = true;
+        env.reject_cbuf_reads = true;
+        HostTranslateInfo host{};
+        host.max_per_stage_descriptor_sampled_images = 32;
+        host.max_descriptor_set_sampled_images = 32;
+        host.max_per_stage_descriptor_samplers = 32;
+        host.max_descriptor_set_samplers = 32;
+        host.max_per_stage_resources = 32;
+        block.AppendNewInst(Opcode::CompositeConstructF32x2, {Value{0.5f}, Value{0.5f}});
+        const Value coords{&block.back()};
+        const auto mark = [&](TextureType type) {
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(type);
+            block.back().SetFlags(flags);
+            return &block.back();
+        };
+        block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                            {Value{0x12345003U}, coords, Value{}, Value{}});
+        auto* sample = mark(TextureType::Color2D);
+        block.AppendNewInst(Opcode::BindlessImageQueryDimensions,
+                            {Value{496U}, Value{0U}, Value{false}});
+        auto* buffer = mark(TextureType::Color1D);
+        block.AppendNewInst(Opcode::CompositeConstructU32x2, {Value{1U}, Value{2U}});
+        const Value icoords{&block.back()};
+        block.AppendNewInst(Opcode::BindlessImageRead, {Value{0U}, icoords});
+        auto* image = mark(TextureType::Color2D);
+        block.AppendNewInst(Opcode::BindlessImageRead, {Value{496U}, Value{1U}});
+        auto* image_buffer = mark(TextureType::Buffer);
+        Optimization::TexturePass(env, program, host);
+        const auto check = [](const auto& descriptors, const IR::Inst* inst, u32 raw) {
+            const auto idx = inst->Flags<IR::TextureInstInfo>().descriptor_index.Value();
+            return descriptors.size() == 1 && idx == 0 &&
+                   descriptors[idx].cbuf_index == IMMEDIATE_HANDLE_CBUF_INDEX &&
+                   descriptors[idx].cbuf_offset == raw && descriptors[idx].count == 1 &&
+                   inst->Arg(0).IsEmpty();
+        };
+        Require(check(program.info.texture_descriptors, sample, 0x12345003U) &&
+                check(program.info.texture_buffer_descriptors, buffer, 496U) &&
+                check(program.info.image_descriptors, image, 0U) &&
+                check(program.info.image_buffer_descriptors, image_buffer, 496U),
+                "literal TIC/TSC reflection lost the raw handle or descriptor family");
+    }
+    std::puts("REAL_IMMEDIATE_TEXTURE_HANDLE_PASS NS1_NS2=1 families=4 zero=1 unaligned_raw=1");
+}
+
 // Exercise the real SPIR-V emitter on a runtime floating-point input.
 // Both the normal Vulkan profile and the historical clamp-workaround profile
 // must use numeric min/max (single NaN selects the numeric operand).
@@ -2405,6 +2467,7 @@ int main(int argc,char** argv) {
     VerifyRectSampleTextureQuery();
     VerifyResolvedTextureArrayBudget();
     VerifySharedIndexDynamicTextureHandles();
+    VerifyImmediateTextureHandles();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);

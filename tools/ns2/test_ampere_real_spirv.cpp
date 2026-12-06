@@ -2310,6 +2310,80 @@ static void VerifyAffineTextureHandles() {
 
 // The selected vector lane, not another lane or its insertion index, owns
 // the descriptor. Literal OR bits must survive reflection and later AND/SHL.
+// TrackCached's active path must terminate across recursive SSA searches,
+// unwind on rejection, and keep successful acyclic reflection unchanged.
+static void VerifyBoundedHandleTracking() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false,true}) {
+        SyntheticSource env{Stage::Fragment, native};
+        HostTranslateInfo host{};
+        host.max_per_stage_descriptor_sampled_images = 32;
+        host.max_descriptor_set_sampled_images = 32;
+        host.max_per_stage_descriptor_samplers = 32;
+        host.max_descriptor_set_samplers = 32;
+        host.max_per_stage_resources = 32;
+        for (u32 mode : {0U,1U,2U}) {
+            ObjectPool<IR::Inst> pool{256};
+            IR::Block entry{pool}, body{pool};
+            IR::Program program{};
+            program.stage = Stage::Fragment;
+            program.blocks.push_back(&entry);
+            program.blocks.push_back(&body);
+            program.post_order_blocks.push_back(&body);
+            program.post_order_blocks.push_back(&entry);
+            entry.AddBranch(&body);
+            entry.AppendNewInst(Opcode::GetCbufU32, {Value{0U},Value{64U}});
+            Value handle{&entry.back()};
+            if (mode == 0) {
+                body.AddBranch(&body);
+                body.AppendNewInst(Opcode::Phi,{});
+                auto& phi = body.back();
+                phi.SetFlags(IR::Type::U32);
+                phi.AddPhiOperand(&entry, handle);
+                body.AppendNewInst(Opcode::BitwiseOr32,{Value{&phi},Value{1U}});
+                handle = Value{&body.back()};
+                phi.AddPhiOperand(&body,handle);
+            } else {
+                const u32 depth = mode == 1 ? 140U : 12U;
+                for (u32 i = 0; i < depth; ++i) {
+                    body.AppendNewInst(Opcode::BitwiseOr32,{handle,Value{1U}});
+                    handle = Value{&body.back()};
+                }
+            }
+            body.AppendNewInst(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+            const Value coords{&body.back()};
+            body.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                               {handle,coords,Value{},Value{}});
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(TextureType::Color2D);
+            body.back().SetFlags(flags);
+            bool rejected{};
+            try { Optimization::TexturePass(env,program,host); }
+            catch (const std::exception& ex) {
+                const auto message = std::string(ex.what());
+                rejected = mode == 0
+                    ? message.find("Cyclic bindless handle expression") != std::string::npos
+                    : message.find("Bindless handle tracking depth") != std::string::npos;
+            }
+            Require(env.track_depth == 0, "handle tracking scope leaked");
+            for (const auto& entry : env.track_cache)
+                Require(entry.second.has_value(), "active tracking marker leaked");
+            if (mode < 2) {
+                Require(rejected && program.info.texture_descriptors.empty(),
+                        "unsupported recursive handle was not rejected before reflection");
+            } else {
+                Require(!rejected && program.info.texture_descriptors.size() == 1 &&
+                        program.info.texture_descriptors[0].cbuf_offset == 64 &&
+                        program.info.texture_descriptors[0].literal_bits == 1U,
+                        "valid acyclic handle failed after rejection");
+            }
+        }
+    }
+    std::puts("REAL_BOUNDED_HANDLE_TRACKING_PASS NS1_NS2=1");
+}
+
 static void VerifyVectorAndLiteralTextureHandles() {
     using namespace Shader;
     using IR::Opcode;
@@ -2720,6 +2794,7 @@ int main(int argc,char** argv) {
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();
     VerifyVectorAndLiteralTextureHandles();
+    VerifyBoundedHandleTracking();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);

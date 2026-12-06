@@ -2464,6 +2464,126 @@ static void VerifyPairedStorageHandles() {
     std::puts("REAL_PAIRED_STORAGE_HANDLES_PASS NS1_NS2=1 families=2 fixed=1 mixed=1 dynamic=1 independent_rejected=1");
 }
 
+// A rejected load must not reflect the CBUF word used to address it.
+static void VerifyHandleLoadBoundaries() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false,true}) {
+        for (u32 mode=0;mode<15;++mode) {
+            ObjectPool<IR::Inst> pool{96};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage=Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment,native};
+            env.texture_type=TextureType::Color2D;
+            env.reject_cbuf_reads=mode<12;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images=64;
+            host.max_descriptor_set_sampled_images=64;
+            host.max_per_stage_descriptor_samplers=64;
+            host.max_descriptor_set_samplers=64;
+            host.max_per_stage_resources=64;
+            const auto emit=[&](Opcode op,std::initializer_list<Value> args) {
+                block.AppendNewInst(op,args);
+                return Value{&block.back()};
+            };
+            const auto addr=emit(Opcode::GetCbufU32,{Value{2U},Value{32U}});
+            const auto read=[&](Value bank,Value offset) {
+                return emit(Opcode::GetCbufU32,{bank,offset});
+            };
+            const auto add=[&](Value a,Value b) { return emit(Opcode::IAdd32,{a,b}); };
+            const auto mul=[&](Value a,u32 n) { return emit(Opcode::IMul32,{a,Value{n}}); };
+            const auto icoords=emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
+            Value handle{};
+            const char* rejection=nullptr;
+            switch (mode) {
+            case 0:
+                handle=read(addr,Value{64U});
+                rejection="Variable bindless handle CBUF bank"; break;
+            case 1:
+                handle=read(Value{0U},addr);
+                rejection="Unsupported bindless handle CBUF offset"; break;
+            case 2:
+                handle=read(Value{0U},add(addr,read(Value{3U},Value{4U})));
+                rejection="Bindless handle CBUF offset has no fixed base"; break;
+            case 3:
+                handle=read(Value{IMMEDIATE_HANDLE_CBUF_INDEX},addr);
+                rejection="Invalid bindless handle CBUF bank"; break;
+            case 4:
+                handle=read(Value{0U},mul(addr,12U));
+                rejection="Unsupported bindless handle CBUF offset"; break;
+            case 5:
+                handle=read(Value{0U},add(Value{64U},mul(addr,12U)));
+                rejection="Unsupported bindless handle CBUF multiplier"; break;
+            case 6:
+                handle=emit(Opcode::LoadStorage32,{Value{0U},addr});
+                rejection="Bindless handle from unsupported memory load"; break;
+            case 7:
+                handle=emit(Opcode::LoadGlobal32,
+                            {emit(Opcode::GetCbufU32x2,{Value{2U},Value{32U}})});
+                rejection="Bindless handle from unsupported memory load"; break;
+            case 8:
+                handle=emit(Opcode::LoadSharedU32,{addr});
+                rejection="Bindless handle from unsupported memory load"; break;
+            case 9:
+                handle=emit(Opcode::LoadLocal,{addr});
+                rejection="Bindless handle from unsupported memory load"; break;
+            case 10:
+                handle=emit(Opcode::GetCbufU16,{Value{0U},addr});
+                rejection="Bindless handle from unsupported memory load"; break;
+            case 11:
+                handle=emit(Opcode::CompositeExtractU32x2,
+                            {emit(Opcode::GetCbufU32x2,{Value{0U},addr}),Value{0U}});
+                rejection="Unsupported bindless handle CBUF offset"; break;
+            case 12:
+                handle=read(Value{0U},Value{64U}); break;
+            case 13:
+                // Keep the historical fixed-base arbitrary byte-offset form.
+                handle=read(Value{0U},add(Value{64U},addr)); break;
+            default:
+                handle=read(Value{0U},add(Value{64U},mul(addr,16U))); break;
+            }
+            const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+            const auto mark=[&](TextureType type) {
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(type);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,{handle,coords,Value{},Value{}});
+            const auto* sample=mark(TextureType::Color2D);
+            block.AppendNewInst(Opcode::BindlessImageRead,{handle,icoords});
+            const auto* image=mark(TextureType::Color2D);
+            if (rejection) {
+                bool rejected{};
+                try { Optimization::TexturePass(env,program,host); }
+                catch (const std::exception& e) {
+                    rejected=std::string(e.what()).find(rejection)!=std::string::npos;
+                }
+                Require(rejected && program.info.texture_descriptors.empty() &&
+                        program.info.image_descriptors.empty(),
+                        "unsupported load reflected its address rather than its value");
+                continue;
+            }
+            Optimization::TexturePass(env,program,host);
+            const auto check=[&](const auto& descriptors,const IR::Inst* inst) {
+                return descriptors.size()==1 && descriptors[0].cbuf_index==0 &&
+                       descriptors[0].cbuf_offset==64U &&
+                       descriptors[0].size_shift==(mode==14 ? 4U : 3U) &&
+                       (descriptors[0].count>1)==(mode!=12) &&
+                       inst->Arg(0).IsEmpty()==(mode==12);
+            };
+            Require(check(program.info.texture_descriptors,sample) &&
+                    check(program.info.image_descriptors,image),
+                    "supported fixed and dynamic CBUF loads regressed");
+        }
+    }
+    std::puts("REAL_HANDLE_LOAD_BOUNDARIES_PASS NS1_NS2=1 rejected=24 supported=6");
+}
+
 static void VerifyImmediateTextureHandles() {
     using namespace Shader;
     using IR::Opcode;
@@ -3957,6 +4077,7 @@ int main(int argc,char** argv) {
     VerifySharedIndexDynamicTextureHandles();
     VerifyMultiplicativeTextureStride();
     VerifyPairedStorageHandles();
+    VerifyHandleLoadBoundaries();
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();
     VerifyRepeatedTextureHandleWords();

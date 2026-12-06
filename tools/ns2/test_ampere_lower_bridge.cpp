@@ -116,6 +116,46 @@ int main() {
           !no_exit.reason.empty(),
           "recognizable NOP is not a full executable without an EXIT");
 
+    // Lichii #3004: Encore uses a full uniform-predicate bank exchange
+    // rather than a single borrowed guard slot. Exercise the exact logged
+    // high-word encodings and a preceding carry-producing ULEA.
+    for (const Instruction high : {
+            Instruction{{0x3f11e290U,0x11U,0x08ffe43fU,0x000fe200U}},
+            Instruction{{0x3f118290U,0x11U,0x0affe43fU,0x000fc400U}}}) {
+        const u32 guard=high.Bits(12,4), carry=high.Bits(87,3);
+        const Instruction low{{0x22100291U | (guard<<12),0x10U,
+                              0x0780003fU | (4U<<11) | (carry<<17),0U}};
+        const Instruction exit{{PredTrue|0x94dU,0U,ExitCondTrue,0U}};
+        const std::array native{low,high,exit};
+        const auto lowered=LowerToMaxwell(native);
+        check(bool(lowered) && lowered.source_instruction_offsets.size()==3,
+              "guarded ULEA plus UIADD3.X reaches the real lowerer");
+        for (u32 index=0;index<2;++index) {
+            const auto first=lowered.source_instruction_offsets[index];
+            const auto last=lowered.source_instruction_offsets[index+1];
+            bool save=false,install=false,publish=false,restore=false;
+            for (u32 j=first;j<last;++j) {
+                const u64 word=lowered.instructions[j];
+                const u64 op=word & 0xfff8000000000000ULL;
+                const u32 mask=static_cast<u32>((word>>20)&0x7fU);
+                if (mask!=0x7fU) continue;
+                save |= op==0x38e8000000000000ULL && (word&255U)==238U;
+                install |= op==0x38f0000000000000ULL && ((word>>8)&255U)==239U;
+                publish |= op==0x38e8000000000000ULL && (word&255U)==239U;
+                restore |= op==0x38f0000000000000ULL && ((word>>8)&255U)==238U;
+            }
+            check(save && install && publish && restore,
+                  "guarded carry operation must preserve ordinary predicates");
+        }
+        code.clear();
+        for (const auto& instruction : native)
+            Emit(code,instruction.words[0],instruction.words[1],instruction.words[2],instruction.words[3]);
+        const auto reviewed=LowerReviewedToMaxwell(code);
+        check(reviewed.Ready() && reviewed.consumed_native_bytes==code.size(),
+              "guarded carry sequence passes reviewed ISA ingress");
+    }
+    std::puts("AMPERE_GUARDED_UNIFORM_CARRY_CHAIN_PASS lowered=1 reviewed=1");
+
     // P2.4: UISETP may combine its output with a distinct uniform
     // predicate, but must not spill/restore the six unrelated UP lanes.
     // The test executes the real native lowerer and inspects the emitted

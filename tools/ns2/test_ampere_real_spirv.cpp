@@ -2308,6 +2308,140 @@ static void VerifyAffineTextureHandles() {
     std::puts("REAL_AFFINE_TEXTURE_HANDLE_PASS NS1_NS2=1 families=4");
 }
 
+// Reflect right shifts through the active TexturePass and all descriptor
+// families, not through a duplicate evaluator. Check irreversible bit loss.
+static void VerifyRightShiftTextureHandles() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false, true}) {
+        for (u32 mode : {0U,1U,2U,3U,4U,5U,6U,7U}) {
+            ObjectPool<IR::Inst> pool{128};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage = Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment, native};
+            env.texture_type = TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images = 64;
+            host.max_descriptor_set_sampled_images = 64;
+            host.max_per_stage_descriptor_samplers = 64;
+            host.max_descriptor_set_samplers = 64;
+            host.max_per_stage_resources = 64;
+            const auto emit = [&](Opcode op, std::initializer_list<Value> args) {
+                block.AppendNewInst(op, args);
+                return Value{&block.back()};
+            };
+            const auto shl = [&](Value a, u32 n) {
+                return emit(Opcode::ShiftLeftLogical32, {a, Value{n}});
+            };
+            const auto shr = [&](Value a, u32 n) {
+                return emit(Opcode::ShiftRightLogical32, {a, Value{n}});
+            };
+            const auto bit_or = [&](Value a, Value b) {
+                return emit(Opcode::BitwiseOr32, {a,b});
+            };
+            const auto bit_and = [&](Value a, u32 n) {
+                return emit(Opcode::BitwiseAnd32, {a,Value{n}});
+            };
+            const auto index = emit(Opcode::GetCbufU32, {Value{2U},Value{0U}});
+            const auto offset = mode == 6
+                ? emit(Opcode::IAdd32, {Value{64U},shl(index,3)}) : Value{64U};
+            const auto a = emit(Opcode::GetCbufU32, {Value{0U},offset});
+            const auto b = emit(Opcode::GetCbufU32, {Value{1U},Value{128U}});
+            Value handle{};
+            constexpr u32 word = 0xabcdefabU;
+            constexpr u32 other = 0x01234567U;
+            u32 expected{};
+            switch (mode) {
+            case 0:
+                handle = shr(a,4); expected = word >> 4; break;
+            case 1:
+                handle = shl(shr(a,4),4); expected = (word >> 4) << 4; break;
+            case 2:
+                handle = shr(shl(a,7),7); expected = (word << 7) >> 7; break;
+            case 3:
+                handle = shr(bit_or(a,shl(b,4)),8);
+                expected = (word | (other << 4)) >> 8; break;
+            case 4:
+                handle = shr(Value{0xf0000030U},4);
+                expected = 0x0f000003U; env.reject_cbuf_reads = true; break;
+            case 5:
+                handle = shr(a,31); expected = word >> 31; break;
+            case 6:
+                handle = bit_and(shr(bit_or(a,Value{0x80000000U}),3),0x1fffffffU);
+                expected = ((word | 0x80000000U) >> 3) & 0x1fffffffU; break;
+            default:
+                handle = emit(Opcode::ShiftRightLogical32, {a,index}); break;
+            }
+            const auto coords = emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+            const auto mark = [&](TextureType type) {
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(type);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,{handle,coords,Value{},Value{}});
+            const auto* sample = mark(TextureType::Color2D);
+            if (mode == 0) {
+                block.AppendNewInst(Opcode::BindlessImageFetch,{handle,Value{1U},Value{},Value{0U},Value{}});
+                mark(TextureType::Buffer);
+                const auto icoords = emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
+                block.AppendNewInst(Opcode::BindlessImageRead,{handle,icoords});
+                mark(TextureType::Color2D);
+                block.AppendNewInst(Opcode::BindlessImageRead,{handle,Value{1U}});
+                mark(TextureType::Buffer);
+            }
+            if (mode == 7) {
+                bool rejected{};
+                try { Optimization::TexturePass(env,program,host); }
+                catch (const std::exception& e) {
+                    rejected = std::string(e.what()).find("Variable bindless handle shift") != std::string::npos;
+                }
+                Require(rejected && program.info.texture_descriptors.empty(),
+                        "variable shift fell through to partial reflection");
+                continue;
+            }
+            Optimization::TexturePass(env,program,host);
+            Require(program.info.texture_descriptors.size() == 1,
+                    "logical right shift failed real texture reflection");
+            const auto& d = program.info.texture_descriptors[0];
+            if (mode == 4) {
+                Require(d.cbuf_index == IMMEDIATE_HANDLE_CBUF_INDEX &&
+                        d.cbuf_offset == expected && d.shift_left == 0,
+                        "literal right shift read an address or lost bits");
+                continue;
+            }
+            const auto raw = [](u32 bank) { return bank == 0 ? 0xabcdefabU : 0x01234567U; };
+            const u32 primary = TransformTextureHandleWord(raw(d.cbuf_index),d.primary_mask,d.shift_left);
+            const u32 secondary = d.has_secondary
+                ? TransformTextureHandleWord(raw(d.secondary_cbuf_index),d.secondary_mask,d.secondary_shift_left) : 0U;
+            Require((primary | secondary | d.literal_bits) == expected &&
+                    d.has_secondary == (mode == 3) &&
+                    TransformTextureHandleWordWide(raw(d.cbuf_index),d.primary_mask,d.shift_left) == primary,
+                    "right shift reflection lost guest bits or QMD wide-word equivalence");
+            Require(mode != 6 || (d.count > 1 && d.size_shift == 3 && !sample->Arg(0).IsEmpty()),
+                    "right-shifted dynamic table lost its shader index");
+            if (mode == 0) {
+                const auto check = [&](const auto& descriptors) {
+                    return descriptors.size() == 1 &&
+                           descriptors[0].cbuf_index == 0 && descriptors[0].cbuf_offset == 64 &&
+                           descriptors[0].shift_left == (TEXTURE_HANDLE_RIGHT_SHIFT | 4U) &&
+                           TransformTextureHandleWord(word,descriptors[0].primary_mask,
+                                                      descriptors[0].shift_left) == expected;
+                };
+                Require(check(program.info.texture_buffer_descriptors) &&
+                        check(program.info.image_descriptors) &&
+                        check(program.info.image_buffer_descriptors),
+                        "right shift missing from a descriptor family");
+            }
+        }
+    }
+    std::puts("REAL_RIGHT_SHIFT_TEXTURE_HANDLES_PASS NS1_NS2=1");
+}
+
 // Repeated reads of one source word must not occupy separate descriptors or
 // turn a representable nested OR into an arbitrary subset of its operands.
 static void VerifyRepeatedTextureHandleWords() {
@@ -2920,6 +3054,7 @@ int main(int argc,char** argv) {
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();
     VerifyRepeatedTextureHandleWords();
+    VerifyRightShiftTextureHandles();
     VerifyVectorAndLiteralTextureHandles();
     VerifyBoundedHandleTracking();
     CheckNativeQmdIndirectCbufIR();

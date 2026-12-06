@@ -942,6 +942,19 @@ int main() {
                masked_pair->image_handles[1].secondary_word == 0U &&
                masked_pair->image_handles[0].primary_shift == 3 &&
                !masked_pair->SameBufferBindings(*dynamic_pair));
+        // Both words may be shifted right, without changing array strides.
+        auto right_pair_info = textured;
+        auto& right_desc = right_pair_info.texture_descriptors[0];
+        right_desc.shift_left = Shader::TEXTURE_HANDLE_RIGHT_SHIFT | 4U;
+        right_desc.secondary_shift_left = Shader::TEXTURE_HANDLE_RIGHT_SHIFT | 3U;
+        const auto right_pair = env.BuildResourcePlan(right_pair_info);
+        assert(right_pair && right_pair->image_handles.size() == 2 &&
+               right_pair->image_handles[0].primary_shift == right_desc.shift_left &&
+               right_pair->image_handles[0].secondary_shift == right_desc.secondary_shift_left &&
+               right_pair->image_handles[0].primary_word == 0x5000U &&
+               !right_pair->SameBufferBindings(*masked_pair));
+        right_desc.secondary_shift_left = Shader::TEXTURE_HANDLE_RIGHT_SHIFT | 32U;
+        assert(!env.BuildResourcePlan(right_pair_info));
         tex.primary_mask = ~0U;
         tex.secondary_mask = ~0U;
         tex.secondary_cbuf_offset = 8; // the second indexed word crosses the CBUF
@@ -1879,6 +1892,22 @@ int main() {
                (*typed)[0].sampler.has_value() &&
                (*typed)[0].kind == NativeQmdImageKind::SampledTexture &&
                !(*typed)[0].is_written);
+        // The same exact shifted words must be accepted by both the table
+        // walker and typed replay; a changed result or invalid tag must fail.
+        auto right_plan = textured;
+        right_plan.image_handles[0].primary_word = 1U;
+        right_plan.image_handles[0].primary_shift = Shader::TEXTURE_HANDLE_RIGHT_SHIFT | 1U;
+        right_plan.image_handles[0].has_secondary = true;
+        right_plan.image_handles[0].secondary_word = 3U;
+        right_plan.image_handles[0].secondary_shift = Shader::TEXTURE_HANDLE_RIGHT_SHIFT | 2U;
+        const auto right_image = guest_tables.CaptureAdmissible(right_plan, read_guest, admit);
+        assert(right_image && right_image->size() == 1 && (*right_image)[0].raw_handle == 0U);
+        assert(guest_tables.DecodeAdmitted(right_plan, *right_image));
+        right_plan.image_handles[0].secondary_word = 4U;
+        assert(!guest_tables.DecodeAdmitted(right_plan, *right_image));
+        right_plan.image_handles[0].secondary_shift = Shader::TEXTURE_HANDLE_RIGHT_SHIFT;
+        assert(!guest_tables.Capture(right_plan, read_guest));
+        assert(!guest_tables.DecodeAdmitted(right_plan, *right_image));
         // Replay must also refuse a forged captured TSC with inverted LODs.
         auto invalid_lod_snapshot = *image;
         TSCEntry bad_lod = tsc;

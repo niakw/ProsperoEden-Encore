@@ -245,7 +245,7 @@ assert compiler,"Clang required for GPU-53 syntax proof"
 
 # Execute the actual maintained Add overload, with synthetic Vulkan limits
 # and a recording sink instead of real Vulkan layout allocation.
-layout_begin=layout.index("    void Add(const Shader::Info& info, VkShaderStageFlags stage) {")
+layout_begin=layout.index("    void Add(const Shader::Info& info, VkShaderStageFlags stage, u32 color_attachments = 0) {")
 layout_end=layout.index("\nprivate:",layout_begin)
 layout_body=layout[layout_begin:layout_end]
 layout_prefix=r'''#include <cassert>
@@ -256,7 +256,7 @@ layout_prefix=r'''#include <cassert>
 #include <array>
 #include <iostream>
 using u32=uint32_t; using u64=uint64_t; using VkShaderStageFlags=u32;
-enum {VK_SHADER_STAGE_COMPUTE_BIT=1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+enum {VK_SHADER_STAGE_COMPUTE_BIT=1, VK_SHADER_STAGE_FRAGMENT_BIT=2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
 struct Desc {u32 count;};
 using List=std::vector<Desc>;
 namespace Shader {using NotImplementedException=std::runtime_error; struct Info {List constant_buffer_descriptors, storage_buffers_descriptors, texture_buffer_descriptors, image_buffer_descriptors, texture_descriptors, image_descriptors;};}
@@ -291,7 +291,21 @@ int main(){
  {Builder b{&d};Info i;i.texture_descriptors={{UINT32_MAX}};i.texture_buffer_descriptors={{2}};fail(b,i);}
  {Builder b{&d};Info i;i.image_descriptors={{UINT32_MAX}};i.image_buffer_descriptors={{2}};fail(b,i);}
  {Builder b{&d};Info i;i.storage_buffers_descriptors={{2}};i.image_descriptors={{9}};fail(b,i);i.image_descriptors={{3}};pass(b,i);assert(b.storage_descriptors==2&&b.image_descriptors==3);}
- assert(cases==51);
+ // A fragment shader must reserve every color slot before admitting descriptors.
+ {Builder b{&d};Info i;i.texture_descriptors={{8}};i.storage_buffers_descriptors={{6}};
+  b.Add(i,VK_SHADER_STAGE_FRAGMENT_BIT,2);++cases;
+  Builder fresh{&d};auto before=fresh.snapshot();bool thrown=false;
+  try{fresh.Add(i,VK_SHADER_STAGE_FRAGMENT_BIT,3);}catch(const Shader::NotImplementedException&){thrown=true;}
+  assert(thrown&&before==fresh.snapshot());++cases;
+  fresh.Add(i,VK_SHADER_STAGE_COMPUTE_BIT,3);++cases;
+ }
+ {Builder b{&d};Info i; i.texture_descriptors={{8}};i.storage_buffers_descriptors={{8}};
+  auto before=b.snapshot();bool thrown=false;
+  try{b.Add(i,VK_SHADER_STAGE_FRAGMENT_BIT,1);}catch(const Shader::NotImplementedException&){thrown=true;}
+  assert(thrown&&before==b.snapshot());++cases;
+  b.Add(i,VK_SHADER_STAGE_FRAGMENT_BIT,0);++cases;
+ }
+ assert(cases==56);
  std::cout << cases << " descriptor budget cases passed\n";
 }
 '''

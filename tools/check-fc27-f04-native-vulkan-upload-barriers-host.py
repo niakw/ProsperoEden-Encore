@@ -28,7 +28,9 @@ end="\n[[nodiscard]] VkImageBlit MakeImageBlit("
 assert source.count(start)==1 and source.count(end)==1
 segment=source[source.index(start):source.index(end,source.index(start))]
 assert segment.count("void CopyBufferToImage(")==1
-assert "VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT" in segment
+assert segment.count("vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER")==2
+wrapper=(ROOT/"vendor/encore-active/eden/src/video_core/vulkan_common/vulkan_wrapper.h").read_text()
+stage_defs=wrapper[wrapper.index("inline constexpr VkPipelineStageFlags PIPELINE_STAGE_GRAPHICS_COMPUTE ="):wrapper.index("inline constexpr VkPipelineStageFlags PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER_HOST =")]
 assert "VK_ACCESS_TRANSFER_WRITE_BIT" in segment
 assert "VK_PIPELINE_STAGE_TRANSFER_BIT" in segment
 assert segment.count("cmdbuf.PipelineBarrier(")==2
@@ -64,11 +66,7 @@ constexpr u32 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT=1<<4;
 constexpr u32 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT=1<<5;
 constexpr u32 VK_ACCESS_TRANSFER_WRITE_BIT=1<<6;
 constexpr u32 VK_ACCESS_TRANSFER_READ_BIT=1<<7;
-constexpr u32 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT=1<<0;
-constexpr u32 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT=1<<1;
-constexpr u32 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT=1<<2;
-constexpr u32 VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT=1<<3;
-constexpr u32 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT=1<<4;
+constexpr u32 VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT=1<<0;
 constexpr u32 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT=1<<5;
 constexpr u32 VK_PIPELINE_STAGE_TRANSFER_BIT=1<<6;
 struct VkImageSubresourceLayers {
@@ -95,6 +93,7 @@ struct Trace {
     VkBuffer buffer{};VkImage image{};
 };
 namespace vk {
+__STAGES__
 struct CommandBuffer {
     Trace* trace{};
     void PipelineBarrier(u32 src,u32 dst,u32,
@@ -147,9 +146,10 @@ static void Check(bool initialized){
     assert((result.pre.srcAccessMask&VK_ACCESS_SHADER_WRITE_BIT)!=0);
     assert((result.pre.srcAccessMask&VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT)!=0);
     assert((result.pre_src&VK_PIPELINE_STAGE_TRANSFER_BIT)!=0);
-    assert((result.pre_src&VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT)!=0);
-    assert((result.pre_src&VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)!=0);
-    assert((result.pre_src&VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)!=0);
+    // ALL_GRAPHICS is a Vulkan aggregate, not the OR of the individual bits.
+    constexpr u32 graphics_compute_transfer=VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+    assert(result.pre_src==graphics_compute_transfer);
     assert(result.pre_dst==VK_PIPELINE_STAGE_TRANSFER_BIT);
     assert(result.pre.dstAccessMask==VK_ACCESS_TRANSFER_WRITE_BIT);
     // A transfer write must be visible before vertex/fragment sampling.
@@ -157,23 +157,17 @@ static void Check(bool initialized){
     assert((result.post.srcAccessMask&VK_ACCESS_TRANSFER_WRITE_BIT)!=0);
     assert((result.post.dstAccessMask&VK_ACCESS_SHADER_READ_BIT)!=0);
     assert((result.post.dstAccessMask&VK_ACCESS_TRANSFER_READ_BIT)!=0);
-    assert((result.post_dst&VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)!=0);
-    assert((result.post_dst&VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)!=0);
-    assert((result.post_dst&VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT)!=0);
-    assert((result.post_dst&VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT)!=0);
-    assert((result.post_dst&VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)!=0);
-    assert((result.post_dst&VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT)!=0);
-    assert((result.post_dst&VK_PIPELINE_STAGE_TRANSFER_BIT)!=0);
+    assert(result.post_dst==graphics_compute_transfer);
 }
 int main() {
     Check(false);
     Check(true);
     std::puts("F04_NATIVE_VULKAN_UPLOAD_BARRIER_PASS initial=1 reused=1 "
               "mip_layer_range=1 transfer_prior_writes=1 "
-              "fragment_vertex_sampling=1 "
+               "all_graphics_compute_transfer=1 fragment_vertex_sampling=1 "
               "scope=source_extracted_host_mock_command_buffer");
 }
-""".replace("__SOURCE__",segment)
+""".replace("__SOURCE__",segment).replace("__STAGES__",stage_defs)
 compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")
 assert compiler,"C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="encore-f04-vk-barriers-") as folder:

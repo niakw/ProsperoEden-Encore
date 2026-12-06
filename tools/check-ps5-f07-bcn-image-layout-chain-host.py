@@ -12,8 +12,17 @@ method=src[begin:src.index("\n} // namespace Vulkan",begin)]
 host=(root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.cpp").read_text()
 host_begin=host.index("void BlockLinearUnswizzle3DPass::UnswizzleChunk(")
 host_method=host[host_begin:host.index("\n} // namespace Vulkan",host_begin)]
-anchor="        // Each earlier Z batch publishes the image in GENERAL."
+anchor="        // Initialized images are in GENERAL"
 assert method[method.index(anchor):]==host_method[host_method.index(anchor):]
+predicate="const bool was_initialized = image.initialized;"
+commit_state="""if (dst_image != VK_NULL_HANDLE && out_buffer != VK_NULL_HANDLE) {
+        image.initialized = true;
+    }"""
+for owner in (method,host_method):
+    assert owner.count(predicate)==1 and owner.count(commit_state)==1
+    assert owner.index(predicate)<owner.index("scheduler.Record(")
+    assert owner.index(commit_state)>owner.rindex("    });")
+    assert "z_start == 0" not in owner
 # The ordinary upload helpers must also publish identical scopes.
 def upload_helper(name):
     text=(root/"vendor/encore-active/eden/src/video_core/renderer_vulkan"/name).read_text()
@@ -41,7 +50,7 @@ assert method.index("VK_PIPELINE_STAGE_ALL_COMMANDS_BIT") < method.index(
 # equivalent. Both owners were compared above, including the post-copy call.
 barrier_start=method.index("cmdbuf.PipelineBarrier(", method.index("Single barrier handles both buffer and image."))
 stage_src=method[barrier_start:]
-stage_fragment=stage_src[stage_src.index("is_first_chunk ?"):stage_src.index(",\n            VK_PIPELINE_STAGE_TRANSFER_BIT,")]+";"
+stage_fragment=stage_src[stage_src.index("was_initialized ?"):stage_src.index(",\n            VK_PIPELINE_STAGE_TRANSFER_BIT,")]+";"
 post_src=method[method.index("cmdbuf.PipelineBarrier(",method.index("const VkImageMemoryBarrier post_barrier{")):]
 post_stage=post_src.split("VK_PIPELINE_STAGE_TRANSFER_BIT,",1)[1].split(",",1)[0].strip()
 assert post_stage=="vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER"
@@ -83,13 +92,13 @@ constexpr int VK_IMAGE_LAYOUT_UNDEFINED=0;
 constexpr int VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL=1;
 constexpr int VK_IMAGE_LAYOUT_GENERAL=2;
 constexpr std::uint32_t VK_QUEUE_FAMILY_IGNORED=~std::uint32_t{};
-VkPipelineStageFlags SrcStage(bool is_first_chunk) {
+VkPipelineStageFlags SrcStage(bool was_initialized) {
     const VkPipelineStageFlags stage =
 """ + stage_fragment + r"""
     return stage;
 }
 VkPipelineStageFlags PostStage() { return """ + post_stage + r"""; }
-VkImageMemoryBarrier Pre(bool is_first_chunk) {
+VkImageMemoryBarrier Pre(bool was_initialized) {
     const VkImage dst_image=55;
     const VkImageAspectFlags aspect=7;
 """ + pre + r"""
@@ -101,12 +110,29 @@ VkImageMemoryBarrier Post() {
 """ + post + r"""
     return post_barrier;
 }
+struct ImageState { bool initialized{}; };
+bool QueueChunk(ImageState& image, bool accepted, VkImage dst_image, VkImage out_buffer) {
+    constexpr VkImage VK_NULL_HANDLE=0;
+""" + predicate + r"""
+    if (accepted) {
+""" + commit_state + r"""
+    }
+    return was_initialized;
+}
 int main() {
-    auto first=Pre(true);
-    auto next=Pre(false);
+    ImageState image{};
+    assert(!QueueChunk(image,false,55,66) && !image.initialized);
+    assert(!QueueChunk(image,true,0,66) && !image.initialized);
+    assert(!QueueChunk(image,true,55,0) && !image.initialized);
+    assert(!QueueChunk(image,true,55,66) && image.initialized);
+    // Both a subsequent Z batch and a restarted Z=0 upload share GENERAL.
+    assert(QueueChunk(image,true,55,66) && image.initialized);
+    assert(QueueChunk(image,false,55,66) && image.initialized);
+    auto first=Pre(false);
+    auto next=Pre(true);
     const auto post=Post();
-    assert(SrcStage(true)==VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    assert(SrcStage(false)==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    assert(SrcStage(false)==VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    assert(SrcStage(true)==VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     assert(PostStage()==(VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                          VK_PIPELINE_STAGE_TRANSFER_BIT));
@@ -140,4 +166,4 @@ with tempfile.TemporaryDirectory(prefix="f07-bcn-layout-") as td:
             assert b.returncode==0,(native,opt,b.stderr[-4000:])
             t=subprocess.run([str(out)],capture_output=True,text=True,timeout=10)
             assert t.returncode==0,(native,opt,t.stderr[-3000:])
-print("F07_BCN3D_LAYOUT_CHAIN_PASS first_undefined=1 next_general=1 post_general=1 first_compute_only=1 reused_all_commands_both=1 post_all_graphics_compute_transfer=1 matching_owners=1 O0=1 O2=1 UBSan=1")
+print("F07_BCN3D_LAYOUT_CHAIN_PASS fresh_undefined=1 reused_general=1 restart_general=1 rejected_state_preserved=1 post_general=1 fresh_compute_only=1 reused_all_commands_both=1 post_all_graphics_compute_transfer=1 matching_owners=1 O0=1 O2=1 UBSan=1")

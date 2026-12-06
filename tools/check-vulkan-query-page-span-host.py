@@ -10,6 +10,7 @@ import tempfile
 
 ROOT=Path(__file__).resolve().parents[1]
 SRC=(ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vulkan_query_cache.cpp").read_text()
+PORTABLE=(ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_query_cache.cpp").read_text()
 PIN=(ROOT/"vendor/sources/eden/src/video_core/renderer_vulkan/vk_query_cache.cpp").read_text()
 GEN=(ROOT/"tools/prepare-vulkan-port.py").read_text()
 CI=(ROOT/".github/workflows/encore-core-preflight.yml").read_text()
@@ -25,7 +26,9 @@ def extract(text):
     assert part.count(st)==part.count(finish)==1
     return part[part.index(st):part.index(finish)]
 current=extract(SRC)
+portable=extract(PORTABLE)
 pinned=extract(PIN)
+assert portable == current.replace('    impl->sync_order.resize(values.size());', '    std::vector<size_t> sync_order(values.size());').replace('impl->sync_order', 'sync_order')
 assert "last_page" not in pinned and "last_page" in current
 assert "loc.second = (std::max)(loc.second, base_end);" in current
 assert "static_cast<u32>(pair.second - pair.first)" in SRC
@@ -80,6 +83,11 @@ int main(){
     assert(c.data.little_cache.size()==1);
     assert(c.data.little_cache[0].first==4*P);
     assert(c.data.little_cache[0].second==6*P);
+    std::array<Sync,3> bridge{{{2*P+4,4},{4,4},{2*P-4,8}}};
+    c.Test(bridge);
+    assert(c.data.little_cache.size()==1);
+    assert(c.data.little_cache[0].first==0 && c.data.little_cache[0].second==3*P);
+    assert(c.data.redirect_cache[0]==0 && c.data.redirect_cache[1]==0 && c.data.redirect_cache[2]==0);
     std::array<Sync,1> zero{{{12,0}}};
     bool rejected=false;
     try{c.Test(zero);}catch(const std::overflow_error&){rejected=true;}
@@ -94,14 +102,15 @@ int main(){
     assert(rejected);
     std::puts("ENCORE_QUERY_CROSS_PAGE_HOST_PASS");
 }
-""".replace("INJECT",current)
+"""
 compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")
 assert compiler,"C++20 host compiler needed"
 with tempfile.TemporaryDirectory(prefix="encore-query-page-span-") as tmp:
-    src=Path(tmp)/"query.cpp"; exe=Path(tmp)/"query"
-    src.write_text(cpp)
-    subprocess.run([compiler,"-std=c++20","-O1","-g","-Wall","-Wextra","-Werror",
-                    "-fsanitize=address,undefined","-fno-sanitize-recover=all",
-                    str(src),"-o",str(exe)],check=True,timeout=90)
-    subprocess.run([str(exe)],check=True,timeout=30)
+    for label, body in (("native", current), ("portable", portable)):
+        src=Path(tmp)/(label+".cpp"); exe=Path(tmp)/label
+        src.write_text(cpp.replace("INJECT",body))
+        subprocess.run([compiler,"-std=c++20","-O1","-g","-Wall","-Wextra","-Werror",
+                        "-fsanitize=address,undefined","-fno-sanitize-recover=all",
+                        str(src),"-o",str(exe)],check=True,timeout=90)
+        subprocess.run([str(exe)],check=True,timeout=30)
 print("HOST_QUERY_PAGE_SPAN_PASS console_GPU_timing=unverified")

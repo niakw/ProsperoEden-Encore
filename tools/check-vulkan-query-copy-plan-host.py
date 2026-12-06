@@ -10,6 +10,14 @@ ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / 'vendor/encore-active/eden/src/video_core/renderer_vulkan/vulkan_query_cache.cpp').read_text()
 start = source.index('void QueryCacheRuntime::SyncValues(')
 method = source[start:source.index('\n} // namespace Vulkan', start)]
+# Preserve the complete pre-normalization method for the earlier allocation/locking witness.
+NORMALIZED = "            const auto group = copies.subspan(copy_offsets[i], copy_offsets[i + 1] - copy_offsets[i]);\n            if (group.size() == 1) {\n                cmdbuf.CopyBuffer(src_buffer, dst_buffers[i].first, group);\n            } else if (!group.empty()) {\n                const auto normalized = NonOverlappingQueryCopies(group);\n                cmdbuf.CopyBuffer(src_buffer, dst_buffers[i].first, normalized);\n            }"
+PRE_NORMALIZATION = "            cmdbuf.CopyBuffer(src_buffer, dst_buffers[i].first,\n                             copies.subspan(copy_offsets[i], copy_offsets[i + 1] - copy_offsets[i]));"
+assert method.count(NORMALIZED) == 1
+pre_normalization = method.replace(NORMALIZED, PRE_NORMALIZATION)
+header = (ROOT / 'vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_query_copy.h').read_text()
+helper = header[header.index('namespace Vulkan {'):]
+# Use the actual helper with the fixture's VkBufferCopy ABI.
 # Preserve the exact preceding implementation as an allocation/locking witness.
 oracle = ast.parse((ROOT / 'tools/prepare-vulkan-port.py').read_text())
 for node in ast.walk(oracle):
@@ -17,8 +25,8 @@ for node in ast.walk(oracle):
         if all(isinstance(x, ast.Constant) and isinstance(x.value, str) for x in node.elts):
             before, after = (x.value for x in node.elts)
             if before.startswith('    // Vulkan part.') and after.startswith('    // Prepare all query metadata'):
-                assert method.count(after) == 1
-                previous = method.replace(after, before)
+                assert pre_normalization.count(after) == 1
+                previous = pre_normalization.replace(after, before)
                 break
 else:
     raise AssertionError('complete historical copy block missing')
@@ -32,6 +40,7 @@ cpp = r'''
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -43,6 +52,8 @@ cpp = r'''
 using u32 = std::uint32_t; using u64 = std::uint64_t; using DAddr = u64;
 using VkBuffer = u64; using VkDeviceSize = u64;
 struct VkBufferCopy { u64 srcOffset, dstOffset, size; };
+__NORMALIZER__
+using Vulkan::NonOverlappingQueryCopies;
 namespace Core { constexpr DAddr DEVICE_PAGESIZE = 4096; }
 namespace Common { DAddr AlignDown(DAddr n, DAddr a) { return n - n % a; } }
 namespace VideoCommon {
@@ -84,7 +95,16 @@ struct CommandBuffer {
         assert(!locked);
         const auto& bytes = registry->sources.at(src);
         const auto destination = registry->destinations.at(dst);
+#ifndef OLD_COPY_SETUP
+        std::vector<std::pair<u64, u64>> ranges;
+#endif
         for (const auto& copy : copies) {
+#ifndef OLD_COPY_SETUP
+            assert(copy.size > 0);
+            for (const auto& range : ranges)
+                assert(copy.dstOffset + copy.size <= range.first || range.second <= copy.dstOffset);
+            ranges.emplace_back(copy.dstOffset, copy.dstOffset + copy.size);
+#endif
             assert(copy.srcOffset <= bytes.size() && copy.size <= bytes.size() - copy.srcOffset);
             assert(copy.dstOffset >= destination.offset);
             const auto address = destination.address + copy.dstOffset - destination.offset;
@@ -180,6 +200,12 @@ template <bool Upload> void Queue(QueryCacheRuntime& runtime, unsigned count, un
     if (seed && count) {
         values.push_back(values.front()); values.back().value ^= 0x12345678;
         values.back().offset += 8;
+        auto partial = values.front();
+        partial.size = 8; partial.value ^= 0x1122334455667788ULL;
+        values.push_back(partial);
+        partial.address += 4; partial.size = 4;
+        partial.value ^= 0x88776655; partial.offset += 8;
+        values.push_back(partial);
     }
     for (const auto& value : values) {
         const auto* bytes = Upload ? reinterpret_cast<const unsigned char*>(&value.value)
@@ -224,7 +250,7 @@ assert compiler
 with tempfile.TemporaryDirectory(prefix='encore-query-copy-plan-') as temp:
     for label, body in (('old', previous), ('flat', method)):
         path, binary = Path(temp) / (label + '.cpp'), Path(temp) / label
-        path.write_text(cpp.replace('__METHOD__', body.replace('std::memcpy(', '::CopyBytes(')))
+        path.write_text(cpp.replace('__NORMALIZER__', helper).replace('__METHOD__', body.replace('std::memcpy(', '::CopyBytes(')))
         flags = ['-DOLD_COPY_SETUP=1'] if label == 'old' else []
         subprocess.run([compiler, '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-fsanitize=address,undefined', '-fno-sanitize-recover=all', *flags,

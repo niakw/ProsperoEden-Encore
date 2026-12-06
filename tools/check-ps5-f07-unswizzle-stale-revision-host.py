@@ -248,6 +248,7 @@ cpp_failure = r"""
 #include <cstdint>
 #include <deque>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 using u32 = std::uint32_t;
 enum class ImageFlagBits : unsigned {CpuModified=1, Tracked=2, IsDecoding=4};
@@ -265,18 +266,22 @@ struct Task {
     std::size_t image_id{},last_submitted_offset{},bytes_per_slice{16};
     int info{};
     Staging staging_buffer{};
+    bool native_tiling{true};
 };
 struct Runtime {
     bool fail{};
+    bool last_native_tiling{};
     unsigned submissions{},frees{};
     void FreeDeferredStagingBuffer(Staging& s) {
         assert(s.allocated);s.allocated=false;++frees;
     }
-    void AccelerateImageUpload(Image&,Staging&,const std::vector<int>&,u32,u32) {
+    void AccelerateImageUpload(Image&,Staging&,const std::vector<int>&,u32,u32,bool native_tiling=false) {
+        last_native_tiling=native_tiling;
         ++submissions;
         if(fail)throw std::runtime_error("mock GPU record rejected");
     }
 };
+namespace Vulkan { using TextureCacheRuntime = ::Runtime; }
 const std::vector<int>& FixSmallVectorADL(const std::vector<int>& v) {return v;}
 struct Cache {
     std::deque<Task> unswizzle_queue;
@@ -313,6 +318,7 @@ int main() {
     recovered.Submit(2,3);
     assert(recovered.unswizzle_queue.front().last_submitted_offset==48);
     assert(recovered.runtime.submissions==1 && recovered.runtime.frees==0);
+    assert(recovered.runtime.last_native_tiling);
     assert(recovered.current_unswizzle_frame==3);
 }
 """
@@ -350,6 +356,7 @@ read_cpp = r"""
 #include <cstdint>
 #include <deque>
 #include <span>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
 enum class ImageFlagBits:unsigned {CpuModified=1,Tracked=2,IsDecoding=4};
@@ -365,10 +372,14 @@ struct Image {Flags flags;std::size_t gpu_addr{0x100};};
 struct Staging {std::vector<std::uint8_t> values;std::span<std::uint8_t> mapped_span{};bool allocated{true};};
 struct Task {
     std::size_t image_id{}, current_offset{}, total_size{64},bytes_per_slice{16};
+    std::size_t address_space{1};bool native_tiling{};
     Staging staging_buffer;
 };
 struct GpuMemory {
     unsigned reads{};bool fail{};
+    std::size_t id{1};bool native_tiling{};
+    std::size_t GetID() const{return id;}
+    bool UsesNativeTiling() const{return native_tiling;}
     void ReadBlock(std::size_t addr,std::uint8_t* dst,std::size_t count) {
         ++reads;
         if(fail)throw std::runtime_error("mock guest read failure");
@@ -386,6 +397,7 @@ struct Cache {
     std::vector<Image> slot_images{1};
     GpuMemory memory;
     GpuMemory* gpu_memory{&memory};
+    std::mutex config_mutex;
     Runtime runtime;
     std::size_t swizzle_chunk_size{16};
     unsigned current_unswizzle_frame{3},untracked{};
@@ -426,6 +438,12 @@ int main(){
     for(int n=0;n<3;++n)ok.TickRead();
     assert(ok.unswizzle_queue.front().current_offset==64);
     assert(ok.runtime.deferred==0&&ok.memory.reads==4);
+    Cache wrong;wrong.Enqueue(16);wrong.memory.id=2;wrong.TickRead();
+    assert(wrong.memory.reads==0 && wrong.unswizzle_queue.empty() && wrong.runtime.deferred==1);
+    Cache layout;layout.Enqueue();layout.memory.native_tiling=true;layout.TickRead();
+    assert(layout.memory.reads==0 && layout.unswizzle_queue.empty() && layout.runtime.deferred==1);
+    Cache unbound;unbound.Enqueue();unbound.gpu_memory=nullptr;unbound.TickRead();
+    assert(unbound.unswizzle_queue.empty() && unbound.runtime.deferred==1);
     Cache retry;retry.Enqueue();retry.memory.fail=true;retry.TickRead();
     retry.memory.fail=false;retry.Enqueue();retry.TickRead();
     assert(retry.unswizzle_queue.size()==1&&retry.unswizzle_queue.front().current_offset==16);

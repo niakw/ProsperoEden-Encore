@@ -27,6 +27,13 @@ assert source.count(anchor)==1
 flush=anchor+source.split(anchor,1)[1].split('    // DownloadMemory visits registered buffers only.',1)[0]
 assert 'native_texture_read_lock_owner == this' in flush
 assert 'texture_cache.DownloadMemory(addr, size);' in flush
+frame_scope=''
+if variant=='vulkan':
+    frame=source[source.index('void RasterizerVulkan::TickFrame()'):]
+    marker='NativeTextureReadLockScope frame_texture_read_scope{this};'
+    assert frame.count(marker)==1
+    assert frame.index('std::scoped_lock lock{texture_cache.mutex};') < frame.index(marker) < frame.index('texture_cache.TickFrame(frame_memory_usage);')
+    frame_scope=marker
 cpp=r'''
 #include <cassert>
 #include <cstdint>
@@ -51,6 +58,7 @@ struct RasterizerVulkan {
         void DownloadMemory(DAddr,u64) {++downloaded;}
     } texture_cache;
     void FlushTexture(DAddr addr,u64 size,VideoCommon::CacheType which);
+    void FrameRead();
 };
 namespace {
 #if defined(PS5_NATIVE) && defined(EDEN_NS2_VULKAN_SHADER_BRIDGE_EXPERIMENTAL)
@@ -60,6 +68,13 @@ __SCOPE__
 void RasterizerVulkan::FlushTexture(DAddr addr,u64 size,VideoCommon::CacheType which) {
     if (addr==0 || size==0) return;
 __FLUSH__
+}
+void RasterizerVulkan::FrameRead() {
+#if defined(PS5_NATIVE) && defined(EDEN_NS2_VULKAN_SHADER_BRIDGE_EXPERIMENTAL)
+    const std::scoped_lock lock{texture_cache.mutex};
+    __FRAME_SCOPE__
+    __FRAME_READ__
+#endif
 }
 }
 int main() {
@@ -80,11 +95,13 @@ int main() {
     }
     assert(renderer.texture_cache.downloaded==2);
     assert(other.texture_cache.downloaded==1);
+    renderer.FrameRead();
+    assert(renderer.texture_cache.downloaded==2+__FRAME_COUNT__);
 #else
     assert(renderer.texture_cache.downloaded==1);
 #endif
 }
-'''.replace('__SCOPE__',scope).replace('__FLUSH__',flush)
+'''.replace('__SCOPE__',scope).replace('__FLUSH__',flush).replace('__FRAME_SCOPE__',frame_scope).replace('__FRAME_READ__','FlushTexture(16,4,VideoCommon::CacheType::TextureCache);' if frame_scope else '').replace('__FRAME_COUNT__','1' if frame_scope else '0')
 env=dict(os.environ)
 sdk=Path('/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk')
 if sdk.exists():env['SDKROOT']=str(sdk)

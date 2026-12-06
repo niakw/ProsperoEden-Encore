@@ -20,7 +20,7 @@ assert "swizzles.size() != 1" in block
 assert "z_count > image.info.size.depth - z_start" in block
 assert "input.buffer_offset >= image.guest_size_bytes" in block
 assert "input.buffer_offset > (~VkDeviceSize{0} - swizzled.offset)" in block
-assert "mapped_span" not in block.split("if (input.buffer_offset")[1]
+assert "swizzled.mapped_span.size_bytes() < image.guest_size_bytes" in block
 assert method.index("throw std::bad_alloc{};") < method.index("image.AllocateComputeUnswizzleBuffer")
 assert stop in pinned and "F07 reject native BCn3D invalid slice and descriptor offsets before allocation" in gen
 for wf in (".github/workflows/encore-core-fast-gate.yml",
@@ -37,7 +37,7 @@ using VkDeviceSize=std::uint64_t;
 using VkBuffer=std::uint64_t;
 [[maybe_unused]] constexpr VkBuffer VK_NULL_HANDLE=0;
 struct Swizzle { VkDeviceSize buffer_offset{}; };
-struct Staging { VkBuffer buffer{}; VkDeviceSize offset{}; };
+struct Staging { VkBuffer buffer{}; VkDeviceSize offset{}; struct Map{VkDeviceSize bytes{128};VkDeviceSize size_bytes()const{return bytes;}} mapped_span{}; };
 struct Image { struct Info { struct Size { u32 depth{}; } size; } info; VkDeviceSize guest_size_bytes{}; };
 struct Pass {
     unsigned allocated{};
@@ -74,6 +74,7 @@ int main() {
     assert(run(std::span(valid,1),7,2));
     assert(run(std::span(valid,1),1,8));
     assert(run(std::span(valid,1),0,1,Staging{0,8}));
+    assert(run(std::span(valid,1),0,1,Staging{17,8,{127}}));
     Swizzle at_end[]{ {128} };
     assert(run(at_end,0,1));
     Swizzle beyond[]{ {129} };

@@ -20,11 +20,11 @@ at = src.index(start)
 assert end in src[at:]
 block = src[at:src.index(end, at)]
 assert "slice_overflow" in block and "invalid_slices" in block
-assert "task.total_size / task.bytes_per_slice != static_cast<size_t>(info.size.depth)" in block
+assert "linear_size / task.bytes_per_slice != static_cast<size_t>(info.size.depth)" in block
 assert block.index("task.bytes_per_slice == 0") < block.index(
-    "task.total_size % task.bytes_per_slice")
-assert block.index("task.total_size % task.bytes_per_slice") < block.index(
-    "task.total_size / task.bytes_per_slice")
+    "linear_size % task.bytes_per_slice")
+assert block.index("linear_size % task.bytes_per_slice") < block.index(
+    "linear_size / task.bytes_per_slice")
 assert "std::numeric_limits<size_t>::max()" in block
 assert "runtime.FreeDeferredStagingBuffer(task.staging_buffer);" not in block
 assert "task.staging_buffer = staging;" in block
@@ -60,6 +60,7 @@ bool True(unsigned value){return value!=0;}
 struct Image {
     struct Info{struct Size{u32 depth{};} size;} info;
     Flags flags;
+    std::size_t unswizzled_size_bytes{64};
 };
 struct Task {
     std::size_t image_id{},total_size{},bytes_per_slice{},last_submitted_offset{};
@@ -122,6 +123,7 @@ void Invalid(std::size_t total,u32 width,u32 block,u32 height,u32 depth,bool tra
     Cache c;
     c.unswizzle_queue.push_back({.image_id=0,.total_size=total,.staging_buffer={false}});
     c.slot_images[0].info.size.depth=depth;
+    c.slot_images[0].unswizzled_size_bytes=total;
     c.slot_images[0].flags|=ImageFlagBits::IsDecoding;
     if(tracked)c.slot_images[0].flags|=ImageFlagBits::Tracked;
     c.Check(width,block,height);
@@ -153,6 +155,17 @@ int main(){
     assert(ok.runtime.deferred==0 && ok.runtime.allocations==1 &&
            ok.unswizzle_queue.front().staging_buffer.allocated &&
            ok.current_unswizzle_frame==3);
+    Cache padded;
+    padded.unswizzle_queue.push_back({.image_id=0,.total_size=512,.staging_buffer={false}});
+    padded.slot_images[0].info.size.depth=1;
+    padded.Check(4,16,1);
+    assert(padded.accepted==1 && padded.unswizzle_queue.front().bytes_per_slice==64);
+    assert(padded.unswizzle_queue.front().staging_buffer.mapped_span.bytes==512);
+    Cache short_input;
+    short_input.unswizzle_queue.push_back({.image_id=0,.total_size=63,.staging_buffer={false}});
+    short_input.slot_images[0].info.size.depth=1;
+    short_input.Check(4,16,1);
+    assert(short_input.accepted==0 && short_input.runtime.allocations==0);
 }
 """
 compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")
@@ -300,7 +313,7 @@ struct Pass {
         native_layout=layout;
     }
     void Unswizzle(Image&,const StagingBufferRef&,
-                   std::span<const VideoCommon::SwizzleParameters>,u32,u32) {
+                   std::span<const VideoCommon::SwizzleParameters>,u32,u32,bool=false) {
         ++calls;
     }
 };
@@ -434,3 +447,42 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-bcn3d-read-budget-") as folder
             result=subprocess.run([str(binary)],capture_output=True,text=True,timeout=15)
             assert result.returncode==0,(native,opt,result.stderr[-5000:])
 print("F07_BCN3D_READ_BUDGET_PASS max_read_16mib=1 incomplete_slice_staged=1 zero_budget_progress=1 desktop_original=1 O0=1 O2=1")
+
+
+# Compile the actual readiness rule for padded guest input and linear output.
+method_start=src.index("void TextureCache<P>::TickAsyncUnswizzle()")
+ready_start=src.index("    const bool is_final_batch =",method_start)
+ready_end=src.index("\n    if (complete_slices",ready_start)
+ready=src[ready_start:ready_end]
+assert "task.total_size = image.guest_size_bytes;" in src[method_start:ready_start]
+ready_cpp=r"""
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+using u32=std::uint32_t;
+struct Task {size_t current_offset,total_size,last_submitted_offset,bytes_per_slice;};
+struct Image {struct Info {struct Size {u32 depth;} size;} info;};
+u32 Ready(Task task,Image image) {
+""" + ready + r"""
+    return complete_slices;
+}
+int main() {
+    const Image image{{{3}}};
+    for(size_t offset=0;offset<1024;++offset)
+        assert(Ready({offset,1024,0,64},image)==0);
+    assert(Ready({1024,1024,0,64},image)==3);
+    assert(Ready({1024,1024,64,64},image)==2);
+    assert(Ready({1024,1024,128,64},image)==1);
+    assert(Ready({1024,1024,192,64},image)==0);
+}
+"""
+with tempfile.TemporaryDirectory(prefix="f07-bcn-guest-volume-") as folder:
+    file=Path(folder)/"ready.cpp"
+    file.write_text(ready_cpp)
+    for opt in ("-O0","-O2"):
+        exe=Path(folder)/("ready"+opt)
+        subprocess.run([compiler,"-std=c++20",opt,"-DPS5_NATIVE=1","-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined","-fno-sanitize-recover=all",str(file),"-o",str(exe)],
+                       check=True,timeout=40)
+        subprocess.run([str(exe)],check=True,timeout=15)
+print("F07_BCN3D_FULL_GUEST_STAGING_PASS padded_input=1 all_reads_before_dispatch=1 linear_output_progress=1")

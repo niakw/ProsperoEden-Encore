@@ -22,6 +22,7 @@ assert method.index("runtime->memory_allocator.CreateBuffer(ci, MemoryUsage::Dev
 assert "blocks_xy > max_buffer / blocks_z" in method
 assert "if (!replacement)" in method
 assert "compute_unswizzle_buffer = std::move(replacement);" in method
+assert method.index("if (!replacement)") < method.index("runtime->Finish();") < method.index("compute_unswizzle_buffer = std::move(replacement);")
 for path in (".github/workflows/encore-core-fast-gate.yml",
              ".github/workflows/encore-core-preflight.yml"):
     assert "python3 -B tools/check-ps5-f07-bcn-output-buffer-host.py" in (root/path).read_text()
@@ -63,7 +64,9 @@ struct Allocator {
         return std::make_unique<Buffer>(Buffer{ci.size});
     }
 };
-struct Runtime { Allocator memory_allocator; };
+struct Runtime { Allocator memory_allocator; unsigned finishes{}; bool reject_finish{};
+    void Finish(){++finishes;if(reject_finish)throw std::bad_alloc{};}
+};
 struct Info {
     struct {u32 width;u32 height;u32 depth;} size;
     u32 format;
@@ -116,6 +119,15 @@ int main() {
 #ifdef PS5_NATIVE
     assert(runtime.memory_allocator.requests==4);
     assert(image.compute_unswizzle_buffer->size==1024);
+    assert(runtime.finishes==1);
+    runtime.reject_finish=true;
+    bool drain_rejected=false;
+    try {image.AllocateComputeUnswizzleBuffer(8);} catch(const std::bad_alloc&){drain_rejected=true;}
+    assert(drain_rejected && runtime.finishes==2);
+    assert(image.compute_unswizzle_buffer_size==1024 && image.compute_unswizzle_buffer->size==1024);
+    runtime.reject_finish=false;
+    image.AllocateComputeUnswizzleBuffer(8);
+    assert(runtime.finishes==3 && image.compute_unswizzle_buffer_size==2048);
 #else
     // Desktop's historical eager size advertisement skips the retry.
     assert(runtime.memory_allocator.requests==2);

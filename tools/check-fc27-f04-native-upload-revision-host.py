@@ -164,6 +164,8 @@ struct Runtime {
     std::shared_ptr<std::vector<u8>> last_stage;
     std::array<u8,64> expected{};
     bool can_upload_msaa=true;
+    bool can_accelerate_bcn=true;
+    bool CanAccelerateBcn3D() const{return can_accelerate_bcn;}
     bool reject_staging{};
     bool short_staging{};
     bool null_staging{};
@@ -430,6 +432,26 @@ int main(){
     native_cache.RefreshContents(native_image,0);
     assert(native_cache.runtime.accelerated==1 && native_cache.runtime.last_native_tiling);
     assert(native_cache.runtime.barriers==1);
+    // Unsupported compressed output must use the existing conversion path.
+    for(bool converted : {false,true}) {
+        TextureCache<int> fallback;
+        Image volume;
+        volume.info.type=ImageType::e3D;
+        volume.info.format=42;
+        fallback.gpu_unswizzle_maxsize=0;
+        fallback.swizzle_chunk_size=16;
+        fallback.swizzle_slices_per_batch=4;
+        fallback.runtime.can_accelerate_bcn=converted;
+        fallback.runtime.image_to_verify=&volume;
+        if(converted) volume.flags|=ImageFlagBits::Converted;
+        Changed(volume);
+        fallback.runtime.expected=Data(fallback.memory,volume.gpu_addr,converted);
+        Settings::values.gpu_unswizzle_enabled.value=true;
+        fallback.RefreshContents(volume,0);
+        assert(fallback.async_unswizzle==0 && volume.uploads==1);
+        assert(fallback.runtime.barriers==1);
+    }
+    Settings::values.gpu_unswizzle_enabled.value=false;
     std::puts("F04_NATIVE_TEXTURE_UPLOAD_REVISION_PASS ordinary=2 converted=1 "
               "accelerated=1 async=1 msaa_transition=1 barriers=4 "
               "registration_failure_recovered=1 staging_oom_recovered=1 short_mapping_recovered=1 null_handle_recovered=1 runtime_unswizzle_toggle_guard=1 scope=source_extracted_host_mock_staging_no_gpu");

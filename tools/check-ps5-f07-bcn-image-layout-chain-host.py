@@ -39,6 +39,11 @@ def initializer(token):
     return method[pos:end]
 pre=initializer("const VkImageMemoryBarrier pre_barrier{")
 post=initializer("const VkImageMemoryBarrier post_barrier{")
+reuse_start=method.index("        if (was_initialized) {",method.index("// Every chunk writes"))
+reuse_end=method.index("        cmdbuf.Dispatch(gx, gy, gz);",reuse_start)
+reuse=method[reuse_start:reuse_end]
+host_start=host_method.index("        if (was_initialized) {",host_method.index("// Every chunk writes"))
+assert reuse==host_method[host_start:host_method.index("        cmdbuf.Dispatch(gx, gy, gz);",host_start)]
 assert "F07 preserve native BCn 3D image layout between GPU batches" in gen
 assert "F07 synchronize native BCn 3D reused image before transfer" in gen
 assert "F07 avoid all commands source barrier for first native BCn3D batch" in gen
@@ -82,6 +87,8 @@ struct VkImageMemoryBarrier {
     VkImage image; SubresourceRange subresourceRange;
 };
 constexpr int VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER=1;
+constexpr int VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER=2;
+struct VkBufferMemoryBarrier { int sType;const void* pNext;VkAccessFlags srcAccessMask,dstAccessMask;std::uint32_t srcQueueFamilyIndex,dstQueueFamilyIndex;std::uint64_t buffer,offset,size; };
 constexpr unsigned VK_ACCESS_TRANSFER_WRITE_BIT=0x1;
 constexpr unsigned VK_ACCESS_SHADER_READ_BIT=0x2;
 constexpr unsigned VK_ACCESS_SHADER_WRITE_BIT=0x4;
@@ -119,7 +126,24 @@ bool QueueChunk(ImageState& image, bool accepted, VkImage dst_image, VkImage out
     }
     return was_initialized;
 }
+struct Commands {
+    unsigned barriers{};
+    void PipelineBarrier(VkPipelineStageFlags src,VkPipelineStageFlags dst,int,const void*,const VkBufferMemoryBarrier& barrier,const void*) {
+        assert(src==VK_PIPELINE_STAGE_TRANSFER_BIT && dst==VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        assert(barrier.srcAccessMask==VK_ACCESS_TRANSFER_READ_BIT && barrier.dstAccessMask==VK_ACCESS_SHADER_WRITE_BIT);
+        assert(barrier.buffer==66 && barrier.offset==0 && barrier.size==128);
+        ++barriers;
+    }
+};
+void Reuse(Commands& cmdbuf,bool was_initialized) {
+    const std::uint64_t out_buffer=66,barrier_size=128;
+""" + reuse + r"""
+}
 int main() {
+    Commands commands;
+    Reuse(commands,false);assert(commands.barriers==0);
+    Reuse(commands,true);assert(commands.barriers==1);
+    Reuse(commands,true);assert(commands.barriers==2);
     ImageState image{};
     assert(!QueueChunk(image,false,55,66) && !image.initialized);
     assert(!QueueChunk(image,true,0,66) && !image.initialized);
@@ -167,3 +191,55 @@ with tempfile.TemporaryDirectory(prefix="f07-bcn-layout-") as td:
             t=subprocess.run([str(out)],capture_output=True,text=True,timeout=10)
             assert t.returncode==0,(native,opt,t.stderr[-3000:])
 print("F07_BCN3D_LAYOUT_CHAIN_PASS fresh_undefined=1 reused_general=1 restart_general=1 rejected_state_preserved=1 post_general=1 fresh_compute_only=1 reused_all_commands_both=1 post_all_graphics_compute_transfer=1 matching_owners=1 O0=1 O2=1 UBSan=1")
+
+
+# Compile the actual push ABI and GOB permutation; the CPU offset is the
+# independent reference for both layouts. No physical GPU execution here.
+shader=(root/"vendor/encore-active/eden/src/video_core/host_shaders/block_linear_unswizzle_3d_bcn.comp").read_text()
+cpu=(root/"vendor/encore-active/eden/src/video_core/textures/decoders.cpp").read_text()
+start=src.index("struct alignas(16) BlockLinearUnswizzle3DPushConstants")
+end=src.index("\n};",start)+3
+push=src[start:end]
+host_start=host.index("struct alignas(16) BlockLinearUnswizzle3DPushConstants")
+assert push==host[host_start:host.index("\n};",host_start)+3]
+assert "uint native_tiling;         // Offset 56" in shader
+assert "ivec3 destination;          // Offset 64" in shader
+assert "pc.native_tiling        = native_tiling ? 1U : 0U;" in method and "pc.native_tiling        = native_tiling ? 1U : 0U;" in host_method
+start=cpu.index("constexpr u32 NativeGobOffset(")
+cpu_gob=cpu[start:cpu.index("\n}",start)+2]
+start=shader.index("if (pc.native_tiling != 0u) {")
+gpu_gob=shader[start:shader.index("\n    }",start)+6]
+abi_cpp=r"""
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+using u32=std::uint32_t;
+using s32=std::int32_t;
+using uint=u32;
+""" + push + r"""
+static_assert(sizeof(BlockLinearUnswizzle3DPushConstants)==80);
+static_assert(offsetof(BlockLinearUnswizzle3DPushConstants,native_tiling)==56);
+static_assert(offsetof(BlockLinearUnswizzle3DPushConstants,destination)==64);
+""" + cpu_gob + r"""
+uint ShaderGob(uint swizzle,BlockLinearUnswizzle3DPushConstants pc) {
+""" + gpu_gob + r"""
+    return swizzle;
+}
+int main() {
+    BlockLinearUnswizzle3DPushConstants pc{};
+    for(uint offset=0;offset<512;++offset) {
+        pc.native_tiling=0;assert(ShaderGob(offset,pc)==offset);
+        pc.native_tiling=1;assert(ShaderGob(offset,pc)==NativeGobOffset(offset,true));
+    }
+}
+"""
+with tempfile.TemporaryDirectory(prefix="f07-bcn-abi-") as td:
+    path=Path(td)/"abi.cpp"
+    path.write_text(abi_cpp)
+    for opt in ("-O0","-O2"):
+        out=Path(td)/("abi"+opt[1:])
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined","-fno-sanitize-recover=all",
+                        str(path),"-o",str(out)],check=True,timeout=45)
+        subprocess.run([str(out)],check=True,timeout=15)
+print("F07_BCN3D_GOB_ABI_PASS bytes=512 modes=2 abi=80 reuse_transfer_to_compute=1 GPU_dispatch=unverified")

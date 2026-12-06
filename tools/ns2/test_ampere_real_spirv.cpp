@@ -42,10 +42,16 @@ struct SyntheticSource final : Shader::Environment {
         stage=stage_; start_address=0; has_native_instructions=native;
     }
     u64 ReadInstruction(u32) override { std::abort(); }
-    u32 ReadCbufValue(u32,u32) override { return 0; }
+    bool distinguish_texture_handles{};
+    u32 ReadCbufValue(u32,u32 offset) override {
+        return distinguish_texture_handles ? offset : 0;
+    }
     Shader::TextureType texture_type{};
     Shader::TexturePixelFormat texture_format{};
-    Shader::TextureType ReadTextureType(u32) override { return texture_type; }
+    Shader::TextureType ReadTextureType(u32 handle) override {
+        if (distinguish_texture_handles && handle == 496U) return Shader::TextureType::Buffer;
+        return texture_type;
+    }
     Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override { return texture_format; }
     bool IsTexturePixelFormatInteger(u32) override { return false; }
     u32 ReadViewportTransformState() override { return 0; }
@@ -1913,6 +1919,83 @@ static void VerifyRectSampleTextureQuery() {
     std::puts("REAL_RECT_TEXTURE_QUERY_BINDING_PASS");
 }
 
+// Dimension queries have no type before TIC resolution. Count the same
+// sampled array once and do not charge texel buffers against the sampler budget.
+static void VerifyResolvedTextureArrayBudget() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false, true}) {
+        ObjectPool<IR::Inst> pool{96};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.stage = Stage::Fragment;
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        SyntheticSource env{Stage::Fragment, native};
+        env.distinguish_texture_handles = true;
+        env.texture_type = TextureType::Color2D;
+        HostTranslateInfo host{};
+        host.max_per_stage_descriptor_sampled_images = 32;
+        host.max_descriptor_set_sampled_images = 32;
+        host.max_per_stage_descriptor_samplers = 32;
+        host.max_descriptor_set_samplers = 32;
+        host.max_per_stage_resources = 32;
+        block.AppendNewInst(Opcode::ShiftLeftLogical32, {Value{1U}, Value{3U}});
+        const Value offset{&block.back()};
+        const auto handle = [&](u32 base) {
+            block.AppendNewInst(Opcode::IAdd32, {Value{base}, offset});
+            block.AppendNewInst(Opcode::GetCbufU32, {Value{0U}, Value{&block.back()}});
+            return Value{&block.back()};
+        };
+        const Value image = handle(64U);
+        const Value buffer = handle(496U);
+        block.AppendNewInst(Opcode::CompositeConstructF32x2, {Value{0.5f}, Value{0.5f}});
+        const Value coords{&block.back()};
+        block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                            {image, coords, Value{}, Value{}});
+        auto* sample = &block.back();
+        IR::TextureInstInfo sample_flags{};
+        sample_flags.type.Assign(TextureType::Color2D);
+        sample->SetFlags(sample_flags);
+        const auto query = [&](Value h) {
+            block.AppendNewInst(Opcode::BindlessImageQueryDimensions,
+                                {h, Value{0U}, Value{false}});
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(TextureType::Color1D);
+            block.back().SetFlags(flags);
+            return &block.back();
+        };
+        auto* image_query = query(image);
+        auto* buffer_query = query(buffer);
+        block.AppendNewInst(Opcode::BindlessImageFetch,
+                            {buffer, Value{1U}, Value{}, Value{0U}, Value{}});
+        auto* fetch = &block.back();
+        IR::TextureInstInfo fetch_flags{};
+        fetch_flags.type.Assign(TextureType::Color1D);
+        fetch->SetFlags(fetch_flags);
+        Optimization::TexturePass(env, program, host);
+        Require(program.info.texture_descriptors.size() == 1 &&
+                    program.info.texture_descriptors[0].count == 32,
+                "dimension queries unnecessarily shortened a sampled array");
+        Require(program.info.texture_buffer_descriptors.size() == 1 &&
+                    program.info.texture_buffer_descriptors[0].count == 2,
+                "texel buffer query/fetch did not share the full reflected buffer array");
+        const auto index = [](const IR::Inst* inst) {
+            return inst->Flags<IR::TextureInstInfo>().descriptor_index.Value();
+        };
+        Require(index(sample) == index(image_query) && index(fetch) == index(buffer_query) &&
+                    image_query->Flags<IR::TextureInstInfo>().type == TextureType::Color2D &&
+                    fetch->Flags<IR::TextureInstInfo>().type == TextureType::Buffer &&
+                    buffer_query->Flags<IR::TextureInstInfo>().type == TextureType::Buffer,
+                "budget and descriptor reflection disagree on resolved texture types");
+        Require(!sample->Arg(0).IsEmpty() && !image_query->Arg(0).IsEmpty() &&
+                    !fetch->Arg(0).IsEmpty() && !buffer_query->Arg(0).IsEmpty(),
+                "a dynamic texture element was lost");
+    }
+    std::puts("REAL_RESOLVED_TEXTURE_ARRAY_BUDGET_PASS");
+}
+
 // Exercise the real SPIR-V emitter on a runtime floating-point input.
 // Both the normal Vulkan profile and the historical clamp-workaround profile
 // must use numeric min/max (single NaN selects the numeric operand).
@@ -2209,6 +2292,7 @@ int main(int argc,char** argv) {
     VerifyNativeCoherentLoads();
     VerifyNativeLocalLayout();
     VerifyRectSampleTextureQuery();
+    VerifyResolvedTextureArrayBudget();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);

@@ -2308,6 +2308,132 @@ static void VerifyAffineTextureHandles() {
     std::puts("REAL_AFFINE_TEXTURE_HANDLE_PASS NS1_NS2=1 families=4");
 }
 
+// Repeated reads of one source word must not occupy separate descriptors or
+// turn a representable nested OR into an arbitrary subset of its operands.
+static void VerifyRepeatedTextureHandleWords() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false, true}) {
+        for (u32 mode : {0U, 1U, 2U, 3U, 4U, 5U}) {
+            ObjectPool<IR::Inst> pool{128};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage = Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment, native};
+            env.texture_type = TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images = 64;
+            host.max_descriptor_set_sampled_images = 64;
+            host.max_per_stage_descriptor_samplers = 64;
+            host.max_descriptor_set_samplers = 64;
+            host.max_per_stage_resources = 64;
+            const auto emit = [&](Opcode op, std::initializer_list<Value> args) {
+                block.AppendNewInst(op, args);
+                return Value{&block.back()};
+            };
+            const auto index = emit(Opcode::GetCbufU32, {Value{2U}, Value{0U}});
+            const auto word = [&](u32 bank, u32 offset) {
+                if (mode != 3)
+                    return emit(Opcode::GetCbufU32, {Value{bank}, Value{offset}});
+                const auto scaled = emit(Opcode::ShiftLeftLogical32, {index, Value{3U}});
+                const auto address = emit(Opcode::IAdd32, {Value{offset}, scaled});
+                return emit(Opcode::GetCbufU32, {Value{bank}, address});
+            };
+            const auto mask = [&](Value a, u32 bits) {
+                return emit(Opcode::BitwiseAnd32, {a, Value{bits}});
+            };
+            const auto combine = [&](Value a, Value b) {
+                return emit(Opcode::BitwiseOr32, {a, b});
+            };
+            const auto a = mask(word(0, 64), 0xf0U);
+            const auto repeated_a = mask(word(0, 64), 0x0fU);
+            const auto b = mask(word(1, 128), 0xff00U);
+            Value handle{};
+            if (mode == 0) {
+                handle = combine(a, repeated_a);
+            } else if (mode == 1) {
+                handle = combine(combine(a, b), repeated_a);
+            } else if (mode == 2 || mode == 3) {
+                const auto repeated_b = mask(word(1, 128), 0xf0000U);
+                handle = combine(combine(a, b), combine(repeated_b, repeated_a));
+            } else if (mode == 4) {
+                handle = combine(combine(a, b), word(3, 192));
+            } else {
+                const auto shifted = emit(Opcode::ShiftLeftLogical32, {repeated_a, Value{1U}});
+                handle = combine(a, shifted);
+            }
+            handle = combine(handle, Value{0x80000000U});
+            const auto coords = emit(Opcode::CompositeConstructF32x2, {Value{0.5f}, Value{0.5f}});
+            const auto mark = [&](TextureType type) {
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(type);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                                {handle, coords, Value{}, Value{}});
+            const auto* sample = mark(TextureType::Color2D);
+            if (mode == 0) {
+                block.AppendNewInst(Opcode::BindlessImageFetch,
+                                    {handle, Value{1U}, Value{}, Value{0U}, Value{}});
+                mark(TextureType::Buffer);
+                const auto icoords = emit(Opcode::CompositeConstructU32x2, {Value{1U}, Value{2U}});
+                block.AppendNewInst(Opcode::BindlessImageRead, {handle, icoords});
+                mark(TextureType::Color2D);
+                block.AppendNewInst(Opcode::BindlessImageRead, {handle, Value{1U}});
+                mark(TextureType::Buffer);
+            }
+            if (mode == 4) {
+                bool rejected{};
+                try { Optimization::TexturePass(env, program, host); }
+                catch (const std::exception& e) {
+                    rejected = std::string(e.what()).find("More than two distinct bindless handle terms")
+                               != std::string::npos;
+                }
+                Require(rejected && program.info.texture_descriptors.empty(),
+                        "third distinct word fell through to partial reflection");
+                continue;
+            }
+            Optimization::TexturePass(env, program, host);
+            Require(program.info.texture_descriptors.size() == 1 &&
+                    sample->Flags<IR::TextureInstInfo>().descriptor_index.Value() == 0,
+                    "repeated word reflection produced a wrong binding");
+            const auto& d = program.info.texture_descriptors[0];
+            Require(d.cbuf_index == 0 && d.cbuf_offset == 64 &&
+                    d.primary_mask == (mode == 5 ? 0xf0U : 0xffU) &&
+                    d.shift_left == 0 && d.literal_bits == 0x80000000U &&
+                    d.has_secondary == (mode != 0),
+                    "repeated word lost its exact source, mask or literal bits");
+            if (mode == 0) {
+                const auto check = [](const auto& descriptors) {
+                    return descriptors.size() == 1 && descriptors[0].cbuf_index == 0 &&
+                           descriptors[0].cbuf_offset == 64 && descriptors[0].primary_mask == 0xffU &&
+                           descriptors[0].shift_left == 0 && descriptors[0].literal_bits == 0x80000000U;
+                };
+                Require(check(program.info.texture_buffer_descriptors) &&
+                        check(program.info.image_descriptors) &&
+                        check(program.info.image_buffer_descriptors),
+                        "repeated source was not reflected in all descriptor families");
+            } else {
+                Require(d.secondary_cbuf_index == (mode == 5 ? 0U : 1U) &&
+                        d.secondary_cbuf_offset == (mode == 5 ? 64U : 128U) &&
+                        d.secondary_shift_left == (mode == 5 ? 1U : 0U) &&
+                        d.secondary_mask == (mode == 5 ? 0x0fU :
+                            (mode == 1 ? 0xff00U : 0xfff00U)) &&
+                        d.secondary_is_dynamic == (mode == 3),
+                        "repeated pair merged distinct terms or lost the secondary mask");
+                Require(mode != 3 || (d.count > 1 && d.size_shift == 3 &&
+                                      !sample->Arg(0).IsEmpty()),
+                        "shared array index lost during repeated word folding");
+            }
+        }
+    }
+    std::puts("REAL_REPEATED_TEXTURE_HANDLE_WORDS_PASS NS1_NS2=1");
+}
+
 // The selected vector lane, not another lane or its insertion index, owns
 // the descriptor. Literal OR bits must survive reflection and later AND/SHL.
 // TrackCached's active path must terminate across recursive SSA searches,
@@ -2793,6 +2919,7 @@ int main(int argc,char** argv) {
     VerifySharedIndexDynamicTextureHandles();
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();
+    VerifyRepeatedTextureHandleWords();
     VerifyVectorAndLiteralTextureHandles();
     VerifyBoundedHandleTracking();
     CheckNativeQmdIndirectCbufIR();

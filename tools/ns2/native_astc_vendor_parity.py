@@ -571,6 +571,14 @@ def normalized(root: Path) -> dict[str, str]:
                             "owner.ReadyForSampling()"):
                 assert witness in code, ("N73 changed native VkImage ownership", witness)
             text = text[:i] + text[j + len(end):]
+        if name == "vk_compute_pass_cost.cpp":
+            # Reverse only the reviewed query-scan barrier change on the frozen N57 audit copy.
+            assert git_blob(text.encode()) == "690d6886e6c13d9c2c759fc4f68fac87b38e6648", (
+                "Unreviewed Vulkan query scan owner")
+            text = once(text, "constexpr VkAccessFlags BASE_DST_ACCESS = VK_ACCESS_SHADER_READ_BIT |\n                                              VK_ACCESS_SHADER_WRITE_BIT |\n                                              VK_ACCESS_TRANSFER_WRITE_BIT |\n                                              VK_ACCESS_TRANSFER_READ_BIT |", "constexpr VkAccessFlags BASE_DST_ACCESS = VK_ACCESS_SHADER_READ_BIT |\n                                              VK_ACCESS_TRANSFER_READ_BIT |")
+            text = once(text, "vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER |\n                                       (conditional_access ? VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT : 0),\n                                   0, write_barrier);", "vk::PIPELINE_STAGE_GRAPHICS_COMPUTE, 0, write_barrier);")
+            assert git_blob(text.encode()) == current_sha, (
+                "Query scan inverse did not recover exact N57 owner")
         assert git_blob(text.encode()) == current_sha, ("N57 maintained source drift", name)
         if name == "vk_texture_cache_cost.cpp":
             # N49's single vendor-owner addition, reversed without masking F07.

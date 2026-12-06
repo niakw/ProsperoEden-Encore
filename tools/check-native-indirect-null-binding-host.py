@@ -55,7 +55,18 @@ native_indirect_mesh_guard = "        // A native mesh indirect command has a di
 assert draw.count(native_indirect_mesh_guard) == 1
 assert draw.index("if (mesh_draw)") < draw.index("GetDrawIndirectBuffer()")
 without_mesh_guard = draw.replace(native_indirect_mesh_guard, "")
-assert guest_draw.replace("CanExecuteDraw()", "CanExecuteRecordedDraw()") == without_mesh_guard
+# The active owner rejects the indirect ABI before configuring descriptors.
+# The historical disabled bridge deliberately lacks the optional count.
+native_indirect_admission = "PrepareDraw(params.is_indexed, std::nullopt, [this, &params] {"
+legacy_indirect_admission = "PrepareDraw(params.is_indexed, [this, &params] {"
+assert without_mesh_guard.count(native_indirect_admission) == 1
+assert guest_draw.count(legacy_indirect_admission) == 1
+prepare = method(raster, "void RasterizerVulkan::PrepareDraw(bool is_indexed,",
+                 "\nvoid RasterizerVulkan::CollectAttributeHandleRuns(")
+assert prepare.index("if (!mesh_group_count)") < prepare.index("pipeline->Configure(is_indexed)")
+assert prepare.index("if (!validate_mesh_pipeline()) return;") < prepare.index("pipeline->Configure(is_indexed)")
+assert guest_draw.replace("CanExecuteDraw()", "CanExecuteRecordedDraw()") == without_mesh_guard.replace(
+    native_indirect_admission, legacy_indirect_admission, 1)
 
 
 code = r"""

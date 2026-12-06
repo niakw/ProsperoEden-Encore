@@ -4369,7 +4369,8 @@ if(PS5_NATIVE AND EDEN_REVIEWED_DUAL_NPDM)
        NOT EXISTS "${EDEN_SHARED_NATIVE_VIDEO_CODEC_ROOT}/core/hle/service/am/service/graphics_video_decoder_session.h" OR
        NOT EXISTS "${EDEN_SHARED_NATIVE_VIDEO_CODEC_ROOT}/core/hle/service/am/service/native_video_eos.h" OR
        NOT EXISTS "${EDEN_SHARED_NATIVE_VIDEO_CODEC_ROOT}/core/hle/service/am/service/native_video_work_buffer.h" OR
-       NOT EXISTS "${EDEN_SHARED_NATIVE_VIDEO_CODEC_ROOT}/core/hle/service/am/service/native_video_ready_state.h")
+       NOT EXISTS "${EDEN_SHARED_NATIVE_VIDEO_CODEC_ROOT}/core/hle/service/am/service/native_video_ready_state.h" OR
+       NOT EXISTS "${EDEN_SHARED_NATIVE_VIDEO_CODEC_ROOT}/core/hle/service/am/service/native_video_completion.h")
         message(FATAL_ERROR "Missing maintained NS2 video IPC session owner")
     endif()
     target_sources(core PRIVATE "${EDEN_SHARED_NATIVE_VIDEO_SESSION_SOURCE}")

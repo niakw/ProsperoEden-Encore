@@ -118,7 +118,13 @@ start='void IGraphicsVideoDecoderSession::Pump() {'
 end='\nvoid IGraphicsVideoDecoderSession::SubmitInput('
 assert source.count(start)==source.count(end)==1
 method=source[source.index(start):source.index(end,source.index(start))]
-assert method.index('if (!m_owner->WriteVideoSurface(') < method.index('syncpoints.IncrementGuest(m_syncpoint)') < method.index('syncpoints.IncrementHost(m_syncpoint)')
+completion_start='void IGraphicsVideoDecoderSession::CompleteFence('
+completion=source[source.index(completion_start):source.index(start)]
+assert method.index('if (!m_owner->WriteVideoSurface(') < method.index('CompleteFence(completion)')
+assert completion.index('syncpoints.IncrementGuest(m_syncpoint)') < completion.index('syncpoints.IncrementHost(m_syncpoint)')
+assert 'm_completion.Complete(value,' in completion
+assert 'syncpoints.IncrementGuest(m_syncpoint)' not in method
+completion_header=vroot/'core/hle/service/am/service/native_video_completion.h'
 assert 'IsReadyGuest(image.release->id, image.release->value)' in method
 assert 'std::find_if(m_available.begin(), m_available.end()' in method
 assert 'm_available.erase(ready);' in method
@@ -157,6 +163,7 @@ fixture=r'''
 #include <set>
 #include <span>
 #include <vector>
+#include "__COMPLETION_HEADER__"
 using u8=std::uint8_t;using u32=std::uint32_t;using u64=std::uint64_t;
 namespace Tegra::Host1x {
  enum class Nx2PictureFormat { Nv12, Bgra8, Rgba8 };
@@ -249,7 +256,7 @@ struct IGraphicsVideoDecoderSession {
  static constexpr std::size_t MaxFrames=16;
  static constexpr std::size_t MaxOutputs=128;
  struct ReleaseFence{u32 id{};u32 value{};};
- struct AvailableImage{u32 id{};std::optional<ReleaseFence> release;};
+ struct AvailableImage{u32 id{};std::optional<ReleaseFence> release;u32 completion{};};
  struct PendingPicture{Tegra::Host1x::Nx2Picture picture;bool eos{};};
  struct Output{u32 image{},width{},height{};u64 pts{};bool eos{};};
  FakeSystem system;
@@ -265,18 +272,28 @@ struct IGraphicsVideoDecoderSession {
  FakeReady ready;
  FakeReady* m_ready=&ready;
  u32 m_syncpoint{4};
- u32 m_reserved_value{};
+ Service::AM::VideoDecoderProtocol::NativeVideoCompletion m_completion;
+ bool m_stopped{};
  bool m_started{true};
  bool m_creator{};
  bool m_finalized{};
  void Pump();
+ void CompleteFence(u32);
+ void CancelPendingFences();
+ void QueueImage(AvailableImage image){
+  const auto value=m_completion.Reserve();assert(value);
+  image.completion=*value;m_available.push_back(image);
+ }
  void GetOutputInfo(HLERequestContext&);
  void ReleaseBuffer(HLERequestContext&);
  std::optional<std::array<u32,4>> ReserveFence(){
-  return std::array<u32,4>{~m_syncpoint,0U,++m_reserved_value,0U};
+  const auto value=m_completion.Reserve();
+  if(!value)return {};
+  return std::array<u32,4>{~m_syncpoint,0U,*value,0U};
  }
  void Acknowledge(HLERequestContext& ctx,u32 result){ctx.response={result};}
 };
+__ACTUAL_COMPLETION__
 __ACTUAL_PUMP__
 __ACTUAL_OUTPUT__
 __ACTUAL_RELEASE__
@@ -286,7 +303,7 @@ static IGraphicsVideoDecoderSession::PendingPicture Pic(u64 pts,bool eos=false){
 int main(){
  IGraphicsVideoDecoderSession run;
  auto& sync=run.system.Host1x().GetSyncpointManager();
- run.m_available.push_back({10,{}});
+ run.QueueImage({10,{}});
  run.m_pending.push_back(Pic(333));
  run.Pump();
  assert(run.m_outputs.size()==1 && run.m_outputs.front().image==10);
@@ -296,34 +313,40 @@ int main(){
  // The decoder must never signal a fence if the target was destroyed.
  run.m_owner->valid=false;
  run.m_registered.insert(11);
- run.m_pending.push_back(Pic(444));run.m_available.push_back({11,{}});
+ run.m_pending.push_back(Pic(444));run.QueueImage({11,{}});
  run.Pump();
  assert(sync.values[4]==1 && sync.completed[4]==1 && run.m_owner->writes==1 && run.m_outputs.size()==1);
  assert(run.m_pending.size()==1 && run.m_available.empty() &&
         !run.m_registered.contains(11));
+ // A destroyed surface leaves a hole until explicit cancellation. No
+ // output is manufactured, and cancellation never changes decoded pixels.
+ assert(run.m_completion.Outstanding(2));
+ run.CancelPendingFences();
+ assert(sync.values[4]==2 && sync.completed[4]==2 && run.m_owner->writes==1);
  run.m_owner->valid=true;run.m_decoder->renderrunnable=false;
- run.m_registered.insert(18);run.m_available.push_back({18,{}});
+ run.m_registered.insert(18);run.QueueImage({18,{}});
  run.Pump();
- assert(sync.values[4]==1 && sync.completed[4]==1 && run.m_owner->writes==1);
+ assert(sync.values[4]==2 && sync.completed[4]==2 && run.m_owner->writes==1);
  run.m_decoder->renderrunnable=true;run.m_owner->writability=false;
  run.Pump();
- assert(sync.values[4]==1 && sync.completed[4]==1 && run.m_owner->writes==1);
+ assert(sync.values[4]==2 && sync.completed[4]==2 && run.m_owner->writes==1);
  run.m_owner->writability=true;
  run.Pump();
- assert(sync.values[4]==2 && sync.completed[4]==2 && run.m_owner->writes==2);
+ assert(sync.values[4]==3 && sync.completed[4]==3 && run.m_owner->writes==2);
  // A release fence not yet reached must defer a valid decoded image.
  run.m_pending.push_back(Pic(555,true));
- run.m_available.push_back({12,IGraphicsVideoDecoderSession::ReleaseFence{9,3}});
+ run.QueueImage({12,IGraphicsVideoDecoderSession::ReleaseFence{9,3}});
  run.Pump();
- assert(sync.values[4]==2 && sync.completed[4]==2 && run.m_owner->writes==2);
+ assert(sync.values[4]==3 && sync.completed[4]==3 && run.m_owner->writes==2);
  sync.values[9]=3;
  run.Pump();
- assert(sync.values[4]==3 && sync.completed[4]==3 && run.m_owner->writes==3 && run.m_outputs.back().eos);
- // P1.3: a stalled fence may block its OWN image, never a later ready
- // surface. The old FIFO-front Pump failed to produce image 17 here.
+ assert(sync.values[4]==4 && sync.completed[4]==4 && run.m_owner->writes==3 && run.m_outputs.back().eos);
+ // A stalled release fence may block its own image, not the next
+ // write. But the shared completion counter must not expose the earlier
+ // ticket until that image is actually written or explicitly cancelled.
  run.m_pending.push_back(Pic(600));
- run.m_available.push_back({16,IGraphicsVideoDecoderSession::ReleaseFence{9,5}});
- run.m_available.push_back({17,{}});
+ run.QueueImage({16,IGraphicsVideoDecoderSession::ReleaseFence{9,5}});
+ run.QueueImage({17,{}});
  run.Pump();
  assert(sync.values[4]==4 && sync.completed[4]==4 && run.m_owner->writes==4);
  assert(run.m_outputs.back().image==17 &&
@@ -334,41 +357,56 @@ int main(){
  assert(sync.values[4]==4 && sync.completed[4]==4 && run.m_pending.size()==1);
  sync.values[9]=5;
  run.Pump();
- assert(sync.values[4]==5 && sync.completed[4]==5 && run.m_owner->writes==5 &&
+ assert(sync.values[4]==6 && sync.completed[4]==6 && run.m_owner->writes==5 &&
         run.m_outputs.back().image==16 && run.m_available.empty());
  // An unstarted or unconfigured decoder cannot emit a guest frame.
- run.m_pending.push_back(Pic(777));run.m_available.push_back({13,{}});
+ run.m_pending.push_back(Pic(777));run.QueueImage({13,{}});
  run.m_started=false;run.Pump();
- assert(sync.values[4]==5 && sync.completed[4]==5 && run.m_owner->writes==5);
+ assert(sync.values[4]==6 && sync.completed[4]==6 && run.m_owner->writes==5);
  run.m_started=true;run.m_decoder.reset();run.Pump();
- assert(sync.values[4]==5 && sync.completed[4]==5 && run.m_owner->writes==5);
+ assert(sync.values[4]==6 && sync.completed[4]==6 && run.m_owner->writes==5);
  // Restore the valid codec: real RGB GPU maps require the tiled handoff.
  run.m_decoder=std::make_unique<FakeDecoder>();
  run.Pump();
- assert(sync.values[4]==6 && sync.completed[4]==6 && run.m_owner->writes==6);
+ assert(sync.values[4]==7 && sync.completed[4]==7 && run.m_owner->writes==6);
  run.m_owner->gpu=true;
- run.m_available.push_back({14,{}});run.m_pending.push_back(Pic(888));
+ run.QueueImage({14,{}});run.m_pending.push_back(Pic(888));
  run.Pump();
- assert(sync.values[4]==7 && sync.completed[4]==7 && run.m_owner->writes==7 &&
+ assert(sync.values[4]==8 && sync.completed[4]==8 && run.m_owner->writes==7 &&
         run.m_owner->last[0]==0x5a && Tegra::Texture::swizzles==1);
  // NV12 is deliberately pitch-linear even when mapped by the GPU.
  run.m_owner->nv12=true;
- run.m_available.push_back({15,{}});run.m_pending.push_back(Pic(999));
+ run.QueueImage({15,{}});run.m_pending.push_back(Pic(999));
  run.Pump();
- assert(sync.values[4]==8 && sync.completed[4]==8 && run.m_owner->writes==8 &&
+ assert(sync.values[4]==9 && sync.completed[4]==9 && run.m_owner->writes==8 &&
         run.m_owner->last[0]==0xa5 && Tegra::Texture::swizzles==1);
  // An invalidated pool must not strand the next ready surface or release a
  // fake fence. Execute the actual maintained Pump against two queue entries:
  // first destroyed, second valid, same queued decoded frame.
  run.m_owner->retired.insert(20);
  run.m_registered.insert(20);run.m_registered.insert(21);
- run.m_available.push_back({20,{}});run.m_available.push_back({21,{}});
+ run.QueueImage({20,{}});run.QueueImage({21,{}});
  run.m_pending.push_back(Pic(1000));
  run.Pump();
  assert(sync.values[4]==9 && sync.completed[4]==9 && run.m_owner->writes==9);
  assert(run.m_outputs.back().image==21 && run.m_pending.empty() &&
         run.m_available.empty() && !run.m_registered.contains(20) &&
         run.m_registered.contains(21));
+ assert(run.m_completion.Outstanding(10));
+ run.CancelPendingFences();
+ assert(sync.values[4]==11 && sync.completed[4]==11 && run.m_owner->writes==9);
+ // Restart can consume a retained image with cancelled credit, but cannot
+ // increment the counter twice or bypass its external release fence.
+ run.QueueImage({22,IGraphicsVideoDecoderSession::ReleaseFence{9,7}});
+ run.CancelPendingFences();
+ assert(sync.values[4]==12 && sync.completed[4]==12);
+ run.m_pending.push_back(Pic(1001));
+ run.Pump();
+ assert(run.m_owner->writes==9 && run.m_pending.size()==1);
+ sync.values[9]=7;
+ run.Pump();
+ assert(run.m_owner->writes==10 && run.m_outputs.back().image==22 &&
+        sync.values[4]==12 && sync.completed[4]==12 && run.m_pending.empty());
  // Stop does not invalidate a frame ALREADY published to the output FIFO.
  // Drain its real metadata before the caller unregisters the image pool.
  HLERequestContext ctx;
@@ -387,7 +425,7 @@ int main(){
  run.ReleaseBuffer(release);
  assert(release.response.size()==1 && release.response[0]==Kernel::ResultBusy &&
         run.m_guest_owned.contains(23) && run.m_available.empty() &&
-        run.m_reserved_value==0);
+        !run.m_completion.Outstanding(13));
  run.GetOutputInfo(ctx);
  assert(run.m_outputs.empty() && ctx.response.size()==17 &&
         ctx.response[0]==ResultSuccess && ctx.response[1]==23 &&
@@ -396,11 +434,11 @@ int main(){
  assert(release.response.size()==5 && release.response[0]==ResultSuccess &&
         !run.m_guest_owned.contains(23) &&
         run.m_available.size()==1 && run.m_available.front().id==23 &&
-        run.m_reserved_value==1);
+        run.m_completion.Outstanding(13));
  run.GetOutputInfo(ctx);
  assert(ctx.response.size()==1 && ctx.response[0]==Kernel::ResultInvalidState);
 }
-'''.replace('__ACTUAL_PUMP__',method).replace('__ACTUAL_OUTPUT__',output_method).replace('__ACTUAL_RELEASE__',release_method)
+'''.replace('__COMPLETION_HEADER__',str(completion_header)).replace('__ACTUAL_COMPLETION__',completion).replace('__ACTUAL_PUMP__',method).replace('__ACTUAL_OUTPUT__',output_method).replace('__ACTUAL_RELEASE__',release_method)
 compilers=list(dict.fromkeys(filter(None,(shutil.which('clang++'),shutil.which('g++')))))
 assert compilers
 env=os.environ.copy()

@@ -30,7 +30,8 @@ helpers=helpers_begin+original.split(helpers_begin,1)[1].split(helpers_end,1)[0]
 service=SERVICE.read_text()
 assert "m_decoder->Render(frame.picture," in service
 assert service.index("m_owner->WriteVideoSurface(next.id, *target, pixels)") < service.index(
-    "syncpoints.IncrementGuest(m_syncpoint);")
+    "if (completion != 0) CompleteFence(completion);")
+completion_header=SERVICE.with_name("native_video_completion.h")
 assert "if (!m_decoder->Render(frame.picture," in service
 GUEST_SURFACE=ROOT/"vendor/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp"
 surface_source=GUEST_SURFACE.read_text()
@@ -44,6 +45,8 @@ pump_start="void IGraphicsVideoDecoderSession::Pump() {"
 pump_end="\nvoid IGraphicsVideoDecoderSession::SubmitInput("
 assert service.count(pump_start)==service.count(pump_end)==1
 pump=pump_start+service.split(pump_start,1)[1].split(pump_end,1)[0]
+completion_start='void IGraphicsVideoDecoderSession::CompleteFence('
+completion=service[service.index(completion_start):service.index(pump_start)]
 submit_start="void IGraphicsVideoDecoderSession::SubmitInput(HLERequestContext& ctx) {"
 submit_end="\nvoid IGraphicsVideoDecoderSession::GetOutputInfo("
 assert service.count(submit_start)==service.count(submit_end)==1
@@ -57,6 +60,7 @@ open_video=open_video_begin+supervisor_source.split(open_video_begin,1)[1].split
 child_video=child_video_begin+supervisor_source.split(child_video_begin,1)[1].split(child_video_end,1)[0]
 
 cpp=r"""
+#include "__COMPLETION_HEADER__"
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -496,7 +500,7 @@ public:
     static constexpr u32 NoSyncpoint=~u32{0};
     static constexpr std::size_t MaxFrames=16,MaxOutputs=128;
     struct ReleaseFence{u32 id{},value{};};
-    struct AvailableImage{u32 id{};std::optional<ReleaseFence> release;};
+    struct AvailableImage{u32 id{};std::optional<ReleaseFence> release;u32 completion{};};
     struct PendingPicture{Tegra::Host1x::Nx2Picture picture;bool eos{};};
     struct Output{u32 image{},width{},height{};u64 pts{};bool eos{};};
     FakeSystem internal_system;
@@ -510,6 +514,7 @@ public:
     std::deque<Output> m_outputs;
     std::set<u32> m_registered,m_guest_owned;
     u32 m_syncpoint{5};
+    VideoDecoderProtocol::NativeVideoCompletion m_completion;
     bool m_started{true};
     bool m_creator{},m_finalized{};
     u64 m_submitted{};
@@ -522,8 +527,15 @@ public:
        m_creator(creator){}
     void Acknowledge(HLERequestContext& ctx,u32 code){ctx.response={code};}
     void Pump();
+    void CompleteFence(u32);
+    void CancelPendingFences();
+    void QueueImage(AvailableImage image) {
+        const auto value=m_completion.Reserve();assert(value);
+        image.completion=*value;m_available.push_back(image);
+    }
     void SubmitInput(HLERequestContext&);
 };
+__REAL_COMPLETION__
 __REAL_PUMP__
 __REAL_SUBMIT__
 template<class Handler>Result CreateMetadataSession(
@@ -593,8 +605,8 @@ int main(){
     IGraphicsVideoDecoderSession session;
     session.m_registered.insert(9);
     session.m_pending.push_back({picture,true});
-    session.m_available.push_back({8,{{7,99}}}); // blocked older image
-    session.m_available.push_back({9,{{7,10}}}); // ready only at fence 10
+    session.QueueImage({8,{{7,99}}}); // blocked older image
+    session.QueueImage({9,{{7,10}}}); // ready only at fence 10
     release_gpu.Submit(10); // actual vkCmdFillBuffer + vkQueueSubmit
     session.Pump(); // guest fence must not advance on submission alone
     assert(session.m_outputs.empty() && session.m_pending.size()==1);
@@ -621,7 +633,7 @@ int main(){
     assert(session.system.host.sync.GetGuestSyncpointValue(5)==0);
     session.m_owner->process.memory.throw_write=false;
     session.Pump();
-    assert(session.m_owner->process.memory.writes==1 && session.system.host.sync.GetGuestSyncpointValue(5)==1);
+    assert(session.m_owner->process.memory.writes==1 && session.system.host.sync.GetGuestSyncpointValue(5)==0);
     assert(session.system.gpu.invalidations==1 && session.system.gpu.address==0x9000 &&
            session.system.gpu.bytes==384);
     assert(session.m_outputs.size()==1 && session.m_outputs.front().image==9 &&
@@ -642,7 +654,7 @@ int main(){
     release_gpu.Submit(99);
     session.Pump(); // blocked older image still cannot complete early
     assert(session.m_outputs.size()==1 && session.m_pending.size()==1);
-    assert(session.system.host.sync.GetGuestSyncpointValue(5)==1);
+    assert(session.system.host.sync.GetGuestSyncpointValue(5)==0);
     const u32 second_release = release_gpu.Retire();
     assert(second_release==99);
     for(u32 i=10;i<second_release;++i)
@@ -650,18 +662,22 @@ int main(){
     assert(session.system.host.sync.GetGuestSyncpointValue(7)==99);
     session.Pump();
     assert(session.m_outputs.size()==1 && session.m_pending.size()==1);
-    assert(session.system.host.sync.GetGuestSyncpointValue(5)==1 &&
+    assert(session.system.host.sync.GetGuestSyncpointValue(5)==0 &&
            session.m_available.empty());
+    assert(session.m_completion.Outstanding(1));
+    session.CancelPendingFences();
+    assert(session.system.host.sync.GetGuestSyncpointValue(5)==2 &&
+           session.m_outputs.size()==1 && session.m_owner->process.memory.writes==1);
     // A bad stride cannot write or acknowledge a pending guest frame.
     session.m_owner->surface->layout.row_bytes=14;
-    session.m_available.push_back({9,std::nullopt});
+    session.QueueImage({9,std::nullopt});
     session.Pump();
     assert(session.m_pending.size()==1 && session.m_outputs.size()==1 &&
-           session.system.host.sync.GetGuestSyncpointValue(5)==1);
+           session.system.host.sync.GetGuestSyncpointValue(5)==2);
     session.m_owner->surface->layout.row_bytes=16;
     session.Pump();
     assert(session.m_pending.empty() && session.m_outputs.size()==2 &&
-           session.system.host.sync.GetGuestSyncpointValue(5)==2 && session.m_owner->process.memory.writes==2);
+           session.system.host.sync.GetGuestSyncpointValue(5)==3 && session.m_owner->process.memory.writes==2);
     assert(session.system.gpu.invalidations==2);
     // Execute the actual maintained SDK SubmitInput entrypoint, not merely
     // a pre-populated Pump fixture. Its packet is genuinely decoded by
@@ -704,7 +720,7 @@ int main(){
     assert(!child->m_creator && child->m_owner.get()==owner.get());
     IGraphicsVideoDecoderSession& from_tipc=*child;
     from_tipc.m_registered.insert(9);
-    from_tipc.m_available.push_back({9,{{7,3}}});
+    from_tipc.QueueImage({9,{{7,3}}});
     HLERequestContext input;
     input.descriptors.push_back(0);
     input.compressed.assign(encoded_hevc.begin(),encoded_hevc.end());
@@ -772,7 +788,7 @@ int main(){
               "guest_syncpoint_real_owner_after_write=1 invalid_stride=no_completion "
               "dead_image=retired write_oom=rolled_back owner_nvmap_guest_write=1 real_host_vk_fence_to_guest_syncpoint=1 live_TIPC=not_exercised");
 }
-""".replace("__REAL_OWNER__",real).replace("__REAL_HELPERS__",helpers).replace("__REAL_PUMP__",pump).replace("__REAL_SUBMIT__",submit).replace("__REAL_SURFACE_WRITE__",surface_write).replace("__REAL_OPEN_VIDEO__",open_video).replace("__REAL_CHILD_VIDEO__",child_video)
+""".replace("__REAL_OWNER__",real).replace("__REAL_HELPERS__",helpers).replace("__COMPLETION_HEADER__",str(completion_header)).replace("__REAL_COMPLETION__",completion).replace("__REAL_PUMP__",pump).replace("__REAL_SUBMIT__",submit).replace("__REAL_SURFACE_WRITE__",surface_write).replace("__REAL_OPEN_VIDEO__",open_video).replace("__REAL_CHILD_VIDEO__",child_video)
 compilers=list(dict.fromkeys(x for x in
     (shutil.which("clang++"),shutil.which("g++")) if x))
 assert compilers,"C++20 compiler required"

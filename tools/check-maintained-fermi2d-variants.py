@@ -15,6 +15,11 @@ def _fermi_blob(data: str) -> str:
     raw = data.encode("utf-8")
     return _fermi_hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest()
 # Only reverse the reviewed empty-surface guard on the historical audit copy.
+# Exact strict-format successor; preserve the prior geometry and layer receipts.
+assert _fermi_blob(standard) == "0a881310dc07d9033597dca39f1fb10955e8b6a6", "Fermi active format decode drift"
+for reviewed, original in [["    // Copies cannot infer a physical pixel size from an undecodable format.\n    const auto src_pixel_format =\n        VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(regs.src.format);\n    const auto dst_pixel_format =\n        VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(regs.dst.format);\n    if (!src_pixel_format || !dst_pixel_format) {\n        return;\n    }\n",""],["    const auto bytes_per_pixel = BytesPerBlock(*src_pixel_format);","    const auto bytes_per_pixel = BytesPerBlock(PixelFormatFromRenderTargetFormat(src.format));"],["    const auto dst_bytes_per_pixel = BytesPerBlock(*dst_pixel_format);","    const auto dst_bytes_per_pixel =\n        BytesPerBlock(PixelFormatFromRenderTargetFormat(regs.dst.format));"]]:
+    assert standard.count(reviewed) == 1, "Fermi strict format reverse drift"
+    standard = standard.replace(reviewed, original, 1)
 assert _fermi_blob(standard) == "dda1eaa40d2dc314a2659ca3ea8af4c9df96d5ed", "Fermi active surface admission drift"
 _empty_surface_guard = "    // Reject empty backing surfaces before either GPU delegation or software\n    // conversion. A pitch-linear width register may exceed the row pitch;\n    // preserve that supported alignment path, but require one complete pixel.\n    const auto valid_surface = [](const Surface& surface, u32 bpp) {\n        return bpp != 0 && surface.height != 0 &&\n               (surface.linear == MemoryLayout::Pitch ? surface.pitch >= bpp\n                                                      : surface.width != 0);\n    };\n    const auto dst_bytes_per_pixel =\n        BytesPerBlock(PixelFormatFromRenderTargetFormat(regs.dst.format));\n    if (!valid_surface(src, bytes_per_pixel) ||\n        !valid_surface(regs.dst, dst_bytes_per_pixel) ||\n        args.dst_width == 0 || args.dst_height == 0) {\n        return;\n    }\n"
 assert standard.count(_empty_surface_guard) == 1

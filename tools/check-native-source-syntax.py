@@ -59,6 +59,7 @@ MAINTAINED_CORE_TARGETS = (
     "vendor/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_atomic.cpp",
     "vendor/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/atomic_operations_shared_memory.cpp",
     "vendor/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp",
+    "vendor/encore-active/eden/src/video_core/surface.cpp",
     "vendor/encore-active/eden/src/video_core/engines/fermi_2d_observed.cpp",
     "vendor/encore-active/eden/src/video_core/engines/sw_blitter/blitter.cpp",
     "vendor/encore-active/eden/src/core/hle/kernel/k_condition_variable.cpp",

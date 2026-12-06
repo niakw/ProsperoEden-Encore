@@ -400,74 +400,147 @@ print("FERMI2D_NS1_VOLUME_SLICE_HOST_PASS upstream_853=1 active_owner=1 "
       "base_layer_software_fallback=1 nonzero_slice_failclosed=1 cached_slice=1 ambiguous_rejected=1 "
       "O0_O2=2 ASan_UBSan=1")
 
-# Lichii e785ba48: execute the real entry guard in both active owners.
+# Execute both exact Fermi admission guards with the real format switch and
+# original hardware enum. Compare every 8-bit register value to the pinned map.
+import re
 def empty_surface_guard(name):
     source = (engines / name).read_text()
-    start = source.index("    const auto valid_surface =")
+    start = source.index("    const auto bytes_per_pixel = BytesPerBlock(*src_pixel_format);")
     end = source.index("    const bool delegate_to_gpu", start)
     assert source.index("    memory_manager.FlushCaching();", end) > end
     return source[start:end]
+def format_guard(name):
+    source=(engines/name).read_text()
+    start=source.index("    // Copies cannot infer a physical pixel size")
+    end=source.index("\n    }\n",start)+len("\n    }\n")
+    assert end < source.index("    const auto bytes_per_pixel = BytesPerBlock(*src_pixel_format);",end)
+    return source[start:end]
 admission = empty_surface_guard("fermi_2d_observed.cpp")
 assert admission == empty_surface_guard("fermi_2d.cpp")
+formats=format_guard("fermi_2d_observed.cpp")
+assert formats==format_guard("fermi_2d.cpp")
+core=engines.parent
+header=(core/"surface.h").read_text()
+gpu=(core/"gpu.h").read_text()
+render_enum=gpu[gpu.index("enum class RenderTargetFormat : u32 {"):]
+render_enum=render_enum[:render_enum.index("\n};")+3]
+pixel_defs=header[header.index("#define PIXEL_FORMAT_LIST"):header.index("constexpr std::size_t MaxPixelFormat")]
+bits=header[header.index("constexpr u32 BitsPerBlock("):header.index("\n}\n\n#include \"video_core/gpu.h\"",header.index("constexpr u32 BitsPerBlock("))]
+source=(core/"surface.cpp").read_text()
+decode=source[source.index("std::optional<PixelFormat> TryPixelFormatFromRenderTargetFormat("):source.index("PixelFormat PixelFormatFromGPUPixelFormat(")]
+baseline=(root/"vendor/sources/eden/src/video_core/surface.cpp").read_text()
+legacy=baseline[baseline.index("PixelFormat PixelFormatFromRenderTargetFormat("):baseline.index("PixelFormat PixelFormatFromGPUPixelFormat(")]
+known=re.findall(r"case Tegra::RenderTargetFormat::(\w+):",legacy)
+assert len(known)==len(set(known)) and "NONE" not in known
+assert "video_core/surface.cpp\n" in (root/"vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text()
+assert "    surface.cpp\n" in (core/"CMakeLists.txt").read_text()
 admission_cpp = r"""
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
+#include <climits>
+#include <optional>
+#include <initializer_list>
+using u8=std::uint8_t;
 using u32=std::uint32_t;
+#define UNREACHABLE() __builtin_unreachable()
+#define UNIMPLEMENTED_MSG(...) ((void)0)
+namespace Tegra {
+__RENDER_ENUM__
+}
+namespace VideoCore::Surface {
+__PIXEL_DEFS__
+__BITS__
+__DECODE__
+__LEGACY__
+}
+using namespace VideoCore::Surface;
+using Tegra::RenderTargetFormat;
 enum class MemoryLayout {Pitch,BlockLinear};
-struct Surface {MemoryLayout linear; u32 width,height,pitch,format;};
-u32 PixelFormatFromRenderTargetFormat(u32 f) {return f;}
-u32 BytesPerBlock(u32 f) {return f;}
+struct Surface {MemoryLayout linear; u32 width,height,pitch; RenderTargetFormat format;};
 struct Args {u32 dst_width,dst_height;};
-struct Regs {Surface dst;};
+struct Regs {Surface src,dst;};
 unsigned dispatched{};
-void Admit(Surface src, Regs regs, Args args) {
-    const auto bytes_per_pixel = BytesPerBlock(PixelFormatFromRenderTargetFormat(src.format));
+void Admit(Surface src, Surface dst, Args args) {
+    const Regs regs{src,dst};
+__FORMAT_GUARD__
 __ADMISSION__
     ++dispatched;
 }
+bool Known(RenderTargetFormat format) {
+    switch(format) {
+__KNOWN__
+        return true;
+    default: return false;
+    }
+}
 int main() {
-    Surface pitch{MemoryLayout::Pitch,128,4,512,4};
-    Surface block{MemoryLayout::BlockLinear,128,4,0,4};
+    unsigned known=0;
+    for (u32 code=0; code<256; ++code) {
+        auto format=static_cast<RenderTargetFormat>(code);
+        auto decoded=TryPixelFormatFromRenderTargetFormat(format);
+        assert(decoded.has_value()==Known(format));
+        if(decoded) {
+            ++known;
+            assert(*decoded==LegacyPixelFormatFromRenderTargetFormat(format));
+            assert(BytesPerBlock(*decoded)>0);
+        }
+        assert(PixelFormatFromRenderTargetFormat(format)==LegacyPixelFormatFromRenderTargetFormat(format));
+    }
+    assert(known==__KNOWN_COUNT__);
+    Surface pitch{MemoryLayout::Pitch,128,4,512,RenderTargetFormat::A8B8G8R8_UNORM};
+    Surface block{MemoryLayout::BlockLinear,128,4,0,RenderTargetFormat::A8B8G8R8_UNORM};
     Args args{32,4};
-    Admit(pitch,{block},args);
+    Admit(pitch,block,args);
     assert(dispatched==1);
-    Admit(block,{pitch},args);
+    Admit(block,pitch,args);
     assert(dispatched==2);
-    // Pitch width is not authoritative, including width larger than pitch.
     auto special=pitch; special.width=0; special.pitch=4;
-    Admit(special,{pitch},args);
+    Admit(special,pitch,args);
     special.width=1024;
-    Admit(special,{pitch},args);
+    Admit(special,pitch,args);
     assert(dispatched==4);
     for (unsigned side=0; side<2; ++side) {
         for (auto good : {pitch,block}) {
-            for (unsigned mode=0; mode<3; ++mode) {
+            for (unsigned mode=0; mode<4; ++mode) {
                 auto bad=good;
                 if(mode==0) bad.height=0;
                 if(mode==1) {
-                    if(bad.linear==MemoryLayout::Pitch) bad.pitch=bad.format-1;
+                    if(bad.linear==MemoryLayout::Pitch) bad.pitch=3;
                     else bad.width=0;
                 }
-                if(mode==2) bad.format=0;
-                if(side==0) Admit(bad,{pitch},args);
-                else Admit(pitch,{bad},args);
+                if(mode==2) bad.format=RenderTargetFormat::NONE;
+                if(mode==3) bad.format=static_cast<RenderTargetFormat>(0xd3);
+                if(side==0) Admit(bad,pitch,args);
+                else Admit(pitch,bad,args);
                 assert(dispatched==4);
             }
         }
     }
-    Admit(pitch,{pitch},{0,4});
-    Admit(pitch,{pitch},{32,0});
+    Admit(pitch,pitch,{0,4});
+    Admit(pitch,pitch,{32,0});
     assert(dispatched==4);
+    // Source and destination pitch requirements must use distinct formats.
+    auto narrow=pitch; narrow.format=RenderTargetFormat::R8_UNORM; narrow.pitch=1;
+    Admit(narrow,pitch,args);
+    Admit(pitch,narrow,args);
+    assert(dispatched==6);
+    auto wide=pitch; wide.format=RenderTargetFormat::R32G32B32A32_FLOAT; wide.pitch=15;
+    Admit(wide,pitch,args); Admit(pitch,wide,args);
+    assert(dispatched==6);
 }
-""".replace("__ADMISSION__", admission)
+""".replace("__RENDER_ENUM__",render_enum).replace("__PIXEL_DEFS__",pixel_defs).replace("__BITS__",bits)\
+   .replace("__DECODE__",decode).replace("__LEGACY__",legacy.replace("PixelFormatFromRenderTargetFormat(","LegacyPixelFormatFromRenderTargetFormat(",1))\
+   .replace("__FORMAT_GUARD__",formats).replace("__ADMISSION__",admission)\
+   .replace("__KNOWN__","\n".join("    case RenderTargetFormat::"+name+":" for name in known))\
+   .replace("__KNOWN_COUNT__",str(len(known)))
 with tempfile.TemporaryDirectory(prefix="encore-fermi2d-surface-admission-") as tmp:
     source = Path(tmp) / "admission.cpp"
     source.write_text(admission_cpp)
     for opt in ("-O0", "-O2"):
         output = Path(tmp) / ("admission" + opt[1:])
         subprocess.run([clang, "-std=c++20", opt, "-Wall", "-Wextra", "-Werror",
-                        "-include", "initializer_list", "-fsanitize=address,undefined",
-                        "-fno-sanitize-recover=all", str(source), "-o", str(output)],
-                       check=True, timeout=45)
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        str(source), "-o", str(output)], check=True, timeout=45)
         subprocess.run([str(output)], check=True, timeout=20)
-print("FERMI2D_SURFACE_ADMISSION_HOST_PASS active_owners=2 empty_surfaces=1 short_pitch=1 zero_area=1 pitch_width_compatibility=1")
+print("FERMI2D_SURFACE_ADMISSION_HOST_PASS active_owners=2 format_registers=256 exact_valid_mappings=1 unknown_rejected=1 asymmetric_pitch=1 empty_surfaces=1 short_pitch=1 zero_area=1 pitch_width_compatibility=1")

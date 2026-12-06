@@ -2984,6 +2984,166 @@ static void VerifyHandleArithmeticAndDeadPairs() {
     std::puts("REAL_HANDLE_ARITHMETIC_DEAD_PAIRS_PASS NS1_NS2=1");
 }
 
+// Reflect AND across the complete expression, not a CBUF found by BFS.
+// Resolve phi only if all defined incoming values have one binding.
+static void VerifyHandleIntersectionAndPhi() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false,true}) {
+        for (u32 mode=0;mode<12;++mode) {
+            ObjectPool<IR::Inst> pool{128};
+            IR::Block block{pool}, left{pool}, right{pool};
+            IR::Program program{};
+            program.stage=Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment,native};
+            env.texture_type=TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images=64;
+            host.max_descriptor_set_sampled_images=64;
+            host.max_per_stage_descriptor_samplers=64;
+            host.max_descriptor_set_samplers=64;
+            host.max_per_stage_resources=64;
+            const auto emit=[&](Opcode op,std::initializer_list<Value> args) {
+                block.AppendNewInst(op,args);
+                return Value{&block.back()};
+            };
+            const auto word=[&](u32 bank,Value offset) {
+                return emit(Opcode::GetCbufU32,{Value{bank},offset});
+            };
+            const auto mask=[&](Value a,u32 n) { return emit(Opcode::BitwiseAnd32,{a,Value{n}}); };
+            const auto either=[&](Value a,Value b) { return emit(Opcode::BitwiseOr32,{a,b}); };
+            const auto both=[&](Value a,Value b) { return emit(Opcode::BitwiseAnd32,{a,b}); };
+            constexpr u32 av=0xabcdefabU,bv=0x12345678U;
+            Value handle{};
+            u32 expected{};
+            const char* rejection=nullptr;
+            if (mode>=8) {
+                program.blocks.push_back(&left);
+                program.blocks.push_back(&right);
+                program.post_order_blocks.push_back(&left);
+                program.post_order_blocks.push_back(&right);
+                left.AddBranch(&block);
+                right.AddBranch(&block);
+                left.AppendNewInst(Opcode::GetCbufU32,{Value{0U},Value{64U}});
+                const Value incoming_left=mode==11 ? Value{0x123U} : Value{&left.back()};
+                if (mode==9) {
+                    right.AppendNewInst(Opcode::UndefU32,{});
+                } else {
+                    right.AppendNewInst(Opcode::GetCbufU32,
+                                        {Value{mode==10 ? 2U : 0U},Value{64U}});
+                }
+                const Value incoming_right=mode==11 ? Value{0x123U} : Value{&right.back()};
+                block.AppendNewInst(Opcode::Phi,{});
+                auto& phi=block.back();
+                phi.SetFlags(IR::Type::U32);
+                phi.AddPhiOperand(&left,incoming_left);
+                phi.AddPhiOperand(&right,incoming_right);
+                handle=Value{&phi};
+                expected=mode==11 ? 0x123U : av;
+                if (mode==11) env.reject_cbuf_reads=true;
+                if (mode==10) rejection="Distinct bindless handle phi arms";
+            } else {
+                const auto a=word(0,Value{64U});
+                const auto b=word(2,Value{128U});
+                switch (mode) {
+                case 0:
+                    handle=both(mask(a,0xffU),mask(word(0,Value{64U}),0xf0U));
+                    expected=av&0xf0U; break;
+                case 1:
+                    handle=both(mask(a,0xffU),mask(b,0xff00U));
+                    env.reject_cbuf_reads=true; break;
+                case 2:
+                    handle=both(either(mask(a,0xffU),Value{0x10000U}),
+                                either(mask(b,0xff00U),Value{0x1000fU}));
+                    expected=(av&0x0fU)|0x10000U;
+                    env.forbidden_texture_cbuf_bank=2U; break;
+                case 3:
+                    handle=both(either(mask(a,0xffU),mask(b,0xff00U)),
+                                either(mask(b,0xf000U),mask(a,0xf0U)));
+                    expected=(av&0xf0U)|(bv&0xf000U); break;
+                case 4:
+                    handle=both(a,b); rejection="Distinct variable bindless handle AND terms"; break;
+                case 5:
+                    // Keep the historical bank-1 specialized mask read.
+                    handle=both(a,word(1,Value{128U}));
+                    env.distinguish_texture_handles=true;
+                    expected=av&128U; break;
+                case 6: {
+                    const auto scaled=emit(Opcode::ShiftLeftLogical32,
+                                          {word(3,Value{0U}),Value{3U}});
+                    const auto offset=emit(Opcode::IAdd32,{Value{64U},scaled});
+                    handle=both(mask(word(0,offset),0xffU),mask(word(0,offset),0xf0U));
+                    expected=av&0xf0U; break;
+                }
+                default:
+                    handle=both(either(mask(a,0xffU),mask(b,0xff00U)),mask(a,0xf0U));
+                    expected=av&0xf0U; env.forbidden_texture_cbuf_bank=2U; break;
+                }
+            }
+            const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+            const auto mark=[&](TextureType type) {
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(type);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,{handle,coords,Value{},Value{}});
+            const auto* sample=mark(TextureType::Color2D);
+            if (mode!=3 && !rejection) {
+                block.AppendNewInst(Opcode::BindlessImageFetch,{handle,Value{1U},Value{},Value{0U},Value{}});
+                mark(TextureType::Buffer);
+                const auto icoords=emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
+                block.AppendNewInst(Opcode::BindlessImageRead,{handle,icoords});
+                mark(TextureType::Color2D);
+                block.AppendNewInst(Opcode::BindlessImageRead,{handle,Value{1U}});
+                mark(TextureType::Buffer);
+            }
+            if (rejection) {
+                bool rejected{};
+                try { Optimization::TexturePass(env,program,host); }
+                catch (const std::exception& e) {
+                    rejected=std::string(e.what()).find(rejection)!=std::string::npos;
+                }
+                Require(rejected && program.info.texture_descriptors.empty(),
+                        "incompatible AND/phi selected an arbitrary source");
+                continue;
+            }
+            Optimization::TexturePass(env,program,host);
+            Require(program.info.texture_descriptors.size()==1,
+                    "exact AND/phi failed real descriptor reflection");
+            const auto& d=program.info.texture_descriptors[0];
+            const auto raw=[&](u32 bank) { return bank==0 ? av : bv; };
+            const auto eval=[&](const auto& desc) {
+                if (desc.cbuf_index==IMMEDIATE_HANDLE_CBUF_INDEX) return desc.cbuf_offset;
+                return TransformTextureHandleWord(raw(desc.cbuf_index),desc.primary_mask,desc.shift_left) |
+                       desc.literal_bits;
+            };
+            const u32 secondary=d.has_secondary ?
+                TransformTextureHandleWord(raw(d.secondary_cbuf_index),d.secondary_mask,d.secondary_shift_left) : 0U;
+            Require(d.has_secondary==(mode==3) && (eval(d)|secondary)==expected &&
+                    (d.cbuf_index==IMMEDIATE_HANDLE_CBUF_INDEX)==(mode==1 || mode==11),
+                    "AND/phi reflection lost contributing bits or kept an undefined source");
+            Require(mode!=6 || (d.count>1 && d.size_shift==3 && !sample->Arg(0).IsEmpty()),
+                    "AND of dynamic words lost its shared index");
+            if (mode!=3) {
+                const auto check=[&](const auto& descriptors) {
+                    return descriptors.size()==1 && eval(descriptors[0])==expected &&
+                           descriptors[0].cbuf_index==d.cbuf_index &&
+                           descriptors[0].cbuf_offset==d.cbuf_offset;
+                };
+                Require(check(program.info.texture_buffer_descriptors) &&
+                        check(program.info.image_descriptors) &&
+                        check(program.info.image_buffer_descriptors),
+                        "AND/phi descriptor family mismatch");
+            }
+        }
+    }
+    std::puts("REAL_HANDLE_INTERSECTION_PHI_PASS NS1_NS2=1");
+}
+
 // Repeated reads of one source word must not occupy separate descriptors or
 // turn a representable nested OR into an arbitrary subset of its operands.
 static void VerifyRepeatedTextureHandleWords() {
@@ -3600,6 +3760,7 @@ int main(int argc,char** argv) {
     VerifyExactXorSelectTextureHandles();
     VerifyBitFieldTextureHandles();
     VerifyHandleArithmeticAndDeadPairs();
+    VerifyHandleIntersectionAndPhi();
     VerifyVectorAndLiteralTextureHandles();
     VerifyBoundedHandleTracking();
     CheckNativeQmdIndirectCbufIR();

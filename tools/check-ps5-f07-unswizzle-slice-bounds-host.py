@@ -294,8 +294,10 @@ inline Values values{};
 }
 struct Pass {
     unsigned calls{};
-    void Assemble(Image&,const StagingBufferRef&,std::span<const VideoCommon::SwizzleParameters>) {
+    bool native_layout{};
+    void Assemble(Image&,const StagingBufferRef&,std::span<const VideoCommon::SwizzleParameters>,bool layout) {
         ++calls;
+        native_layout=layout;
     }
     void Unswizzle(Image&,const StagingBufferRef&,
                    std::span<const VideoCommon::SwizzleParameters>,u32,u32) {
@@ -306,7 +308,7 @@ struct TextureCacheRuntime {
     std::optional<Pass> astc_decoder_pass;
     std::optional<Pass> bl3d_unswizzle_pass;
     void AccelerateImageUpload(Image&,const StagingBufferRef&,
-                               std::span<const VideoCommon::SwizzleParameters>,u32,u32);
+                               std::span<const VideoCommon::SwizzleParameters>,u32,u32,bool=false);
 };
 """ + accel + r"""
 int main(){
@@ -338,7 +340,9 @@ int main(){
     Image astc;astc.info.format=2;
     cache.astc_decoder_pass.emplace();
     cache.AccelerateImageUpload(astc,staging,{},0,0);
-    assert(cache.astc_decoder_pass->calls==1);
+    assert(cache.astc_decoder_pass->calls==1 && !cache.astc_decoder_pass->native_layout);
+    cache.AccelerateImageUpload(astc,staging,{},0,0,true);
+    assert(cache.astc_decoder_pass->calls==2 && cache.astc_decoder_pass->native_layout);
 }
 """
 with tempfile.TemporaryDirectory(prefix="eden-f07-bcn3d-unavailable-") as folder:

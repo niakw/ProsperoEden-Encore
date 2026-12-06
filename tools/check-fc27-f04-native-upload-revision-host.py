@@ -138,6 +138,8 @@ struct Memory {
     std::array<u8,256> bytes{};
     unsigned read_calls=0;
     std::size_t last_read_size=0;
+    bool native_tiling{};
+    bool UsesNativeTiling() const { return native_tiling; }
     void ReadBlock(GPUVAddr at,void* dst,std::size_t length,VideoCommon::CacheType) {
         assert(at<=bytes.size() && length<=bytes.size()-at);
         std::memcpy(dst,bytes.data()+at,length);
@@ -166,6 +168,7 @@ struct Runtime {
     bool short_staging{};
     bool null_staging{};
     bool rounded_staging{};
+    bool last_native_tiling{};
     Staging UploadStagingBuffer(std::size_t n) {
         ++allocations;
         if(reject_staging)throw std::bad_alloc{};
@@ -177,7 +180,8 @@ struct Runtime {
     bool CanUploadMSAA()const{return can_upload_msaa;}
     void TransitionImageLayout(Image&){++transitions;}
     template<class Copies> void AccelerateImageUpload(Image& image,Staging& staging,
-                                                      const Copies& copies,int,int) {
+                                                      const Copies& copies,int,int,bool native_tiling=false) {
+        last_native_tiling=native_tiling;
         assert(copies.size()==1);
         std::copy_n(staging.mapped_span.begin(),image.device_bytes.size(),image.device_bytes.begin());
         ++accelerated;
@@ -190,6 +194,7 @@ struct Runtime {
         ++barriers;
     }
 };
+namespace Vulkan { using TextureCacheRuntime = ::Runtime; }
 namespace Eden::Performance {
 // Keep the host upload fixture compatible with the shipping F07 sampled
 // diagnostics. These stand-ins intentionally preserve the same no-op effects:
@@ -301,6 +306,7 @@ int main(){
     cache.RefreshContents(image,0);
     cache.runtime.rounded_staging=false;
     assert(cache.runtime.accelerated==1 && m.read_calls==1);
+    assert(!cache.runtime.last_native_tiling);
     assert(m.last_read_size==image.guest_size_bytes);
     assert(cache.runtime.last_stage->size()==image.guest_size_bytes+16);
     assert(image.uploads==4 && cache.runtime.barriers==4);
@@ -413,6 +419,17 @@ int main(){
     cache.RefreshContents(image,0);
     assert(cache.async_unswizzle==1 && image.uploads==9);
     Settings::values.gpu_unswizzle_enabled.value=false;
+    // Replay the complete accelerated upload with the other channel layout.
+    TextureCache<int> native_cache;
+    Image native_image;
+    native_cache.memory.native_tiling=true;
+    native_cache.runtime.image_to_verify=&native_image;
+    native_cache.runtime.expected=Data(native_cache.memory,native_image.gpu_addr);
+    native_image.flags |= ImageFlagBits::AcceleratedUpload;
+    Changed(native_image);
+    native_cache.RefreshContents(native_image,0);
+    assert(native_cache.runtime.accelerated==1 && native_cache.runtime.last_native_tiling);
+    assert(native_cache.runtime.barriers==1);
     std::puts("F04_NATIVE_TEXTURE_UPLOAD_REVISION_PASS ordinary=2 converted=1 "
               "accelerated=1 async=1 msaa_transition=1 barriers=4 "
               "registration_failure_recovered=1 staging_oom_recovered=1 short_mapping_recovered=1 null_handle_recovered=1 runtime_unswizzle_toggle_guard=1 scope=source_extracted_host_mock_staging_no_gpu");

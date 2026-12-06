@@ -390,3 +390,80 @@ with tempfile.TemporaryDirectory(prefix="encore-f04-vk-barriers-") as folder:
         assert "F04_NATIVE_VULKAN_UPLOAD_BARRIER_PASS" in run.stdout
         print(run.stdout.strip(),opt,flush=True)
 print("F04_REAL_GPU_SAMPLING_AND_VULKAN_DRIVER_UNVERIFIED")
+
+
+# Verify the layout of the actual ASTC push constants and compare the shader
+# permutation with the maintained CPU layout for every byte in one GOB.
+video=ROOT/"vendor/encore-active/eden/src/video_core"
+shader=(video/"host_shaders/astc_decoder.comp").read_text()
+cpu=(video/"textures/decoders.cpp").read_text()
+def function_body(text, signature):
+    assert text.count(signature)==1
+    begin=text.index(signature)
+    return text[begin:text.index("\n}",begin)+2]
+
+cpu_gob=function_body(cpu,"constexpr u32 NativeGobOffset(")
+shader_gob=function_body(shader,"uint SwizzleOffset(uvec2 pos)")
+guard="if (native_tiling != 0u) {"
+assert shader.count(guard)==1
+begin=shader.index(guard)
+gpu_layout=shader[begin:shader.index("\n    }",begin)+6]
+assert "#ifdef VULKAN\nUNIFORM(7) uint native_tiling;\n#endif" in shader
+assert shader.index(guard)<shader.index("offset += swizzle;")
+push_structs=[]
+for name in ("vk_compute_pass.cpp","vk_compute_pass_cost.cpp"):
+    text=(video/"renderer_vulkan"/name).read_text()
+    begin=text.index("struct AstcPushConstants {")
+    push_structs.append(text[begin:text.index("\n};",begin)+3])
+    assert "COMPUTE_PUSH_CONSTANT_RANGE<sizeof(AstcPushConstants)>" in text
+    assert ".native_tiling = native_tiling ? 1U : 0U," in text
+    assert "params, native_tiling, descriptor_data]" in text
+assert push_structs[0]==push_structs[1]
+layer=(video/"renderer_vulkan/ns2_astc_assemble_layers.inc").read_text()
+assert ".native_tiling = native_tiling ? 1U : 0U," in layer
+assert "native_tiling, descriptor_data]" in layer
+tiling_cpp=r"""
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+using u32=std::uint32_t;
+using uint=u32;
+struct uvec2 {uint x,y;};
+__CPU_GOB__
+__SHADER_GOB__
+__PUSH__
+static_assert(sizeof(AstcPushConstants)==32);
+static_assert(offsetof(AstcPushConstants,native_tiling)==28);
+uint ShaderLayout(uint swizzle,uint native_tiling) {
+__GPU_LAYOUT__
+    return swizzle;
+}
+int main() {
+    std::array<bool,512> seen{}, native_seen{};
+    for(uint y=0;y<8;++y) for(uint x=0;x<64;++x) {
+        const auto offset=SwizzleOffset({x,y});
+        assert(offset<512 && !seen[offset]);
+        seen[offset]=true;
+        assert(ShaderLayout(offset,0)==offset);
+        const auto native=ShaderLayout(offset,1);
+        assert(native==NativeGobOffset(offset,true));
+        assert(native<512 && !native_seen[native]);
+        native_seen[native]=true;
+        assert(ShaderLayout(native,1)==offset);
+        if(x%16==0) assert(native%16==0);
+    }
+    std::puts("F04_ASTC_GOB_LAYOUT_PASS bytes=512 modes=2 abi=32 offset=28 GPU_dispatch=unverified");
+}
+""".replace("__CPU_GOB__",cpu_gob).replace("__SHADER_GOB__",shader_gob)\
+    .replace("__PUSH__",push_structs[0]).replace("__GPU_LAYOUT__",gpu_layout)
+with tempfile.TemporaryDirectory(prefix="encore-f04-astc-layout-") as folder:
+    file=Path(folder)/"tiling.cpp"
+    file.write_text(tiling_cpp)
+    for opt in ("-O0","-O2"):
+        exe=Path(folder)/("tiling"+opt)
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined","-fno-sanitize-recover=all",
+                        str(file),"-o",str(exe)],check=True,timeout=60)
+        subprocess.run([str(exe)],check=True,timeout=15)

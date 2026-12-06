@@ -482,8 +482,8 @@ def normalized(root: Path) -> dict[str, str]:
             assert git_blob(stripped.encode()) == expected, ("N73 auxiliary drift", name)
             continue
         if name == "vk_compute_pass.h":
-            # Reverse only the reviewed reset-range scan ABI declaration.
-            selected = path.read_text()
+            # Recover the reviewed ASTC layout ABI before checking the earlier scan declaration.
+            selected = restore_sync(name, path.read_text())
             assert git_blob(selected.encode()) == "90718ec00cdb3d46d461afea5ee96c776017a5a6", (
                 "Unreviewed Vulkan query scan header")
             selected = once(selected, "size_t first_slot, size_t slot_count, bool read_carry);",

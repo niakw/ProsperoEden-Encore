@@ -59,7 +59,21 @@ bfs=V/"encore-active/eden/src/shader_recompiler/frontend/ir/breadth_first_search
 active=V/"encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp"
 pinned=V/"sources/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp"
 assert blob(bfs)=="fa5e7572ef99bba3db17154c63f60dddba7a87c6"
-assert blob(active)=="91f8b99278624d6dfb10bbc45531cf9301ef112c"
+# Replay only the reviewed LDG.CG delta to recover the exact historical owner.
+# All original selection/semantic checks and syntax checks still use live sources.
+def historical_blob(path, replacements):
+    raw=path.read_bytes()
+    for current, previous in replacements:
+        assert raw.count(current)==1, (path, current)
+        raw=raw.replace(current, previous)
+    return hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
+
+assert historical_blob(active, (
+    (b"    const IR::Value value{&*block.PrependNewInst(it, new_opcode, {storage_index, offset},\n"
+     b"                                               inst.Flags<u32>())};",
+     b"    const IR::Value value{&*block.PrependNewInst(it, new_opcode, {storage_index, offset})};"),
+    (b"    base.requires_coherent_global_memory |= source.requires_coherent_global_memory;\n", b""),
+))=="91f8b99278624d6dfb10bbc45531cf9301ef112c"
 assert blob(pinned)=="4ce1ff6c19c4937855d4460a515aec6a8a1e07e0"
 
 # R23 #58 already stages the maintained BFS header. This integration must
@@ -91,7 +105,15 @@ active_ctx=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_
 pinned_ctx=V/"sources/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
 assert blob(active_mem)=="6e6994343df4a1e3930495f8fd575c4329bfa8c4"
 assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
-assert blob(active_ctx)=="f79a26724b750363917ea447f3c0e2748f9c96bd"
+assert historical_blob(active_ctx, (
+    (b"    if (info.requires_coherent_global_memory) {\n"
+     b"        ctx.MemberDecorate(struct_type, 0, spv::Decoration::Coherent);\n"
+     b"    }\n", b""),
+    (b"      stage{program.stage},\n"
+     b"      requires_coherent_global_memory{program.info.requires_coherent_global_memory},\n"
+     b"      texture_rescaling_index{bindings.texture_scaling_index},",
+     b"      stage{program.stage}, texture_rescaling_index{bindings.texture_scaling_index},"),
+))=="f79a26724b750363917ea447f3c0e2748f9c96bd"
 assert blob(pinned_ctx)=="ef1f3f2ee83d3d44a571c03f19399dbe0697dd7e"
 
 for needle in (

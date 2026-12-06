@@ -197,7 +197,12 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-recovery-draw-") as directory:
 # previously skipped binding appear valid. Only the NEXT ConfigureDraw may
 # rebind it. This is a real FIFO regression, not a conceptual validity model.
 worker_start = "        const bool use_optimized = optimized_ready.load(std::memory_order_acquire);"
-worker_end = "        cmdbuf.PushConstants("
+# The exact binding decision ends before push-constant stage calculation.
+# Keep the separate Vulkan stage contract visible without injecting it into
+# the FIFO binding fixture, which has no shader stage infos or layout.
+worker_end = "        const VkShaderStageFlags push_stages = GraphicsPushConstantStages(stage_infos);"
+assert worker_end in graphics
+assert "cmdbuf.PushConstants(*pipeline_layout, push_stages," in graphics
 worker_pos = graphics.index(worker_start, graphics.index("scheduler.Record([this, descriptor_data"))
 worker_segment = graphics[worker_pos:graphics.index(worker_end, worker_pos)]
 assert worker_segment.count("worker_draw_bind_valid = false;") == 1

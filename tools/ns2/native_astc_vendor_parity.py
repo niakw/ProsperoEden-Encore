@@ -478,6 +478,15 @@ def normalized(root: Path) -> dict[str, str]:
             stripped = stripped.replace(before + "\n\n", before + "\n", 1)
             assert git_blob(stripped.encode()) == expected, ("N73 auxiliary drift", name)
             continue
+        if name == "vk_compute_pass.h":
+            # Reverse only the reviewed reset-range scan ABI declaration.
+            selected = path.read_text()
+            assert git_blob(selected.encode()) == "90718ec00cdb3d46d461afea5ee96c776017a5a6", (
+                "Unreviewed Vulkan query scan header")
+            selected = once(selected, "size_t first_slot, size_t slot_count, bool read_carry);",
+                            "size_t number_of_sums, size_t min_accumulation_limit, size_t max_accumulation_limit);")
+            assert git_blob(selected.encode()) == expected, ("N57 query scan header inverse", name)
+            continue
         assert git_blob(path.read_bytes()) == expected, ("N57 auxiliary source drift", name)
 
     extra = (root / ASTC / "ns2_astc_assemble_layers.inc").read_text()
@@ -572,6 +581,21 @@ def normalized(root: Path) -> dict[str, str]:
                 assert witness in code, ("N73 changed native VkImage ownership", witness)
             text = text[:i] + text[j + len(end):]
         if name == "vk_compute_pass_cost.cpp":
+            # First restore the prior scan ABI, then the previous reviewed barrier delta.
+            assert git_blob(text.encode()) == "5d4bc72ed7ce945ee0ac4055dd3b307314310a3f", (
+                "Unreviewed Vulkan reset-range scan owner")
+            text = once(text, ".first_slot = static_cast<u32>(first_slot),\n                .read_carry = read_carry ? 1U : 0U,",
+                        ".min_accumulation_base = static_cast<u32>(min_accumulation_limit),\n                .max_accumulation_base = static_cast<u32>(max_accumulation_limit),")
+            text = once(text, "descriptor_data, first_slot, read_carry,\n                          runs_to_do, used_offset, conditional_access",
+                        "descriptor_data, min_accumulation_limit, max_accumulation_limit,\n                          runs_to_do, used_offset, conditional_access")
+            text = once(text, "AddBuffer(src_buffer, 0, bound_size);\n        compute_pass_descriptor_queue.AddBuffer(dst_buffer, 0, bound_size);",
+                        "AddBuffer(src_buffer, 0, number_of_sums * sizeof(u64));\n        compute_pass_descriptor_queue.AddBuffer(dst_buffer, 0, number_of_sums * sizeof(u64));")
+            text = once(text, "    const size_t bound_size = (first_slot + slot_count) * sizeof(u64);\n    size_t current_runs = slot_count;\n    size_t offset = first_slot;",
+                        "    size_t current_runs = number_of_sums;\n    size_t offset = 0;")
+            text = once(text, "VkBuffer src_buffer, size_t first_slot, size_t slot_count,\n                                bool read_carry) {",
+                        "VkBuffer src_buffer, size_t number_of_sums,\n                                size_t min_accumulation_limit, size_t max_accumulation_limit) {")
+            text = once(text, "    u32 first_slot;\n    u32 read_carry;",
+                        "    u32 min_accumulation_base;\n    u32 max_accumulation_base;")
             # Reverse only the reviewed query-scan barrier change on the frozen N57 audit copy.
             assert git_blob(text.encode()) == "690d6886e6c13d9c2c759fc4f68fac87b38e6648", (
                 "Unreviewed Vulkan query scan owner")

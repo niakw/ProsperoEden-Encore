@@ -1,45 +1,42 @@
 #!/usr/bin/env python3
 """Real samples staging/clear fragments and full SyncWrites; reusable vector ownership."""
 from pathlib import Path
-import ast
-import hashlib
 import shutil
 import subprocess
 import tempfile
-from ns2.native_vulkan_occlusion_review import strip_reviewed_close
+from ns2.native_vulkan_occlusion_review import query_blob, strip_reviewed_samples_ranges
 
 ROOT=Path(__file__).resolve().parents[1]
 source_path=ROOT/'vendor/encore-active/eden/src/video_core/renderer_vulkan/vulkan_query_cache.cpp'
 source_bytes=source_path.read_bytes()
 source=source_bytes.decode()
-# Query-storage stabilization legitimately changes this TU outside SamplesStreamer.
-# Seal the exact selected shipping owner, then compare the reversible SamplesStreamer
-# transformation semantically below instead of pinning an unrelated whole-file predecessor.
-assert hashlib.sha1(b'blob '+str(len(source_bytes)).encode()+b'\0'+source_bytes).hexdigest()==\
-       'd6774e83bcbc75b67d296c31ac291d16cfe0c147'
-tree=ast.parse((ROOT/'tools/prepare-vulkan-port.py').read_text())
-edits=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign)
-           and any(isinstance(t,ast.Name) and t.id=='samples_recycle_edits' for t in n.targets))
-previous=strip_reviewed_close(source)
-for old,new in reversed(edits):
-    assert previous.count(new)==1,new
-    previous=previous.replace(new,old)
-b=previous.encode()
-assert b and 'class SamplesStreamer :' in previous
+# Seal the active multi-window owner and its exact reviewed predecessor.
+assert query_blob(source)=='66232e104457b1450bd764174cf1e6c63b3ff3b1'
+assert query_blob(strip_reviewed_samples_ranges(source))=='d6774e83bcbc75b67d296c31ac291d16cfe0c147'
+# Compare the current range resolver and current metadata producer with
+# and without the reviewed scratch-vector reuse, not obsolete offsets.
+sample=source[source.index('class SamplesStreamer :'):source.index('class TFBQueryBank :')]
+previous=sample
+for newer, earlier, count in (
+    ("RecycleSyncValues();", "sync_values_stash.clear();", 3),
+    ("sync_values_stash.emplace_back().swap(sync_values_cache[0]);",
+     "sync_values_stash.emplace_back();", 1),
+    ("sync_values_stash.emplace_back().swap(sync_values_cache[1]);",
+     "sync_values_stash.emplace_back();", 1),
+):
+    assert previous.count(newer)==count, newer
+    previous=previous.replace(newer,earlier)
+
 def fixture(text,current):
-    text=text[text.index('class SamplesStreamer :'):text.index('class TFBQueryBank :')]
-    sync=text[text.index('    void SyncWrites() override {'):text.index('    void PresyncWrites() override {')]
-    start=text.index('    void PresyncWrites() override {')+len('    void PresyncWrites() override {')
-    prefix=text[start:text.index('        ::Common::unordered_map<size_t, std::pair<size_t, size_t>> offsets;',start)]
-    start=text.index('        // Convert queries')
-    convert=text[start:text.index('\n        if (has_multi_queries) {',start)]
+    start=text.index('    void SyncWrites() override {')
+    methods=text[start:text.index('    size_t WriteCounter(',start)]
     fields='    std::deque<std::vector<HostSyncValues>> sync_values_stash;\n'
     helper=''
     if current:
         fields+='    std::array<std::vector<HostSyncValues>, 2> sync_values_cache;\n'
         start=text.index('    void RecycleSyncValues() {')
         helper=text[start:text.index('    template <typename Func>',start)]
-    return fields+helper+sync+'    void StageMetadata() {'+prefix+convert+'\n        pending_sync.clear();\n    }\n'
+    return fields+helper+methods
 start=source.index('struct HostSyncValues {');value=source[start:source.index('\n};',start)+3]
 cpp=r'''
 #include <algorithm>
@@ -51,22 +48,32 @@ cpp=r'''
 #include <cstring>
 #include <deque>
 #include <new>
-#include <unordered_map>
+#include <functional>
+#include <span>
+#include "video_core/query_cache/samples_query_resolve.h"
 #include <utility>
 #include <vector>
-using DAddr=std::uint64_t;using size_t=std::size_t;
+using DAddr=std::uint64_t;using size_t=std::size_t;using u32=std::uint32_t;
 #define ASSERT(x) assert(x)
 unsigned allocations;
 void* operator new(std::size_t n){++allocations;if(void* p=std::malloc(n))return p;throw std::bad_alloc{};}
 void operator delete(void* p)noexcept{std::free(p);}
 void operator delete(void* p,std::size_t)noexcept{std::free(p);}
 HOSTVALUE
-namespace VideoCommon {enum QueryFlagBits:unsigned{IsRewritten=1,IsInvalidated=2,IsHostSynced=4};}
+namespace VideoCommon {enum QueryFlagBits:unsigned{IsRewritten=1,IsInvalidated=2,IsHostSynced=4};
+struct HostQueryBase{size_t size_slots,start_bank_id,start_slot;DAddr guest_address;unsigned flags;};}
 bool True(unsigned value){return value!=0;}
 constexpr unsigned VK_DRIVER_ID_QUALCOMM_PROPRIETARY=1,VK_DRIVER_ID_ARM_PROPRIETARY=2,VK_DRIVER_ID_MESA_TURNIP=3;
 struct Device{unsigned id{};unsigned GetDriverID()const{return id;}};
-struct SamplesQueryBank{static constexpr size_t QUERY_SIZE=8;};
-struct Query{size_t size_slots,start_bank_id,start_slot;DAddr guest_address;unsigned flags;};
+using VkBuffer=DAddr;using VkQueryPool=DAddr;
+constexpr unsigned VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER=1,VK_ACCESS_TRANSFER_WRITE_BIT=2,VK_ACCESS_TRANSFER_READ_BIT=4,VK_QUEUE_FAMILY_IGNORED=~0u,VK_QUERY_RESULT_WAIT_BIT=8,VK_QUERY_RESULT_64_BIT=16,VK_PIPELINE_STAGE_TRANSFER_BIT=32;
+struct VkBufferMemoryBarrier{unsigned sType;const void* pNext;unsigned srcAccessMask,dstAccessMask,srcQueueFamilyIndex,dstQueueFamilyIndex;VkBuffer buffer;size_t offset,size;};
+namespace vk {struct CommandBuffer{void CopyQueryPoolResults(VkQueryPool,u32,u32,VkBuffer,size_t,size_t,unsigned){} void PipelineBarrier(unsigned,unsigned,unsigned,const VkBufferMemoryBarrier&){} };}
+struct Scheduler{void RequestOutsideRenderPassOperationContext(){} template<class F> void Record(F&& f){f(vk::CommandBuffer{});}};
+struct SamplesQueryBank{static constexpr size_t QUERY_SIZE=8;VkQueryPool GetInnerPool()const{return 100;}};
+struct ScanPass{void Run(DAddr,DAddr,DAddr,size_t,size_t,bool){}};
+struct Rasterizer{void SyncOperation(std::function<void()> f){f();}};
+using Query=VideoCommon::HostQueryBase;
 struct Output{DAddr buffer{};std::vector<HostSyncValues> values;};
 struct Runtime{
     std::array<Output,2> outputs;size_t count{};
@@ -74,17 +81,32 @@ struct Runtime{
     template<class T>void SyncValues(const std::vector<T>& values,DAddr buffer){auto& o=outputs.at(count++);o.buffer=buffer;o.values.assign(values.begin(),values.end());}
 };
 struct State{
-    virtual ~State()=default;virtual void SyncWrites()=0;
+    virtual ~State()=default;virtual void SyncWrites()=0;virtual void PresyncWrites()=0;
     Device device;Runtime runtime;unsigned pauses{};
-    size_t num_slots_used=1024;bool accumulation_since_last_sync{};
+    size_t num_slots_used{};bool has_gpu_carry{};
     std::array<DAddr,2> handles{400,800};std::array<DAddr*,2> buffers{&handles[0],&handles[1]};
-    std::array<size_t,2> resolve_buffers{0,1};
-    std::vector<Query> queries;std::vector<size_t> pending_sync;
-    std::unordered_map<size_t,std::pair<size_t,size_t>> offsets;
-    State(){for(size_t i=0;i<8;++i)offsets.emplace(i,std::pair<size_t,size_t>{0,i*8192});}
+    std::vector<size_t> resolve_buffers,reset_boundaries,pending_sync;
+    struct ScanRange{size_t start,count;bool read_carry;};std::vector<ScanRange> scan_ranges;
+    std::vector<Query> queries;Query* current_query{};
+    DAddr accumulation_handle{900};DAddr* accumulation_buffer{&accumulation_handle};
+    DAddr accumulation_value{},amend_value{};Scheduler scheduler;ScanPass scan_pass;ScanPass* queries_prefix_scan_pass{&scan_pass};
+    Rasterizer raster;Rasterizer* rasterizer{&raster};SamplesQueryBank bank;
+    State(){resolve_buffers.reserve(2);reset_boundaries.reserve(1024);scan_ranges.reserve(1024);}
     Query* GetQuery(size_t i){return &queries.at(i);}
     void PauseCounter(){++pauses;}
-    void Fill(size_t n,bool multi){queries.clear();pending_sync.clear();for(size_t i=0;i<n;++i){queries.push_back({multi&&i%2?2u:1u,i%8,i%64,0x10000+i*8,unsigned(i%11==0?VideoCommon::IsInvalidated:i%13==0?VideoCommon::IsRewritten:0)});pending_sync.push_back(i);}runtime.count=0;}
+    template<bool Raw>size_t ObtainBuffer(size_t){return Raw?0:1;}
+    template<class F>void ApplyBankOp(const Query* q,F&& f){f(&bank,q->start_slot,q->size_slots);}
+    void ReplicateCurrentQueryIfNeeded(){} void AbandonCurrentQuery(){current_query=nullptr;}
+    void StageMetadata(){PresyncWrites();}
+    void Fill(size_t n,bool multi){
+        queries.clear();pending_sync.clear();reset_boundaries.clear();num_slots_used=n;has_gpu_carry=false;current_query=nullptr;
+        for(size_t at=0;at<n;){
+            const size_t width=multi && at%9!=8?std::min<size_t>(8,n-at):1;
+            for(size_t j=0;j<width;++j){const size_t i=at+j;queries.push_back({j+1,at%8,at%64,0x10000+i*8,unsigned(i%11==0?VideoCommon::IsInvalidated:i%13==0?VideoCommon::IsRewritten:0)});pending_sync.push_back(i);}
+            at+=width;if(at<n)reset_boundaries.push_back(at);
+        }
+        runtime.count=0;
+    }
 };
 struct Before:State{ BEFORE };
 struct After:State{ AFTER };
@@ -93,37 +115,53 @@ void Equal(const Before& a,const After& b){
     for(size_t i=0;i<a.runtime.count;++i){const auto& x=a.runtime.outputs[i];const auto& y=b.runtime.outputs[i];assert(x.buffer==y.buffer && x.values.size()==y.values.size());for(size_t j=0;j<x.values.size();++j){assert(x.values[j].address==y.values[j].address && x.values[j].size==y.values[j].size && x.values[j].offset==y.values[j].offset);}}
     assert(a.queries.size()==b.queries.size());for(size_t i=0;i<a.queries.size();++i)assert(a.queries[i].flags==b.queries[i].flags);
 }
+void Expected(const After& a){
+    std::array<size_t,2> cursors{};bool scanned=false;
+    for(size_t at=0;at<a.queries.size();){
+        size_t end=at+1;while(end<a.queries.size()&&a.queries[end].size_slots!=1)++end;
+        const size_t bucket=end-at>1?1:0;scanned|=bucket!=0;
+        for(size_t i=at;i<end;++i){const auto& q=a.queries[i];
+            const bool valid=!(q.flags&(VideoCommon::IsInvalidated|VideoCommon::IsRewritten));
+            assert(bool(q.flags&VideoCommon::IsHostSynced)==valid);if(!valid)continue;
+            const auto& value=a.runtime.outputs[bucket].values.at(cursors[bucket]++);
+            assert(value.address==q.guest_address&&value.size==8&&value.offset==i*8);
+        }
+        at=end;
+    }
+    assert(a.runtime.count==(scanned?2u:1u));
+    for(size_t i=0;i<a.runtime.count;++i)assert(cursors[i]==a.runtime.outputs[i].values.size());
+}
 int main(){
     Before old;After now;
-    old.Fill(512,true);now.Fill(512,true);old.StageMetadata();now.StageMetadata();old.SyncWrites();now.SyncWrites();Equal(old,now);
+    old.Fill(512,true);now.Fill(512,true);old.StageMetadata();now.StageMetadata();old.SyncWrites();now.SyncWrites();Equal(old,now);Expected(now);
     unsigned old_alloc{},new_alloc{};
     for(unsigned cycle=0;cycle<128;++cycle){
         const size_t size=64*(1+cycle%8);const bool multi=cycle%3!=0;
         old.Fill(size,multi);now.Fill(size,multi);
         allocations=0;old.StageMetadata();old.SyncWrites();old_alloc+=allocations;
         allocations=0;now.StageMetadata();now.SyncWrites();new_alloc+=allocations;
-        Equal(old,now);
+        Equal(old,now);Expected(now);
         old.runtime.count=now.runtime.count=0;old.SyncWrites();now.SyncWrites();Equal(old,now);assert(now.runtime.count==0);
     }
     assert(old_alloc>128 && new_alloc==0);
     // Replacing an unconsumed batch discards the first metadata, as before.
     old.Fill(512,true);now.Fill(512,true);old.StageMetadata();now.StageMetadata();
-    old.Fill(64,false);now.Fill(64,false);old.StageMetadata();now.StageMetadata();old.SyncWrites();now.SyncWrites();Equal(old,now);
+    old.Fill(64,false);now.Fill(64,false);old.StageMetadata();now.StageMetadata();old.SyncWrites();now.SyncWrites();Equal(old,now);Expected(now);
     // Empty Presync leaves the staged batch for SyncWrites.
-    old.Fill(256,true);now.Fill(256,true);old.StageMetadata();now.StageMetadata();old.StageMetadata();now.StageMetadata();old.SyncWrites();now.SyncWrites();Equal(old,now);
+    old.Fill(256,true);now.Fill(256,true);old.StageMetadata();now.StageMetadata();old.StageMetadata();now.StageMetadata();old.SyncWrites();now.SyncWrites();Equal(old,now);Expected(now);
     for(unsigned driver:{1u,2u,3u}){
         old.Fill(128,true);now.Fill(128,true);old.StageMetadata();now.StageMetadata();
         old.Fill(64,false);now.Fill(64,false);old.device.id=now.device.id=driver;old.StageMetadata();now.StageMetadata();old.SyncWrites();now.SyncWrites();Equal(old,now);assert(now.runtime.count==0);
         old.device.id=now.device.id=0;
     }
-    now.Fill(512,true);allocations=0;now.StageMetadata();now.SyncWrites();assert(allocations==0);
+    now.Fill(512,true);allocations=0;now.StageMetadata();now.SyncWrites();assert(allocations==0);Expected(now);
     std::printf("SAMPLES_SCRATCH_PASS batches=128 allocations=%u->%u metadata_order_flags=identical empty_repeat_overwrite_excluded_drivers=preserved ASan_UBSan=1\n",old_alloc,new_alloc);
 }
-'''.replace('HOSTVALUE',value).replace('BEFORE',fixture(previous,False)).replace('AFTER',fixture(source,True))
+'''.replace('HOSTVALUE',value).replace('BEFORE',fixture(previous,False)).replace('AFTER',fixture(sample,True))
 compiler=shutil.which('clang++-18') or shutil.which('clang++') or shutil.which('g++');assert compiler
 with tempfile.TemporaryDirectory(prefix='encore-samples-scratch-') as temp:
     unit,binary=Path(temp)/'main.cpp',Path(temp)/'samples';unit.write_text(cpp)
-    result=subprocess.run([compiler,'-std=c++20','-O1','-g','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all',str(unit),'-o',str(binary)],capture_output=True,text=True,timeout=60)
+    result=subprocess.run([compiler,'-std=c++20','-O1','-g','-Wall','-Wextra','-Werror','-fsanitize=address,undefined','-fno-sanitize-recover=all','-I'+str(ROOT/'vendor/encore-active/eden/src'),str(unit),'-o',str(binary)],capture_output=True,text=True,timeout=60)
     if result.returncode:raise SystemExit(result.stdout+result.stderr)
     subprocess.run([str(binary)],check=True,timeout=30)
-print('SAMPLES_SCRATCH_HOST_ONLY metadata_fragments_and_full_SyncWrites; real_GPU_progress_and_PS5_frame_times=unverified')
+print('SAMPLES_SCRATCH_HOST_ONLY active_range_resolver_full_PresyncWrites_and_SyncWrites; real_GPU_progress_and_PS5_frame_times=unverified')

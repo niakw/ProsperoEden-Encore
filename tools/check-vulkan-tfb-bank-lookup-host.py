@@ -6,7 +6,7 @@ import hashlib
 import shutil
 import subprocess
 import tempfile
-from ns2.native_vulkan_occlusion_review import strip_reviewed_close
+from ns2.native_vulkan_occlusion_review import strip_reviewed_close, strip_reviewed_samples_ranges
 
 ROOT=Path(__file__).resolve().parents[1]
 active=ROOT/'vendor/encore-active/eden/src/video_core/renderer_vulkan'
@@ -14,7 +14,7 @@ tree=ast.parse((ROOT/'tools/prepare-vulkan-port.py').read_text())
 edits=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign)
            and any(isinstance(t,ast.Name) and t.id=='tfb_sync_edits' for t in n.targets))
 current=(active/'vulkan_query_cache.cpp').read_text()
-previous=strip_reviewed_close(current)
+previous=strip_reviewed_close(strip_reviewed_samples_ranges(current))
 # Retain the earlier full-file oracle after the explicit samples scratch delta.
 recycle_edits=next(ast.literal_eval(n.value) for n in tree.body if isinstance(n,ast.Assign)
                   and any(isinstance(t,ast.Name) and t.id=='samples_recycle_edits' for t in n.targets))

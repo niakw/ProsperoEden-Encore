@@ -34,7 +34,120 @@ static std::array<u8, 2 * sizeof(Instruction)> Bytes(const Instruction& insn) {
     return bytes;
 }
 static ProgramProbe Probe(const Instruction& insn) { return ProbeProgram(Bytes(insn)); }
+// The new forms use the actual lowerer and renderer-facing bridge. Check
+// the emitted operand identities and predicate ABI, not just opcode presence.
+static void VerifyUniformScalarAndWideForms() {
+    const auto physical = [](u32 ur) {
+        return ur < 16 ? 216U + ur : ur < 63 ? 216U - (ur / 16) * 16U + ur % 16U : 255U;
+    };
+    const auto ready = [](const Instruction& insn) {
+        assert(Probe(insn).status == ProbeStatus::Recognized);
+        const auto bridge = LowerReviewedToMaxwell(Bytes(insn));
+        assert(bridge.Ready() && bridge.consumed_native_bytes == 32);
+        const auto direct = Lower(insn);
+        assert(direct && bridge.maxwell_instructions == direct.instructions);
+        return direct;
+    };
+    assert(Classify(0x89a).uniform && Classify(0x299).uniform && Classify(0x291).uniform);
+    for (const auto& pair : std::array<std::pair<u32,u32>,4>{
+            {{1,2},{16,34},{62,63},{4,4}}}) {
+        for (u32 width : {0U,1U,8U,16U,31U,32U}) {
+            for (u32 sign : {0U,1U}) {
+                const Instruction inst{{0x0000789aU | (pair.first << 16) |
+                    (pair.second << 24), width, 0x08000000U | (sign << 9), 0x000fe200U}};
+                const auto result = ready(inst);
+                const u64 expected = 0x3800000000070000ULL | physical(pair.first) |
+                    (u64{physical(pair.second)} << 8) | (u64{width} << 28) |
+                    (u64{sign} << 48);
+                assert(result.instructions.front() == expected);
+            }
+        }
+    }
+    const Instruction sign_extend{{0x0404789a,1,0x08000000,0x000fe200}};
+    for (u32 width : {33U,255U}) {
+        auto bad = sign_extend; bad.words[1] = width; assert(!Lower(bad));
+    }
+    auto bad_sign = sign_extend; bad_sign.words[2] |= 0x800U; assert(!Lower(bad_sign));
+    bad_sign = sign_extend; bad_sign.words[0] = (bad_sign.words[0] & ~0xf000U) | 0x3000U;
+    assert(!Lower(bad_sign));
+    bad_sign = sign_extend; bad_sign.words[0] = (bad_sign.words[0] & ~0x00ff0000U) | 0x003f0000U;
+    assert(!Lower(bad_sign));
+
+    // The full 64-bit right shift uses only the existing guarded 32-bit
+    // ALU sequence; test every emitted operand and the alias-safe final write.
+    for (u32 guard : {3U,7U,11U}) {
+        for (u32 dst : {1U,32U,33U,34U}) {
+            const Instruction inst{{0x20000299U | (guard << 12) | (dst << 16),
+                34U, 0x08001221U, 0x000fe200U}};
+            const auto result = ready(inst);
+            const u64 pred = u64{guard == 7 ? 7U : ((guard & 8U) | 6U)} << 16;
+            const u32 amount = physical(34), low = physical(32), upper = physical(33);
+            const std::array<u64,8> expected{
+                0x0100000000000000ULL | pred | 250U | (u64{15} << 12) | (u64{32} << 20),
+                0x5c10000000000000ULL | pred | 251U | (u64{250} << 8) |
+                    (u64{amount} << 20) | (u64{1} << 48),
+                0x5c28000000000000ULL | pred | 250U | (u64{low} << 8) | (u64{amount} << 20),
+                0x5c48000000000000ULL | pred | 251U | (u64{upper} << 8) | (u64{251} << 20),
+                0x5c40000000000000ULL | pred | 250U | (u64{250} << 8) | (u64{251} << 20) |
+                    (u64{1} << 41) | (u64{7} << 48),
+                0x1c00000000000000ULL | pred | 251U | (u64{amount} << 8) |
+                    (u64{0xffffffe0U} << 20),
+                0x5c28000000000000ULL | pred | 251U | (u64{upper} << 8) | (u64{251} << 20),
+                0x5c40000000000000ULL | pred | physical(dst) | (u64{250} << 8) |
+                    (u64{251} << 20) | (u64{1} << 41) | (u64{7} << 48),
+            };
+            const size_t start = guard == 7 ? 0U : 4U;
+            assert(result.instructions.size() >= start + expected.size() + 1U);
+            for (size_t i = 0; i < expected.size(); ++i)
+                assert(result.instructions[start+i] == expected[i]);
+            if (guard != 7) {
+                assert(result.instructions.front() == (0x38e8000000070000ULL | 253U |
+                    (u64{255} << 8) | (u64{0x40} << 20)));
+                assert(result.instructions[start+expected.size()] ==
+                    (0x38f0000000070000ULL | (u64{253} << 8) | (u64{0x40} << 20)));
+            }
+        }
+    }
+    const Instruction wide{{0x20213299,0x22,0x08001221,0x000fe200}};
+    auto bad_wide = wide; bad_wide.words[2] ^= 0x200U; assert(!Lower(bad_wide));
+    bad_wide = wide; bad_wide.words[1] = 64U; assert(!Lower(bad_wide));
+    bad_wide = wide; bad_wide.words[0] = (bad_wide.words[0] & ~0x00ff0000U) | 0x003f0000U;
+    assert(!Lower(bad_wide));
+
+    // Carry-out ULEA must operate on the uniform predicate bank, including
+    // a false guard and a carry that aliases the guard. The whole ordinary
+    // predicate bank is saved and restored; no guest Pn is published.
+    for (u32 guard = 0; guard < 15; ++guard) {
+        for (u32 carry = 0; carry < 7; ++carry) {
+            const Instruction inst{{0x06040291U | (guard << 12),4U,
+                0x0f80203fU | (carry << 17),0x000fe200U}};
+            const auto result = ready(inst);
+            const u64 pred = u64{(guard & 7U) == 7U ? 7U :
+                                 ((6U - (guard & 7U)) | (guard & 8U))} << 16;
+            const std::array<u64,7> expected{
+                0x38e8000000070000ULL | 238U | (u64{255} << 8) | (u64{0x7f} << 20),
+                0x38f0000000070000ULL | (u64{239} << 8) | (u64{0x7f} << 20),
+                0x5c98000000000000ULL | pred | 252U | (u64{220} << 20) | (u64{15} << 39),
+                0x5c18000000000000ULL | pred | 220U | (u64{222} << 8) |
+                    (u64{252} << 20) | (u64{4} << 39),
+                0x5b60000000000000ULL | pred | 7U | (u64{6U-carry} << 3) |
+                    (u64{220} << 8) | (u64{252} << 20) | (u64{7} << 39) | (u64{1} << 49),
+                0x38e8000000070000ULL | 239U | (u64{239} << 8) | (u64{0x7f} << 20),
+                0x38f0000000070000ULL | (u64{238} << 8) | (u64{0x7f} << 20),
+            };
+            assert(result.instructions.size() == expected.size() + 1U);
+            for (size_t i = 0; i < expected.size(); ++i)
+                assert(result.instructions[i] == expected[i]);
+        }
+    }
+    for (const Instruction inst : {Instruction{{0x2210e291,0x10,0x0f82203f,0x000fe200}},
+                                   Instruction{{0x1d108291,0x10,0x0f8a203f,0x000fe200}}})
+        (void)ready(inst);
+    std::puts("NS2_UNIFORM_SGXT_SHF_LEA_LOWERING_PASS");
+}
+
 int main() {
+    VerifyUniformScalarAndWideForms();
     // Shader probe and actual lowerer must agree. A private opcode accepted
     // only by LowerToMaxwell would never enter the actual renderer pipeline.
     assert(FindOpcodeRow(0x499) != nullptr);

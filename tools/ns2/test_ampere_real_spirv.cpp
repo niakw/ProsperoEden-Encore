@@ -2003,6 +2003,30 @@ static void VerifyGatherPtp(const std::string& prefix) {
             block.back().SetFlags(flags);
         }
     }
+    // Exercise both sparse gather families with and without optional operands.
+    // The existing ordinary PTP cases below must retain their exact counts.
+    block.AppendNewInst(Opcode::CompositeConstructU32x2, {Value{0U}, Value{1U}});
+    const Value sparse_offset{&block.back()};
+    program.info.uses_sparse_residency = true;
+    for (bool depth : {false, true}) {
+        for (bool with_offset : {false, true}) {
+            const Value offset = with_offset ? sparse_offset : Value{};
+            if (depth) {
+                block.AppendNewInst(Opcode::ImageGatherDref,
+                    {Value{}, coords, offset, Value{}, Value{0.5f}});
+            } else {
+                block.AppendNewInst(Opcode::ImageGather,
+                    {Value{}, coords, offset, Value{}});
+            }
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(TextureType::Color2D);
+            flags.is_depth.Assign(depth ? 1 : 0);
+            flags.descriptor_index.Assign(depth ? 1 : 0);
+            block.back().SetFlags(flags);
+            const Value gather{&block.back()};
+            block.AppendNewInst(Opcode::GetSparseFromOp, {gather});
+        }
+    }
     Profile profile{};
     profile.supported_spirv = 0x00010500;
     profile.unified_descriptor_binding = true;
@@ -2012,6 +2036,7 @@ static void VerifyGatherPtp(const std::string& prefix) {
     const auto words = Backend::SPIRV::EmitSPIRV(profile, RuntimeInfo{}, program, bindings);
     Require(words.size() > 5 && words[0] == 0x07230203U, "PTP SPIR-V missing");
     std::array<u32, 2> dynamic_gathers{}, constant_gathers{};
+    std::array<u32, 2> sparse_masked{}, sparse_unmasked{};
     for (size_t i = 5; i < words.size();) {
         const auto n = words[i] >> 16;
         Require(n != 0 && i + n <= words.size(), "malformed PTP SPIR-V");
@@ -2022,8 +2047,23 @@ static void VerifyGatherPtp(const std::string& prefix) {
             dynamic_gathers[kind] += words[i+6] == static_cast<u32>(spv::ImageOperandsMask::Offset);
             constant_gathers[kind] += words[i+6] == static_cast<u32>(spv::ImageOperandsMask::ConstOffsets);
         }
+        if (op == spv::Op::OpImageSparseGather || op == spv::Op::OpImageSparseDrefGather) {
+            const size_t kind = op == spv::Op::OpImageSparseDrefGather ? 1 : 0;
+            Require(n == 6 || n == 8, "sparse gather instruction length mismatch");
+            if (n == 8) {
+                Require(words[i+6] == static_cast<u32>(spv::ImageOperandsMask::ConstOffset),
+                        "sparse gather offset mask mismatch");
+                Require(words[i+7] != 0, "sparse gather offset definition missing");
+                ++sparse_masked[kind];
+            } else {
+                ++sparse_unmasked[kind];
+            }
+        }
         i += n;
     }
+    Require(sparse_masked == std::array<u32, 2>{1, 1} &&
+            sparse_unmasked == std::array<u32, 2>{1, 1},
+            "sparse gather variants incomplete");
     Require(dynamic_gathers == std::array<u32, 2>{4, 4} &&
             constant_gathers == std::array<u32, 2>{1, 1},
             "PTP did not preserve the four dynamic taps and constant gather");

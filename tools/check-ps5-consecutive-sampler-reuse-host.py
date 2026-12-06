@@ -332,11 +332,13 @@ struct TextureDescriptor {
     u32 secondary_cbuf_index{}, secondary_cbuf_offset{}, secondary_shift_left{};
     bool secondary_is_dynamic{};
     u32 primary_mask{~0U}, secondary_mask{~0U};
+    u32 literal_bits{};
 };
 struct TextureBufferDescriptor : TextureDescriptor {};
 struct ImageDescriptor {
     u32 cbuf_index{}, cbuf_offset{}, size_shift{}, shift_left{}, count{1};
     u32 primary_mask{~0U};
+    u32 literal_bits{};
 };
 struct ImageBufferDescriptor : ImageDescriptor {};
 __SECONDARY_OFFSET_HELPER__
@@ -395,8 +397,14 @@ int main() {
         desc.secondary_mask = 0x40U;
         for (u32 i = 0; i < 3; ++i)
             assert(read_handle(desc, i) == (0x4000U | (((i + 1) & 1U) << 1)));
+        desc.literal_bits = 0x10000003U;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == (0x10004003U | (((i + 1) & 1U) << 1)));
         desc.has_secondary = false;
         desc.primary_mask = ~0U;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == (0x10000003U | ((i + 1) << 1)));
+        desc.literal_bits = 0;
         for (u32 i = 0; i < 3; ++i)
             assert(read_handle(desc, i) == ((i + 1) << 1));
         desc.primary_mask = 1U;
@@ -420,6 +428,9 @@ int main() {
         desc.shift_left = 4;
         for (u32 i = 0; i < 3; ++i)
             assert(read_handle(desc, i) == (((i + 1) & 1U) << 4));
+        desc.literal_bits = 0x120003U;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == (0x120003U | (((i + 1) & 1U) << 4)));
     };
     verify_storage(Shader::ImageDescriptor{});
     verify_storage(Shader::ImageBufferDescriptor{});
@@ -461,4 +472,4 @@ with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         str(cpp), "-o", str(exe)], check=True, timeout=45)
         subprocess.run([str(exe)], check=True, timeout=20)
-        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=4 affine=1 shared_index=1 immediate=1", flush=True)
+        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=4 affine=1 shared_index=1 immediate=1 literal_bits=1", flush=True)

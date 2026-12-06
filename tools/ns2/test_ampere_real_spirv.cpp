@@ -2308,6 +2308,117 @@ static void VerifyAffineTextureHandles() {
     std::puts("REAL_AFFINE_TEXTURE_HANDLE_PASS NS1_NS2=1 families=4");
 }
 
+// The selected vector lane, not another lane or its insertion index, owns
+// the descriptor. Literal OR bits must survive reflection and later AND/SHL.
+static void VerifyVectorAndLiteralTextureHandles() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false, true}) {
+        for (u32 mode : {0U, 1U, 2U, 3U, 4U, 5U}) {
+            ObjectPool<IR::Inst> pool{96};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage = Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment, native};
+            env.texture_type = TextureType::Color2D;
+            env.distinguish_texture_handles = true;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images = 32;
+            host.max_descriptor_set_sampled_images = 32;
+            host.max_per_stage_descriptor_samplers = 32;
+            host.max_descriptor_set_samplers = 32;
+            host.max_per_stage_resources = 32;
+            const auto emit = [&](Opcode op, std::initializer_list<Value> args) {
+                block.AppendNewInst(op, args);
+                return Value{&block.back()};
+            };
+            const auto a = emit(Opcode::GetCbufU32, {Value{0U}, Value{16U}});
+            const auto b = emit(Opcode::GetCbufU32, {Value{1U}, Value{32U}});
+            const auto c = emit(Opcode::GetCbufU32, {Value{2U}, Value{48U}});
+            const auto d = emit(Opcode::GetCbufU32, {Value{3U}, Value{64U}});
+            Value selected{};
+            u32 bank{}, offset{};
+            switch (mode) {
+            case 0:
+                selected = emit(Opcode::CompositeExtractU32x2, {
+                    emit(Opcode::CompositeConstructU32x2, {a, b}), Value{0U}});
+                bank = 0; offset = 16;
+                break;
+            case 1:
+                selected = emit(Opcode::CompositeExtractU32x3, {
+                    emit(Opcode::CompositeConstructU32x3, {a, b, c}), Value{1U}});
+                bank = 1; offset = 32;
+                break;
+            case 2:
+                selected = emit(Opcode::CompositeExtractU32x4, {
+                    emit(Opcode::CompositeInsertU32x4, {
+                        emit(Opcode::CompositeConstructU32x4, {a, b, c, d}), a, Value{2U}}),
+                    Value{2U}});
+                bank = 0; offset = 16;
+                break;
+            case 3:
+                selected = emit(Opcode::CompositeExtractU32x4, {
+                    emit(Opcode::CompositeInsertU32x4, {
+                        emit(Opcode::CompositeConstructU32x4, {a, b, c, d}), a, Value{2U}}),
+                    Value{3U}});
+                bank = 3; offset = 64;
+                break;
+            case 4:
+                selected = emit(Opcode::SelectU32, {Value{false}, a, c});
+                bank = 2; offset = 48;
+                break;
+            default:
+                selected = emit(Opcode::CompositeExtractU32x2, {
+                    emit(Opcode::CompositeConstructU32x2, {a, Value{7U}}), Value{1U}});
+                env.reject_cbuf_reads = true;
+                break;
+            }
+            const auto literal_or = emit(Opcode::BitwiseOr32, {selected, Value{0x1003U}});
+            const auto masked = emit(Opcode::BitwiseAnd32, {literal_or, Value{0xffU}});
+            const auto shifted = emit(Opcode::ShiftLeftLogical32, {masked, Value{1U}});
+            const auto handle = emit(Opcode::BitwiseOr32, {shifted, Value{0x80000000U}});
+            const auto coords = emit(Opcode::CompositeConstructF32x2, {Value{0.5f}, Value{0.5f}});
+            const auto mark = [&](TextureType type) {
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(type);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                                {handle, coords, Value{}, Value{}});
+            auto* sample = mark(TextureType::Color2D);
+            const auto icoords = emit(Opcode::CompositeConstructU32x2, {Value{1U}, Value{2U}});
+            block.AppendNewInst(Opcode::BindlessImageRead, {handle, icoords});
+            auto* image = mark(TextureType::Color2D);
+            block.AppendNewInst(Opcode::BindlessImageRead, {handle, Value{1U}});
+            auto* image_buffer = mark(TextureType::Buffer);
+            Optimization::TexturePass(env, program, host);
+            const u32 expected = (((((mode == 5 ? 7U : offset) | 0x1003U) & 0xffU) << 1)
+                                  | 0x80000000U);
+            const auto check = [&](const auto& descriptors, const IR::Inst* inst) {
+                const auto idx = inst->Flags<IR::TextureInstInfo>().descriptor_index.Value();
+                if (descriptors.size() != 1 || idx != 0 || !inst->Arg(0).IsEmpty()) return false;
+                const auto& desc = descriptors[idx];
+                if (mode == 5)
+                    return desc.cbuf_index == IMMEDIATE_HANDLE_CBUF_INDEX &&
+                           desc.cbuf_offset == expected && desc.literal_bits == 0;
+                return desc.cbuf_index == bank && desc.cbuf_offset == offset &&
+                       desc.literal_bits == 0x80000006U &&
+                       (TransformTextureHandleWord(offset, desc.primary_mask, desc.shift_left) |
+                        desc.literal_bits) == expected;
+            };
+            Require(check(program.info.texture_descriptors, sample) &&
+                    check(program.info.image_descriptors, image) &&
+                    check(program.info.image_buffer_descriptors, image_buffer),
+                    "vector lane or literal OR bits lost in real TexturePass");
+        }
+    }
+    std::puts("REAL_VECTOR_LITERAL_TEXTURE_HANDLE_PASS NS1_NS2=1 vector_lanes=6");
+}
+
 // Exercise the real SPIR-V emitter on a runtime floating-point input.
 // Both the normal Vulkan profile and the historical clamp-workaround profile
 // must use numeric min/max (single NaN selects the numeric operand).
@@ -2608,6 +2719,7 @@ int main(int argc,char** argv) {
     VerifySharedIndexDynamicTextureHandles();
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();
+    VerifyVectorAndLiteralTextureHandles();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);

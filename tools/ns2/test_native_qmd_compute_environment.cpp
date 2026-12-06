@@ -847,6 +847,15 @@ int main() {
                    (*records)[1].tic_index == 0x10000U &&
                    (*records)[1].tsc_index == 0 &&
                    tic_reads == 2 && tsc_reads == 2);
+            // The literal sampler bits participate in both capture and
+            // typed revalidation. A stale record must not authenticate.
+            auto literal_pair = *tp;
+            literal_pair.image_handles[1].literal_bits = 0x12300000U;
+            assert(!literal_pair.SameBufferBindings(*tp));
+            const auto literal_records = tables.Capture(literal_pair, reader);
+            assert(literal_records && literal_records->size() == 2 &&
+                   (*literal_records)[1].raw_handle == 0x12310000U &&
+                   (*literal_records)[1].tsc_index == 0x123U);
             auto invalid = tables;
             invalid.tsc_limit = 0x122U;
             assert(!invalid.Capture(*tp, reader));
@@ -974,6 +983,12 @@ int main() {
         image.is_written = true;
         textured.image_descriptors.push_back(image);
         const auto storage_image = env.BuildResourcePlan(textured);
+        auto literal_storage = textured;
+        literal_storage.image_descriptors[0].literal_bits = 3U;
+        const auto literal_storage_plan = env.BuildResourcePlan(literal_storage);
+        assert(literal_storage_plan && storage_image &&
+               literal_storage_plan->image_handles[0].literal_bits == 3U &&
+               !literal_storage_plan->SameBufferBindings(*storage_image));
         auto masked_storage = textured;
         masked_storage.image_descriptors[0].primary_mask = 0x10000U;
         masked_storage.image_descriptors[0].shift_left = 2;

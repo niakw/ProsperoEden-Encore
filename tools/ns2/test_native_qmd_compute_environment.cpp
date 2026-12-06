@@ -921,6 +921,20 @@ int main() {
                dynamic_pair->image_handles[1].primary_word == 0x40U &&
                dynamic_pair->image_handles[0].secondary_word == 0x10000U &&
                dynamic_pair->image_handles[1].secondary_word == 0U);
+        tex.primary_mask = 0x0000ffffU;
+        tex.secondary_mask = 0x000000ffU;
+        textured.texture_descriptors.clear();
+        textured.texture_descriptors.push_back(tex);
+        const auto masked_pair = env.BuildResourcePlan(textured);
+        assert(masked_pair && masked_pair->image_handles.size() == 2 &&
+               masked_pair->image_handles[0].primary_word == 0x5000U &&
+               masked_pair->image_handles[1].primary_word == 0x40U &&
+               masked_pair->image_handles[0].secondary_word == 0U &&
+               masked_pair->image_handles[1].secondary_word == 0U &&
+               masked_pair->image_handles[0].primary_shift == 3 &&
+               !masked_pair->SameBufferBindings(*dynamic_pair));
+        tex.primary_mask = ~0U;
+        tex.secondary_mask = ~0U;
         tex.secondary_cbuf_offset = 8; // the second indexed word crosses the CBUF
         textured.texture_descriptors.clear();
         textured.texture_descriptors.push_back(tex);
@@ -960,6 +974,13 @@ int main() {
         image.is_written = true;
         textured.image_descriptors.push_back(image);
         const auto storage_image = env.BuildResourcePlan(textured);
+        auto masked_storage = textured;
+        masked_storage.image_descriptors[0].primary_mask = 0x10000U;
+        masked_storage.image_descriptors[0].shift_left = 2;
+        const auto masked_storage_plan = env.BuildResourcePlan(masked_storage);
+        assert(masked_storage_plan && masked_storage_plan->image_handles.size() == 1 &&
+               masked_storage_plan->image_handles[0].primary_word == 0x10000U &&
+               masked_storage_plan->image_handles[0].primary_shift == 2);
         // Literal handles have no CBUF address or alignment restriction.
         auto literal = shader_info;
         const auto immediate = [](auto& desc, u32 raw) {

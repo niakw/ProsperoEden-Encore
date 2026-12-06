@@ -311,7 +311,7 @@ shader_info = (owner_dir.parent.parent / "shader_recompiler/shader_info.h").read
 helper_start = "template <typename Descriptor, typename Offset>\n[[nodiscard]] constexpr Offset SecondaryTextureHandleOffset("
 assert shader_info.count(helper_start) == 1
 at = shader_info.index(helper_start)
-helper = shader_info[at:shader_info.index("\n}", at) + 2]
+helper = shader_info[shader_info.index("// Exact guest 32-bit handle algebra."):shader_info.index("\n}", at) + 2]
 sentinels = "\n".join("[[maybe_unused]] " + line for line in shader_info.splitlines()
                       if line.startswith("constexpr u32 ") and "_HANDLE_CBUF_INDEX = " in line)
 assert "ATTRIBUTE_HANDLE_CBUF_INDEX = " in sentinels
@@ -331,8 +331,14 @@ struct TextureDescriptor {
     bool has_secondary{};
     u32 secondary_cbuf_index{}, secondary_cbuf_offset{}, secondary_shift_left{};
     bool secondary_is_dynamic{};
+    u32 primary_mask{~0U}, secondary_mask{~0U};
 };
 struct TextureBufferDescriptor : TextureDescriptor {};
+struct ImageDescriptor {
+    u32 cbuf_index{}, cbuf_offset{}, size_shift{}, shift_left{}, count{1};
+    u32 primary_mask{~0U};
+};
+struct ImageBufferDescriptor : ImageDescriptor {};
 __SECONDARY_OFFSET_HELPER__
 }
 using Shader::TextureDescriptor;
@@ -385,9 +391,19 @@ int main() {
         desc.secondary_cbuf_offset = 48;
         for (u32 i = 0; i < 3; ++i)
             assert(read_handle(desc, i) == (0x4400u | ((i + 1) << 1)));
-        desc.has_secondary = false;
+        desc.primary_mask = 1U;
+        desc.secondary_mask = 0x40U;
         for (u32 i = 0; i < 3; ++i)
-            assert(read_handle(desc, i) == i + 1);
+            assert(read_handle(desc, i) == (0x4000U | (((i + 1) & 1U) << 1)));
+        desc.has_secondary = false;
+        desc.primary_mask = ~0U;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == ((i + 1) << 1));
+        desc.primary_mask = 1U;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == (((i + 1) & 1U) << 1));
+        desc.primary_mask = ~0U;
+        desc.shift_left = 0;
         desc.cbuf_index = Shader::IMMEDIATE_HANDLE_CBUF_INDEX;
         for (const u32 raw : std::array<u32, 3>{0U, 0x12345003U, 0xffffffffU}) {
             desc.cbuf_offset = raw;
@@ -396,6 +412,32 @@ int main() {
     };
     verify(Shader::TextureDescriptor{});
     verify(Shader::TextureBufferDescriptor{});
+    const auto verify_storage = [&](auto desc) {
+        desc.cbuf_index = 0;
+        desc.cbuf_offset = 4;
+        desc.size_shift = 3;
+        desc.primary_mask = 1U;
+        desc.shift_left = 4;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == (((i + 1) & 1U) << 4));
+    };
+    verify_storage(Shader::ImageDescriptor{});
+    verify_storage(Shader::ImageBufferDescriptor{});
+    constexpr std::array<u32, 8> values{0,1,7,0x12345003U,0x80000000U,
+                                          0xffff0000U,0xffffffffU,0xabcdefffU};
+    constexpr std::array<u32, 8> masks{0,1,0x55555555U,0xaaaaaaaaU,
+                                         0xffffU,0xfff00000U,0x80000000U,~0U};
+    constexpr std::array<u32, 8> shifts{0,1,4,16,30,31,32,63};
+    for (u32 word : values) for (u32 mask : masks)
+        for (u32 first : shifts) for (u32 second : shifts) {
+            u32 stored_mask = ~0U, stored_shift = 0;
+            Shader::AppendTextureHandleShift(stored_mask, stored_shift, first);
+            Shader::AppendTextureHandleMask(stored_mask, stored_shift, mask);
+            Shader::AppendTextureHandleShift(stored_mask, stored_shift, second);
+            const u32 a = first < 32 ? word << first : 0U;
+            const u32 b = second < 32 ? (a & mask) << second : 0U;
+            assert(Shader::TransformTextureHandleWord(word, stored_mask, stored_shift) == b);
+        }
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
@@ -419,4 +461,4 @@ with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         str(cpp), "-o", str(exe)], check=True, timeout=45)
         subprocess.run([str(exe)], check=True, timeout=20)
-        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=2 cases=30 shared_index=1 immediate=1", flush=True)
+        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=4 affine=1 shared_index=1 immediate=1", flush=True)

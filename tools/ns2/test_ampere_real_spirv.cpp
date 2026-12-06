@@ -2169,6 +2169,83 @@ static void VerifyImmediateTextureHandles() {
     std::puts("REAL_IMMEDIATE_TEXTURE_HANDLE_PASS NS1_NS2=1 families=4 zero=1 unaligned_raw=1");
 }
 
+// Texture reflection and the runtime binders must use the same arithmetic,
+// including a single shifted word, distinct masks, and storage images.
+static void VerifyAffineTextureHandles() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false, true}) {
+        ObjectPool<IR::Inst> pool{96};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.stage = Stage::Fragment;
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        SyntheticSource env{Stage::Fragment, native};
+        env.texture_type = TextureType::Color2D;
+        env.distinguish_texture_handles = true;
+        HostTranslateInfo host{};
+        host.max_per_stage_descriptor_sampled_images = 32;
+        host.max_descriptor_set_sampled_images = 32;
+        host.max_per_stage_descriptor_samplers = 32;
+        host.max_descriptor_set_samplers = 32;
+        host.max_per_stage_resources = 32;
+        const auto emit = [&](Opcode op, std::initializer_list<Value> args) {
+            block.AppendNewInst(op, args);
+            return Value{&block.back()};
+        };
+        const auto raw = emit(Opcode::GetCbufU32, {Value{0U}, Value{124U}});
+        const auto shifted = emit(Opcode::ShiftLeftLogical32, {raw, Value{2U}});
+        const auto full = emit(Opcode::BitwiseAnd32, {shifted, Value{0x1f0U}});
+        const auto small = emit(Opcode::BitwiseAnd32, {shifted, Value{0xf0U}});
+        const auto zero = emit(Opcode::BitwiseAnd32, {shifted, Value{0U}});
+        const auto coords = emit(Opcode::CompositeConstructF32x2, {Value{0.5f}, Value{0.5f}});
+        const auto mark = [&](TextureType type) {
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(type);
+            block.back().SetFlags(flags);
+            return &block.back();
+        };
+        const auto sample = [&](Value h) {
+            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                                {h, coords, Value{}, Value{}});
+            return mark(TextureType::Color2D);
+        };
+        auto* a = sample(small);
+        auto* z = sample(zero);
+        block.AppendNewInst(Opcode::BindlessImageQueryDimensions,
+                            {full, Value{0U}, Value{false}});
+        auto* buffer = mark(TextureType::Color1D);
+        const auto icoords = emit(Opcode::CompositeConstructU32x2, {Value{1U}, Value{2U}});
+        block.AppendNewInst(Opcode::BindlessImageRead, {small, icoords});
+        auto* image = mark(TextureType::Color2D);
+        block.AppendNewInst(Opcode::BindlessImageRead, {full, Value{1U}});
+        auto* image_buffer = mark(TextureType::Buffer);
+        Optimization::TexturePass(env, program, host);
+        const auto check = [](const auto& descriptors, const IR::Inst* inst, u32 expected) {
+            const auto idx = inst->Flags<IR::TextureInstInfo>().descriptor_index.Value();
+            if (idx >= descriptors.size()) return false;
+            const auto& d = descriptors[idx];
+            return d.cbuf_index == 0 && d.cbuf_offset == 124 &&
+                   TransformTextureHandleWord(124U, d.primary_mask, d.shift_left) == expected &&
+                   d.count == 1;
+        };
+        Require(program.info.texture_descriptors.size() == 2 &&
+                check(program.info.texture_descriptors, a, 240U) &&
+                check(program.info.texture_descriptors, z, 0U) &&
+                check(program.info.texture_buffer_descriptors, buffer, 496U) &&
+                check(program.info.image_descriptors, image, 240U) &&
+                check(program.info.image_buffer_descriptors, image_buffer, 496U),
+                "masked/shifted CBUF handle lost reflection or TIC format identity");
+        Info merged{};
+        const auto joined = Optimization::JoinTextureInfo(merged, program.info);
+        Require(joined.textures.size() == 2 && merged.texture_descriptors.size() == 2,
+                "different handle masks merged into one binding");
+    }
+    std::puts("REAL_AFFINE_TEXTURE_HANDLE_PASS NS1_NS2=1 families=4");
+}
+
 // Exercise the real SPIR-V emitter on a runtime floating-point input.
 // Both the normal Vulkan profile and the historical clamp-workaround profile
 // must use numeric min/max (single NaN selects the numeric operand).
@@ -2468,6 +2545,7 @@ int main(int argc,char** argv) {
     VerifyResolvedTextureArrayBudget();
     VerifySharedIndexDynamicTextureHandles();
     VerifyImmediateTextureHandles();
+    VerifyAffineTextureHandles();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);

@@ -13,7 +13,21 @@ CPP = (VENDOR / "vk_compute_pipeline_cost.cpp").read_text()
 GENERATOR = (ROOT / "tools/prepare-vulkan-port.py").read_text()
 assert HEADER.exists(), "pinned vendor lacks shared Compute storage layout"
 assert CPP.count("ComputeStorageLayout::ForEach(") == 3
-assert "ASSERT(desc.count == 1)" not in CPP
+def assert_no_scalar_ssbo_assert(source):
+    # A literal TIC/TSC descriptor is a singleton, unlike a storage-buffer array.
+    # Remove ONLY that exact image-handle guard before applying the original
+    # whole-TU negative witness; any scalar SSBO assertion still fails.
+    begin = source.index("const auto read_handle{[&](const auto& desc, u32 index)")
+    end = source.index("}};", begin) + 3
+    handle = source[begin:end]
+    guard = """if (desc.cbuf_index == Shader::IMMEDIATE_HANDLE_CBUF_INDEX) {
+            ASSERT(desc.count == 1);
+            return TexturePair(desc.cbuf_offset, via_header_index);
+        }"""
+    assert handle.count(guard) == 1
+    assert "ASSERT(desc.count == 1)" not in source[:begin] + handle.replace(guard, "") + source[end:]
+
+assert_no_scalar_ssbo_assert(CPP)
 assert "const u32 max_storage_slots = num_descriptor_entries > VideoCommon::NUM_STORAGE_BUFFERS" in CPP
 assert CPP.count("max_storage_slots,") == 2
 assert "max_storage_slots" in GENERATOR
@@ -26,7 +40,7 @@ assert "resources.storage_buffers[index].is_written == writable" in CPP
 PORTABLE = (VENDOR / "vk_compute_pipeline.cpp").read_text()
 assert '#include "video_core/renderer_vulkan/vk_compute_storage_layout.h"' in PORTABLE
 assert PORTABLE.count("ComputeStorageLayout::ForEach(") == 2
-assert "ASSERT(desc.count == 1)" not in PORTABLE
+assert_no_scalar_ssbo_assert(PORTABLE)
 assert PORTABLE.index("const auto valid_storage_layout =") < PORTABLE.index("guest_descriptor_queue.Acquire(")
 for begin, end in (
     ("    const u32 max_storage_slots", "    if (!valid_storage_layout) return false;"),

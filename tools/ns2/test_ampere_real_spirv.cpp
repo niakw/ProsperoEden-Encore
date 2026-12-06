@@ -1713,11 +1713,69 @@ static void VerifyRectSampleTextureQuery() {
     std::puts("REAL_RECT_TEXTURE_QUERY_BINDING_PASS");
 }
 
+// Exercise the real SPIR-V emitter on a runtime floating-point input.
+// Both the normal Vulkan profile and the historical clamp-workaround profile
+// must use numeric min/max (single NaN selects the numeric operand).
+static void VerifyNumericFloatClamp() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool workaround : {false, true}) {
+        ObjectPool<IR::Inst> pool{32};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.stage = Stage::Compute;
+        program.workgroup_size = {1, 1, 1};
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        auto& node = program.syntax_list.emplace_back();
+        node.type = IR::AbstractSyntaxNode::Type::Block;
+        node.data.block = &block;
+        program.syntax_list.emplace_back().type = IR::AbstractSyntaxNode::Type::Return;
+        program.info.storage_buffers_descriptors.push_back({0, 0, 1, true});
+        program.info.used_storage_buffer_types = IR::Type::U32;
+        block.AppendNewInst(Opcode::LoadStorage32, {Value{0U}, Value{0U}});
+        block.AppendNewInst(Opcode::BitCastF32U32, {Value{&block.back()}});
+        const Value input{&block.back()};
+        block.AppendNewInst(Opcode::FPSaturate32, {input});
+        block.AppendNewInst(Opcode::BitCastU32F32, {Value{&block.back()}});
+        block.AppendNewInst(Opcode::WriteStorage32, {Value{0U}, Value{4U}, Value{&block.back()}});
+        block.AppendNewInst(Opcode::FPClamp32, {input, Value{-0.5f}, Value{0.5f}});
+        block.AppendNewInst(Opcode::BitCastU32F32, {Value{&block.back()}});
+        block.AppendNewInst(Opcode::WriteStorage32, {Value{0U}, Value{8U}, Value{&block.back()}});
+        Profile profile{};
+        profile.supported_spirv = 0x00010500;
+        profile.unified_descriptor_binding = true;
+        profile.support_descriptor_aliasing = true;
+        profile.has_broken_spirv_clamp = workaround;
+        Backend::Bindings bindings{};
+        const auto words = Backend::SPIRV::EmitSPIRV(profile, RuntimeInfo{}, program, bindings);
+        Require(words.size() > 5 && words[0] == 0x07230203U, "numeric clamp SPIR-V missing");
+        u32 nmin{}, nmax{}, fclamp{};
+        for (size_t i = 5; i < words.size();) {
+            const u32 n = words[i] >> 16;
+            Require(n && n <= words.size() - i, "malformed numeric clamp SPIR-V");
+            if ((words[i] & 0xffffU) == static_cast<u32>(spv::Op::OpExtInst)) {
+                Require(n >= 5, "invalid extended instruction");
+                // GLSL.std.450 FClamp=43, NMin=79, NMax=80.
+                fclamp += words[i+4] == 43;
+                nmin += words[i+4] == 79;
+                nmax += words[i+4] == 80;
+            }
+            i += n;
+        }
+        Require(nmin == 2 && nmax == 2 && fclamp == 0,
+                "saturation or clamp emitted undefined-NaN semantics");
+    }
+    std::puts("REAL_NUMERIC_FLOAT_CLAMP_PASS");
+}
+
 int main(int argc,char** argv) {
     Require(argc==2,"missing output prefix");
     VerifyConstantFoldImmediates();
     VerifyPredicateMaskSMax();
     VerifyGatherPtp(argv[1]);
+    VerifyNumericFloatClamp();
     VerifyRectSampleTextureQuery();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();

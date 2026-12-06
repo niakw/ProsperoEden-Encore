@@ -222,6 +222,9 @@ def main():
         run([validator, "--target-env", env, *opts,
              str(OUT / "synthetic-global-cas.spv")])
         print(f"G06_REAL_GLOBAL_CAS_SPIRV_VALIDATED {env} feature=standard_layout", flush=True)
+        run([validator, "--target-env", env, *opts,
+             str(OUT / "synthetic-global-wide-load.spv")])
+        print(f"REAL_NATIVE_GLOBAL_WIDE_LOAD_SPIRV_VALIDATED {env}", flush=True)
     # P2.4: validate REAL EXT shader opcodes emitted from synthetic
     # Task and Mesh IR, not just a C++ compile or the legacy VertexB module.
     for stage in ("task", "mesh", "mesh-points", "mesh-lines",

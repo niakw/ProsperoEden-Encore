@@ -108,6 +108,16 @@ assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
 # Also reverse the exact reviewed native mesh CullPrimitive output delta
 # (54cd5a30). The FC27 historical blob is still the identical required hash.
 assert historical_blob(active_ctx, (
+    (b"                                OpCompositeConstruct(type, std::span{words}.first(count)));\n                        }, shift);\n            OpReturnValue(ConstantNull(type));",
+     b"                                OpCompositeConstruct(type, std::span{words}.first(count)));\n                        });\n            OpReturnValue(ConstantNull(type));"),
+    (b"        // A wide guest load can start at any word of a less-aligned binding.\n        // Use the same routed SSBO for all words, with the original full access\n        // width and guest natural alignment checked by the native QMD3 guard.\n        const bool native_word_load = Shader::Ampere::NativeSpirvCbufBoundsActive() &&\n                                      shift > 2 && profile.min_ssbo_alignment >= sizeof(u32);\n        if (((!Shader::Ampere::NativeSpirvCbufBoundsActive() && shift > 2) ||\n             native_word_load) && profile.min_ssbo_alignment < (1U << shift)) {",
+     b"        // NS1 Maxwell bindings can be aligned only to minStorageBufferOffsetAlignment.\n        // When that is smaller than an 8/16-byte access, a vector access floors to the previous\n        // vector. Split into U32 words. Native Ampere keeps its stricter full-width QMD3 guard.\n        if (!Shader::Ampere::NativeSpirvCbufBoundsActive() && shift > 2 &&\n            profile.min_ssbo_alignment < (1U << shift)) {"),
+    (b"                const u64 element_width = u64{1} << shift;\n                const Id element_aligned{OpIEqual(\n                    U1, OpBitwiseAnd(U64, byte_offset, Constant(U64, element_width - 1)),\n                    Constant(U64, u64{0}))};\n                const Id aligned{access_shift > shift\n                    ? OpLogicalAnd(U1, element_aligned, OpIEqual(\n                          U1, OpBitwiseAnd(U64, addr, Constant(U64, width - 1)),\n                          Constant(U64, u64{0})))\n                    : element_aligned};",
+     b"                const Id aligned{OpIEqual(\n                    U1, OpBitwiseAnd(U64, byte_offset, Constant(U64, width - 1)),\n                    Constant(U64, u64{0}))};"),
+    (b"                // The original access width remains distinct from the U32 view\n                // used to assemble a naturally aligned wide guest load.\n                const u64 width = u64{1} << (access_shift ? access_shift : shift);",
+     b"                const u64 width = u64{1} << shift; // 4, 8 or 16 bytes"),
+    (b"    const auto define_body{[&](DefPtr ssbo_member, Id addr, Id element_pointer, u32 shift,\n                               auto&& callback, u32 access_shift = 0) {",
+     b"    const auto define_body{[&](DefPtr ssbo_member, Id addr, Id element_pointer, u32 shift,\n                               auto&& callback) {"),
     (b"    const u32 primitive_vertices{mesh_info.PrimitiveVertices()};\n"
      b"    if (primitive_vertices == 0) {\n"
      b"        throw NotImplementedException(\"Unsupported native Mesh topology {}\", mesh_info.topology);\n"

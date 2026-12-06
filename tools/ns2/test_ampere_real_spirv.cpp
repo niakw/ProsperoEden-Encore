@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <vector>
@@ -485,7 +486,7 @@ static void VerifyRealGlobalCasInvalidDescriptors() {
 // authenticated CBUF address/extent and one 64-byte storage descriptor.
 // The shader is validated with SPIRV-Tools, then dispatched separately on
 // Vulkan; emitted code is never a hand-authored SPIR-V fixture.
-static void VerifyRealGlobalCasSpirv(const std::string& prefix) {
+static void VerifyRealGlobalCasSpirv(const std::string& prefix, bool wide = false) {
     Shader::ObjectPool<Shader::IR::Inst> pool{12};
     Shader::IR::Block block{pool};
     Shader::IR::Program program{};
@@ -499,6 +500,17 @@ static void VerifyRealGlobalCasSpirv(const std::string& prefix) {
     const Shader::IR::Value old{&block.back()};
     block.AppendNewInst(Shader::IR::Opcode::WriteStorage32,
                         {Shader::IR::Value{u32{0}},Shader::IR::Value{u32{8}},old});
+    if (wide) {
+        for (const auto& [load, store, address, offset] : {
+                 std::tuple{Shader::IR::Opcode::LoadGlobal64, Shader::IR::Opcode::WriteStorage64,
+                            u64{0x100008}, u32{16}},
+                 std::tuple{Shader::IR::Opcode::LoadGlobal128, Shader::IR::Opcode::WriteStorage128,
+                            u64{0x100010}, u32{32}}}) {
+            block.AppendNewInst(load, {Shader::IR::Value{address}});
+            const Shader::IR::Value data{&block.back()};
+            block.AppendNewInst(store, {Shader::IR::Value{u32{0}}, Shader::IR::Value{offset}, data});
+        }
+    }
     auto& node=program.syntax_list.emplace_back();
     node.type=Shader::IR::AbstractSyntaxNode::Type::Block;
     node.data.block=&block;
@@ -509,6 +521,7 @@ static void VerifyRealGlobalCasSpirv(const std::string& prefix) {
     info.uses_int64=true;
     info.stores_global_memory=true;
     info.used_storage_buffer_types=Shader::IR::Type::U32;
+    if (wide) info.used_storage_buffer_types |= Shader::IR::Type::U32x2 | Shader::IR::Type::U32x4;
     info.used_constant_buffer_types=
         Shader::IR::Type::U32 | Shader::IR::Type::U32x2;
     info.constant_buffer_descriptors.push_back({.index=0,.count=1});
@@ -526,7 +539,7 @@ static void VerifyRealGlobalCasSpirv(const std::string& prefix) {
     // The live Vulkan backend allocates a unified set for CBUF and SSBO
     // representations. Keep the real fixture's bindings non-overlapping.
     profile.unified_descriptor_binding=true;
-    profile.min_ssbo_alignment=64;
+    profile.min_ssbo_alignment=wide ? 4 : 64;
     Shader::Backend::Bindings bindings{};
     std::vector<u32> words;
     try {
@@ -550,7 +563,8 @@ static void VerifyRealGlobalCasSpirv(const std::string& prefix) {
     }
     Require(atomic>=1 && calls>=1 && stores>=1,
             "global address route did not call genuine storage CAS/writeback");
-    const auto name=prefix+"-global-cas.spv";
+    if (wide) Require(calls >= 3, "wide global loads did not reach actual storage helpers");
+    const auto name=prefix+(wide ? "-global-wide-load.spv" : "-global-cas.spv");
     std::ofstream file{name,std::ios::binary|std::ios::trunc};
     Require(bool(file),"cannot create native global CAS SPIR-V");
     file.write(reinterpret_cast<const char*>(words.data()),
@@ -4134,6 +4148,7 @@ int main(int argc,char** argv) {
     VerifyNativeIndirectCbufSelectors(argv[1]);
     VerifyRealGlobalCasInvalidDescriptors();
     VerifyRealGlobalCasSpirv(argv[1]);
+    VerifyRealGlobalCasSpirv(argv[1], true);
     VerifyStorageAtomicExchange64Spirv(argv[1]);
     VerifyRealFloatCasSpirv(argv[1]);
     VerifyRealTaskMeshSpirv(argv[1]);

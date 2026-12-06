@@ -3210,7 +3210,7 @@ static void VerifyHandleArithmeticAndDeadPairs() {
     using IR::Opcode;
     using IR::Value;
     for (bool native : {false,true}) {
-        for (u32 mode=0;mode<16;++mode) {
+        for (u32 mode=0;mode<29;++mode) {
             ObjectPool<IR::Inst> pool{128};
             IR::Block block{pool};
             IR::Program program{};
@@ -3289,9 +3289,48 @@ static void VerifyHandleArithmeticAndDeadPairs() {
             case 14:
                 handle=either(mask(pair(),0xffU),mask(word(3,Value{192U}),0xff0000U));
                 expected=(av&0xffU)|(cv&0xff0000U); env.forbidden_texture_cbuf_bank=1U; break;
-            default:
+            case 15:
                 handle=either(pair(),Value{0xff00U});
                 expected=(av&0xffU)|0xff00U; env.forbidden_texture_cbuf_bank=1U; break;
+            case 16:
+                handle=add(a,word(0,Value{64U})); expected=av+av; break;
+            case 17:
+                handle=add(pair(),pair()); expected=((av&0xffU)|(bv&0xff00U))<<1; break;
+            case 18:
+                handle=emit(Opcode::ShiftRightArithmetic32,{mask(a,0x7fffffffU),Value{4U}});
+                expected=(av&0x7fffffffU)>>4; break;
+            case 19:
+                handle=emit(Opcode::ShiftRightArithmetic32,
+                            {either(mask(a,0xffU),Value{0x80000000U}),Value{4U}});
+                expected=0xf8000000U|((av&0xffU)>>4); break;
+            case 20:
+                handle=emit(Opcode::ShiftRightArithmetic32,{Value{0x80000000U},Value{32U}});
+                expected=~0U; env.reject_cbuf_reads=true; break;
+            case 21:
+                handle=emit(Opcode::ShiftRightArithmetic32,{a,Value{4U}});
+                rejection="Variable bindless handle arithmetic shift sign"; break;
+            case 22:
+                handle=emit(Opcode::ShiftRightArithmetic32,{a,b});
+                rejection="Variable bindless handle arithmetic shift"; break;
+            case 23:
+                handle=emit(Opcode::BitwiseNot32,{Value{0x1234U}});
+                expected=~0x1234U; env.reject_cbuf_reads=true; break;
+            case 24:
+                handle=emit(Opcode::INeg32,{Value{0x1234U}});
+                expected=0U-0x1234U; env.reject_cbuf_reads=true; break;
+            case 25:
+                handle=emit(Opcode::BitwiseNot32,{a});
+                rejection="Variable bindless handle unary arithmetic"; break;
+            case 26:
+                handle=emit(Opcode::INeg32,{a});
+                rejection="Variable bindless handle unary arithmetic"; break;
+            case 27:
+                handle=emit(Opcode::ShiftRightArithmetic32,{a,Value{0U}});
+                expected=av; break;
+            default:
+                handle=emit(Opcode::ShiftRightArithmetic32,
+                            {either(mask(a,0xffU),Value{0x80000000U}),Value{63U}});
+                expected=~0U; env.reject_cbuf_reads=true; break;
             }
             const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
             const auto mark=[&](TextureType type) {
@@ -3302,8 +3341,9 @@ static void VerifyHandleArithmeticAndDeadPairs() {
             };
             block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,{handle,coords,Value{},Value{}});
             const auto* sample=mark(TextureType::Color2D);
-            const bool pair_expected=mode==0 || mode==14;
-            const bool immediate=mode==3 || mode==4 || mode==5 || mode==11;
+            const bool pair_expected=mode==0 || mode==14 || mode==17;
+            const bool immediate=mode==3 || mode==4 || mode==5 || mode==11 ||
+                                 mode==20 || mode==23 || mode==24 || mode==28;
             if (!pair_expected && !rejection) {
                 block.AppendNewInst(Opcode::BindlessImageFetch,{handle,Value{1U},Value{},Value{0U},Value{}});
                 mark(TextureType::Buffer);

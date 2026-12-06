@@ -1526,6 +1526,132 @@ static void VerifyConstantFoldImmediates() {
     std::puts("REAL_GUEST_CONSTANT_FOLD_IMMEDIATES_PASS");
 }
 
+// Exercise the real constant propagation pass on proven and unproven masks.
+static void VerifyPredicateMaskSMax() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    const auto check = [](u32 a, u32 b, bool reverse, bool proven) {
+        ObjectPool<IR::Inst> pool{32};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        block.AppendNewInst(Opcode::LoadStorage32, {Value{0U}, Value{0U}});
+        const Value runtime{&block.back()};
+        block.AppendNewInst(Opcode::IEqual, {runtime, Value{0U}});
+        const Value condition{&block.back()};
+        block.AppendNewInst(Opcode::SelectU32, {condition, Value{a}, Value{b}});
+        const Value mask{&block.back()};
+        block.AppendNewInst(Opcode::INeg32, {mask});
+        const Value neg{&block.back()};
+        block.AppendNewInst(Opcode::SMax32, reverse ?
+            std::initializer_list<Value>{neg, mask} : std::initializer_list<Value>{mask, neg});
+        const Value result{&block.back()};
+        SyntheticSource env;
+        Optimization::ConstantPropagationPass(env, program);
+        const auto folded = result.Resolve();
+        if (proven) {
+            Require(!folded.IsImmediate() && folded.InstRecursive()->GetOpcode() == Opcode::SelectU32,
+                    "proven predicate mask did not normalize");
+            const auto* inst = folded.InstRecursive();
+            Require(inst->Arg(0).Resolve() == condition.Resolve() &&
+                    inst->Arg(1).U32() == (a != 0 ? 1U : 0U) &&
+                    inst->Arg(2).U32() == (b != 0 ? 1U : 0U),
+                    "predicate mask normalization changed branch values");
+        } else {
+            Require(!folded.IsImmediate() && folded.InstRecursive()->GetOpcode() == Opcode::SMax32,
+                    "unproven signed maximum was incorrectly normalized");
+        }
+    };
+    check(0xffffffffU, 0U, false, true);
+    check(0U, 1U, true, true);
+    check(2U, 0U, false, false);
+    check(0x80000000U, 1U, true, false);
+    std::puts("REAL_PREDICATE_MASK_SMAX_PASS");
+}
+
+// Keep the real SPIR-V path for constant, dynamic and depth-reference PTP gathers.
+static void VerifyGatherPtp(const std::string& prefix) {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    ObjectPool<IR::Inst> pool{64};
+    IR::Block block{pool};
+    IR::Program program{};
+    program.stage = Stage::Fragment;
+    program.blocks.push_back(&block);
+    program.post_order_blocks.push_back(&block);
+    auto& node = program.syntax_list.emplace_back();
+    node.type = IR::AbstractSyntaxNode::Type::Block;
+    node.data.block = &block;
+    program.syntax_list.emplace_back().type = IR::AbstractSyntaxNode::Type::Return;
+    for (bool depth : {false, true}) {
+        TextureDescriptor desc{};
+        desc.type = TextureType::Color2D;
+        desc.is_depth = depth;
+        desc.count = 1;
+        desc.cbuf_offset = depth ? 16U : 0U;
+        desc.size_shift = 2;
+        program.info.texture_descriptors.push_back(desc);
+    }
+    program.info.storage_buffers_descriptors.push_back({0, 0, 1, false});
+    program.info.used_storage_buffer_types = IR::Type::U32;
+    block.AppendNewInst(Opcode::LoadStorage32, {Value{0U}, Value{0U}});
+    const Value runtime{&block.back()};
+    block.AppendNewInst(Opcode::CompositeConstructF32x2, {Value{0.5f}, Value{0.5f}});
+    const Value coords{&block.back()};
+    block.AppendNewInst(Opcode::CompositeConstructU32x4, {runtime, Value{0U}, Value{1U}, Value{0U}});
+    const Value dynamic{&block.back()};
+    block.AppendNewInst(Opcode::CompositeConstructU32x4, {Value{0U}, Value{0U}, Value{1U}, Value{1U}});
+    const Value constant{&block.back()};
+    for (bool depth : {false, true}) {
+        for (bool dyn : {false, true}) {
+            if (depth) {
+                block.AppendNewInst(Opcode::ImageGatherDref,
+                    {Value{}, coords, dyn ? dynamic : constant, constant, Value{0.5f}});
+            } else {
+                block.AppendNewInst(Opcode::ImageGather,
+                    {Value{}, coords, dyn ? dynamic : constant, constant});
+            }
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(TextureType::Color2D);
+            flags.is_depth.Assign(depth ? 1 : 0);
+            flags.descriptor_index.Assign(depth ? 1 : 0);
+            block.back().SetFlags(flags);
+        }
+    }
+    Profile profile{};
+    profile.supported_spirv = 0x00010500;
+    profile.unified_descriptor_binding = true;
+    profile.support_descriptor_aliasing = true;
+    Backend::Bindings bindings{};
+    NativeSpirvCbufBoundsScope native_bounds;
+    const auto words = Backend::SPIRV::EmitSPIRV(profile, RuntimeInfo{}, program, bindings);
+    Require(words.size() > 5 && words[0] == 0x07230203U, "PTP SPIR-V missing");
+    std::array<u32, 2> dynamic_gathers{}, constant_gathers{};
+    for (size_t i = 5; i < words.size();) {
+        const auto n = words[i] >> 16;
+        Require(n != 0 && i + n <= words.size(), "malformed PTP SPIR-V");
+        const auto op = static_cast<spv::Op>(words[i] & 0xffffU);
+        if (op == spv::Op::OpImageGather || op == spv::Op::OpImageDrefGather) {
+            const size_t kind = op == spv::Op::OpImageDrefGather ? 1 : 0;
+            Require(n >= 8, "PTP gather lost its offsets");
+            dynamic_gathers[kind] += words[i+6] == static_cast<u32>(spv::ImageOperandsMask::Offset);
+            constant_gathers[kind] += words[i+6] == static_cast<u32>(spv::ImageOperandsMask::ConstOffsets);
+        }
+        i += n;
+    }
+    Require(dynamic_gathers == std::array<u32, 2>{4, 4} &&
+            constant_gathers == std::array<u32, 2>{1, 1},
+            "PTP did not preserve the four dynamic taps and constant gather");
+    std::ofstream file{prefix + "-gather-ptp.spv", std::ios::binary | std::ios::trunc};
+    file.write(reinterpret_cast<const char*>(words.data()),
+               static_cast<std::streamsize>(words.size() * sizeof(u32)));
+    Require(bool(file), "PTP SPIR-V export failed");
+    std::puts("REAL_DYNAMIC_GATHER_PTP_PASS");
+}
+
 // Rectangular normalization must query the same final descriptor and element
 // as its sample, including after a preceding unrelated binding.
 static void VerifyRectSampleTextureQuery() {
@@ -1590,6 +1716,8 @@ static void VerifyRectSampleTextureQuery() {
 int main(int argc,char** argv) {
     Require(argc==2,"missing output prefix");
     VerifyConstantFoldImmediates();
+    VerifyPredicateMaskSMax();
+    VerifyGatherPtp(argv[1]);
     VerifyRectSampleTextureQuery();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();

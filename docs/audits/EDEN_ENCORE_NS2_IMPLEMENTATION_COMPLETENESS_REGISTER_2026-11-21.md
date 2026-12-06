@@ -808,3 +808,16 @@ Vendor `1dac2565be0161e12c1f9f50613013acd5c6df4b` : transfert du propriétaire e
 **Inconnues qui exigent la prochaine console :** premier GPFIFO et première frame réels par titre NS2 ; résultat précis des commandes GSV/VI2 si MKW bloque encore ; producteur d'un éventuel `pending_native_acquire` Pokopia ; boot réel DK/Z-A ; pour FC27 p50/p95/p99, pauses >100 ms, HUD/textures, latence pause, cadence et crash de fermeture dans la même scène/cache. Les divergences D-03/D-04/D-07 restent conditionnelles à une signature de log absente ; D-02 reste volontairement strict. **Compatibilité exhaustive NS2 non revendiquée.**
 
 **Statut registre NS2 :** les P0 source démontrés issus du dernier test ont un correctif causal présent dans le runtime sélectionné. Le statut reste **NON QUALIFIÉ CONSOLE** : MKW/Bananza/Pokopia/Z-A ne sont pas déclarés jouables et la première soumission/frame invitée reste la frontière de validation.
+
+## 06/12/2026 — compilateur GPU partagé et cohérence des chargements natifs
+
+Couple source avant cette mise à jour : moteur `d3491bf6718d4870dc8e941c6f7df2af48dd2c8a`, vendor/gitlink `c73372bd27b537ef079368fa1be9d1851ff8939b`. Références comparées : EglantinePS5 `75a552ff` et Lichii nx2 `17bdc83c`. Propriétaires maintenus sous `encore-active/eden/src/shader_recompiler/`.
+
+| Écart / symptôme potentiel | Correction source | Qualification |
+| --- | --- | --- |
+| Saturation FP : FClamp à comportement NaN indéfini hors workaround pilote | Vendor `0a7c01e7`, moteur `1b3db5d1` : NMin/NMax communs aux profils ; témoin réel FP32 | Émission SPIR-V à exécuter ; aucun titre attribué |
+| LDG.CG : mode perdu entre Ampere, Maxwell, IR, SSBO et barrières | Vendor `14c90b05`, moteur `5715ebb9` : conservation des flags, réflexion fusionnée, décoration Coherent et UniformMemory ; admission bornée des modes natifs référencés | Témoins décodeur, IR et SPIR-V publiés ; pas de validation GPU ; NS1 ne reçoit pas le nouveau flag natif |
+| MUFU.TANH : opération admise au lowering mais rejetée par le traducteur | Vendor `c73372bd`, moteur `20d511e8` : IR FPTanh ajouté en fin de table, SPIR-V/GLSL/GLASM repris des références, garde native seule | Témoin réel du décodeur et de l'émission publié, non encore exécuté à cette date |
+| Sélection TU et témoins historiques | Vendor `75fe1f31`, moteur `319eea78`, puis moteur `d3491bf6` : registre TU, inversion exacte des deux deltas LDG pour les empreintes historiques, délimitation du témoin FIFO avant le calcul des stages push constants | Vendor Security & Quality vert sur `75fe1f31` et `c73372bd` ; deux reconstitutions comparées octet pour octet ; nouveaux runs moteur à qualifier |
+
+**Restant ouvert :** R16 packed storage (shadow R32, copies et synchronisation, aliasing et durée de vie), handles calculés (programme de handle, réflexion et binding), Task/Mesh compute (publication et consommation réelles). Aucun chemin partiel activé. Pas d'attribution causale à un Title ID sans shader invité ou capture pertinente. Build PS5 maintenu gelé ; aucune relance manuelle TestBench pendant ces reprises, aucune nouvelle preuve de première image, gameplay NS2 ou gain FC27.

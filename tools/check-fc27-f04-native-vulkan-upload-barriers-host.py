@@ -69,6 +69,26 @@ full_astc=astc_barriers("vk_compute_pass_cost.cpp")
 assert full_astc==astc_barriers("vk_compute_pass.cpp")
 partial_astc=astc_barriers("ns2_astc_assemble_layers.inc",True)
 
+def transition_owner(name):
+    src=(base/name).read_text()
+    start=src.index("void TextureCacheRuntime::TransitionImageLayout(")
+    return src[start:src.index("\n}\n",start)+2]
+transition=transition_owner("vk_texture_cache_cost.cpp")
+assert transition==transition_owner("vk_texture_cache.cpp")
+assert transition.index("image.IsInitialized()") < transition.index("scheduler.Record(") < transition.index("image.ExchangeInitialization()")
+def astc_admission(name):
+    text=(base/name).read_text()
+    start=text.index("void ASTCDecoderPass::Assemble(")
+    a=text.index("    scheduler.RequestOutsideRenderPassOperationContext();",start)
+    b=text.index("    for (const VideoCommon::SwizzleParameters& swizzle : swizzles)",a)
+    return text[a:b]
+admission=astc_admission("vk_compute_pass_cost.cpp")
+assert admission==astc_admission("vk_compute_pass.cpp")
+assert admission.index("image.IsInitialized()") < admission.index("scheduler.Record(") < admission.index("image.ExchangeInitialization()")
+header=(base/"vk_texture_cache.h").read_text()
+i=header.index("    [[nodiscard]] bool IsInitialized() const noexcept")
+image_state=header[i:header.index("\n    VkImageView StorageImageView",i)]
+
 cpp=r"""
 #include <algorithm>
 #include <array>
@@ -79,9 +99,12 @@ cpp=r"""
 #include <limits>
 #include <span>
 #include <vector>
+#include <utility>
+#include <new>
 using u32=std::uint32_t;
 using VkBuffer=std::uint64_t;
 using VkImage=std::uint64_t;
+using VkPipeline=std::uint64_t;
 using VkPipelineStageFlags=u32;
 using VkAccessFlags=u32;
 using VkImageAspectFlags=u32;
@@ -102,6 +125,11 @@ constexpr u32 VK_ACCESS_COLOR_ATTACHMENT_READ_BIT=1<<4;
 constexpr u32 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT=1<<5;
 constexpr u32 VK_ACCESS_TRANSFER_WRITE_BIT=1<<6;
 constexpr u32 VK_ACCESS_TRANSFER_READ_BIT=1<<7;
+constexpr u32 VK_ACCESS_NONE=0;
+constexpr u32 VK_ACCESS_MEMORY_READ_BIT=1<<8;
+constexpr u32 VK_ACCESS_MEMORY_WRITE_BIT=1<<9;
+constexpr u32 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT=1<<7;
+constexpr u32 VK_PIPELINE_BIND_POINT_COMPUTE=1;
 constexpr u32 VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT=1<<0;
 constexpr u32 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT=1<<5;
 constexpr u32 VK_PIPELINE_STAGE_TRANSFER_BIT=1<<6;
@@ -132,6 +160,7 @@ namespace vk {
 __STAGES__
 struct CommandBuffer {
     Trace* trace{};
+    void BindPipeline(u32 point,VkPipeline pipeline) {assert(point==VK_PIPELINE_BIND_POINT_COMPUTE && pipeline!=0);}
     void PipelineBarrier(u32 src,u32 dst,u32,
                          const VkImageMemoryBarrier& barrier) {
         assert(trace);
@@ -272,21 +301,79 @@ static void CheckAstc() {
         assert(post.subresourceRange.layerCount==VK_REMAINING_ARRAY_LAYERS);
     }
 }
+struct Image {
+    bool initialized{};
+    VkImage Handle() const {return 91;}
+    VkImageAspectFlags AspectMask() const {return 1;}
+__IMAGE_STATE__
+};
+struct AdmissionScheduler {
+    Trace trace{};
+    bool reject{};
+    unsigned records{};
+    void RequestOutsideRenderPassOperationContext(){}
+    template<class Fn> void Record(Fn fn) {
+        if(reject) throw std::bad_alloc{};
+        trace=Trace{};
+        fn(vk::CommandBuffer{&trace});
+        ++records;
+    }
+};
+struct TextureCacheRuntime {
+    AdmissionScheduler scheduler;
+    void TransitionImageLayout(Image&);
+};
+__TRANSITION__
+static void QueueAstcTransition(Image& image, AdmissionScheduler& scheduler) {
+    const VkPipeline handle=5;
+    const VkPipeline* pipeline=&handle;
+__ASTC_ADMISSION__
+}
+static void CheckLayoutAdmission() {
+    Image plain{};
+    TextureCacheRuntime rt{};
+    rt.scheduler.reject=true;
+    try {rt.TransitionImageLayout(plain); assert(false);} catch(const std::bad_alloc&){}
+    assert(!plain.IsInitialized() && rt.scheduler.records==0);
+    rt.scheduler.reject=false;
+    rt.TransitionImageLayout(plain);
+    assert(plain.IsInitialized() && rt.scheduler.records==1);
+    assert(rt.scheduler.trace.pre.oldLayout==VK_IMAGE_LAYOUT_UNDEFINED);
+    assert(rt.scheduler.trace.pre_dst & VK_PIPELINE_STAGE_TRANSFER_BIT);
+    rt.TransitionImageLayout(plain);
+    assert(rt.scheduler.records==1);
+    Image astc{};
+    AdmissionScheduler sc{};
+    sc.reject=true;
+    try {QueueAstcTransition(astc,sc);assert(false);} catch(const std::bad_alloc&){}
+    assert(!astc.IsInitialized() && sc.records==0);
+    sc.reject=false;
+    QueueAstcTransition(astc,sc);
+    assert(astc.IsInitialized() && sc.trace.pre.oldLayout==VK_IMAGE_LAYOUT_UNDEFINED);
+    sc.reject=true;
+    try {sc.Record([](vk::CommandBuffer){});assert(false);} catch(const std::bad_alloc&){}
+    assert(astc.IsInitialized());
+    sc.reject=false;
+    QueueAstcTransition(astc,sc);
+    assert(sc.trace.pre.oldLayout==VK_IMAGE_LAYOUT_GENERAL);
+}
 int main() {
     Check(false);
     Check(true);
     CheckImageCopy();
     CheckAstc();
+    CheckLayoutAdmission();
     std::puts("F04_NATIVE_VULKAN_UPLOAD_BARRIER_PASS initial=1 reused=1 "
               "mip_layer_range=1 transfer_prior_writes=1 "
                "all_graphics_compute_transfer=1 fragment_vertex_sampling=1 "
-              "image_copy_source_and_destination=1 astc_full_and_layer=1 "
+              "image_copy_source_and_destination=1 astc_full_and_layer=1 layout_admission_retry=1 "
               "scope=source_extracted_host_mock_command_buffer");
 }
 """.replace("__SOURCE__",segment).replace("__STAGES__",stage_defs)\
     .replace("__COPY_ARRAYS__",copy_arrays)\
     .replace("__ASTC_FULL_PRE__",full_astc[0]).replace("__ASTC_FULL_POST__",full_astc[1])\
-    .replace("__ASTC_LAYER_PRE__",partial_astc[0]).replace("__ASTC_LAYER_POST__",partial_astc[1])
+    .replace("__ASTC_LAYER_PRE__",partial_astc[0]).replace("__ASTC_LAYER_POST__",partial_astc[1])\
+    .replace("__IMAGE_STATE__",image_state).replace("__TRANSITION__",transition).replace("__ASTC_ADMISSION__",admission)
 compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")
 assert compiler,"C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="encore-f04-vk-barriers-") as folder:

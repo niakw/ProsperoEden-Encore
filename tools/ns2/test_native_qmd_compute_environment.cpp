@@ -930,6 +930,16 @@ int main() {
                dynamic_pair->image_handles[1].primary_word == 0x40U &&
                dynamic_pair->image_handles[0].secondary_word == 0x10000U &&
                dynamic_pair->image_handles[1].secondary_word == 0U);
+        // A 16-byte multiplier stride must not be interpreted as eight:
+        // the second primary and secondary words are outside this CBUF.
+        auto stride16_info=textured;
+        stride16_info.texture_descriptors[0].size_shift=4;
+        assert(!env.BuildResourcePlan(stride16_info));
+        stride16_info.texture_descriptors[0].count=1;
+        const auto first_stride16=env.BuildResourcePlan(stride16_info);
+        assert(first_stride16 && first_stride16->image_handles.size()==1 &&
+               first_stride16->image_handles[0].primary_word==0x12345000U &&
+               first_stride16->image_handles[0].secondary_word==0x10000U);
         tex.primary_mask = 0x0000ffffU;
         tex.secondary_mask = 0x000000ffU;
         textured.texture_descriptors.clear();

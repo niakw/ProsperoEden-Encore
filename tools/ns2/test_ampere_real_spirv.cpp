@@ -2179,7 +2179,7 @@ static void VerifySharedIndexDynamicTextureHandles() {
     using IR::Opcode;
     using IR::Value;
     for (bool native : {false, true}) {
-        for (u32 mode : {0U, 1U, 2U}) {
+        for (u32 mode : {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U}) {
             ObjectPool<IR::Inst> pool{96};
             IR::Block block{pool};
             IR::Program program{};
@@ -2199,15 +2199,21 @@ static void VerifySharedIndexDynamicTextureHandles() {
                 return Value{&block.back()};
             };
             const Value index = emit(Opcode::GetCbufU32, {Value{2U}, Value{0U}});
-            const Value other = mode == 1
+            const Value other = mode == 1 || mode == 7
                 ? emit(Opcode::GetCbufU32, {Value{2U}, Value{4U}}) : index;
-            const auto table = [&](u32 bank, u32 base, Value i, u32 shift) {
-                const auto scaled = emit(Opcode::ShiftLeftLogical32, {i, Value{shift}});
-                const auto offset = emit(Opcode::IAdd32, {Value{base}, scaled});
+            const auto table = [&](u32 bank, u32 base, Value i, u32 shift, bool multiply) {
+                const auto scaled = multiply
+                    ? (bank == 0 ? emit(Opcode::IMul32,{Value{1U<<shift},i})
+                                 : emit(Opcode::IMul32,{i,Value{1U<<shift}}))
+                    : emit(Opcode::ShiftLeftLogical32, {i, Value{shift}});
+                const auto offset = base ? emit(Opcode::IAdd32, {Value{base}, scaled}) : scaled;
                 return emit(Opcode::GetCbufU32, {Value{bank}, offset});
             };
-            const auto lhs = table(0, 64, index, 3);
-            const auto rhs = table(1, 128, other, mode == 2 ? 4 : 3);
+            const u32 lhs_shift=mode>=4 ? 4U : 3U;
+            const u32 rhs_shift=mode==2 ? 4U : mode==6 ? 5U : lhs_shift;
+            const u32 lhs_base=mode==5 ? 0U : 64U;
+            const auto lhs = table(0, lhs_base, index, lhs_shift, mode>=4);
+            const auto rhs = table(1, 128, other, rhs_shift, mode>=3 && mode!=4);
             const auto handle = emit(Opcode::BitwiseOr32, {lhs, rhs});
             const auto coords = emit(Opcode::CompositeConstructF32x2, {Value{0.5f}, Value{0.5f}});
             const auto sample = [&](Value h) {
@@ -2219,7 +2225,7 @@ static void VerifySharedIndexDynamicTextureHandles() {
                 return &block.back();
             };
             auto* first = sample(handle);
-            if (mode != 0) {
+            if (mode == 1 || mode == 2 || mode == 6 || mode == 7) {
                 bool rejected{};
                 try { Optimization::TexturePass(env, program, host); }
                 catch (const std::exception& e) {
@@ -2243,13 +2249,14 @@ static void VerifySharedIndexDynamicTextureHandles() {
             const auto& pair = program.info.texture_descriptors[binding(first)];
             const auto& single = program.info.texture_descriptors[binding(fixed_sample)];
             Require(pair.has_secondary && pair.secondary_is_dynamic && pair.count > 1 &&
-                    pair.cbuf_index == 0 && pair.cbuf_offset == 64 &&
+                    pair.cbuf_index == 0 && pair.cbuf_offset == lhs_base &&
                     pair.secondary_cbuf_index == 1 && pair.secondary_cbuf_offset == 128 &&
-                    pair.size_shift == 3 && !first->Arg(0).IsEmpty() &&
+                    pair.size_shift == lhs_shift && !first->Arg(0).IsEmpty() &&
                     single.has_secondary && !single.secondary_is_dynamic,
                     "paired dynamic table reflection is incomplete");
-            Require(SecondaryTextureHandleOffset(pair, 16U) == 144 &&
-                    SecondaryTextureHandleOffset(single, 16U) == 128,
+            const u32 byte_offset=2U<<lhs_shift;
+            Require(SecondaryTextureHandleOffset(pair, byte_offset) == 128U+byte_offset &&
+                    SecondaryTextureHandleOffset(single, byte_offset) == 128,
                     "secondary offset helper disagrees with reflected mode");
             Info merged{};
             const auto joined = Optimization::JoinTextureInfo(merged, program.info);
@@ -2259,6 +2266,82 @@ static void VerifySharedIndexDynamicTextureHandles() {
     }
     std::puts("REAL_SHARED_INDEX_TEXTURE_HANDLE_PASS NS1_NS2=1 independent_rejected=1 stride_rejected=1");
 }
+// The byte stride selected by reflection must agree with the IR
+// element calculation for every descriptor family, including a direct
+// multiplied offset with no IADD and a bounded FLO index.
+static void VerifyMultiplicativeTextureStride() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false,true}) {
+        for (u32 mode=0;mode<4;++mode) {
+            ObjectPool<IR::Inst> pool{96};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage=Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment,native};
+            env.texture_type=TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images=128;
+            host.max_descriptor_set_sampled_images=128;
+            host.max_per_stage_descriptor_samplers=128;
+            host.max_descriptor_set_samplers=128;
+            host.max_per_stage_resources=128;
+            const auto emit=[&](Opcode op,std::initializer_list<Value> args) {
+                block.AppendNewInst(op,args);
+                return Value{&block.back()};
+            };
+            const auto raw=emit(Opcode::GetCbufU32,{Value{2U},Value{0U}});
+            const auto idx=mode==2 ? emit(Opcode::FindUMsb32,{raw}) : raw;
+            const u32 shift=(mode&1) ? 5U : 4U;
+            const u32 base=(mode==1 || mode==2) ? 64U : 0U;
+            const auto scaled=(mode&1) ? emit(Opcode::IMul32,{Value{1U<<shift},idx})
+                                       : emit(Opcode::IMul32,{idx,Value{1U<<shift}});
+            const auto offset=base ? emit(Opcode::IAdd32,{Value{base},scaled}) : scaled;
+            const auto handle=emit(Opcode::GetCbufU32,{Value{0U},offset});
+            const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+            const auto mark=[&](TextureType type) {
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(type);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,{handle,coords,Value{},Value{}});
+            const auto* sample=mark(TextureType::Color2D);
+            block.AppendNewInst(Opcode::BindlessImageFetch,{handle,Value{1U},Value{},Value{0U},Value{}});
+            const auto* buffer=mark(TextureType::Buffer);
+            const auto icoords=emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
+            block.AppendNewInst(Opcode::BindlessImageRead,{handle,icoords});
+            const auto* image=mark(TextureType::Color2D);
+            block.AppendNewInst(Opcode::BindlessImageRead,{handle,Value{1U}});
+            const auto* image_buffer=mark(TextureType::Buffer);
+            Optimization::TexturePass(env,program,host);
+            const u32 count=mode==2 ? 32U : (std::min)(128U,1U+(2048U-base-8U)/(1U<<shift));
+            const auto check=[&](const auto& descriptors,const IR::Inst* inst) {
+                if (descriptors.size()!=1) return false;
+                const auto& d=descriptors[0];
+                if (d.cbuf_index!=0 || d.cbuf_offset!=base || d.count!=count ||
+                    d.size_shift!=shift || inst->Arg(0).IsEmpty()) return false;
+                const auto* clamp=inst->Arg(0).TryInstRecursive();
+                if (!clamp || clamp->GetOpcode()!=Opcode::UMin32 ||
+                    !clamp->Arg(1).IsImmediate() || clamp->Arg(1).U32()!=count-1) return false;
+                const auto* element=clamp->Arg(0).TryInstRecursive();
+                return element && element->GetOpcode()==Opcode::ShiftRightLogical32 &&
+                       element->Arg(0).Resolve()==scaled.Resolve() &&
+                       element->Arg(1).IsImmediate() && element->Arg(1).U32()==shift;
+            };
+            Require(check(program.info.texture_descriptors,sample) &&
+                    check(program.info.texture_buffer_descriptors,buffer) &&
+                    check(program.info.image_descriptors,image) &&
+                    check(program.info.image_buffer_descriptors,image_buffer),
+                    "multiplicative handle stride, bound or emitted index differs");
+        }
+    }
+    std::puts("REAL_MULTIPLICATIVE_TEXTURE_STRIDE_PASS NS1_NS2=1 families=4");
+}
+
 
 // A fully folded bindless handle is a raw descriptor value, not a CBUF
 // address. Cover all four descriptor families with the real TexturePass.
@@ -3753,6 +3836,7 @@ int main(int argc,char** argv) {
     VerifyRectSampleTextureQuery();
     VerifyResolvedTextureArrayBudget();
     VerifySharedIndexDynamicTextureHandles();
+    VerifyMultiplicativeTextureStride();
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();
     VerifyRepeatedTextureHandleWords();

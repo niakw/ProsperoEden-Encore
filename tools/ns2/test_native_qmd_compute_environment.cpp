@@ -908,6 +908,25 @@ int main() {
         auto changed_sampler = *dynamic_with_static_sampler;
         changed_sampler.image_handles[1].secondary_word = 0x44U;
         assert(!dynamic_with_static_sampler->SameBufferBindings(changed_sampler));
+        // A compiler-proved shared index advances both words. Exercise the
+        // real QMD capture with different values and the exact 16-byte bound.
+        tex.secondary_is_dynamic = true;
+        tex.size_shift = 3;
+        tex.secondary_cbuf_offset = 4;
+        textured.texture_descriptors.clear();
+        textured.texture_descriptors.push_back(tex);
+        const auto dynamic_pair = env.BuildResourcePlan(textured);
+        assert(dynamic_pair && dynamic_pair->image_handles.size() == 2 &&
+               dynamic_pair->image_handles[0].primary_word == 0x12345000U &&
+               dynamic_pair->image_handles[1].primary_word == 0x40U &&
+               dynamic_pair->image_handles[0].secondary_word == 0x10000U &&
+               dynamic_pair->image_handles[1].secondary_word == 0U);
+        tex.secondary_cbuf_offset = 8; // the second indexed word crosses the CBUF
+        textured.texture_descriptors.clear();
+        textured.texture_descriptors.push_back(tex);
+        assert(!env.BuildResourcePlan(textured));
+        tex.secondary_is_dynamic = false;
+        tex.size_shift = 2;
         tex.count = 1;
         tex.secondary_cbuf_offset = 16; // four-byte word past QMD CBUF
         textured.texture_descriptors.clear();

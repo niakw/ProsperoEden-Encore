@@ -303,10 +303,15 @@ with tempfile.TemporaryDirectory(prefix="encore-gfx-memo-") as temp:
         print("GPU_PER_DRAW_SAMPLER_MEMO_PASS", opt, flush=True)
 
 
-# The shader texture pass permits one dynamic primary table combined with
-# a fixed secondary sampler word. Exercise the actual read_handle lambda in
-# all four Vulkan owners, not a separately implemented address calculation.
+# Exercise the exact secondary-address helper and all six live renderers.
+# Fixed FC27 samplers and same-index dynamic pairs must not be conflated.
 owner_dir = root / "vendor/encore-active/eden/src/video_core/renderer_vulkan"
+gl_owner_dir = owner_dir.parent / "renderer_opengl"
+shader_info = (owner_dir.parent.parent / "shader_recompiler/shader_info.h").read_text()
+helper_start = "template <typename Descriptor, typename Offset>\n[[nodiscard]] constexpr Offset SecondaryTextureHandleOffset("
+assert shader_info.count(helper_start) == 1
+at = shader_info.index(helper_start)
+helper = shader_info[at:shader_info.index("\n}", at) + 2]
 handle_fixture = r"""
 #include <array>
 #include <cassert>
@@ -321,9 +326,13 @@ struct TextureDescriptor {
     u32 cbuf_index{}, cbuf_offset{}, size_shift{}, shift_left{};
     bool has_secondary{};
     u32 secondary_cbuf_index{}, secondary_cbuf_offset{}, secondary_shift_left{};
+    bool secondary_is_dynamic{};
 };
 struct TextureBufferDescriptor : TextureDescriptor {};
+__SECONDARY_OFFSET_HELPER__
 }
+using Shader::TextureDescriptor;
+using Shader::TextureBufferDescriptor;
 struct Buffer {
     GPUVAddr address{};
     bool enabled{true};
@@ -363,6 +372,11 @@ int main() {
         desc.secondary_shift_left = 8;
         for (u32 i = 0; i < 3; ++i)
             assert(read_handle(desc, i) == (0x1000u | ((i + 1) << 1)));
+        desc.secondary_is_dynamic = true;
+        constexpr std::array<u32, 3> samplers{0x10,0x22,0x33};
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == ((samplers[i] << 8) | ((i + 1) << 1)));
+        desc.secondary_is_dynamic = false;
         desc.secondary_cbuf_index = 0;
         desc.secondary_cbuf_offset = 48;
         for (u32 i = 0; i < 3; ++i)
@@ -376,20 +390,23 @@ int main() {
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
-    for kind in ("graphics", "compute"):
-        for suffix in ("", "_cost"):
-            owner = owner_dir / f"vk_{kind}_pipeline{suffix}.cpp"
-            source = owner.read_text()
-            start = source.index("const auto read_handle{[&](const auto& desc, u32 index)")
-            end = source.index("}};", start) + len("}};")
-            handle = source[start:end]
-            binding = "auto* gpu_memory = &memory;" if kind == "graphics" else "auto& gpu_memory = memory;"
-            fixture = handle_fixture.replace("__MEMORY_BINDING__", binding).replace("__READ_HANDLE__", handle)
-            cpp = Path(temp) / f"{kind}{suffix}.cpp"
-            exe = Path(temp) / f"{kind}{suffix}"
-            cpp.write_text(fixture)
-            subprocess.run([compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-                            "-fsanitize=undefined", "-fno-sanitize-recover=all",
-                            str(cpp), "-o", str(exe)], check=True, timeout=45)
-            subprocess.run([str(exe)], check=True, timeout=20)
-            print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=2 cases=18", flush=True)
+    owners = [(owner_dir / f"vk_{kind}_pipeline{suffix}.cpp", kind == "graphics")
+              for kind in ("graphics", "compute") for suffix in ("", "_cost")]
+    owners += [(gl_owner_dir / f"gl_{kind}_pipeline.cpp", True)
+               for kind in ("graphics", "compute")]
+    for owner, pointer in owners:
+        source = owner.read_text()
+        start = source.index("const auto read_handle{[&](const auto& desc, u32 index)")
+        end = source.index("}};", start) + len("}};")
+        handle = source[start:end]
+        binding = "auto* gpu_memory = &memory;" if pointer else "auto& gpu_memory = memory;"
+        fixture = handle_fixture.replace("__SECONDARY_OFFSET_HELPER__", helper).replace(
+            "__MEMORY_BINDING__", binding).replace("__READ_HANDLE__", handle)
+        cpp = Path(temp) / (owner.stem + ".cpp")
+        exe = Path(temp) / owner.stem
+        cpp.write_text(fixture)
+        subprocess.run([compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                        str(cpp), "-o", str(exe)], check=True, timeout=45)
+        subprocess.run([str(exe)], check=True, timeout=20)
+        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=2 cases=24 shared_index=1", flush=True)

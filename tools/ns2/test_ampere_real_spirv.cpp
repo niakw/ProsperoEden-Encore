@@ -2019,6 +2019,94 @@ static void VerifyResolvedTextureArrayBudget() {
     std::puts("REAL_RESOLVED_TEXTURE_ARRAY_BUDGET_PASS");
 }
 
+// Same-index TIC/TSC arrays have one shader-side element. Independent
+// indices or strides must never become a single arbitrary CBUF word.
+static void VerifySharedIndexDynamicTextureHandles() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false, true}) {
+        for (u32 mode : {0U, 1U, 2U}) {
+            ObjectPool<IR::Inst> pool{96};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage = Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment, native};
+            env.texture_type = TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images = 64;
+            host.max_descriptor_set_sampled_images = 64;
+            host.max_per_stage_descriptor_samplers = 64;
+            host.max_descriptor_set_samplers = 64;
+            host.max_per_stage_resources = 64;
+            const auto emit = [&](Opcode op, std::initializer_list<Value> args) {
+                block.AppendNewInst(op, args);
+                return Value{&block.back()};
+            };
+            const Value index = emit(Opcode::GetCbufU32, {Value{2U}, Value{0U}});
+            const Value other = mode == 1
+                ? emit(Opcode::GetCbufU32, {Value{2U}, Value{4U}}) : index;
+            const auto table = [&](u32 bank, u32 base, Value i, u32 shift) {
+                const auto scaled = emit(Opcode::ShiftLeftLogical32, {i, Value{shift}});
+                const auto offset = emit(Opcode::IAdd32, {Value{base}, scaled});
+                return emit(Opcode::GetCbufU32, {Value{bank}, offset});
+            };
+            const auto lhs = table(0, 64, index, 3);
+            const auto rhs = table(1, 128, other, mode == 2 ? 4 : 3);
+            const auto handle = emit(Opcode::BitwiseOr32, {lhs, rhs});
+            const auto coords = emit(Opcode::CompositeConstructF32x2, {Value{0.5f}, Value{0.5f}});
+            const auto sample = [&](Value h) {
+                block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                                    {h, coords, Value{}, Value{}});
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(TextureType::Color2D);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            auto* first = sample(handle);
+            if (mode != 0) {
+                bool rejected{};
+                try { Optimization::TexturePass(env, program, host); }
+                catch (const std::exception& e) {
+                    rejected = std::string(e.what()).find("Independent dynamic texture handle tables")
+                               != std::string::npos;
+                }
+                Require(rejected, "independent TIC/TSC tables must not fall through BFS");
+                continue;
+            }
+            auto* reversed = sample(emit(Opcode::BitwiseOr32, {rhs, lhs}));
+            const auto fixed = emit(Opcode::GetCbufU32, {Value{1U}, Value{128U}});
+            auto* fixed_sample = sample(emit(Opcode::BitwiseOr32, {lhs, fixed}));
+            Optimization::TexturePass(env, program, host);
+            const auto binding = [](const IR::Inst* inst) {
+                return inst->Flags<IR::TextureInstInfo>().descriptor_index.Value();
+            };
+            Require(program.info.texture_descriptors.size() == 2 &&
+                    binding(first) == binding(reversed) &&
+                    binding(first) != binding(fixed_sample),
+                    "shared-index and fixed-sampler descriptors lost their identities");
+            const auto& pair = program.info.texture_descriptors[binding(first)];
+            const auto& single = program.info.texture_descriptors[binding(fixed_sample)];
+            Require(pair.has_secondary && pair.secondary_is_dynamic && pair.count > 1 &&
+                    pair.cbuf_index == 0 && pair.cbuf_offset == 64 &&
+                    pair.secondary_cbuf_index == 1 && pair.secondary_cbuf_offset == 128 &&
+                    pair.size_shift == 3 && !first->Arg(0).IsEmpty() &&
+                    single.has_secondary && !single.secondary_is_dynamic,
+                    "paired dynamic table reflection is incomplete");
+            Require(SecondaryTextureHandleOffset(pair, 16U) == 144 &&
+                    SecondaryTextureHandleOffset(single, 16U) == 128,
+                    "secondary offset helper disagrees with reflected mode");
+            Info merged{};
+            const auto joined = Optimization::JoinTextureInfo(merged, program.info);
+            Require(joined.textures.size() == 2 && merged.texture_descriptors.size() == 2,
+                    "dual vertex reflection merged a dynamic and static secondary");
+        }
+    }
+    std::puts("REAL_SHARED_INDEX_TEXTURE_HANDLE_PASS NS1_NS2=1 independent_rejected=1 stride_rejected=1");
+}
+
 // Exercise the real SPIR-V emitter on a runtime floating-point input.
 // Both the normal Vulkan profile and the historical clamp-workaround profile
 // must use numeric min/max (single NaN selects the numeric operand).
@@ -2316,6 +2404,7 @@ int main(int argc,char** argv) {
     VerifyNativeLocalLayout();
     VerifyRectSampleTextureQuery();
     VerifyResolvedTextureArrayBudget();
+    VerifySharedIndexDynamicTextureHandles();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);

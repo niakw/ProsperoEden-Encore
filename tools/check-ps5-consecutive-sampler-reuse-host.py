@@ -322,6 +322,7 @@ handle_fixture = r"""
 #include <cstdint>
 #include <type_traits>
 using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 using GPUVAddr = std::uint64_t;
 #define ASSERT(x) assert(x)
 namespace Shader {
@@ -411,6 +412,15 @@ int main() {
         for (u32 i = 0; i < 3; ++i)
             assert(read_handle(desc, i) == (((i + 1) & 1U) << 1));
         desc.primary_mask = ~0U;
+        desc.shift_left = Shader::TEXTURE_HANDLE_RIGHT_SHIFT | 1U;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == ((i + 1) >> 1));
+        desc.has_secondary = true;
+        desc.secondary_mask = ~0U;
+        desc.secondary_shift_left = Shader::TEXTURE_HANDLE_RIGHT_SHIFT | 2U;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == (((i + 1) >> 1) | (0x44U >> 2)));
+        desc.has_secondary = false;
         desc.shift_left = 0;
         desc.cbuf_index = Shader::IMMEDIATE_HANDLE_CBUF_INDEX;
         for (const u32 raw : std::array<u32, 3>{0U, 0x12345003U, 0xffffffffU}) {
@@ -431,6 +441,11 @@ int main() {
         desc.literal_bits = 0x120003U;
         for (u32 i = 0; i < 3; ++i)
             assert(read_handle(desc, i) == (0x120003U | (((i + 1) & 1U) << 4)));
+        desc.primary_mask = ~0U;
+        desc.literal_bits = 0x120000U;
+        desc.shift_left = Shader::TEXTURE_HANDLE_RIGHT_SHIFT | 1U;
+        for (u32 i = 0; i < 3; ++i)
+            assert(read_handle(desc, i) == (0x120000U | ((i + 1) >> 1)));
     };
     verify_storage(Shader::ImageDescriptor{});
     verify_storage(Shader::ImageBufferDescriptor{});
@@ -440,15 +455,22 @@ int main() {
                                          0xffffU,0xfff00000U,0x80000000U,~0U};
     constexpr std::array<u32, 8> shifts{0,1,4,16,30,31,32,63};
     for (u32 word : values) for (u32 mask : masks)
-        for (u32 first : shifts) for (u32 second : shifts) {
+        for (u32 first : shifts) for (u32 second : shifts)
+        for (bool right_first : {false,true}) for (bool right_second : {false,true}) {
             u32 stored_mask = ~0U, stored_shift = 0;
-            Shader::AppendTextureHandleShift(stored_mask, stored_shift, first);
+            Shader::AppendTextureHandleShift(stored_mask, stored_shift, first, right_first);
             Shader::AppendTextureHandleMask(stored_mask, stored_shift, mask);
-            Shader::AppendTextureHandleShift(stored_mask, stored_shift, second);
-            const u32 a = first < 32 ? word << first : 0U;
-            const u32 b = second < 32 ? (a & mask) << second : 0U;
+            Shader::AppendTextureHandleShift(stored_mask, stored_shift, second, right_second);
+            const u32 a = first < 32 ? (right_first ? word >> first : word << first) : 0U;
+            const u32 b = second < 32
+                ? (right_second ? (a & mask) >> second : (a & mask) << second) : 0U;
             assert(Shader::TransformTextureHandleWord(word, stored_mask, stored_shift) == b);
+            assert(Shader::TransformTextureHandleWordWide(word, stored_mask, stored_shift) == b);
         }
+    assert(!Shader::ValidTextureHandleShift(32));
+    assert(!Shader::ValidTextureHandleShift(Shader::TEXTURE_HANDLE_RIGHT_SHIFT));
+    assert(!Shader::ValidTextureHandleShift(Shader::TEXTURE_HANDLE_RIGHT_SHIFT | 32U));
+    assert(Shader::TransformTextureHandleWordWide(3U,~0U,31U) > 0xffffffffU);
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
@@ -472,4 +494,4 @@ with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         str(cpp), "-o", str(exe)], check=True, timeout=45)
         subprocess.run([str(exe)], check=True, timeout=20)
-        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=4 affine=1 shared_index=1 immediate=1 literal_bits=1", flush=True)
+        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=4 affine=1 shared_index=1 immediate=1 literal_bits=1 right_shift=1", flush=True)

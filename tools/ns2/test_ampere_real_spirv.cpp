@@ -1526,9 +1526,71 @@ static void VerifyConstantFoldImmediates() {
     std::puts("REAL_GUEST_CONSTANT_FOLD_IMMEDIATES_PASS");
 }
 
+// Rectangular normalization must query the same final descriptor and element
+// as its sample, including after a preceding unrelated binding.
+static void VerifyRectSampleTextureQuery() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    ObjectPool<IR::Inst> pool{64};
+    IR::Block block{pool};
+    IR::Program program{};
+    program.stage = Stage::Fragment;
+    program.blocks.push_back(&block);
+    program.post_order_blocks.push_back(&block);
+    SyntheticSource env{Stage::Fragment};
+    env.texture_type = TextureType::Color2DRect;
+    HostTranslateInfo host{};
+    host.max_per_stage_descriptor_sampled_images = 32;
+    host.max_per_stage_descriptor_samplers = 32;
+    host.max_descriptor_set_sampled_images = 32;
+    host.max_descriptor_set_samplers = 32;
+    host.max_per_stage_resources = 32;
+    block.AppendNewInst(Opcode::CompositeConstructF32x2, {Value{0.5f}, Value{0.5f}});
+    const Value coords{&block.back()};
+    const auto sample = [&](Opcode op, Value handle) {
+        block.AppendNewInst(op, {handle, coords, Value{}, Value{}});
+        IR::TextureInstInfo flags{};
+        flags.type.Assign(TextureType::Color2D);
+        block.back().SetFlags(flags);
+        return &block.back();
+    };
+    auto* first = sample(Opcode::BoundImageSampleImplicitLod, Value{0U});
+    auto* second = sample(Opcode::BoundImageSampleImplicitLod, Value{16U});
+    block.AppendNewInst(Opcode::ShiftLeftLogical32, {Value{2U}, Value{3U}});
+    const Value offset{&block.back()};
+    block.AppendNewInst(Opcode::IAdd32, {Value{64U}, offset});
+    const Value dynamic_offset{&block.back()};
+    block.AppendNewInst(Opcode::GetCbufU32, {Value{0U}, dynamic_offset});
+    auto* third = sample(Opcode::BindlessImageSampleImplicitLod, Value{&block.back()});
+    Optimization::TexturePass(env, program, host);
+    Require(program.info.texture_descriptors.size() == 3 &&
+            program.info.texture_descriptors[2].count > 1,
+            "rect test did not produce three descriptors including an array");
+    std::array<IR::Inst*, 3> samples{first, second, third};
+    std::array<u32, 3> queries{};
+    for (IR::Inst& inst : block.Instructions()) {
+        if (inst.GetOpcode() != Opcode::ImageQueryDimensions) continue;
+        const u32 index = inst.Flags<IR::TextureInstInfo>().descriptor_index.Value();
+        Require(index < samples.size(), "rect query has invalid descriptor");
+        ++queries[index];
+        const auto element = samples[index]->Arg(0);
+        if (element.IsEmpty()) {
+            Require(inst.Arg(0).IsImmediate() && inst.Arg(0).U32() == 0,
+                    "rect singleton query index is not zero");
+        } else {
+            Require(inst.Arg(0) == element, "rect array query selected a different element");
+        }
+    }
+    Require(queries == std::array<u32, 3>{1, 1, 1} && !third->Arg(0).IsEmpty(),
+            "rect queries do not match all final sample bindings");
+    std::puts("REAL_RECT_TEXTURE_QUERY_BINDING_PASS");
+}
+
 int main(int argc,char** argv) {
     Require(argc==2,"missing output prefix");
     VerifyConstantFoldImmediates();
+    VerifyRectSampleTextureQuery();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);

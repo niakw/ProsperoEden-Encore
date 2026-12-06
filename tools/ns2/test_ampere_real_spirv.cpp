@@ -15,6 +15,8 @@
 #define CANNOT_EXPLICITLY_INSTANTIATE
 #include "common/settings.h"
 #include "shader_recompiler/frontend/ampere/renderer_spirv_bridge.h"
+#include "shader_recompiler/frontend/ampere/lower_bridge.h"
+#include "shader_recompiler/frontend/maxwell/translate/impl/impl.h"
 #include "shader_recompiler/frontend/ampere/native_qmd_compute_environment.h"
 #include "shader_recompiler/frontend/ampere/native_indirect_cbuf.h"
 #include "shader_recompiler/frontend/ampere/native_atomic_span.h"
@@ -35,7 +37,9 @@ static void Require(bool ok, const char* why) {
     if (!ok) { std::fprintf(stderr, "NS2 SPIR-V: %s\n", why); std::exit(1); }
 }
 struct SyntheticSource final : Shader::Environment {
-    explicit SyntheticSource(Shader::Stage stage_=Shader::Stage::VertexB) { stage=stage_; start_address=0; }
+    explicit SyntheticSource(Shader::Stage stage_=Shader::Stage::VertexB, bool native=false) {
+        stage=stage_; start_address=0; has_native_instructions=native;
+    }
     u64 ReadInstruction(u32) override { std::abort(); }
     u32 ReadCbufValue(u32,u32) override { return 0; }
     Shader::TextureType texture_type{};
@@ -1770,12 +1774,138 @@ static void VerifyNumericFloatClamp() {
     std::puts("REAL_NUMERIC_FLOAT_CLAMP_PASS");
 }
 
+// Exercise the real reviewed Ampere lowerer and Maxwell LDG decoder,
+// then the storage conversion, reflection and SPIR-V barrier/SSBO owners.
+static void VerifyNativeCoherentLoads() {
+    using namespace Shader;
+    using IR::Opcode;
+    struct Case { u32 control; u32 address; bool coherent; };
+    for (const auto& test : std::array<Case,3>{{
+            {0x081e8900U,255U,false}, {0x081ee900U,255U,true},
+            {0x0c1ebd00U,2U,true}}}) {
+        std::vector<u8> code;
+        Emit(code,(7U<<12)|0x981U|(4U<<16)|(test.address<<24),2U,test.control,0x000fe200U);
+        Emit(code,(7U<<12)|0x94dU,0,7U<<23,0x000fea00U);
+        const auto lowered = LowerReviewedToMaxwell(code);
+        Require(lowered.Ready(), "reviewed scoped LDG failed to lower");
+        u32 loads{};
+        for (u64 word : lowered.maxwell_instructions) {
+            if ((word >> 52) != 0xeedU) continue;
+            ++loads;
+            Require(((word >> 46) & 3U) == unsigned(test.coherent),
+                    "Ampere load lost its cache/coherence mode");
+            for (bool native : {false,true}) {
+                ObjectPool<IR::Inst> pool{32};
+                IR::Block block{pool};
+                SyntheticSource env{Stage::Compute,native};
+                Maxwell::TranslatorVisitor translator{env,block};
+                translator.LDG(word);
+                u32 decoded{};
+                for (auto& inst : block.Instructions()) {
+                    if (inst.GetOpcode() != Opcode::LoadGlobal32 &&
+                        inst.GetOpcode() != Opcode::LoadGlobal128) continue;
+                    ++decoded;
+                    Require((inst.Flags<u32>() & 1U) == unsigned(native && test.coherent),
+                            "Maxwell LDG decoder lost the native-only flag");
+                }
+                Require(decoded == 1, "LDG decoder did not emit one global load");
+            }
+        }
+        Require(loads == 1, "reviewed lowering did not emit one LDG");
+    }
+    for (bool coherent : {false,true}) {
+        ObjectPool<IR::Inst> pool{64};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.stage = Stage::Compute;
+        program.workgroup_size = {1,1,1};
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        auto& node = program.syntax_list.emplace_back();
+        node.type = IR::AbstractSyntaxNode::Type::Block;
+        node.data.block = &block;
+        program.syntax_list.emplace_back().type = IR::AbstractSyntaxNode::Type::Return;
+        IR::IREmitter ir{block};
+        const auto lo = ir.GetCbuf(ir.Imm32(0),ir.Imm32(0x100));
+        const auto hi = ir.GetCbuf(ir.Imm32(0),ir.Imm32(0x104));
+        const auto ptr = ir.PackUint2x32(ir.CompositeConstruct(lo,hi));
+        const auto load = ir.LoadGlobal32(ptr,coherent);
+        ir.Barrier();
+        ir.WriteGlobal32(ir.IAdd(ptr,ir.Imm64(4)),load);
+        HostTranslateInfo host{};
+        host.min_ssbo_alignment = 64;
+        Optimization::GlobalMemoryToStorageBufferPass(program,host);
+        Optimization::IdentityRemovalPass(program);
+        Optimization::DeadCodeEliminationPass(program);
+        u32 rewritten{};
+        for (auto& inst : block.Instructions()) {
+            if (inst.GetOpcode() == Opcode::LoadStorage32) {
+                ++rewritten;
+                Require((inst.Flags<u32>() & 1U) == unsigned(coherent),
+                        "SSBO conversion discarded load coherence");
+            }
+        }
+        Require(rewritten == 1 && program.info.storage_buffers_descriptors.size() == 1,
+                "test did not exercise tracked global-to-storage conversion");
+        SyntheticSource env{Stage::Compute};
+        Optimization::CollectShaderInfoPass(env,program);
+        Require(program.info.requires_coherent_global_memory == coherent,
+                "shader reflection discarded load coherence");
+        Info merged{};
+        const auto map = Optimization::JoinStorageInfo(merged,program.info);
+        Require(map.size() == 1 && merged.requires_coherent_global_memory == coherent,
+                "merged shader reflection discarded load coherence");
+        Profile profile{};
+        profile.supported_spirv = 0x00010500;
+        profile.unified_descriptor_binding = true;
+        profile.support_descriptor_aliasing = true;
+        Backend::Bindings bindings{};
+        const auto words = Backend::SPIRV::EmitSPIRV(profile,RuntimeInfo{},program,bindings);
+        Require(words.size() > 5 && words[0] == 0x07230203U, "coherent LDG module missing");
+        bool decorated{};
+        u32 semantics_id{};
+        std::vector<std::pair<u32,u32>> constants;
+        for (size_t i=5;i<words.size();) {
+            const u32 n=words[i]>>16;
+            Require(n && n<=words.size()-i,"malformed coherent LDG module");
+            const auto op=static_cast<spv::Op>(words[i]&0xffffU);
+            if (op==spv::Op::OpMemberDecorate && n>=4)
+                decorated |= words[i+3]==static_cast<u32>(spv::Decoration::Coherent);
+            if (op==spv::Op::OpConstant && n==4)
+                constants.emplace_back(words[i+2],words[i+3]);
+            if (op==spv::Op::OpControlBarrier && n==4)
+                semantics_id=words[i+3];
+            i+=n;
+        }
+        const auto semantic=std::find_if(constants.begin(),constants.end(),
+            [semantics_id](const auto& c){return c.first==semantics_id;});
+        Require(semantics_id!=0 && semantic!=constants.end(),"control barrier semantics missing");
+        const auto uniform=static_cast<u32>(spv::MemorySemanticsMask::UniformMemory);
+        Require(decorated==coherent && bool(semantic->second & uniform)==coherent,
+                "SPIR-V SSBO/barrier coherence differs from guest load");
+    }
+    // Untracked addresses also retain the flag for the existing global helper.
+    ObjectPool<IR::Inst> pool{8};
+    IR::Block block{pool};
+    IR::Program program{};
+    program.stage=Stage::Compute;
+    program.post_order_blocks.push_back(&block);
+    IR::IREmitter ir{block};
+    static_cast<void>(ir.LoadGlobal32(ir.Imm64(0x1000),true));
+    SyntheticSource env{Stage::Compute};
+    Optimization::CollectShaderInfoPass(env,program);
+    Require(program.info.requires_coherent_global_memory && program.info.uses_global_memory,
+            "untracked global load lost coherence");
+    std::puts("REAL_NATIVE_LDG_COHERENCE_PASS");
+}
+
 int main(int argc,char** argv) {
     Require(argc==2,"missing output prefix");
     VerifyConstantFoldImmediates();
     VerifyPredicateMaskSMax();
     VerifyGatherPtp(argv[1]);
     VerifyNumericFloatClamp();
+    VerifyNativeCoherentLoads();
     VerifyRectSampleTextureQuery();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();

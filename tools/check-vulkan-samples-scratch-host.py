@@ -11,7 +11,7 @@ source_path=ROOT/'vendor/encore-active/eden/src/video_core/renderer_vulkan/vulka
 source_bytes=source_path.read_bytes()
 source=source_bytes.decode()
 # Seal the active multi-window owner and its exact reviewed predecessor.
-assert query_blob(source)=='66232e104457b1450bd764174cf1e6c63b3ff3b1'
+assert query_blob(source)=='4bccce533165922e51d1eb3acf178cf83ab47c70'
 assert query_blob(strip_reviewed_samples_ranges(source))=='d6774e83bcbc75b67d296c31ac291d16cfe0c147'
 # Compare the current range resolver and current metadata producer with
 # and without the reviewed scratch-vector reuse, not obsolete offsets.
@@ -48,6 +48,7 @@ cpp=r'''
 #include <cstring>
 #include <deque>
 #include <new>
+#include <optional>
 #include <functional>
 #include <span>
 #include "video_core/query_cache/samples_query_resolve.h"
@@ -68,8 +69,21 @@ struct Device{unsigned id{};unsigned GetDriverID()const{return id;}};
 using VkBuffer=DAddr;using VkQueryPool=DAddr;
 constexpr unsigned VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER=1,VK_ACCESS_TRANSFER_WRITE_BIT=2,VK_ACCESS_TRANSFER_READ_BIT=4,VK_QUEUE_FAMILY_IGNORED=~0u,VK_QUERY_RESULT_WAIT_BIT=8,VK_QUERY_RESULT_64_BIT=16,VK_PIPELINE_STAGE_TRANSFER_BIT=32;
 struct VkBufferMemoryBarrier{unsigned sType;const void* pNext;unsigned srcAccessMask,dstAccessMask,srcQueueFamilyIndex,dstQueueFamilyIndex;VkBuffer buffer;size_t offset,size;};
-namespace vk {struct CommandBuffer{void CopyQueryPoolResults(VkQueryPool,u32,u32,VkBuffer,size_t,size_t,unsigned){} void PipelineBarrier(unsigned,unsigned,unsigned,const VkBufferMemoryBarrier&){} };}
-struct Scheduler{void RequestOutsideRenderPassOperationContext(){} template<class F> void Record(F&& f){f(vk::CommandBuffer{});}};
+struct CopyRecord { VkQueryPool pool;u32 start,count;VkBuffer buffer;size_t offset,stride;unsigned flags; };
+struct CopyTrace { std::array<CopyRecord,1024> copies{};size_t count{},barriers{}; };
+namespace vk {struct CommandBuffer{
+    CopyTrace* trace;
+    void CopyQueryPoolResults(VkQueryPool pool,u32 start,u32 count,VkBuffer buffer,size_t offset,size_t stride,unsigned flags){
+        assert(trace->count<trace->copies.size());trace->copies[trace->count++]={pool,start,count,buffer,offset,stride,flags};
+    }
+    void PipelineBarrier(unsigned src,unsigned dst,unsigned,const VkBufferMemoryBarrier& barrier){
+        assert(src==VK_PIPELINE_STAGE_TRANSFER_BIT && dst==VK_PIPELINE_STAGE_TRANSFER_BIT);
+        const auto& copy=trace->copies.at(trace->barriers++);
+        assert(barrier.buffer==copy.buffer && barrier.offset==copy.offset && barrier.size==copy.count*copy.stride);
+        assert(barrier.srcAccessMask==VK_ACCESS_TRANSFER_WRITE_BIT && barrier.dstAccessMask==VK_ACCESS_TRANSFER_READ_BIT);
+    }
+};}
+struct Scheduler{CopyTrace trace;void RequestOutsideRenderPassOperationContext(){} template<class F> void Record(F&& f){f(vk::CommandBuffer{&trace});}};
 struct SamplesQueryBank{static constexpr size_t QUERY_SIZE=8;VkQueryPool GetInnerPool()const{return 100;}};
 struct ScanPass{void Run(DAddr,DAddr,DAddr,size_t,size_t,bool){}};
 struct Rasterizer{void SyncOperation(std::function<void()> f){f();}};
@@ -105,7 +119,7 @@ struct State{
             for(size_t j=0;j<width;++j){const size_t i=at+j;queries.push_back({j+1,at%8,at%64,0x10000+i*8,unsigned(i%11==0?VideoCommon::IsInvalidated:i%13==0?VideoCommon::IsRewritten:0)});pending_sync.push_back(i);}
             at+=width;if(at<n)reset_boundaries.push_back(at);
         }
-        runtime.count=0;
+        runtime.count=0;scheduler.trace.count=0;scheduler.trace.barriers=0;
     }
 };
 struct Before:State{ BEFORE };
@@ -128,6 +142,26 @@ void Expected(const After& a){
         }
         at=end;
     }
+    const auto& trace=a.scheduler.trace;
+    assert(trace.count==trace.barriers);
+    size_t cursor=0;
+    for(size_t c=0;c<trace.count;++c){
+        const auto& copy=trace.copies[c];
+        assert(copy.offset==cursor*8 && copy.stride==8 && copy.count>0);
+        assert(copy.flags==(VK_QUERY_RESULT_WAIT_BIT|VK_QUERY_RESULT_64_BIT));
+        for(size_t i=0;i<copy.count;++i){
+            size_t first=cursor;
+            while(a.queries[first].size_slots!=1)--first;
+            assert(copy.start+i==a.queries[first].start_slot+cursor-first);
+            ++cursor;
+        }
+        if(c){
+            const auto& prev=trace.copies[c-1];
+            assert(prev.pool!=copy.pool || prev.start+prev.count!=copy.start ||
+                   prev.offset+prev.count*prev.stride!=copy.offset);
+        }
+    }
+    assert(cursor==a.queries.size());
     assert(a.runtime.count==(scanned?2u:1u));
     for(size_t i=0;i<a.runtime.count;++i)assert(cursors[i]==a.runtime.outputs[i].values.size());
 }
@@ -154,6 +188,8 @@ int main(){
         old.Fill(64,false);now.Fill(64,false);old.device.id=now.device.id=driver;old.StageMetadata();now.StageMetadata();old.SyncWrites();now.SyncWrites();Equal(old,now);assert(now.runtime.count==0);
         old.device.id=now.device.id=0;
     }
+    now.Fill(32,false);now.StageMetadata();now.SyncWrites();Expected(now);
+    assert(now.scheduler.trace.count==1 && now.scheduler.trace.copies[0].count==32);
     now.Fill(512,true);allocations=0;now.StageMetadata();now.SyncWrites();assert(allocations==0);Expected(now);
     std::printf("SAMPLES_SCRATCH_PASS batches=128 allocations=%u->%u metadata_order_flags=identical empty_repeat_overwrite_excluded_drivers=preserved ASan_UBSan=1\n",old_alloc,new_alloc);
 }

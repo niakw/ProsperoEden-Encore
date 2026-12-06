@@ -25,7 +25,8 @@ assert "LoadLocal(*this, sub_word_offset, offset, static_cast<u32>(i * 4))" in l
 assert "ir.IAdd(offset, ir.Imm32(i * 4))" not in ldl
 stl=active.split("void TranslatorVisitor::STL(u64 insn) {",1)[1].split("\nvoid TranslatorVisitor::STS(",1)[0]
 assert stl.count("WriteLocal(*this,")==4
-assert "WriteLocal(*this, ir.IAdd(word_offset, ir.Imm32(i)), offset, X(reg + i)," in stl
+assert "WriteLocal(*this, ir.IAdd(word_offset, ir.Imm32(i)), offset," in stl
+assert "(env.HasNativeInstructions() && reg == IR::Reg::RZ) ? src : X(reg + i)" in stl
 assert "ir.IAdd(offset, ir.Imm32(i * 4))" not in stl
 assert "ir.WriteLocal(" not in stl and "ir.LoadLocal(" not in stl
 assert 'list(REMOVE_ITEM eden_shader_sources "frontend/maxwell/translate/impl/load_store_local_shared.cpp")' in cmake

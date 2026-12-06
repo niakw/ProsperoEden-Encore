@@ -324,6 +324,32 @@ int main() {
     // base register without guaranteeing contiguous physical operands.
     Instruction straddles_atomic{{0x3a8U | (4U<<16) | (248U<<24),240U,0x001ee100U,0U}};
     assert(NativeVectorCrossesScratch(straddles_atomic,249));
+    // Wide local spills preserve one instruction, including an overlapping
+    // address/destination and the original signed 24-bit displacement.
+    for (bool store : {false,true}) {
+        for (u32 data : {32U,248U}) {
+            Instruction local{{(store ? 0x387U : 0x983U) | (7U<<12) |
+                                ((store ? 0U : data)<<16) | (32U<<24),
+                                (store ? data : 0U) | (0xfffff0U<<8),
+                                store ? 0x00100c00U : 0x00300c00U,0U}};
+            const auto lowered = LowerToMaxwell(std::array{UniformMarker,local,Exit},{},true);
+            assert(lowered);
+            u32 count{};
+            for (u64 word : lowered.instructions) {
+                if ((word & 0xfff0000000000000ULL) !=
+                    (store ? 0xef50000000000000ULL : 0xef40000000000000ULL)) continue;
+                ++count;
+                assert(((word>>48)&7U)==6 && ((word>>20)&0xffffffU)==0xfffff0U);
+                assert((word&3U)==0 && ((word&255U)+4U)<=248U);
+                assert(((word>>8)&255U)==32U);
+            }
+            assert(count==1);
+        }
+    }
+    Instruction bad_local{{0x983U|(7U<<12)|(33U<<16)|(32U<<24),
+                           0U,0x00100c00U,0U}};
+    assert(!LowerToMaxwell(std::array{UniformMarker,bad_local,Exit},{},true));
+    std::puts("P2_4_AMPERE_LOCAL_B128_PASS");
     std::puts("P2_4_AMPERE_REGISTER_PRESSURE_PASS high_gpr=19 opcode_families "
               "atomic_global_gpr=1 reduction_signed_offsets=1 reduction_high_gpr=1 "
               "uniform_u62_refused=1 ns1_unchanged=1");

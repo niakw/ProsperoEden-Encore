@@ -83,6 +83,7 @@ def main():
         "frontend/maxwell/translate/impl/integer_shift_right.cpp",
         "frontend/maxwell/translate/impl/floating_point_multi_function.cpp",
         "frontend/maxwell/translate/impl/load_store_memory.cpp",
+        "frontend/maxwell/translate/impl/load_store_local_shared.cpp",
         "backend/spirv/emit_spirv_floating_point.cpp",
         "ir_opt/global_memory_to_storage_buffer_pass.cpp",
         "frontend/maxwell/translate/impl/internal_stage_buffer_entry_read.cpp",

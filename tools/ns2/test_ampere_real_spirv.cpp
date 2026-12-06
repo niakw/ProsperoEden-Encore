@@ -50,7 +50,10 @@ struct SyntheticSource final : Shader::Environment {
     bool IsTexturePixelFormatInteger(u32) override { return false; }
     u32 ReadViewportTransformState() override { return 0; }
     u32 TextureBoundBuffer() const override { return 0; }
-    u32 LocalMemorySize() const override { return 0; }
+    u32 local_size{};
+    u32 local_high_size{};
+    u32 LocalMemorySize() const override { return local_size; }
+    u32 LocalMemoryHighSize() const override { return local_high_size; }
     u32 SharedMemorySize() const override { return 0; }
     std::array<u32,3> WorkgroupSize() const override {
         return stage == Shader::Stage::Compute ?
@@ -2152,6 +2155,50 @@ static void VerifyNativeCoherentLoads() {
     std::puts("REAL_NATIVE_LDG_COHERENCE_PASS");
 }
 
+void VerifyNativeLocalLayout() {
+    using namespace Shader;
+    // Real LDL translator, not an arithmetic model. QMD3 high memory
+    // precedes the low region; ordinary Maxwell keeps its linear layout.
+    struct Case { bool native; u32 high, address, expected; };
+    for (const Case c : {Case{true,32,0xffffe0,0}, Case{true,32,0,8},
+                         Case{true,32,0xfffffc,7}, Case{false,32,0,0}}) {
+        ObjectPool<IR::Inst> pool{32};
+        IR::Block block{pool};
+        SyntheticSource env{Stage::Compute,c.native};
+        env.local_size=96;
+        env.local_high_size=c.high;
+        Maxwell::TranslatorVisitor translator{env,block};
+        translator.LDL((4ULL<<48)|(u64{c.address}<<20)|(255ULL<<8)|4ULL);
+        u32 loads{};
+        for (auto& inst : block.Instructions()) {
+            if (inst.GetOpcode()!=IR::Opcode::LoadLocal) continue;
+            ++loads;
+            Require(inst.Arg(0).IsImmediate() && inst.Arg(0).U32()==c.expected,
+                    "local high/low address did not reach actual LDL IR");
+        }
+        Require(loads==1,"native local read was not emitted");
+    }
+    for (bool store : {false,true}) {
+        ObjectPool<IR::Inst> pool{128};
+        IR::Block block{pool};
+        SyntheticSource env{Stage::Compute,true};
+        env.local_size=96;
+        env.local_high_size=32;
+        Maxwell::TranslatorVisitor translator{env,block};
+        const u64 word=(6ULL<<48)|(255ULL<<8)|(store ? 255ULL : 4ULL);
+        if (store) translator.STL(word); else translator.LDL(word);
+        u32 count{};
+        for (auto& inst : block.Instructions()) {
+            if (inst.GetOpcode()!=(store ? IR::Opcode::WriteLocal : IR::Opcode::LoadLocal)) continue;
+            ++count;
+            if (store) Require(inst.Arg(1).IsImmediate() && inst.Arg(1).U32()==0,
+                               "native wide RZ store must write four zero words");
+        }
+        Require(count==4,"wide local access lost a word");
+    }
+    std::puts("REAL_NATIVE_LOCAL_LAYOUT_PASS");
+}
+
 int main(int argc,char** argv) {
     Require(argc==2,"missing output prefix");
     VerifyConstantFoldImmediates();
@@ -2160,6 +2207,7 @@ int main(int argc,char** argv) {
     VerifyNumericFloatClamp();
     VerifyNativeTanh();
     VerifyNativeCoherentLoads();
+    VerifyNativeLocalLayout();
     VerifyRectSampleTextureQuery();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
@@ -2273,6 +2321,8 @@ int main(int argc,char** argv) {
     native_qmd[8]=0x80;
     native_qmd[12]=3; native_qmd[13]=4; native_qmd[14]=5;
     native_qmd[17]=16U; // STS-backed LDC fixture needs real workgroup memory
+    native_qmd[23]=64U;
+    native_qmd[50]=32U;
     native_qmd[18]=0x30U | (2U<<16);
     native_qmd[19]=4U | (8U<<16);
     native_qmd[20]=1U; // Enabled CBUF0.
@@ -2297,7 +2347,9 @@ int main(int argc,char** argv) {
         header,code,static_cast<u32>(Shader::Stage::Compute));
     auto qmd_compiler_env=NativeMaxwellEnvironment::CreateComputeOwned(
         std::move(native_qmd_context),std::move(qmd_image));
-    Require(bool(qmd_compiler_env) && qmd_compiler_env->StartAddress()==0x50,
+    Require(bool(qmd_compiler_env) && qmd_compiler_env->StartAddress()==0x50 &&
+            qmd_compiler_env->LocalMemorySize()==96 &&
+            qmd_compiler_env->LocalMemoryHighSize()==32,
             "native QMD environment did not enter compiler CFG");
     const auto real_qmd_spirv=CompileReviewedNativeComputeSpirv(
         *qmd_compiler_env,host,profile,Shader::RuntimeInfo{});

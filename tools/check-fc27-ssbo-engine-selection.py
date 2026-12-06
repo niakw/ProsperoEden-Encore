@@ -9,6 +9,7 @@ from pathlib import Path
 import hashlib
 import subprocess
 import shutil
+import tempfile
 
 ROOT=Path(__file__).resolve().parents[1]
 V=ROOT/"vendor"
@@ -212,6 +213,9 @@ assert "NVN storage fallback exceeds device capacity" in translate.read_text()
 layout=(V/"encore-active/eden/src/video_core/renderer_vulkan/pipeline_helper.h").read_text()
 assert "device->GetMaxPerStageDescriptorStorageBuffers()" in layout
 assert "stage_storage > set_limit - storage_descriptors" in layout
+assert "device->GetMaxPerStageDescriptorUniformBuffers()" in layout
+assert "device->GetMaxPerStageDescriptorStorageImages()" in layout
+assert "device->GetMaxPerStageResources()" in layout
 
 assert "inst.SetArg(0, IR::Value{bindings[binding.U32()]});" in source
 assert "flags.descriptor_index.Assign(remap(indices, flags.descriptor_index));" in texture.read_text()
@@ -238,6 +242,67 @@ assert vector_exact(True,False,0,16,16)
 # Compile the two real maintained translation units against the selected headers.
 compiler=shutil.which("clang++-18") or shutil.which("clang++")
 assert compiler,"Clang required for GPU-53 syntax proof"
+
+# Execute the actual maintained Add overload, with synthetic Vulkan limits
+# and a recording sink instead of real Vulkan layout allocation.
+layout_begin=layout.index("    void Add(const Shader::Info& info, VkShaderStageFlags stage) {")
+layout_end=layout.index("\nprivate:",layout_begin)
+layout_body=layout[layout_begin:layout_end]
+layout_prefix=r'''#include <cassert>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <vector>
+#include <array>
+#include <iostream>
+using u32=uint32_t; using u64=uint64_t; using VkShaderStageFlags=u32;
+enum {VK_SHADER_STAGE_COMPUTE_BIT=1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+struct Desc {u32 count;};
+using List=std::vector<Desc>;
+namespace Shader {using NotImplementedException=std::runtime_error; struct Info {List constant_buffer_descriptors, storage_buffers_descriptors, texture_buffer_descriptors, image_buffer_descriptors, texture_descriptors, image_descriptors;};}
+struct Device {
+ u32 stage=8, set=12, resources=16;
+#define LIMIT(Name, value) u32 GetMax##Name() const {return value;}
+ LIMIT(PerStageDescriptorStorageBuffers,stage) LIMIT(DescriptorSetStorageBuffers,set)
+ LIMIT(PerStageDescriptorSamplers,stage) LIMIT(DescriptorSetSamplers,set)
+ LIMIT(PerStageDescriptorSampledImages,stage) LIMIT(DescriptorSetSampledImages,set)
+ LIMIT(PerStageDescriptorUniformBuffers,stage) LIMIT(DescriptorSetUniformBuffers,set)
+ LIMIT(PerStageDescriptorStorageImages,stage) LIMIT(DescriptorSetStorageImages,set)
+ LIMIT(PerStageResources,resources)
+#undef LIMIT
+};
+struct Builder {
+ const Device* device; bool is_compute=false; u32 storage_descriptors{},sampler_descriptors{},sampled_descriptors{},uniform_descriptors{},image_descriptors{};
+ unsigned calls=0;
+ void Add(int, VkShaderStageFlags, const List&) {++calls;}
+ auto snapshot() const {return std::array<u32,7>{storage_descriptors,sampler_descriptors,sampled_descriptors,uniform_descriptors,image_descriptors,calls,is_compute};}
+'''
+layout_suffix=r'''};
+int main(){
+ using Shader::Info; Device d; unsigned cases=0;
+ auto pass=[&](Builder& b, const Info& i){b.Add(i,1);++cases;};
+ auto fail=[&](Builder& b,const Info& i){auto before=b.snapshot();bool thrown=false;try{b.Add(i,1);}catch(const Shader::NotImplementedException&){thrown=true;}assert(thrown);assert(before==b.snapshot());++cases;};
+ using Member=List Info::*;
+ const Member members[]={&Info::constant_buffer_descriptors,&Info::storage_buffers_descriptors,&Info::texture_buffer_descriptors,&Info::image_buffer_descriptors,&Info::texture_descriptors,&Info::image_descriptors};
+ for(auto member:members){Builder b{&d};Info i;i.*member={{8}};pass(b,i);i.*member={{5}};fail(b,i);i.*member={{4}};pass(b,i);i.*member={{1}};fail(b,i);Builder fresh{&d};i.*member={{9}};fail(fresh,i);i.*member={{0}};fail(fresh,i);i.*member={{UINT32_MAX},{2}};fail(fresh,i);}
+ {Builder b{&d};Info i;i.texture_descriptors={{5}};i.texture_buffer_descriptors={{3}};pass(b,i);assert(b.sampled_descriptors==8&&b.sampler_descriptors==5);}
+ {Builder b{&d};Info i;i.image_descriptors={{5}};i.image_buffer_descriptors={{4}};fail(b,i);i.image_buffer_descriptors={{3}};pass(b,i);assert(b.image_descriptors==8);}
+ {Builder b{&d};Info i;i.texture_descriptors={{8}};i.storage_buffers_descriptors={{8}};pass(b,i);Builder fresh{&d};i.constant_buffer_descriptors={{1}};fail(fresh,i);}
+ {Builder b{&d};Info i;i.texture_descriptors={{UINT32_MAX}};i.texture_buffer_descriptors={{2}};fail(b,i);}
+ {Builder b{&d};Info i;i.image_descriptors={{UINT32_MAX}};i.image_buffer_descriptors={{2}};fail(b,i);}
+ {Builder b{&d};Info i;i.storage_buffers_descriptors={{2}};i.image_descriptors={{9}};fail(b,i);i.image_descriptors={{3}};pass(b,i);assert(b.storage_descriptors==2&&b.image_descriptors==3);}
+ assert(cases==51);
+ std::cout << cases << " descriptor budget cases passed\n";
+}
+'''
+with tempfile.TemporaryDirectory(prefix="encore-layout-budget-") as tmp:
+    cpp=Path(tmp)/"budget.cpp"
+    exe=Path(tmp)/"budget"
+    cpp.write_text(layout_prefix+layout_body+layout_suffix)
+    subprocess.run([compiler,"-std=c++20","-Wall","-Wextra","-Werror","-O1",
+                    "-fsanitize=address,undefined",str(cpp),"-o",str(exe)],check=True,timeout=60)
+    subprocess.run([str(exe)],check=True,timeout=30)
+
 cpm=V/"sources/eden-cpm"
 includes=[
     V/"encore-active/eden/src",

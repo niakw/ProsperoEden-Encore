@@ -105,7 +105,13 @@ active_ctx=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_
 pinned_ctx=V/"sources/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
 assert blob(active_mem)=="6e6994343df4a1e3930495f8fd575c4329bfa8c4"
 assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
+# Also reverse the exact reviewed native mesh CullPrimitive output delta
+# (54cd5a30). The FC27 historical blob is still the identical required hash.
 assert historical_blob(active_ctx, (
+    (b"    mesh_cull_primitive =\n"
+     b"        DefineVariable(*this, TypeArray(U1, primitive_count), spv::BuiltIn::CullPrimitiveEXT,\n"
+     b"                       spv::StorageClass::Output);\n"
+     b"    Decorate(mesh_cull_primitive, spv::Decoration::PerPrimitiveEXT);\n", b""),
     (b"    if (info.requires_coherent_global_memory) {\n"
      b"        ctx.MemberDecorate(struct_type, 0, spv::Decoration::Coherent);\n"
      b"    }\n", b""),

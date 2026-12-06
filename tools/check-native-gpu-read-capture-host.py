@@ -25,16 +25,22 @@ fixed = "RequestSyncOperation([this, raster_area]() {"
 assert body.count(old) == 1
 assert 'list(APPEND video_sources "${EDEN_MAINTAINED_G21_GPU}")' in cmake
 assert 'gpu_read_capture_original' not in cmake
+native_bodies = {}
 for filename in ("gpu_gl_host.cpp", "gpu_gl_host_dev.cpp",
                  "gpu_gl_native.cpp", "gpu_gl_native_dev.cpp"):
     maintained = (root/"vendor/encore-active/eden/src/video_core"/filename).read_text()
     assert maintained.count(fixed) == 1, filename
     assert old not in maintained, filename
+    assert maintained.count(start) == 1 and maintained.count(end) == 1
+    native_bodies[filename] = start + maintained.split(start, 1)[1].split(end, 1)[0]
 vulkan = (root/"vendor/encore-active/eden/src/video_core/gpu_vulkan.cpp").read_text()
 assert vulkan.count(fixed) == 1 and old not in vulkan
 assert 'set(EDEN_MAINTAINED_G21_GPU "${EDEN_G21_GPU_ROOT}/gpu_vulkan.cpp")' in cmake
 vulkan_body = start + vulkan.split(start, 1)[1].split(end, 1)[0]
 assert vulkan_body.count(fixed) == 1
+for source_body in (*native_bodies.values(), vulkan_body):
+    assert source_body.count("InvalidateGPUCache();") == 1
+    assert source_body.index("InvalidateGPUCache();") < source_body.index("->FlushRegion(")
 wait_body = vulkan.split("    void WaitForSyncOperation(const u64 fence) {", 1)[1].split(
     "\n    void WaitForIdle()", 1)[0]
 for needle in ("shutting_down.load(std::memory_order_relaxed)",
@@ -62,12 +68,15 @@ struct RasterizerDownloadArea {
 }
 struct FakeRasterizer {
     VideoCore::RasterizerDownloadArea next_area{0x1000,0x2000,false};
-    unsigned flushes{};
+    unsigned flushes{}, invalidations{};
+    static constexpr bool expects_invalidation = @@EXPECT_INVALIDATION@@;
     VideoCore::RasterizerDownloadArea GetFlushArea(DAddr,u64) {
         return next_area;
     }
     void FlushRegion(DAddr a,u64 n) {
         assert(a == 0x1000 && n == 0x1000);
+        // The real queued method must publish prior CPU writes before readback.
+        assert(invalidations == (expects_invalidation ? flushes + 1 : 0));
         ++flushes;
     }
 };
@@ -85,6 +94,7 @@ struct FakeGPU {
     FakeThread gpu_thread{};
     bool is_async = true;
     bool fail_wait = true;
+    void InvalidateGPUCache() { ++store.raster.invalidations; }
     std::function<void()> pending{};
     template<class Fn> u64 RequestSyncOperation(Fn&& fn) {
         pending=std::forward<Fn>(fn);
@@ -107,7 +117,7 @@ int main(int argc,char**) {
             assert(false && "wait should throw");
         } catch (const std::runtime_error&) {}
         assert(gpu.gpu_thread.ticks == 1);
-        assert(gpu.store.raster.flushes == 0);
+        assert(gpu.store.raster.flushes == 0 && gpu.store.raster.invalidations == 0);
         // Simulate the pending callback outliving the failed caller stack.
         auto replay = std::move(gpu.pending);
         replay();
@@ -122,6 +132,7 @@ int main(int argc,char**) {
     gpu.store.raster.next_area.preemtive = true;
     auto fast = gpu.OnCPURead(0x1100,16);
     assert(fast.preemtive && gpu.gpu_thread.ticks == 1);
+    assert(gpu.store.raster.invalidations == unsigned(FakeRasterizer::expects_invalidation));
 }
 """
 clang = shutil.which("clang++-18") or shutil.which("clang++")
@@ -130,12 +141,13 @@ with tempfile.TemporaryDirectory(prefix="encore-read-capture-") as tmp:
     work = Path(tmp)
     for label, source_body, is_native in (
         ("pinned", body, False),
-        ("native", body.replace(old,fixed), True),
+        ("native", native_bodies["gpu_gl_native.cpp"], True),
         ("native-vulkan", vulkan_body, True),
     ):
         unit = work / (label + ".cpp")
         binary = work / label
-        unit.write_text(cpp.replace("@@METHOD@@", source_body))
+        unit.write_text(cpp.replace("@@METHOD@@", source_body).replace(
+            "@@EXPECT_INVALIDATION@@", "true" if is_native else "false"))
         subprocess.run(
             [clang, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra",
              "-Werror", "-fsanitize=address,undefined",

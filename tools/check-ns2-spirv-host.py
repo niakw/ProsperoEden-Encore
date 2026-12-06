@@ -231,6 +231,8 @@ def main():
     for env in ("spv1.5", "vulkan1.2"):
         run([validator, "--target-env", env, str(OUT / "synthetic-byte-addressed-b32.spv")])
         print(f"REAL_NATIVE_B32_BYTE_ADDRESSED_STORE_VALIDATED {env}", flush=True)
+        run([validator, "--target-env", env, str(OUT / "synthetic-byte-addressed-r16.spv")])
+        print(f"REAL_NATIVE_R16_BYTE_ADDRESSED_STORE_VALIDATED {env}", flush=True)
     for mode in ("1d-r", "buffer-rg", "2d-rg", "array-rgba", "3d-r"):
         for env in ("spv1.5", "vulkan1.2"):
             run([validator, "--target-env", env, str(OUT / f"synthetic-surface-{mode}.spv")])

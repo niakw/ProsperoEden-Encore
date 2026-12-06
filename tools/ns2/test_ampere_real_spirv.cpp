@@ -1389,7 +1389,8 @@ static void VerifyNativeByteAddressedStore(const std::string& prefix) {
     Emit(code, pred | 0x802U | (3U << 16), 1U, 15U << 8);
     Emit(code, pred | 0xb9dU | (2U << 24), 1U | (3U << 29), 0x0010a900U);
     Emit(code, pred | 0x94dU, 0, 7U << 23);
-    const auto compile = [&](Shader::TexturePixelFormat format, Shader::TextureType type) {
+    const auto compile = [&](Shader::TexturePixelFormat format, Shader::TextureType type,
+                             bool packed_support = false) {
         auto image = BuildMaxwellShaderImage(header, code, static_cast<u32>(Shader::Stage::Compute));
         Require(image.ValidForCompiler(), "native byte-addressed SUST lowering missing");
         auto source = std::make_unique<SyntheticSource>(Shader::Stage::Compute);
@@ -1400,6 +1401,7 @@ static void VerifyNativeByteAddressedStore(const std::string& prefix) {
         Require(env && env->HasNativeInstructions(), "native SUST environment missing");
         Shader::HostTranslateInfo host{};
         host.min_ssbo_alignment = 64;
+        host.support_byte_addressed_r16 = packed_support;
         Shader::Profile profile{};
         profile.supported_spirv = 0x00010500;
         profile.unified_descriptor_binding = true;
@@ -1436,6 +1438,27 @@ static void VerifyNativeByteAddressedStore(const std::string& prefix) {
                static_cast<std::streamsize>(compiled.words.size() * sizeof(u32)));
     Require(bool(file), "cannot write B32 SPIR-V output");
     std::puts("REAL_NATIVE_B32_BYTE_ADDRESSED_STORE_EMITTED");
+    const auto packed_enabled = compile(Shader::TexturePixelFormat::R16_FLOAT,
+                                        Shader::TextureType::Color2D, true);
+    Require(packed_enabled.ComputeMetadataReady() &&
+            packed_enabled.info->image_descriptors.size() == 1,
+            "Packed R16 owner did not compile a native B32 store");
+    const auto& packed_desc = packed_enabled.info->image_descriptors.front();
+    Require(packed_desc.is_byte_addressed && packed_desc.is_integer && packed_desc.is_written &&
+            !packed_desc.is_read && packed_desc.type == Shader::TextureType::Color2D &&
+            packed_desc.format == Shader::ImageFormat::R32_UINT && packed_desc.count == 1,
+            "Packed R16 store lost its physical R32_UINT shadow contract");
+    const auto packed_wrong_type = compile(Shader::TexturePixelFormat::R16_FLOAT,
+                                           Shader::TextureType::Color1D, true);
+    Require(packed_wrong_type.status == NativeSpirvStatus::CompilationFailed &&
+            packed_wrong_type.words.empty(), "Packed R16 accepted a non-2D texture");
+    std::ofstream packed_file{prefix + "-byte-addressed-r16.spv",
+                              std::ios::binary | std::ios::trunc};
+    Require(bool(packed_file), "cannot open packed R16 SPIR-V output");
+    packed_file.write(reinterpret_cast<const char*>(packed_enabled.words.data()),
+                     static_cast<std::streamsize>(packed_enabled.words.size() * sizeof(u32)));
+    Require(bool(packed_file), "cannot write packed R16 SPIR-V output");
+    std::puts("REAL_NATIVE_R16_BYTE_ADDRESSED_STORE_EMITTED");
 }
 
 // Round-trip a native formatted surface read into a write using the real

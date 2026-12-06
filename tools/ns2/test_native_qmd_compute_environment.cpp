@@ -1906,6 +1906,39 @@ int main() {
         }
         set_format(TextureFormat::R16, ComponentType::FLOAT);
         assert(!byte_matches()); // packed R16 needs a distinct runtime shadow
+        const auto saved_r16_tic = byte_tic;
+        byte_tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+        byte_tic.width_minus_one.Assign(63);
+        byte_tic.layer_base_0_2.Assign(0);
+        byte_tic.layer_base_3_7.Assign(0);
+        byte_tic.layer_base_8_10.Assign(0);
+        byte_tic.max_mip_level.Assign(0);
+        byte_tic.res_min_mip_level.Assign(0);
+        byte_tic.res_max_mip_level.Assign(0);
+        const auto packed_matches = [&] {
+            return Shader::Ampere::NativeQmdTypedImageLayoutMatches(byte_layout, byte_typed, true);
+        };
+        assert(packed_matches());
+        byte_tic.width_minus_one.Assign(64);
+        assert(!packed_matches()); // odd width cannot preserve complete R32 words
+        byte_tic.width_minus_one.Assign(63);
+        byte_tic.max_mip_level.Assign(1);
+        assert(!packed_matches());
+        byte_tic.max_mip_level.Assign(0);
+        byte_tic.msaa_mode.Assign(MsaaMode::Msaa2x1);
+        assert(!packed_matches());
+        byte_tic.msaa_mode.Assign(MsaaMode::Msaa1x1);
+        byte_layout.uses_global_memory = true;
+        assert(!packed_matches());
+        byte_layout.uses_global_memory = false;
+        byte_layout.image_descriptors.push_back(byte_desc);
+        auto duplicated_packed = byte_typed;
+        duplicated_packed.push_back(byte_typed.front());
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            byte_layout, duplicated_packed, true));
+        byte_layout.image_descriptors.pop_back();
+        assert(packed_matches());
+        byte_tic = saved_r16_tic;
         set_format(TextureFormat::A8B8G8R8, ComponentType::UNORM);
         byte_tic.srgb_conversion.Assign(1);
         assert(!byte_matches());

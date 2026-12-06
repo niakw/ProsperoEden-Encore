@@ -452,6 +452,9 @@ def strip_same_image_blit_layout(text: str) -> str:
 
 
 def normalized(root: Path) -> dict[str, str]:
+    import runpy
+    sync_receipt = runpy.run_path(str(root / "vendor/tests/native_msaa_handle_receipt.py"))
+    restore_sync = sync_receipt["restore_texture_sync_20261206"]
     for name, expected in AUXILIARY.items():
         path = root / ASTC / name
         if name == "vk_texture_cache.h":
@@ -487,7 +490,7 @@ def normalized(root: Path) -> dict[str, str]:
                             "size_t number_of_sums, size_t min_accumulation_limit, size_t max_accumulation_limit);")
             assert git_blob(selected.encode()) == expected, ("N57 query scan header inverse", name)
             continue
-        assert git_blob(path.read_bytes()) == expected, ("N57 auxiliary source drift", name)
+        assert git_blob(restore_sync(name, path.read_text()).encode()) == expected, ("N57 auxiliary source drift", name)
 
     extra = (root / ASTC / "ns2_astc_assemble_layers.inc").read_text()
     for signature in ("void ASTCDecoderPass::AssembleLayers(", "PreflightAstcLayerDecode(",
@@ -498,7 +501,7 @@ def normalized(root: Path) -> dict[str, str]:
 
     result = {}
     for name, (current_sha, previous_sha) in BASELINE.items():
-        text = (root / OWNER / name).read_text()
+        text = restore_sync(name, (root / OWNER / name).read_text())
         if name == "vk_texture_cache_cost.cpp":
             text = strip_gpu51_x8d24_conversion(text)
             text = strip_gpu47_framebuffer_device_limits(text)

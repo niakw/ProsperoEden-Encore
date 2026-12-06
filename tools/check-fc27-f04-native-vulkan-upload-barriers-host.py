@@ -36,6 +36,39 @@ assert "VK_PIPELINE_STAGE_TRANSFER_BIT" in segment
 assert segment.count("cmdbuf.PipelineBarrier(")==2
 assert segment.count("cmdbuf.CopyBufferToImage(")==1
 
+# Execute the actual barrier initializers for both CopyImage owners and all
+# ASTC decode paths. The source-stage assertions verify their actual call sites.
+base=ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan"
+def copy_chain(name):
+    text=(base/name).read_text()
+    start=text.index("void TextureCacheRuntime::CopyImage(")
+    end=text.index("\nvoid TextureCacheRuntime::CopyImageMSAA(",start)
+    method=text[start:end]
+    chain=method[method.index("        const std::array pre_barriers{"):]
+    assert chain.count("vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER")==2
+    assert chain.count("cmdbuf.PipelineBarrier(")==2
+    assert chain.index("cmdbuf.PipelineBarrier(")<chain.index("cmdbuf.CopyImage(")<chain.rindex("cmdbuf.PipelineBarrier(")
+    return chain[:chain.index("        cmdbuf.PipelineBarrier(")]
+copy_arrays=copy_chain("vk_texture_cache_cost.cpp")
+assert copy_arrays==copy_chain("vk_texture_cache.cpp")
+
+def astc_barriers(name, partial=False):
+    text=(base/name).read_text()
+    start=text.index("void ASTCDecoderPass::AssembleLayers(" if partial else "void ASTCDecoderPass::Assemble(")
+    end=text.index("\n}\n",start)
+    method=text[start:end]
+    tag="barrier" if partial else "image_barrier"
+    token="const VkImageMemoryBarrier "+tag+"{"
+    assert method.count(token)==2
+    assert method.count("vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER")==2
+    assert method.count("cmdbuf.PipelineBarrier(")==2
+    assert method.index("cmdbuf.PipelineBarrier(")<method.index("cmdbuf.Dispatch(")<method.rindex("cmdbuf.PipelineBarrier(")
+    first,second=method.index(token),method.rindex(token)
+    return [method[pos:method.index("\n        };",pos)+len("\n        };")] for pos in (first,second)]
+full_astc=astc_barriers("vk_compute_pass_cost.cpp")
+assert full_astc==astc_barriers("vk_compute_pass.cpp")
+partial_astc=astc_barriers("ns2_astc_assemble_layers.inc",True)
+
 cpp=r"""
 #include <algorithm>
 #include <array>
@@ -58,6 +91,9 @@ constexpr u32 VK_QUEUE_FAMILY_IGNORED=~u32{0};
 constexpr u32 VK_IMAGE_LAYOUT_UNDEFINED=0;
 constexpr u32 VK_IMAGE_LAYOUT_GENERAL=1;
 constexpr u32 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL=2;
+constexpr u32 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL=3;
+constexpr u32 VK_REMAINING_MIP_LEVELS=~u32{0};
+constexpr u32 VK_REMAINING_ARRAY_LAYERS=~u32{0};
 constexpr u32 VK_ACCESS_SHADER_WRITE_BIT=1<<0;
 constexpr u32 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT=1<<1;
 constexpr u32 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT=1<<2;
@@ -98,9 +134,15 @@ struct CommandBuffer {
     Trace* trace{};
     void PipelineBarrier(u32 src,u32 dst,u32,
                          const VkImageMemoryBarrier& barrier) {
-        assert(trace && trace->order.empty());
-        trace->pre_src=src;trace->pre_dst=dst;
-        trace->pre=barrier;trace->order.push_back(1);
+        assert(trace);
+        if (trace->order.empty()) {
+            trace->pre_src=src;trace->pre_dst=dst;
+            trace->pre=barrier;trace->order.push_back(1);
+        } else {
+            assert((trace->order==std::vector<int>{1,2}));
+            trace->post_src=src;trace->post_dst=dst;
+            trace->post=barrier;trace->order.push_back(3);
+        }
     }
     void CopyBufferToImage(VkBuffer buffer,VkImage image,u32 layout,
                            std::span<const VkBufferImageCopy> copies) {
@@ -111,9 +153,8 @@ struct CommandBuffer {
     }
     void PipelineBarrier(u32 src,u32 dst,u32,std::nullptr_t,std::nullptr_t,
                          const VkImageMemoryBarrier& barrier) {
-        assert(trace && trace->order.size()==2);
-        trace->post_src=src;trace->post_dst=dst;
-        trace->post=barrier;trace->order.push_back(3);
+        assert(trace && (trace->order==std::vector<int>{1,2}));
+        PipelineBarrier(src,dst,0,barrier);
     }
 };
 }
@@ -159,15 +200,93 @@ static void Check(bool initialized){
     assert((result.post.dstAccessMask&VK_ACCESS_TRANSFER_READ_BIT)!=0);
     assert(result.post_dst==graphics_compute_transfer);
 }
+static void CheckImageCopy() {
+    const VkImage src_image=31,dst_image=32;
+    const VkImageAspectFlags aspect_mask=1;
+    RangedBarrierRange src_range,dst_range;
+    src_range.AddLayers({aspect_mask,1,2,3});
+    dst_range.AddLayers({aspect_mask,4,5,2});
+__COPY_ARRAYS__
+    constexpr u32 writes=VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    constexpr u32 reads=VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    assert(pre_barriers[0].srcAccessMask==writes && pre_barriers[1].srcAccessMask==writes);
+    assert(pre_barriers[0].dstAccessMask==VK_ACCESS_TRANSFER_READ_BIT);
+    assert(pre_barriers[1].dstAccessMask==VK_ACCESS_TRANSFER_WRITE_BIT);
+    assert(pre_barriers[0].oldLayout==VK_IMAGE_LAYOUT_GENERAL);
+    assert(pre_barriers[1].oldLayout==VK_IMAGE_LAYOUT_GENERAL);
+    assert(pre_barriers[0].newLayout==VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    assert(pre_barriers[1].newLayout==VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    assert(post_barriers[0].oldLayout==pre_barriers[0].newLayout);
+    assert(post_barriers[1].oldLayout==pre_barriers[1].newLayout);
+    assert(post_barriers[0].newLayout==VK_IMAGE_LAYOUT_GENERAL && post_barriers[1].newLayout==VK_IMAGE_LAYOUT_GENERAL);
+    assert(post_barriers[0].srcAccessMask==VK_ACCESS_TRANSFER_READ_BIT);
+    assert(post_barriers[1].srcAccessMask==VK_ACCESS_TRANSFER_WRITE_BIT);
+    for (unsigned i=0;i<2;++i) {
+        assert(post_barriers[i].dstAccessMask==(reads|writes));
+        assert(post_barriers[i].image==pre_barriers[i].image);
+        assert(post_barriers[i].subresourceRange.baseMipLevel==pre_barriers[i].subresourceRange.baseMipLevel);
+        assert(post_barriers[i].subresourceRange.baseArrayLayer==pre_barriers[i].subresourceRange.baseArrayLayer);
+        assert(post_barriers[i].subresourceRange.layerCount==pre_barriers[i].subresourceRange.layerCount);
+    }
+    assert(pre_barriers[0].image==src_image && pre_barriers[1].image==dst_image);
+    assert(pre_barriers[0].subresourceRange.baseMipLevel==1 && pre_barriers[1].subresourceRange.baseMipLevel==4);
+}
+static VkImageMemoryBarrier AstcFullPre(bool is_initialized) {
+    const VkImage vk_image=91; const VkImageAspectFlags aspect_mask=1;
+__ASTC_FULL_PRE__
+    return image_barrier;
+}
+static VkImageMemoryBarrier AstcFullPost() {
+    const VkImage vk_image=91; const VkImageAspectFlags aspect_mask=1;
+__ASTC_FULL_POST__
+    return image_barrier;
+}
+static VkImageMemoryBarrier AstcLayerPre() {
+    const VkImage vk_image=91; const VkImageAspectFlags aspect_mask=1;
+__ASTC_LAYER_PRE__
+    return barrier;
+}
+static VkImageMemoryBarrier AstcLayerPost() {
+    const VkImage vk_image=91; const VkImageAspectFlags aspect_mask=1;
+__ASTC_LAYER_POST__
+    return barrier;
+}
+static void CheckAstc() {
+    constexpr u32 writes=VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    constexpr u32 reads=VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+        VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+    const auto fresh=AstcFullPre(false);
+    assert(fresh.oldLayout==VK_IMAGE_LAYOUT_UNDEFINED && fresh.srcAccessMask==0);
+    for (auto pre : {AstcFullPre(true),AstcLayerPre()}) {
+        assert(pre.oldLayout==VK_IMAGE_LAYOUT_GENERAL && pre.newLayout==VK_IMAGE_LAYOUT_GENERAL);
+        assert(pre.srcAccessMask==writes);
+        assert(pre.dstAccessMask==(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT));
+    }
+    for (auto post : {AstcFullPost(),AstcLayerPost()}) {
+        assert(post.oldLayout==VK_IMAGE_LAYOUT_GENERAL && post.newLayout==VK_IMAGE_LAYOUT_GENERAL);
+        assert(post.srcAccessMask==VK_ACCESS_SHADER_WRITE_BIT && post.dstAccessMask==(reads|writes));
+        assert(post.subresourceRange.levelCount==VK_REMAINING_MIP_LEVELS);
+        assert(post.subresourceRange.layerCount==VK_REMAINING_ARRAY_LAYERS);
+    }
+}
 int main() {
     Check(false);
     Check(true);
+    CheckImageCopy();
+    CheckAstc();
     std::puts("F04_NATIVE_VULKAN_UPLOAD_BARRIER_PASS initial=1 reused=1 "
               "mip_layer_range=1 transfer_prior_writes=1 "
                "all_graphics_compute_transfer=1 fragment_vertex_sampling=1 "
+              "image_copy_source_and_destination=1 astc_full_and_layer=1 "
               "scope=source_extracted_host_mock_command_buffer");
 }
-""".replace("__SOURCE__",segment).replace("__STAGES__",stage_defs)
+""".replace("__SOURCE__",segment).replace("__STAGES__",stage_defs)\
+    .replace("__COPY_ARRAYS__",copy_arrays)\
+    .replace("__ASTC_FULL_PRE__",full_astc[0]).replace("__ASTC_FULL_POST__",full_astc[1])\
+    .replace("__ASTC_LAYER_PRE__",partial_astc[0]).replace("__ASTC_LAYER_POST__",partial_astc[1])
 compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")
 assert compiler,"C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="encore-f04-vk-barriers-") as folder:

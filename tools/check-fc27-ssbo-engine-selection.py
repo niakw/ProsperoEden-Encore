@@ -69,6 +69,8 @@ def historical_blob(path, replacements):
     return hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
 
 assert historical_blob(active, (
+    (b"    // A value returned by a global memory operation can name a different\n    // storage buffer. Do not select the descriptor used to read that value.\n    // The resolver is applied to the root and every operand, before the\n    // shared exhausted-subgraph cache, in both bias domains.\n    const auto stop_at_memory = [](IR::Value operand) {\n        if (!operand.IsImmediate() && IsGlobalMemory(*operand.InstRecursive())) {\n            return IR::Value{};\n        }\n        return operand;\n    };\n    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory);",
+     b"    return BreadthFirstSearchPruned(value, pred, exhausted);"),
     (b"    const IR::Value value{&*block.PrependNewInst(it, new_opcode, {storage_index, offset},\n"
      b"                                               inst.Flags<u32>())};",
      b"    const IR::Value value{&*block.PrependNewInst(it, new_opcode, {storage_index, offset})};"),
@@ -91,7 +93,8 @@ assert CMAKE.count("global_memory_to_storage_buffer_pass.cpp")==3
 
 source=active.read_text()
 header=bfs.read_text()
-assert "BreadthFirstSearchPruned(value, pred, exhausted)" in source
+assert "BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory)" in source
+assert "IsGlobalMemory(*operand.InstRecursive())" in source
 assert "biased_exhausted" in source and "unbiased_exhausted" in source
 assert source.split("bool IsGlobalMemory(",1)[1].split("bool IsGlobalMemoryWrite(",1)[0].count("case IR::Opcode::GlobalAtomicCompareExchange32:")==1
 assert "return IR::Opcode::StorageAtomicCompareExchange32;" in source

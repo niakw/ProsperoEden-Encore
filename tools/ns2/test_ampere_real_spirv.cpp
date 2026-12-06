@@ -3990,6 +3990,52 @@ static void VerifyNativeTanh() {
 
 // Exercise the real reviewed Ampere lowerer and Maxwell LDG decoder,
 // then the storage conversion, reflection and SPIR-V barrier/SSBO owners.
+// A value loaded through a tracked pointer is not that pointer's low word.
+// Preserve the second access for runtime global routing, even under an add.
+static void VerifyGlobalPointerLoadBoundary() {
+    using namespace Shader;
+    using IR::Opcode;
+    for (bool native : {false,true}) {
+        for (bool addend : {false,true}) {
+            ObjectPool<IR::Inst> pool{64};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage=Stage::Compute;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Compute,native};
+            IR::IREmitter ir{block};
+            const auto lo=ir.GetCbuf(ir.Imm32(0),ir.Imm32(0x100));
+            const auto hi=ir.GetCbuf(ir.Imm32(0),ir.Imm32(0x104));
+            const auto ptr=ir.PackUint2x32(ir.CompositeConstruct(lo,hi));
+            const auto loaded=ir.LoadGlobal32(ptr,false);
+            const auto next_lo=addend ? ir.IAdd(loaded,ir.Imm32(4)) : loaded;
+            const auto next=ir.PackUint2x32(ir.CompositeConstruct(next_lo,ir.Imm32(0)));
+            ir.WriteGlobal32(next,ir.Imm32(7));
+            HostTranslateInfo host{};
+            host.min_ssbo_alignment=64;
+            Optimization::GlobalMemoryToStorageBufferPass(program,host);
+            Optimization::IdentityRemovalPass(program);
+            Optimization::DeadCodeEliminationPass(program);
+            u32 tracked_loads{}, global_writes{}, storage_writes{};
+            for (const auto& inst : block.Instructions()) {
+                tracked_loads+=inst.GetOpcode()==Opcode::LoadStorage32;
+                global_writes+=inst.GetOpcode()==Opcode::WriteGlobal32;
+                storage_writes+=inst.GetOpcode()==Opcode::WriteStorage32;
+            }
+            const auto& desc=program.info.storage_buffers_descriptors;
+            Require(tracked_loads==1 && global_writes==1 && storage_writes==0 &&
+                    desc.size()==1 && desc[0].cbuf_index==0 &&
+                    desc[0].cbuf_offset==0x100 && !desc[0].is_written,
+                    "global pointer loaded from memory was routed to its source SSBO");
+            Optimization::CollectShaderInfoPass(env,program);
+            Require(program.info.uses_global_memory && program.info.stores_global_memory,
+                    "unresolved indirect global access lost fallback reflection");
+        }
+    }
+    std::puts("REAL_GLOBAL_POINTER_LOAD_BOUNDARY_PASS NS1_NS2=1");
+}
+
 static void VerifyNativeCoherentLoads() {
     using namespace Shader;
     using IR::Opcode;
@@ -4165,6 +4211,7 @@ int main(int argc,char** argv) {
     VerifyNumericFloatClamp();
     VerifyNativeTanh();
     VerifyNativeCoherentLoads();
+    VerifyGlobalPointerLoadBoundary();
     VerifyNativeLocalLayout();
     VerifyRectSampleTextureQuery();
     VerifyResolvedTextureArrayBudget();

@@ -108,6 +108,28 @@ assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
 # Also reverse the exact reviewed native mesh CullPrimitive output delta
 # (54cd5a30). The FC27 historical blob is still the identical required hash.
 assert historical_blob(active_ctx, (
+    (b"    const u32 primitive_vertices{mesh_info.PrimitiveVertices()};\n"
+     b"    if (primitive_vertices == 0) {\n"
+     b"        throw NotImplementedException(\"Unsupported native Mesh topology {}\", mesh_info.topology);\n"
+     b"    }\n"
+     b"    const u64 map_bytes{4U + primitive_vertices * u64{mesh_info.max_primitives}};\n",
+     b"    const u64 map_bytes{4U + 3U * u64{mesh_info.max_primitives}};\n"),
+    (b"    mesh_primitive_indices = DefineVariable(\n"
+     b"        *this, TypeArray(U32[primitive_vertices], primitive_count),\n"
+     b"        primitive_vertices == 1   ? spv::BuiltIn::PrimitivePointIndicesEXT\n"
+     b"        : primitive_vertices == 2 ? spv::BuiltIn::PrimitiveLineIndicesEXT\n"
+     b"                                  : spv::BuiltIn::PrimitiveTriangleIndicesEXT,\n"
+     b"        spv::StorageClass::Output);\n",
+     b"    mesh_primitive_indices =\n"
+     b"        DefineVariable(*this, TypeArray(U32[3], primitive_count),\n"
+     b"                       spv::BuiltIn::PrimitiveTriangleIndicesEXT, spv::StorageClass::Output);\n"),
+    (b"    Id& point_size{mesh_point_size};\n"
+     b"    Id primitive_layer{}, primitive_viewport{}, primitive_id_output{};\n"
+     b"    if (primitive_vertices == 1) {\n"
+     b"        point_size = DefineVariable(*this, TypeArray(F32[1], vertex_count),\n"
+     b"                                    spv::BuiltIn::PointSize, spv::StorageClass::Output);\n"
+     b"    }\n",
+     b"    Id point_size{}, primitive_layer{}, primitive_viewport{}, primitive_id_output{};\n"),
     (b"    mesh_cull_primitive =\n"
      b"        DefineVariable(*this, TypeArray(U1, primitive_count), spv::BuiltIn::CullPrimitiveEXT,\n"
      b"                       spv::StorageClass::Output);\n"

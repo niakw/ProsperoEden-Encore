@@ -217,7 +217,7 @@ def main():
         print(f"G06_REAL_GLOBAL_CAS_SPIRV_VALIDATED {env} feature=standard_layout", flush=True)
     # P2.4: validate REAL EXT shader opcodes emitted from synthetic
     # Task and Mesh IR, not just a C++ compile or the legacy VertexB module.
-    for stage in ("task", "mesh"):
+    for stage in ("task", "mesh", "mesh-points", "mesh-lines"):
         path = OUT / f"synthetic-{stage}.spv"
         for env in ("spv1.5", "vulkan1.2"):
             run([validator, "--target-env", env, str(path)])

@@ -687,7 +687,24 @@ static void VerifyRealFloatCasSpirv(const std::string& prefix) {
 // prove OpEmitMeshTasksEXT or OpSetMeshOutputsEXT are present and valid.
 static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
     using Shader::IR::Opcode;
-    for (const auto stage : {Shader::Stage::Task, Shader::Stage::Mesh}) {
+    struct MeshCase {
+        Shader::Stage stage;
+        u32 topology;
+        u32 indices;
+        const char* suffix;
+        spv::ExecutionMode mode;
+        spv::BuiltIn index_builtin;
+    };
+    for (const auto& test : std::array{
+            MeshCase{Shader::Stage::Task, 4U, 0U, "-task.spv",
+                     spv::ExecutionMode::LocalSize, spv::BuiltIn::Position},
+            MeshCase{Shader::Stage::Mesh, 4U, 3U, "-mesh.spv",
+                     spv::ExecutionMode::OutputTrianglesEXT, spv::BuiltIn::PrimitiveTriangleIndicesEXT},
+            MeshCase{Shader::Stage::Mesh, 0U, 1U, "-mesh-points.spv",
+                     spv::ExecutionMode::OutputPoints, spv::BuiltIn::PrimitivePointIndicesEXT},
+            MeshCase{Shader::Stage::Mesh, 1U, 2U, "-mesh-lines.spv",
+                     spv::ExecutionMode::OutputLinesEXT, spv::BuiltIn::PrimitiveLineIndicesEXT}}) {
+        const auto stage = test.stage;
         const bool is_task = stage == Shader::Stage::Task;
         Shader::ObjectPool<Shader::IR::Inst> pool{16};
         Shader::IR::Block block{pool};
@@ -702,7 +719,7 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
         if (!is_task) {
             program.mesh.max_vertices = 3;
             program.mesh.max_primitives = 1;
-            program.mesh.topology = 4;
+            program.mesh.topology = test.topology;
             for (const auto component : {
                     Shader::IR::Attribute::PositionX,
                     Shader::IR::Attribute::PositionY,
@@ -726,12 +743,12 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                                 {Shader::IR::Value{u32{4}},
                                  Shader::IR::Value{u32{1}}});
         } else {
-            // Mesh primitive count and three vertex-index bytes must be
-            // written through the real stage-buffer map ABI.
+            // Write the primitive count and exactly the topology's index
+            // bytes through the real stage-buffer map ABI.
             block.AppendNewInst(Opcode::IsbeWriteMapU32,
                                 {Shader::IR::Value{u32{3}},
                                  Shader::IR::Value{u32{1}}});
-            for (u32 lane = 0; lane < 3; ++lane) {
+            for (u32 lane = 0; lane < test.indices; ++lane) {
                 block.AppendNewInst(Opcode::IsbeWriteMapU8,
                                     {Shader::IR::Value{u32{4 + lane}},
                                      Shader::IR::Value{lane}});
@@ -747,9 +764,11 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
         Shader::Profile profile{};
         profile.supported_spirv = 0x00010500;
         std::vector<u32> words;
+        Shader::RuntimeInfo runtime{};
+        if (!is_task && test.topology == 0) runtime.fixed_state_point_size = 2.0f;
         try {
             words = Shader::Backend::SPIRV::EmitSPIRV(
-                profile, Shader::RuntimeInfo{}, program, bindings);
+                profile, runtime, program, bindings);
         } catch (const std::exception& ex) {
             std::fprintf(stderr, "Native %s SPIR-V: %s\n",
                          is_task ? "Task" : "Mesh", ex.what());
@@ -813,32 +832,45 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
             Require(bounded, "task mesh workgroup count not bounded before dispatch");
         } else {
             u32 index_guards{};
-            u32 cull_output{};
+            u32 cull_output{}, index_output{}, point_output{};
+            bool execution_mode{};
             for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
                 const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
                 const u32 n = words[pos] >> 16;
                 if (op == spv::Op::OpUGreaterThanEqual && n == 5 &&
                     words[pos + 4] == words[terminal + 1]) ++index_guards;
+                if (op == spv::Op::OpExecutionMode && n == 3 &&
+                    words[pos + 2] == static_cast<u32>(test.mode)) execution_mode = true;
                 if (op == spv::Op::OpDecorate && n == 4 &&
-                    words[pos + 2] == static_cast<u32>(spv::Decoration::BuiltIn) &&
-                    words[pos + 3] == static_cast<u32>(spv::BuiltIn::CullPrimitiveEXT)) {
-                    cull_output = words[pos + 1];
+                    words[pos + 2] == static_cast<u32>(spv::Decoration::BuiltIn)) {
+                    const auto builtin = static_cast<spv::BuiltIn>(words[pos + 3]);
+                    if (builtin == spv::BuiltIn::CullPrimitiveEXT) cull_output = words[pos + 1];
+                    if (builtin == test.index_builtin) index_output = words[pos + 1];
+                    if (builtin == spv::BuiltIn::PointSize) point_output = words[pos + 1];
                 }
             }
-            Require(index_guards == 3 && cull_output, "native triangle mesh index bounds missing");
-            u32 cull_pointer{};
-            bool cull_store{};
+            Require(index_guards == test.indices && cull_output && index_output && execution_mode,
+                    "native mesh topology, index bounds or execution mode missing");
+            Require((point_output != 0) == (test.topology == 0), "mesh PointSize output mismatch");
+            u32 cull_pointer{}, point_pointer{};
+            bool cull_store{}, point_store{};
             for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
                 const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
                 const u32 n = words[pos] >> 16;
                 if (op == spv::Op::OpAccessChain && n == 5 && words[pos + 3] == cull_output)
                     cull_pointer = words[pos + 2];
+                if (point_output && op == spv::Op::OpAccessChain && n == 5 &&
+                    words[pos + 3] == point_output) point_pointer = words[pos + 2];
                 if (cull_pointer && op == spv::Op::OpStore && n >= 3 &&
                     words[pos + 1] == cull_pointer) cull_store = true;
+                if (point_pointer && op == spv::Op::OpStore && n >= 3 &&
+                    words[pos + 1] == point_pointer && constant_is(words[pos + 2], 0x40000000U))
+                    point_store = true;
             }
             Require(cull_store, "mesh CullPrimitive output is not written");
+            if (test.topology == 0) Require(point_store, "fixed mesh point size is not written");
         }
-        const auto path = prefix + (is_task ? "-task.spv" : "-mesh.spv");
+        const auto path = prefix + test.suffix;
         std::ofstream file{path, std::ios::binary | std::ios::trunc};
         Require(bool(file), "cannot open Task/Mesh SPIR-V module output");
         file.write(reinterpret_cast<const char*>(words.data()),
@@ -859,6 +891,7 @@ static void VerifyTaskMeshInvalidDimensions() {
         u32 vertices;
         u32 primitives;
         const char* expected;
+        u32 topology = 4U;
     };
     const std::array cases{
         Case{Shader::Stage::Task, 1, 0, 0, 0, "Invalid native Task/Mesh shader dimensions"},
@@ -871,6 +904,7 @@ static void VerifyTaskMeshInvalidDimensions() {
              "Native Mesh output region exceeds u32 indexing"},
         Case{Shader::Stage::Mesh, 1, 0, 0xffffffffU, 1,
              "Native Mesh output region exceeds u32 indexing"},
+        Case{Shader::Stage::Mesh, 1, 2, 3, 1, "Unsupported native Mesh topology", 2U},
     };
     for (const Case& t : cases) {
         Shader::IR::Program program{};
@@ -879,6 +913,7 @@ static void VerifyTaskMeshInvalidDimensions() {
         program.mesh.payload_words = t.payload;
         program.mesh.max_vertices = t.vertices;
         program.mesh.max_primitives = t.primitives;
+        program.mesh.topology = t.topology;
         program.mesh.vertex_lines.push_back(
             static_cast<u32>(Shader::IR::Attribute::PositionX));
         Shader::Backend::Bindings bindings{};
@@ -894,7 +929,7 @@ static void VerifyTaskMeshInvalidDimensions() {
         }
         Require(expected_rejection, "native Task/Mesh invalid dimension not rejected");
     }
-    std::puts("P2_4_REAL_TASK_MESH_NEGATIVE_DIMENSIONS_PASS count=8");
+    std::puts("P2_4_REAL_TASK_MESH_NEGATIVE_DIMENSIONS_PASS count=9");
 }
 // P2.2c: verify descriptor arrays through the actual native SPIR-V
 // emitter. A CMake-selected DefineTextureBuffers implementation is not

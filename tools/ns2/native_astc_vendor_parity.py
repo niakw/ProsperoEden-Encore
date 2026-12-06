@@ -455,7 +455,9 @@ def normalized(root: Path) -> dict[str, str]:
     for name, expected in AUXILIARY.items():
         path = root / ASTC / name
         if name == "vk_texture_cache.h":
-            selected = strip_gpu46_framebuffer_layer_header(path.read_text())
+            import runpy
+            receipt = runpy.run_path(str(root / "vendor/tests/native_msaa_handle_receipt.py"))
+            selected = strip_gpu46_framebuffer_layer_header(receipt["restore_native_qmd_image_write"](name, path.read_text()))
             if git_blob(selected.encode()) in {"7c2ceac388905a883abbcf8354d1b61e66ec2f77", "744bf30e1421dcce212146f7e26e9d90558676a8"}:
                 selected = strip_post_r23_active_image_pages(selected)
             n73 = strip_post_n73_msaa_attachment_header(

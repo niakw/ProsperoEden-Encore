@@ -52,3 +52,9 @@ static_assert(std::is_same_v<decltype(NativeComputeImageBinding::sampler_pin),
                              std::shared_ptr<u8>>);
 static_assert(std::is_same_v<decltype(NativeComputeImageBinding::view), VkImageView>);
 static_assert(std::is_same_v<decltype(NativeComputeImageBinding::sampler), VkSampler>);
+
+static_assert(std::is_same_v<decltype(NativeComputeImageBinding::cache_view), VideoCommon::ImageViewId>);
+static_assert(std::is_same_v<decltype(NativeComputeImageBinding::is_written), bool>);
+static_assert(std::is_same_v<decltype(std::declval<TextureCache&>().ResolveNativePinnedImage(
+    VideoCommon::ImageViewId{}, std::declval<const std::shared_ptr<u8>&>(),
+    std::declval<const std::shared_ptr<u8>&>(), true)), std::optional<VideoCommon::ImageId>>);

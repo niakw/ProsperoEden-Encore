@@ -1808,7 +1808,9 @@ slot_new = "[[nodiscard]] SlotId insert(Args&&... args) {\n        const u32 ind
 assert slot_base.count(slot_old) == 1, "Pinned SlotVector constructor changed"
 slot_expected = slot_base.replace(slot_old, slot_new)
 slot_maintained = active / "eden/src/common/slot_vector.h"
-assert slot_maintained.read_text() == slot_expected, "Maintained SlotVector does not match former CMake"
+import runpy
+slot_receipt = runpy.run_path(str(root / "vendor/tests/native_msaa_handle_receipt.py"))
+assert slot_receipt["restore_native_qmd_image_write"]("slot_vector.h", slot_maintained.read_text()) == slot_expected, "Maintained SlotVector does not match former CMake"
 assert 'target_include_directories(common BEFORE PUBLIC "${EDEN_MAINTAINED_SLOT_VECTOR_ROOT}")' in c
 assert 'target_include_directories(video_core BEFORE PRIVATE "${EDEN_MAINTAINED_SLOT_VECTOR_ROOT}")' in c
 assert "slot_vector_recovery.cmake" not in c

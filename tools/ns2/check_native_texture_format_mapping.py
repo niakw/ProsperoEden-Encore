@@ -153,7 +153,9 @@ assert native_gate + "\n// NS2 and NS1 use one TextureCache channel map" in impl
 assert "channel_state->image_views.try_emplace(descriptor)" in impl
 assert "slot_images[view.image_id].flags & ImageFlagBits::Remapped" in impl
 assert "CreateImageView(descriptor)" in impl
-assert "PrepareImageView(pair->second, is_written, false)" in impl
+assert "PrepareImageView(pair->second, false, false)" in impl
+assert "ResolveNativePinnedImage(" in impl
+assert "slot_image_views.contains(id)" in impl
 assert "return FindSampler(descriptor, true);" in impl
 assert "SamplerId TextureCache<P>::FindSampler(" in impl
 assert "ImageViewId TextureCache<P>::VisitImageView(" in impl

@@ -40,6 +40,7 @@ assert configure.index(image_guard)<configure.index(texel_guard)<configure.index
 ANCHOR='        // Deferred GPU write tracking is a commit, not descriptor staging.\n'
 END='        const auto dim = launch.grid;'
 blocks=[]
+publication=[]
 for path in RENDERERS:
     code=path.read_text()
     assert code.count(ANCHOR)==1 and code.count(END)==1
@@ -51,9 +52,13 @@ for path in RENDERERS:
     assert native.index('if (!current_after_staging ||',check)<commit
     chunk=code.split(ANCHOR,1)[1].split(END,1)[0]
     blocks.append(ANCHOR+chunk)
+    publish=native.index('        // Publish only after the actual dispatch closure was accepted.')
+    assert dispatch < publish
+    publication.append(native[publish:native.index('        // Scheduler::Record is deferred',publish)])
 assert 'if (!staged_buffer_mappings.Matches(' in blocks[0]
 assert 'ValidateGpuBufferMappings(' not in blocks[0]
 CPP=r'''
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cstddef>
@@ -65,6 +70,7 @@ CPP=r'''
 #include <vector>
 #include "shader_recompiler/frontend/ampere/native_qmd_compute_environment.h"
 #include "video_core/surface.h"
+#include "video_core/texture_cache/types.h"
 #ifndef VK_NULL_HANDLE
 #define VK_NULL_HANDLE 0
 #endif
@@ -132,13 +138,40 @@ bool NativeTexelBindingsReady(const std::vector<MockTexel>& texels,
 __REAL_TEXEL_GUARD__
     return true;
 }
+struct MockPinnedImage {
+    VideoCommon::ImageViewId cache_view{1};
+    std::shared_ptr<u8> image_pin=std::make_shared<u8>(0);
+    std::shared_ptr<u8> view_pin=std::make_shared<u8>(0);
+    bool is_written=true;
+    u64 guest_gpu_address=0x50000;
+    u64 guest_cpu_address=0x4050000;
+    u32 guest_bytes=4096;
+};
+struct MockPinnedLifetime { std::vector<MockPinnedImage> images; };
+struct MockTextureCache {
+    std::mutex mutex;
+    bool valid_channel=true;
+    std::vector<VideoCommon::ImageId> writes;
+    bool NativeChannelMatches(int, MockGpuMemory&) {return valid_channel;}
+    std::optional<VideoCommon::ImageId> ResolveNativePinnedImage(
+        VideoCommon::ImageViewId id, const std::shared_ptr<u8>& image_pin,
+        const std::shared_ptr<u8>& view_pin, bool) {
+        if(id.Value()!=1 || !image_pin || !view_pin) return {};
+        return VideoCommon::ImageId{7};
+    }
+    void MarkModification(VideoCommon::ImageId id) {writes.push_back(id);}
+};
 struct MockRasterizer {
+    MockTextureCache texture_cache;
+    std::shared_ptr<MockPinnedLifetime> pinned_lifetime;
+    int engine{};
+    int* kepler_compute=&engine;
     std::unique_ptr<MockGpuMemory> gpu_memory=std::make_unique<MockGpuMemory>();
     MockBufferCache buffer_cache;
     std::vector<MockTexel> texels;
     std::unique_ptr<Shader::Ampere::NativeQmdResourcePlan> resources=
         std::make_unique<Shader::Ampere::NativeQmdResourcePlan>();
-    bool Commit(bool remap_after_staging=false) {
+    bool Commit(bool remap_after_staging=false, bool enqueue_success=true) {
         const auto& native_texels=texels;
         Shader::Ampere::NativeQmdPhysicalBufferSnapshot staged_buffer_mappings{};
         if (!staged_buffer_mappings.Capture(
@@ -150,6 +183,10 @@ struct MockRasterizer {
         // after ConfigureNative staged buffers but before write-commit.
         if (remap_after_staging) gpu_memory->moved=true;
 __COMMIT__
+        if(!enqueue_success) return false;
+        assert(!pinned_lifetime || texture_commit_lock.owns_lock());
+__PUBLISH__
+        assert(!texture_commit_lock.owns_lock());
         return true;
     }
 };
@@ -258,8 +295,34 @@ int main() {
     renderer.texels[0].is_written=false;
     assert(renderer.Commit());
     assert(renderer.buffer_cache.writes.size()==2);
+    // Images are not marked until enqueue and all descriptors pass preflight.
+    renderer.pinned_lifetime=std::make_shared<MockPinnedLifetime>();
+    auto& bindings=renderer.pinned_lifetime->images;
+    bindings.emplace_back();
+    bindings.push_back(bindings.front());
+    assert(renderer.Commit());
+    assert(renderer.texture_cache.writes.size()==1);
+    renderer.texture_cache.writes.clear();
+    bindings[1].view_pin.reset();
+    renderer.buffer_cache.writes.clear();
+    assert(!renderer.Commit());
+    assert(renderer.texture_cache.writes.empty() && renderer.buffer_cache.writes.empty());
+    bindings[1]=bindings[0];
+    bindings[1].guest_cpu_address++;
+    assert(!renderer.Commit());
+    assert(renderer.texture_cache.writes.empty());
+    bindings[1]=bindings[0];
+    renderer.buffer_cache.reject_address=0x30000;
+    assert(!renderer.Commit());
+    assert(renderer.texture_cache.writes.empty());
+    renderer.buffer_cache.reject_address=0;
+    assert(!renderer.Commit(false,false));
+    assert(renderer.texture_cache.writes.empty());
+    bindings[0].is_written=bindings[1].is_written=false;
+    assert(renderer.Commit());
+    assert(renderer.texture_cache.writes.empty());
 }
-'''.replace('__COMMIT__',blocks[0]).replace('__LAYOUT_GUARD__',layout_guard).replace(
+'''.replace('__PUBLISH__',publication[0]).replace('__COMMIT__',blocks[0]).replace('__LAYOUT_GUARD__',layout_guard).replace(
     '__REAL_IMAGE_GUARD__',image_guard).replace('__REAL_TEXEL_GUARD__',texel_guard)
 boost_caches=sorted((Path.home()/'.cache').glob(
     'ps5-eden-*/source/.cache/cpm/boost/boost-*/libs'))

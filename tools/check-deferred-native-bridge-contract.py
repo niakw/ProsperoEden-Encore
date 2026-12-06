@@ -319,7 +319,8 @@ print("ENCORE_M06_MAINTAINED_MEMORY_SOURCE_PARITY_PASS")
 # callbacks; the native renderer uses CanExecuteRecordedDraw() to enforce
 # the newer FIFO worker-bind latch. This is a deliberate integration variant,
 # not a reason to silently change the guest draw path.
-original_m07 = (root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp").read_text()
+native_qmd_receipt = runpy.run_path(str(root/"vendor/tests/native_msaa_handle_receipt.py"))["restore_native_qmd_image_write"]
+original_m07 = native_qmd_receipt("vulkan_rasterizer.cpp", (root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp").read_text())
 # M07 was pinned before native MSAA. This later, independently reviewed
 # Vulkan overlay is exactly reversible; first match the currently SELECTED
 # vendor source blob, then revert its complete, context-anchored hunks.
@@ -724,7 +725,7 @@ m07_lock_with_fallback = """
 # Keep byte-for-byte parity for everything else, including F07 HUD flushing.
 m07_native_draw_guard = "CanExecuteRecordedDraw()"
 m07_guest_draw_guard = "CanExecuteDraw()"
-maintained_m07_text = maintained_m07.read_text()
+maintained_m07_text = native_qmd_receipt("vk_rasterizer_deferred.cpp", maintained_m07.read_text())
 assert original_m07.count(m07_native_draw_guard) == 4
 assert original_m07.count(m07_guest_draw_guard) == 0
 assert maintained_m07_text.count(m07_guest_draw_guard) == 4

@@ -1774,6 +1774,66 @@ static void VerifyNumericFloatClamp() {
     std::puts("REAL_NUMERIC_FLOAT_CLAMP_PASS");
 }
 
+// Exercise the real native-only MUFU decoder and the active SPIR-V emitter.
+static void VerifyNativeTanh() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    const u64 word = 0x5080000000000000ULL | (7ULL << 16) | (9ULL << 20) |
+                     (2ULL << 8) | 4ULL;
+    for (bool native : {false,true}) {
+        ObjectPool<IR::Inst> pool{32};
+        IR::Block block{pool};
+        SyntheticSource env{Stage::Compute,native};
+        Maxwell::TranslatorVisitor translator{env,block};
+        bool rejected{};
+        try { translator.MUFU(word); } catch (const std::exception&) { rejected = true; }
+        Require(rejected != native, "MUFU.TANH native admission differs from reference");
+        u32 tanh{};
+        for (auto& inst : block.Instructions()) tanh += inst.GetOpcode() == Opcode::FPTanh;
+        Require(tanh == unsigned(native), "MUFU.TANH did not reach its real IR opcode");
+    }
+    ObjectPool<IR::Inst> pool{32};
+    IR::Block block{pool};
+    IR::Program program{};
+    program.stage = Stage::Compute;
+    program.workgroup_size = {1,1,1};
+    program.blocks.push_back(&block);
+    program.post_order_blocks.push_back(&block);
+    auto& node = program.syntax_list.emplace_back();
+    node.type = IR::AbstractSyntaxNode::Type::Block;
+    node.data.block = &block;
+    program.syntax_list.emplace_back().type = IR::AbstractSyntaxNode::Type::Return;
+    program.info.storage_buffers_descriptors.push_back({0,0,1,true});
+    program.info.used_storage_buffer_types = IR::Type::U32;
+    block.AppendNewInst(Opcode::LoadStorage32, {Value{0U},Value{0U}});
+    block.AppendNewInst(Opcode::BitCastF32U32, {Value{&block.back()}});
+    block.AppendNewInst(Opcode::FPTanh, {Value{&block.back()}});
+    block.AppendNewInst(Opcode::BitCastU32F32, {Value{&block.back()}});
+    block.AppendNewInst(Opcode::WriteStorage32, {Value{0U},Value{4U},Value{&block.back()}});
+    Profile profile{};
+    profile.supported_spirv = 0x00010500;
+    profile.unified_descriptor_binding = true;
+    profile.support_descriptor_aliasing = true;
+    Backend::Bindings bindings{};
+    const auto words = Backend::SPIRV::EmitSPIRV(profile,RuntimeInfo{},program,bindings);
+    Require(words.size()>5 && words[0]==0x07230203U, "native TANH SPIR-V missing");
+    u32 divisions{},selects{},sign_ors{},exp2{};
+    for (size_t i=5;i<words.size();) {
+        const u32 n=words[i]>>16;
+        Require(n && n<=words.size()-i,"malformed TANH SPIR-V");
+        const auto op=static_cast<spv::Op>(words[i]&0xffffU);
+        divisions+=op==spv::Op::OpFDiv;
+        selects+=op==spv::Op::OpSelect;
+        sign_ors+=op==spv::Op::OpBitwiseOr;
+        if(op==spv::Op::OpExtInst && n>=5) exp2+=words[i+4]==29;
+        i+=n;
+    }
+    Require(divisions==1 && selects>=2 && sign_ors>=1 && exp2==1,
+            "TANH lost stable magnitude, tiny-input or sign handling");
+    std::puts("REAL_NATIVE_TANH_PASS");
+}
+
 // Exercise the real reviewed Ampere lowerer and Maxwell LDG decoder,
 // then the storage conversion, reflection and SPIR-V barrier/SSBO owners.
 static void VerifyNativeCoherentLoads() {
@@ -1905,6 +1965,7 @@ int main(int argc,char** argv) {
     VerifyPredicateMaskSMax();
     VerifyGatherPtp(argv[1]);
     VerifyNumericFloatClamp();
+    VerifyNativeTanh();
     VerifyNativeCoherentLoads();
     VerifyRectSampleTextureQuery();
     CheckNativeQmdIndirectCbufIR();

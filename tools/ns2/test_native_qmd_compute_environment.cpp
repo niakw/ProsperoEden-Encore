@@ -1860,6 +1860,73 @@ int main() {
         storage_typed[0].tic.a_type.Assign(ComponentType::FLOAT);
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
+        // B32 byte-addressed SUST has a uint SPIR-V view of a physical
+        // 32-bit color texel, not necessarily a uint guest TIC.
+        Shader::Info byte_layout{};
+        Shader::ImageDescriptor byte_desc{};
+        byte_desc.count = 1;
+        byte_desc.type = Shader::TextureType::Color2D;
+        byte_desc.format = Shader::ImageFormat::R32_UINT;
+        byte_desc.is_written = true;
+        byte_desc.is_integer = true;
+        byte_desc.is_byte_addressed = true;
+        byte_layout.image_descriptors.push_back(byte_desc);
+        auto byte_typed = storage_typed;
+        auto& byte_tic = byte_typed[0].tic;
+        const auto set_format = [&](TextureFormat format, ComponentType kind) {
+            byte_tic.format.Assign(format);
+            byte_tic.r_type.Assign(kind);
+            byte_tic.g_type.Assign(kind);
+            byte_tic.b_type.Assign(kind);
+            byte_tic.a_type.Assign(kind);
+        };
+        const auto byte_matches = [&] {
+            return Shader::Ampere::NativeQmdTypedImageLayoutMatches(byte_layout, byte_typed);
+        };
+        const std::array<std::pair<TextureFormat, ComponentType>, 12> b32_formats{{
+            {TextureFormat::R32, ComponentType::UINT},
+            {TextureFormat::R32, ComponentType::SINT},
+            {TextureFormat::R32, ComponentType::FLOAT},
+            {TextureFormat::R16G16, ComponentType::UINT},
+            {TextureFormat::R16G16, ComponentType::SINT},
+            {TextureFormat::R16G16, ComponentType::FLOAT},
+            {TextureFormat::R16G16, ComponentType::UNORM},
+            {TextureFormat::R16G16, ComponentType::SNORM},
+            {TextureFormat::A8B8G8R8, ComponentType::UINT},
+            {TextureFormat::A8B8G8R8, ComponentType::SINT},
+            {TextureFormat::A8B8G8R8, ComponentType::UNORM},
+            {TextureFormat::A8B8G8R8, ComponentType::SNORM},
+        }};
+        for (const auto& [format, kind] : b32_formats) {
+            set_format(format, kind);
+            for (u32 normalized : {0U, 1U}) {
+                byte_tic.normalized_coords.Assign(normalized);
+                assert(byte_matches());
+            }
+        }
+        set_format(TextureFormat::R16, ComponentType::FLOAT);
+        assert(!byte_matches()); // packed R16 needs a distinct runtime shadow
+        set_format(TextureFormat::A8B8G8R8, ComponentType::UNORM);
+        byte_tic.srgb_conversion.Assign(1);
+        assert(!byte_matches());
+        byte_tic.srgb_conversion.Assign(0);
+        byte_tic.a_type.Assign(ComponentType::FLOAT);
+        assert(!byte_matches());
+        set_format(TextureFormat::A8B8G8R8, ComponentType::UNORM);
+        byte_tic.msaa_mode.Assign(MsaaMode::Msaa2x1);
+        assert(!byte_matches());
+        byte_tic.msaa_mode.Assign(MsaaMode::Msaa1x1);
+        byte_layout.image_descriptors[0].is_read = true;
+        assert(!byte_matches());
+        byte_layout.image_descriptors[0].is_read = false;
+        byte_layout.image_descriptors[0].is_integer = false;
+        assert(!byte_matches());
+        byte_layout.image_descriptors[0].is_integer = true;
+        byte_layout.image_descriptors[0].is_byte_addressed = false;
+        assert(!byte_matches()); // do not weaken the ordinary typed-image contract
+        byte_layout.image_descriptors[0].is_byte_addressed = true;
+        assert(byte_matches());
+
         Shader::Info buffer_layout{};
         Shader::TextureBufferDescriptor buffer_desc{};
         buffer_desc.count = 1;

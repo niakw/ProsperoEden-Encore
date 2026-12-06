@@ -25,6 +25,14 @@ start = "template <class P>\nvoid TextureCache<P>::RefreshContents("
 end = "\ntemplate <class P>\nImageViewId TextureCache<P>::CreateImageView("
 assert src.count(start) == src.count(end) == 1
 method = src[src.index(start):src.index(end,src.index(start))]
+async_start = "template <class P>\nvoid TextureCache<P>::TickAsyncDecode()"
+async_end = "\ntemplate <class P>"
+async_tick = src[src.index(async_start):src.index(async_end,src.index(async_start)+len(async_start))]
+bridge = path.with_name("ns2_astc_texture_cache_bridge.inc").read_text()
+batch_start = "[&](u32, u64 bytes) {"
+batch_end = ",\n            [&](u64 guest"
+assert bridge.count(batch_start) == 1 and bridge.count(batch_end) == 1
+astc_begin_batch = bridge[bridge.index(batch_start):bridge.index(batch_end,bridge.index(batch_start))]
 selected = (ROOT/"vendor/encore-active/eden/src/video_core/texture_cache/texture_cache.h").read_text()
 upload_start = "void TextureCache<P>::UploadImageContents("
 upload_end = "\ntemplate <class P>"
@@ -50,12 +58,15 @@ assert "F07 reject short native sync upload staging" in (ROOT/"tools/prepare-vul
 cpp = r"""
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <span>
 #include <type_traits>
@@ -74,12 +85,13 @@ HostScopeExit<std::decay_t<F>> operator+(HostScopeExitMaker, F&& f) {
 }
 #define SCOPE_EXIT auto _f07_upload_scope = HostScopeExitMaker{} + [&]
 using u8 = std::uint8_t;
+using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using GPUVAddr = u64;
 using ImageId = std::size_t;
 enum class ImageFlagBits : unsigned {
     CpuModified=1,AsynchronousDecode=2,GpuModified=4,AcceleratedUpload=8,
-    Converted=16,Tracked=32,IsDecoding=64
+    Converted=16,Tracked=32,IsDecoding=64,Remapped=128
 };
 struct Flags {
     unsigned bits{};
@@ -110,8 +122,9 @@ struct Buffer {
 struct Staging {
     std::shared_ptr<std::vector<u8>> data;
     std::span<u8> mapped_span;
-    bool buffer{true};
-    explicit Staging(std::size_t n):data(std::make_shared<std::vector<u8>>(n)),mapped_span(*data){}
+    bool buffer{};
+    Staging()=default;
+    explicit Staging(std::size_t n):data(std::make_shared<std::vector<u8>>(n)),mapped_span(*data),buffer(true){}
 };
 struct Image {
     Flags flags{};
@@ -120,8 +133,10 @@ struct Image {
     std::size_t guest_size_bytes=64,unswizzled_size_bytes=64;
     std::array<u8,64> device_bytes{};
     unsigned uploads=0;
+    bool reject_upload{};
     template<class Copies>
     void UploadMemory(Staging& staging, const Copies& copies) {
+        if(reject_upload)throw std::runtime_error("upload rejected");
         assert(copies.size()==1);
         assert(staging.mapped_span.size_bytes()==device_bytes.size());
         std::copy(staging.mapped_span.begin(),staging.mapped_span.end(),device_bytes.begin());
@@ -171,6 +186,7 @@ struct Runtime {
     bool null_staging{};
     bool rounded_staging{};
     bool last_native_tiling{};
+    bool reject_barrier{};
     Staging UploadStagingBuffer(std::size_t n) {
         ++allocations;
         if(reject_staging)throw std::bad_alloc{};
@@ -190,6 +206,7 @@ struct Runtime {
         ++image.uploads;
     }
     void InsertUploadMemoryBarrier() {
+        if(reject_barrier)throw std::runtime_error("barrier rejected");
         assert(image_to_verify);
         assert(image_to_verify->device_bytes==expected);
         assert(image_to_verify->uploads==barriers+1);
@@ -229,7 +246,21 @@ void ConvertImage(Buffer& buf,const Info&,std::span<u8> staging,const std::vecto
     assert(buf.values.size()==staging.size());
     for(std::size_t i=0;i<staging.size();++i)staging[i]=buf.values[i]^u8{0xff};
 }
+struct AsyncDecodeContext {
+    ImageId image_id{};
+    bool cancelled{};
+#ifdef PS5_NATIVE
+    std::atomic_bool complete{true};
+#else
+    bool complete{true};
+#endif
+    std::mutex mutex;
+    std::vector<u8> decoded_data;
+    std::vector<int> copies{1};
+};
 template<class P> struct TextureCache {
+    std::vector<std::unique_ptr<AsyncDecodeContext>> async_decodes;
+    std::array<Image,2> slot_images;
     Memory memory{};
     Memory* gpu_memory=&memory;
     Runtime runtime{};
@@ -251,9 +282,11 @@ template<class P> struct TextureCache {
     void QueueAsyncDecode(Image&,ImageId){++async_decode;}
     void QueueAsyncUnswizzle(Image&,ImageId){++async_unswizzle;}
     void RefreshContents(Image&,ImageId);
+    void TickAsyncDecode();
     template<class StagingBuffer> void UploadImageContents(Image&,StagingBuffer&);
 };
 __METHODS__
+__ASYNC_TICK__
 static void Changed(Image& image){image.flags.bits|=static_cast<unsigned>(ImageFlagBits::CpuModified);}
 static std::array<u8,64> Data(const Memory& m,GPUVAddr addr,bool converted=false){
     std::array<u8,64> out{};
@@ -261,7 +294,71 @@ static std::array<u8,64> Data(const Memory& m,GPUVAddr addr,bool converted=false
         out[i]=converted ? m.bytes[addr+i]^u8{0xff} : m.bytes[addr+i];
     return out;
 }
+static void TestAsyncRetirement(){
+    // Exercise the real cache consumer with an accepted worker context, an
+    // invalidated guest revision, invalid staging, and rejected GPU publication.
+    for(int failure=0;failure<=11;++failure){
+        TextureCache<int> cache;
+        Image& image=cache.slot_images[0];
+        image.flags |= ImageFlagBits::IsDecoding;
+        image.flags |= ImageFlagBits::Tracked;
+        cache.runtime.image_to_verify=&image;
+        cache.runtime.expected.fill(0x7d);
+        auto context=std::make_unique<AsyncDecodeContext>();
+        context->decoded_data.assign(64,0x7d);
+        if(failure==1)context->decoded_data.clear();
+        if(failure==2)context->decoded_data.resize(63);
+        if(failure==3)image.flags|=ImageFlagBits::CpuModified;
+        if(failure==4)image.flags|=ImageFlagBits::Remapped;
+        if(failure==5)cache.runtime.null_staging=true;
+        if(failure==6)cache.runtime.short_staging=true;
+        if(failure==7)cache.runtime.reject_staging=true;
+        if(failure==8)image.reject_upload=true;
+        if(failure==9)cache.runtime.reject_barrier=true;
+        if(failure==10)context->cancelled=true;
+        if(failure==11)context->complete=false;
+        cache.async_decodes.push_back(std::move(context));
+        cache.TickAsyncDecode();
+        if(failure==11){
+            assert(cache.async_decodes.size()==1 && image.uploads==0);
+            assert(True(image.flags & ImageFlagBits::IsDecoding));
+            continue;
+        }
+        assert(cache.async_decodes.empty());
+        if(failure==10){
+            assert(image.uploads==0 && cache.runtime.allocations==0);
+            continue;
+        }
+        assert(False(image.flags & ImageFlagBits::IsDecoding));
+        if(failure==0){
+            assert(image.uploads==1 && cache.runtime.barriers==1);
+            assert(image.device_bytes==cache.runtime.expected);
+            assert(False(image.flags & ImageFlagBits::CpuModified));
+        }else{
+            assert(True(image.flags & ImageFlagBits::CpuModified));
+            assert(False(image.flags & ImageFlagBits::Tracked));
+            assert(cache.untrack_count==1 && cache.runtime.barriers==0);
+            assert(image.uploads==static_cast<unsigned>(failure==9));
+        }
+    }
+    std::puts("F04_ASYNC_TEXTURE_RETIREMENT_PASS cases=12");
+}
+static void TestAstcPartialAdmission(){
+    for(int failure=0;failure<4;++failure){
+        Runtime runtime;
+        std::optional<Staging> staging;
+        runtime.null_staging=failure==1;
+        runtime.short_staging=failure==2;
+        runtime.rounded_staging=failure==3;
+        auto begin_batch=__ASTC_BEGIN_BATCH__;
+        assert(begin_batch(0,64)==(failure==0 || failure==3));
+        assert(runtime.allocations==1);
+    }
+    std::puts("F04_ASTC_PARTIAL_STAGING_ADMISSION_PASS cases=4");
+}
 int main(){
+    TestAsyncRetirement();
+    TestAstcPartialAdmission();
     TextureCache<int> cache;
     Image image;
     cache.runtime.image_to_verify=&image;
@@ -404,6 +501,7 @@ int main(){
     assert(image.uploads==8 && cache.runtime.barriers==8);
     assert(image.device_bytes==cache.runtime.expected);
     assert(False(image.flags & ImageFlagBits::CpuModified));
+#ifdef PS5_NATIVE
     // Enabling GPU 3D unswizzle after constructing a CPU-only cache must not
     // queue a zero-progress task: use the ordinary synchronous refresh.
     image.info.type=ImageType::e3D;
@@ -421,6 +519,7 @@ int main(){
     cache.RefreshContents(image,0);
     assert(cache.async_unswizzle==1 && image.uploads==9);
     Settings::values.gpu_unswizzle_enabled.value=false;
+#endif
     // Replay the complete accelerated upload with the other channel layout.
     TextureCache<int> native_cache;
     Image native_image;
@@ -432,6 +531,7 @@ int main(){
     native_cache.RefreshContents(native_image,0);
     assert(native_cache.runtime.accelerated==1 && native_cache.runtime.last_native_tiling);
     assert(native_cache.runtime.barriers==1);
+#ifdef PS5_NATIVE
     // Unsupported compressed output must use the existing conversion path.
     for(bool converted : {false,true}) {
         TextureCache<int> fallback;
@@ -455,22 +555,29 @@ int main(){
     std::puts("F04_NATIVE_TEXTURE_UPLOAD_REVISION_PASS ordinary=2 converted=1 "
               "accelerated=1 async=1 msaa_transition=1 barriers=4 "
               "registration_failure_recovered=1 staging_oom_recovered=1 short_mapping_recovered=1 null_handle_recovered=1 runtime_unswizzle_toggle_guard=1 scope=source_extracted_host_mock_staging_no_gpu");
+#else
+    std::puts("F04_PORTABLE_TEXTURE_UPLOAD_REVISION_PASS scope=source_extracted_host_mock_staging_no_gpu");
+#endif
 }
-""".replace("__METHODS__",method)
+""".replace("__METHODS__",method).replace("__ASYNC_TICK__",async_tick).replace("__ASTC_BEGIN_BATCH__",astc_begin_batch)
 compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")
 assert compiler, "C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="encore-f04-upload-") as td:
     path=Path(td)/"upload.cpp"
     path.write_text(cpp)
     for opt in ("-O0","-O2"):
-        exe=Path(td)/("upload"+opt)
-        built=subprocess.run([compiler,"-std=c++20",opt,"-DPS5_NATIVE",
-                              "-Wall","-Wextra","-Werror","-fsanitize=undefined",
-                              "-fno-sanitize-recover=all",str(path),"-o",str(exe)],
-                             text=True,capture_output=True,timeout=75)
-        assert built.returncode==0,(opt,built.stderr[-6000:])
-        ran=subprocess.run([str(exe)],text=True,capture_output=True,timeout=20)
-        assert ran.returncode==0,(opt,ran.stdout,ran.stderr[-5000:])
-        assert "F04_NATIVE_TEXTURE_UPLOAD_REVISION_PASS" in ran.stdout
-        print(ran.stdout.strip(),opt,flush=True)
+        for native in (True,False):
+            mode="NATIVE" if native else "PORTABLE"
+            exe=Path(td)/("upload"+opt+mode)
+            built=subprocess.run([compiler,"-std=c++20",opt,*(["-DPS5_NATIVE"] if native else []),
+                                  "-Wall","-Wextra","-Werror","-fsanitize=undefined",
+                                  "-fno-sanitize-recover=all",str(path),"-o",str(exe)],
+                                 text=True,capture_output=True,timeout=75)
+            assert built.returncode==0,(mode,opt,built.stderr[-6000:])
+            ran=subprocess.run([str(exe)],text=True,capture_output=True,timeout=20)
+            assert ran.returncode==0,(mode,opt,ran.stdout,ran.stderr[-5000:])
+            assert f"F04_{mode}_TEXTURE_UPLOAD_REVISION_PASS" in ran.stdout
+            assert "F04_ASYNC_TEXTURE_RETIREMENT_PASS cases=12" in ran.stdout
+            assert "F04_ASTC_PARTIAL_STAGING_ADMISSION_PASS cases=4" in ran.stdout
+            print(ran.stdout.strip(),mode,opt,flush=True)
 print("F04_REAL_VULKAN_TRANSFER_FORMATS_AND_PIXELS_NOT_PROVEN")

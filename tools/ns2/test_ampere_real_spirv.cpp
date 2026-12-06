@@ -2670,6 +2670,160 @@ static void VerifyExactXorSelectTextureHandles() {
     std::puts("REAL_EXACT_XOR_SELECT_TEXTURE_HANDLES_PASS NS1_NS2=1");
 }
 
+// Real TexturePass bit-field handling: constant positions, boundaries,
+// signed extension only when proved, and exact composition of two sources.
+static void VerifyBitFieldTextureHandles() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false,true}) {
+        for (u32 mode=0;mode<16;++mode) {
+            ObjectPool<IR::Inst> pool{128};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage=Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment,native};
+            env.texture_type=TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images=64;
+            host.max_descriptor_set_sampled_images=64;
+            host.max_per_stage_descriptor_samplers=64;
+            host.max_descriptor_set_samplers=64;
+            host.max_per_stage_resources=64;
+            const auto emit=[&](Opcode op,std::initializer_list<Value> args) {
+                block.AppendNewInst(op,args);
+                return Value{&block.back()};
+            };
+            const auto word=[&](u32 bank,Value offset) {
+                return emit(Opcode::GetCbufU32,{Value{bank},offset});
+            };
+            const auto extract=[&](Value a,u32 offset,u32 width,bool sign=false) {
+                return emit(sign ? Opcode::BitFieldSExtract : Opcode::BitFieldUExtract,
+                            {a,Value{offset},Value{width}});
+            };
+            const auto insert=[&](Value a,Value b,u32 offset,u32 width) {
+                return emit(Opcode::BitFieldInsert,{a,b,Value{offset},Value{width}});
+            };
+            const auto mask=[&](Value a,u32 bits) {
+                return emit(Opcode::BitwiseAnd32,{a,Value{bits}});
+            };
+            const auto a=word(0,Value{64U});
+            const auto b=word(1,Value{128U});
+            constexpr u32 av=0xabcdefabU,bv=0x12345678U;
+            Value handle{};
+            u32 expected{};
+            const char* rejection=nullptr;
+            switch(mode) {
+            case 0:
+                handle=extract(a,8,12); expected=(av>>8)&0xfffU; break;
+            case 1:
+                handle=extract(a,0,32); expected=av; break;
+            case 2:
+                handle=extract(a,30,8); expected=av>>30; break;
+            case 3:
+                handle=extract(a,7,0); env.reject_cbuf_reads=true; break;
+            case 4:
+                handle=extract(a,32,8); env.reject_cbuf_reads=true; break;
+            case 5:
+                handle=extract(Value{0xa0U},4,4,true);
+                expected=0xfffffffaU; env.reject_cbuf_reads=true; break;
+            case 6:
+                handle=extract(mask(a,0x7fU),0,8,true); expected=av&0x7fU; break;
+            case 7:
+                handle=extract(emit(Opcode::BitwiseOr32,{mask(a,0x7fU),Value{0x80U}}),0,8,true);
+                expected=(av&0x7fU)|0xffffff80U; break;
+            case 8:
+                handle=extract(a,0,8,true);
+                rejection="Variable bindless handle sign extension"; break;
+            case 9:
+                handle=insert(a,b,8,8); expected=(av&~0xff00U)|((bv&0xffU)<<8); break;
+            case 10:
+                handle=insert(a,Value{5U},28,8); expected=(av&0x0fffffffU)|0x50000000U; break;
+            case 11:
+                handle=insert(a,b,5,0); expected=av; break;
+            case 12:
+                handle=insert(a,b,0,32); expected=bv; break;
+            case 13:
+                handle=emit(Opcode::BitFieldInsert,{a,b,Value{8U},word(2,Value{0U})});
+                rejection="Variable bindless handle insertion field"; break;
+            case 14:
+                handle=emit(Opcode::BitFieldUExtract,{a,word(2,Value{0U}),Value{8U}});
+                rejection="Variable bindless handle extraction field"; break;
+            default: {
+                const auto scaled=emit(Opcode::ShiftLeftLogical32,
+                                      {word(2,Value{0U}),Value{3U}});
+                const auto offset=emit(Opcode::IAdd32,{Value{64U},scaled});
+                handle=insert(word(0,offset),b,16,8);
+                expected=(av&~0xff0000U)|((bv&0xffU)<<16); break;
+            }
+            }
+            const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+            const auto mark=[&](TextureType type) {
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(type);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,{handle,coords,Value{},Value{}});
+            const auto* sample=mark(TextureType::Color2D);
+            if (mode==0 || mode==10) {
+                block.AppendNewInst(Opcode::BindlessImageFetch,{handle,Value{1U},Value{},Value{0U},Value{}});
+                mark(TextureType::Buffer);
+                const auto icoords=emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
+                block.AppendNewInst(Opcode::BindlessImageRead,{handle,icoords});
+                mark(TextureType::Color2D);
+                block.AppendNewInst(Opcode::BindlessImageRead,{handle,Value{1U}});
+                mark(TextureType::Buffer);
+            }
+            if (rejection) {
+                bool rejected{};
+                try { Optimization::TexturePass(env,program,host); }
+                catch (const std::exception& e) {
+                    rejected=std::string(e.what()).find(rejection)!=std::string::npos;
+                }
+                Require(rejected && program.info.texture_descriptors.empty(),
+                        "unrepresentable bit field fell through to partial reflection");
+                continue;
+            }
+            Optimization::TexturePass(env,program,host);
+            Require(program.info.texture_descriptors.size()==1,
+                    "exact bit field failed real descriptor reflection");
+            const auto& d=program.info.texture_descriptors[0];
+            if (mode>=3 && mode<=5) {
+                Require(d.cbuf_index==IMMEDIATE_HANDLE_CBUF_INDEX && d.cbuf_offset==expected,
+                        "constant bit field was not reflected as an exact literal");
+                continue;
+            }
+            const auto raw=[&](u32 bank) { return bank==0 ? av : bv; };
+            const u32 primary=TransformTextureHandleWord(raw(d.cbuf_index),d.primary_mask,d.shift_left);
+            const u32 secondary=d.has_secondary ?
+                TransformTextureHandleWord(raw(d.secondary_cbuf_index),d.secondary_mask,d.secondary_shift_left) : 0U;
+            Require((primary|secondary|d.literal_bits)==expected &&
+                    d.has_secondary==(mode==9 || mode==15),
+                    "bit field lost a source, sign or preserved base bits");
+            Require(mode!=15 || (d.count>1 && d.size_shift==3 && !d.secondary_is_dynamic &&
+                                  !sample->Arg(0).IsEmpty()),
+                    "bit field insertion lost dynamic primary or fixed secondary");
+            if (mode==0 || mode==10) {
+                const auto check=[&](const auto& descriptors) {
+                    return descriptors.size()==1 && descriptors[0].cbuf_index==0 &&
+                           descriptors[0].cbuf_offset==64 &&
+                           (TransformTextureHandleWord(av,descriptors[0].primary_mask,
+                                                        descriptors[0].shift_left) |
+                            descriptors[0].literal_bits)==expected;
+                };
+                Require(check(program.info.texture_buffer_descriptors) &&
+                        check(program.info.image_descriptors) &&
+                        check(program.info.image_buffer_descriptors),
+                        "bit field transform missing from a descriptor family");
+            }
+        }
+    }
+    std::puts("REAL_BIT_FIELD_TEXTURE_HANDLES_PASS NS1_NS2=1");
+}
+
 // Repeated reads of one source word must not occupy separate descriptors or
 // turn a representable nested OR into an arbitrary subset of its operands.
 static void VerifyRepeatedTextureHandleWords() {
@@ -3284,6 +3438,7 @@ int main(int argc,char** argv) {
     VerifyRepeatedTextureHandleWords();
     VerifyRightShiftTextureHandles();
     VerifyExactXorSelectTextureHandles();
+    VerifyBitFieldTextureHandles();
     VerifyVectorAndLiteralTextureHandles();
     VerifyBoundedHandleTracking();
     CheckNativeQmdIndirectCbufIR();

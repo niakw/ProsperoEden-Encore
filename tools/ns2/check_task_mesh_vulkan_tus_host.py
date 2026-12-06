@@ -43,7 +43,20 @@ assert "EDEN_NATIVE_TASK_MESH_ROOT" in cmake
 assert "shader_recompiler/backend/spirv/emit_spirv_mesh.cpp" in cmake
 stage = (SHADER / "shader_recompiler/stage.h").read_text()
 assert "Task," in stage and "Mesh," in stage
-device = (ACTIVE / "include/video_core/vulkan_common/vulkan_device.h").read_text()
+device = (SHADER / "video_core/vulkan_common/vulkan_device.h").read_text()
+device_impl = (SHADER / "video_core/vulkan_common/vulkan_device.cpp").read_text()
+raster = (ACTIVE / "vulkan_rasterizer.cpp").read_text()
+assert "EDEN_ACTIVE_VULKAN_COMMON" in (ROOT / "headless/vulkan.cmake").read_text()
+mesh_property_query = "properties.mesh_shader.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;"
+assert device_impl.index(mesh_property_query) < device_impl.index("physical.GetProperties2(properties2);")
+assert "SetNext(next, properties.mesh_shader);" in device_impl
+assert raster.count("validate_mesh_pipeline()) return;") == 3
+assert "device.SupportsMeshDrawCount(pipeline->HasTaskStage(), *mesh_group_count)" in raster
+assert "PrepareDraw(params.is_indexed, std::nullopt," in raster
+assert "? DrawParams{0, 1, 0, mesh_group_count, 0, false}" in raster
+assert ": MakeDrawParams(draw_state, num_instances, is_indexed);" in raster
+assert "cmdbuf.DrawMeshTasksEXT(params.num_vertices, 1, 1);" in raster
+assert "bool HasTaskStage() const noexcept" in (ACTIVE / "vk_graphics_pipeline.h").read_text()
 assert "IsExtMeshShaderSupported()" in device
 for owner in OWNERS:
     assert (ACTIVE / owner).is_file(), owner
@@ -146,7 +159,6 @@ includes = [
     ROOT / "vendor/encore-active/eden/src",
     # NVDRV process tickets are owned by the native HLE overlay, not nvdrv_gpu.
     ROOT / "vendor/encore-active/eden/src",
-    ACTIVE / "include",
     ROOT / "vendor/encore-active/eden/src",
     ROOT / "vendor/encore-active/eden/src",
     ROOT / "vendor/encore-active/eden/src",
@@ -174,6 +186,91 @@ command = [compiler, "-std=c++20", "-O0", "-fsyntax-only",
            *["-I" + str(path) for path in includes]]
 env = os.environ.copy()
 with tempfile.TemporaryDirectory(prefix="encore-task-mesh-host-") as scratch:
+    # Execute the actual admission predicate and selected-pipeline validation
+    # closure against real Vulkan property declarations. No driver execution.
+    limit_start = "    [[nodiscard]] bool SupportsMeshDrawCount("
+    limit = limit_start + device.split(limit_start, 1)[1].split("\n    }", 1)[0] + "\n    }"
+    admission_start = "    const auto validate_mesh_pipeline ="
+    admission = admission_start + raster.split(admission_start, 1)[1].split(
+        "\n    if (!validate_mesh_pipeline()) return;", 1)[0]
+    fixture = r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <limits>
+#include <vulkan/vulkan_core.h>
+using u32 = std::uint32_t;
+struct Device {
+    bool supported = true;
+    struct { VkPhysicalDeviceMeshShaderPropertiesEXT mesh_shader{}; } properties;
+    bool IsExtMeshShaderSupported() const { return supported; }
+@@LIMIT@@
+};
+struct Pipeline {
+    bool mesh, task;
+    bool IsMeshPipeline() const { return mesh; }
+    bool HasTaskStage() const { return task; }
+};
+namespace Eden::Performance {
+enum class GraphicsDrawDrop { ConfigureRejected };
+unsigned drops{};
+void RecordGraphicsDrawDrop(GraphicsDrawDrop) { ++drops; }
+}
+#define LOG_ERROR(...) ((void)0)
+bool validate(Device& device, Pipeline*& pipeline, std::optional<u32>& mesh_group_count,
+              bool& mesh_draw) {
+@@ADMISSION@@
+    return validate_mesh_pipeline();
+}
+int main() {
+    Device device;
+    auto& p = device.properties.mesh_shader;
+    p.maxTaskWorkGroupCount[0] = 64;
+    p.maxTaskWorkGroupCount[1] = p.maxTaskWorkGroupCount[2] = 1;
+    p.maxTaskWorkGroupTotalCount = 32;
+    p.maxMeshWorkGroupCount[0] = 1024;
+    p.maxMeshWorkGroupCount[1] = p.maxMeshWorkGroupCount[2] = 1;
+    p.maxMeshWorkGroupTotalCount = 2048;
+    assert(device.SupportsMeshDrawCount(true, 0));
+    assert(device.SupportsMeshDrawCount(true, 32));
+    assert(!device.SupportsMeshDrawCount(true, 33));
+    assert(device.SupportsMeshDrawCount(false, 1024));
+    assert(!device.SupportsMeshDrawCount(false, 1025));
+    assert(!device.SupportsMeshDrawCount(false, std::numeric_limits<u32>::max()));
+    p.maxTaskWorkGroupCount[1] = 0;
+    assert(!device.SupportsMeshDrawCount(true, 1));
+    p.maxTaskWorkGroupCount[1] = 1;
+    device.supported = false;
+    assert(!device.SupportsMeshDrawCount(false, 0));
+    Pipeline classic{false,false}, task{true,true}, mesh{true,false};
+    Pipeline* pipeline = &classic;
+    std::optional<u32> count;
+    bool mesh_draw = true;
+    assert(validate(device, pipeline, count, mesh_draw) && !mesh_draw);
+    pipeline = &task;
+    assert(!validate(device,pipeline,count,mesh_draw) && mesh_draw);
+    count = 1;
+    assert(!validate(device,pipeline,count,mesh_draw));
+    device.supported = true;
+    count = 33;
+    assert(!validate(device,pipeline,count,mesh_draw));
+    pipeline = &mesh;
+    assert(validate(device,pipeline,count,mesh_draw));
+    pipeline = &classic;
+    assert(validate(device,pipeline,count,mesh_draw) && !mesh_draw);
+    assert(Eden::Performance::drops == 3);
+}
+"""
+    fixture_path = Path(scratch) / "mesh_draw_limits.cpp"
+    fixture_path.write_text(fixture.replace("@@LIMIT@@", limit).replace("@@ADMISSION@@", admission))
+    for opt in ("-O0", "-O2"):
+        binary = Path(scratch) / ("mesh_draw_limits_" + opt[1:])
+        subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                        "-I" + str(CPM / "vulkanheaders/v1.4.345/include"),
+                        str(fixture_path), "-o", str(binary)], check=True, timeout=45)
+        subprocess.run([str(binary)], check=True, timeout=20)
+    print("P24_MESH_DRAW_LIMITS_PASS task=1 mesh=1 zero=1 axes=1 total=1 indirect=1 reselection=1 O0_O2=1", flush=True)
     sysdir = Path(scratch) / "sys"
     sysdir.mkdir()
     # CMake stages the unified native RasterizerInterface into its generated

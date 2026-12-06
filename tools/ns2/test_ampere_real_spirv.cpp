@@ -706,7 +706,7 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
         spv::ExecutionMode mode;
         spv::BuiltIn index_builtin;
     };
-    for (const auto& test : std::array{
+    for (bool empty : {false, true}) for (const auto& test : std::array{
             MeshCase{Shader::Stage::Task, 4U, 0U, "-task.spv",
                      spv::ExecutionMode::LocalSize, spv::BuiltIn::Position},
             MeshCase{Shader::Stage::Mesh, 4U, 3U, "-mesh.spv",
@@ -721,7 +721,7 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
         Shader::IR::Block block{pool};
         Shader::IR::Program program{};
         program.stage = stage;
-        program.workgroup_size = {1, 1, 1};
+        program.workgroup_size = {empty ? 32U : 1U, 1U, 1U};
         program.mesh.payload_words = 2;
         program.info.is_task = is_task;
         program.info.is_mesh = !is_task;
@@ -741,6 +741,7 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
         }
         program.blocks.push_back(&block);
         block.AppendNewInst(Opcode::Prologue, {});
+        if (!empty) {
         // Lower actual ISBERD/ISBEWR IR through the maintained backend.
         // The prior Task/Mesh fixture emitted only Prologue/Epilogue,
         // which never exercised guest stage-buffer data transfers.
@@ -764,6 +765,7 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                                     {Shader::IR::Value{u32{4 + lane}},
                                      Shader::IR::Value{lane}});
             }
+        }
         }
         block.AppendNewInst(Opcode::Epilogue, {});
         auto& node = program.syntax_list.emplace_back();
@@ -828,10 +830,26 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                     count_pointer = words[pos + 2];
                 }
                 if (before_barrier && count_pointer && op == spv::Op::OpStore && n >= 3 &&
-                    words[pos + 1] == count_pointer && constant_is(words[pos + 2], 0U)) {
+                    words[pos + 1] == count_pointer) {
+                    Require(false, "task count has a racy non-atomic initialization");
+                }
+                if (before_barrier && count_pointer && op == spv::Op::OpAtomicStore && n == 5 &&
+                    words[pos + 1] == count_pointer &&
+                    constant_is(words[pos + 2], static_cast<u32>(spv::Scope::Workgroup)) &&
+                    constant_is(words[pos + 3], 0U) && constant_is(words[pos + 4], 0U)) {
+                    Require(!cleared, "duplicate task counter initialization");
                     cleared = true;
                 }
-                if (op == spv::Op::OpControlBarrier) before_barrier = false;
+                if (before_barrier && op == spv::Op::OpControlBarrier) {
+                    const u32 semantics = static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease |
+                                                           spv::MemorySemanticsMask::WorkgroupMemory);
+                    Require(cleared && n == 4 &&
+                            constant_is(words[pos + 1], static_cast<u32>(spv::Scope::Workgroup)) &&
+                            constant_is(words[pos + 2], static_cast<u32>(spv::Scope::Workgroup)) &&
+                            constant_is(words[pos + 3], semantics),
+                            "task counter initialization lacks a workgroup barrier");
+                    before_barrier = false;
+                }
                 if (op == spv::Op::OpExtInst && n == 7 &&
                     words[pos + 2] == words[terminal + 1] &&
                     words[pos + 4] == GLSLstd450UMin &&
@@ -842,6 +860,50 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
             Require(cleared && !before_barrier, "task count not initialized before guest execution");
             Require(bounded, "task mesh workgroup count not bounded before dispatch");
         } else {
+            // Follow the output count back through UMin and OpLoad to the
+            // actual shared counter. A generic OpAtomicStore elsewhere does
+            // not prove that the initialized count reaches mesh outputs.
+            u32 count_load{}, count_variable{};
+            for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
+                const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
+                const u32 n = words[pos] >> 16;
+                if (op == spv::Op::OpExtInst && n == 7 &&
+                    words[pos + 2] == words[terminal + 2] &&
+                    words[pos + 4] == GLSLstd450UMin) count_load = words[pos + 5];
+            }
+            for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
+                const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
+                const u32 n = words[pos] >> 16;
+                if (count_load && op == spv::Op::OpLoad && n >= 4 &&
+                    words[pos + 2] == count_load) count_variable = words[pos + 3];
+            }
+            Require(count_variable != 0, "mesh output count has no source variable");
+            bool cleared{}, barrier{};
+            for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
+                const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
+                const u32 n = words[pos] >> 16;
+                if (op == spv::Op::OpStore && n >= 3 && words[pos + 1] == count_variable)
+                    Require(false, "mesh count has a racy non-atomic initialization");
+                if (op == spv::Op::OpAtomicStore && n == 5 &&
+                    words[pos + 1] == count_variable &&
+                    constant_is(words[pos + 2], static_cast<u32>(spv::Scope::Workgroup)) &&
+                    constant_is(words[pos + 3], 0U) && constant_is(words[pos + 4], 0U)) {
+                    Require(!cleared, "duplicate mesh counter initialization");
+                    cleared = true;
+                }
+                if (op == spv::Op::OpControlBarrier) {
+                    const u32 semantics = static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease |
+                                                           spv::MemorySemanticsMask::WorkgroupMemory);
+                    Require(cleared && n == 4 &&
+                            constant_is(words[pos + 1], static_cast<u32>(spv::Scope::Workgroup)) &&
+                            constant_is(words[pos + 2], static_cast<u32>(spv::Scope::Workgroup)) &&
+                            constant_is(words[pos + 3], semantics),
+                            "mesh counter initialization lacks a workgroup barrier");
+                    barrier = true;
+                    break;
+                }
+            }
+            Require(cleared && barrier, "mesh primitive count was not initialized");
             u32 index_guards{};
             u32 cull_output{}, index_output{}, point_output{};
             bool execution_mode{};
@@ -881,14 +943,14 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
             Require(cull_store, "mesh CullPrimitive output is not written");
             if (test.topology == 0) Require(point_store, "fixed mesh point size is not written");
         }
-        const auto path = prefix + test.suffix;
+        const auto path = prefix + (empty ? "-empty" : "") + test.suffix;
         std::ofstream file{path, std::ios::binary | std::ios::trunc};
         Require(bool(file), "cannot open Task/Mesh SPIR-V module output");
         file.write(reinterpret_cast<const char*>(words.data()),
                    static_cast<std::streamsize>(words.size() * sizeof(u32)));
         Require(bool(file), "cannot write Task/Mesh SPIR-V module");
-        std::printf("P2_4_REAL_%s_SPIRV_EMITTED words=%zu\n",
-                    is_task ? "TASK" : "MESH", words.size());
+        std::printf("P2_4_REAL_%s_SPIRV_EMITTED words=%zu empty=%u atomic_init=1\n",
+                    is_task ? "TASK" : "MESH", words.size(), unsigned(empty));
     }
 }
 // Negative P2.4 ABI cases: an invalid Task/Mesh program must fail before

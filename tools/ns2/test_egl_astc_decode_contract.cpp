@@ -25,6 +25,20 @@ int main() {
                                    std::vector<AstcMipSlice>{{4096,1}}));
     assert(!PreflightAstcLayerDecode(68,3,21ULL<<20,5ULL*(21ULL<<20),layers,
                                    std::vector<AstcMipSlice>{{1024,0}}));
+    // Dirty layer completion is whole-chain: missing or misordered mips
+    // must not reach the Vulkan decoder.
+    for (const auto& invalid : std::vector<std::vector<AstcMipSlice>>{
+             {{0,0},{4096,1}},
+             {{0,0},{8192,2},{4096,1}},
+             {{0,0},{8192,1},{4096,2}},
+             {{0,0},{4096,1},{4096,2}},
+             {{0,0},{4097,1},{8192,2}}}) {
+        assert(!PreflightAstcLayerDecode(68,3,21ULL<<20,5ULL*(21ULL<<20),layers,invalid));
+    }
+    assert(!PreflightAstcLayerDecode(68,3,8193,5ULL*8193,layers,mips));
+    assert(PreflightAstcLayerDecode(68,3,8208,5ULL*8208,layers,mips));
+    assert(PreflightAstcLayerDecode(68,1,16,5ULL*16,layers,
+                                  std::vector<AstcMipSlice>{{0,0}}));
     assert(!PreflightAstcLayerDecode(68,3,
         (std::numeric_limits<std::uint32_t>::max)()+1ULL,
         (std::numeric_limits<std::uint64_t>::max)(),layers,mips));

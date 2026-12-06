@@ -1019,6 +1019,68 @@ int main() {
         assert(masked_storage_plan && masked_storage_plan->image_handles.size() == 1 &&
                masked_storage_plan->image_handles[0].primary_word == 0x10000U &&
                masked_storage_plan->image_handles[0].primary_shift == 2);
+        // A storage handle assembled from two CBUF words must keep both
+        // in the resource plan, including fixed vs shared-index addressing.
+        for (bool dynamic : {false,true}) {
+            auto paired_info=textured;
+            auto& desc=paired_info.image_descriptors[0];
+            desc.count=2;
+            desc.size_shift=3;
+            desc.has_secondary=true;
+            desc.secondary_cbuf_index=0;
+            desc.secondary_cbuf_offset=0;
+            desc.secondary_mask=0xffffU;
+            desc.secondary_is_dynamic=dynamic;
+            desc.literal_bits=3U;
+            Shader::ImageBufferDescriptor buffer{};
+            buffer.cbuf_index=desc.cbuf_index;
+            buffer.cbuf_offset=desc.cbuf_offset;
+            buffer.count=desc.count;
+            buffer.size_shift=desc.size_shift;
+            buffer.has_secondary=desc.has_secondary;
+            buffer.secondary_cbuf_index=desc.secondary_cbuf_index;
+            buffer.secondary_cbuf_offset=desc.secondary_cbuf_offset;
+            buffer.secondary_mask=desc.secondary_mask;
+            buffer.secondary_is_dynamic=dynamic;
+            buffer.literal_bits=desc.literal_bits;
+            buffer.is_written=true;
+            paired_info.image_buffer_descriptors.push_back(buffer);
+            const auto pair=env.BuildResourcePlan(paired_info);
+            assert(pair && pair->image_handles.size()==4);
+            for (u32 i=0;i<4;++i) {
+                const auto& word=pair->image_handles[i];
+                assert(word.has_secondary && word.is_written &&
+                       word.primary_word==(i%2 ? 0U : 0x10000U) &&
+                       word.secondary_word==(dynamic && i%2 ? 0x40U : 0x5000U) &&
+                       word.literal_bits==3U);
+            }
+            Shader::Ampere::NativeQmdTextureTables tables{
+                .tic_base=0x1000000200000ULL,.tsc_base=0,
+                .tic_limit=0x15003U,.tsc_limit=0};
+            const std::array<u32,4> expected{0x15003U,dynamic ? 0x43U : 0x5003U,
+                                            0x15003U,dynamic ? 0x43U : 0x5003U};
+            unsigned reads{};
+            const auto records=tables.Capture(*pair,[&](u64 addr,void* out,std::size_t size) {
+                if (reads>=expected.size() || size!=32 ||
+                    addr!=tables.tic_base+u64{expected[reads]}*32) return false;
+                ++reads; std::memset(out,0x7f,size); return true;
+            });
+            assert(records && records->size()==4 && reads==4);
+            for (u32 i=0;i<4;++i) {
+                assert((*records)[i].raw_handle==expected[i] && !(*records)[i].has_sampler &&
+                       (*records)[i].is_written);
+            }
+            auto changed=*pair;
+            changed.image_handles[1].secondary_word^=1;
+            assert(!pair->SameBufferBindings(changed));
+            auto invalid=paired_info;
+            invalid.image_descriptors[0].secondary_shift_left=32;
+            assert(!env.BuildResourcePlan(invalid));
+            invalid=paired_info;
+            invalid.image_buffer_descriptors[0].secondary_is_dynamic=true;
+            invalid.image_buffer_descriptors[0].secondary_cbuf_offset=12;
+            assert(!env.BuildResourcePlan(invalid));
+        }
         // Literal handles have no CBUF address or alignment restriction.
         auto literal = shader_info;
         const auto immediate = [](auto& desc, u32 raw) {

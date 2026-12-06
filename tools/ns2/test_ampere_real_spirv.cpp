@@ -2345,6 +2345,125 @@ static void VerifyMultiplicativeTextureStride() {
 
 // A fully folded bindless handle is a raw descriptor value, not a CBUF
 // address. Cover all four descriptor families with the real TexturePass.
+// Two-word storage handles must preserve the same raw TIC expression as
+// sampled descriptors, without allocating a sampled-image/sampler binding.
+static void VerifyPairedStorageHandles() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false,true}) {
+        for (u32 mode=0;mode<5;++mode) {
+            ObjectPool<IR::Inst> pool{128};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage=Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment,native};
+            env.texture_type=TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images=64;
+            host.max_descriptor_set_sampled_images=64;
+            host.max_per_stage_descriptor_samplers=64;
+            host.max_descriptor_set_samplers=64;
+            host.max_per_stage_resources=64;
+            const auto emit=[&](Opcode op,std::initializer_list<Value> args) {
+                block.AppendNewInst(op,args);
+                return Value{&block.back()};
+            };
+            const auto index=emit(Opcode::GetCbufU32,{Value{2U},Value{0U}});
+            const auto scaled=emit(Opcode::ShiftLeftLogical32,{index,Value{3U}});
+            const auto other=mode==4
+                ? emit(Opcode::ShiftLeftLogical32,
+                       {emit(Opcode::GetCbufU32,{Value{2U},Value{4U}}),Value{3U}})
+                : mode==3 ? emit(Opcode::IMul32,{Value{8U},index}) : scaled;
+            const auto word=[&](u32 bank,u32 offset,bool dynamic,Value stride) {
+                const auto address=dynamic ? emit(Opcode::IAdd32,{Value{offset},stride}) : Value{offset};
+                return emit(Opcode::GetCbufU32,{Value{bank},address});
+            };
+            const bool dynamic=mode!=0;
+            const bool paired_dynamic=mode>=2;
+            const auto a=emit(Opcode::BitwiseAnd32,{word(0,64,dynamic,scaled),Value{0xffU}});
+            const auto b=emit(Opcode::BitwiseAnd32,{word(1,128,paired_dynamic,other),Value{0xffU}});
+            const auto shifted=emit(Opcode::ShiftLeftLogical32,{b,Value{8U}});
+            const auto handle=emit(Opcode::BitwiseOr32,
+                                   {emit(Opcode::BitwiseOr32,{a,shifted}),Value{0x10000U}});
+            const auto icoords=emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
+            const auto read=[&](TextureType type,Value h) {
+                block.AppendNewInst(Opcode::BindlessImageRead,
+                                    {h,type==TextureType::Buffer ? Value{1U} : icoords});
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(type);
+                flags.image_format.Assign(ImageFormat::R32_UINT);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            auto* image=read(TextureType::Color2D,handle);
+            auto* buffer=read(TextureType::Buffer,handle);
+            if (mode==4) {
+                bool rejected{};
+                try { Optimization::TexturePass(env,program,host); }
+                catch (const std::exception& e) {
+                    rejected=std::string(e.what()).find("Independent dynamic texture handle tables")
+                             !=std::string::npos;
+                }
+                Require(rejected && program.info.image_descriptors.empty() &&
+                        program.info.image_buffer_descriptors.empty(),
+                        "independent storage handle arrays must not select arbitrary elements");
+                continue;
+            }
+            auto* image_repeat=read(TextureType::Color2D,handle);
+            auto* buffer_repeat=read(TextureType::Buffer,handle);
+            // Change only the second source offset; the descriptor must not
+            // merge with the existing primary and lose the second word.
+            const auto c=emit(Opcode::BitwiseAnd32,{word(1,136,paired_dynamic,other),Value{0xffU}});
+            const auto alternate=emit(Opcode::BitwiseOr32,
+                {emit(Opcode::BitwiseOr32,{a,emit(Opcode::ShiftLeftLogical32,{c,Value{8U}})}),
+                 Value{0x10000U}});
+            auto* image_other=read(TextureType::Color2D,alternate);
+            auto* buffer_other=read(TextureType::Buffer,alternate);
+            Optimization::TexturePass(env,program,host);
+            const auto binding=[](const IR::Inst* inst) {
+                return inst->Flags<IR::TextureInstInfo>().descriptor_index.Value();
+            };
+            const auto check=[&](const auto& descriptors,const IR::Inst* first,
+                                 const IR::Inst* repeat,const IR::Inst* second) {
+                if (descriptors.size()!=2 || binding(first)!=binding(repeat) ||
+                    binding(first)==binding(second)) return false;
+                const auto& d=descriptors[binding(first)];
+                const auto& e=descriptors[binding(second)];
+                return d.has_secondary && e.has_secondary &&
+                       d.cbuf_index==0 && d.cbuf_offset==64 &&
+                       d.secondary_cbuf_index==1 && d.secondary_cbuf_offset==128 &&
+                       e.secondary_cbuf_offset==136 &&
+                       d.shift_left==0 && d.secondary_shift_left==8 &&
+                       d.primary_mask==0xffU && d.secondary_mask==0xffU &&
+                       d.literal_bits==0x10000U && d.secondary_is_dynamic==paired_dynamic &&
+                       d.is_read && !d.is_written &&
+                       d.size_shift==3 && (d.count>1)==dynamic &&
+                       first->Arg(0).IsEmpty()!=dynamic &&
+                       SecondaryTextureHandleOffset(d,16U)==(paired_dynamic ? 144U : 128U);
+            };
+            Require(check(program.info.image_descriptors,image,image_repeat,image_other) &&
+                    check(program.info.image_buffer_descriptors,buffer,buffer_repeat,buffer_other) &&
+                    program.info.texture_descriptors.empty() &&
+                    program.info.texture_buffer_descriptors.empty(),
+                    "storage pair reflection, identity or index is incomplete");
+            Info merged{};
+            const auto joined=Optimization::JoinTextureInfo(merged,program.info);
+            Require(joined.images.size()==2 && joined.image_buffers.size()==2 &&
+                    merged.image_descriptors.size()==2 && merged.image_buffer_descriptors.size()==2,
+                    "dual-stage storage pair descriptor identity lost");
+            // Rejoining identical storage descriptors must reuse the slots.
+            const auto repeat_join=Optimization::JoinTextureInfo(merged,program.info);
+            Require(repeat_join.images==joined.images && repeat_join.image_buffers==joined.image_buffers &&
+                    merged.image_descriptors.size()==2 && merged.image_buffer_descriptors.size()==2,
+                    "duplicate storage pairs were not deduplicated");
+        }
+    }
+    std::puts("REAL_PAIRED_STORAGE_HANDLES_PASS NS1_NS2=1 families=2 fixed=1 mixed=1 dynamic=1 independent_rejected=1");
+}
+
 static void VerifyImmediateTextureHandles() {
     using namespace Shader;
     using IR::Opcode;
@@ -3837,6 +3956,7 @@ int main(int argc,char** argv) {
     VerifyResolvedTextureArrayBudget();
     VerifySharedIndexDynamicTextureHandles();
     VerifyMultiplicativeTextureStride();
+    VerifyPairedStorageHandles();
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();
     VerifyRepeatedTextureHandleWords();

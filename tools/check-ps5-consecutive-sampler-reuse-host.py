@@ -340,6 +340,10 @@ struct ImageDescriptor {
     u32 cbuf_index{}, cbuf_offset{}, size_shift{}, shift_left{}, count{1};
     u32 primary_mask{~0U};
     u32 literal_bits{};
+    bool has_secondary{};
+    u32 secondary_cbuf_index{}, secondary_cbuf_offset{}, secondary_shift_left{};
+    bool secondary_is_dynamic{};
+    u32 secondary_mask{~0U};
 };
 struct ImageBufferDescriptor : ImageDescriptor {};
 __SECONDARY_OFFSET_HELPER__
@@ -430,6 +434,8 @@ int main() {
     };
     verify(Shader::TextureDescriptor{});
     verify(Shader::TextureBufferDescriptor{});
+    verify(Shader::ImageDescriptor{});
+    verify(Shader::ImageBufferDescriptor{});
     const auto verify_storage = [&](auto desc) {
         desc.cbuf_index = 0;
         desc.cbuf_offset = 4;
@@ -494,4 +500,4 @@ with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         str(cpp), "-o", str(exe)], check=True, timeout=45)
         subprocess.run([str(exe)], check=True, timeout=20)
-        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=4 affine=1 shared_index=1 immediate=1 literal_bits=1 right_shift=1", flush=True)
+        print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=4 affine=1 shared_index=1 immediate=1 literal_bits=1 right_shift=1 storage_pair=1", flush=True)

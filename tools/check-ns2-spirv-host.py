@@ -67,6 +67,7 @@ def main():
     }
     mesh_owners = (
         "backend/spirv/emit_spirv_barriers.cpp",
+        "backend/spirv/emit_spirv_atomic.cpp",
         "frontend/maxwell/translate/impl/surface_load_store.cpp",
         "ir_opt/texture_pass.cpp",
         "backend/spirv/emit_spirv.cpp",
@@ -206,6 +207,11 @@ def main():
         for env in ("spv1.5", "vulkan1.2"):
             run([validator, "--target-env", env, str(path)])
             print(f"P2_3_REAL_FLOAT_CAS_SPIRV_VALIDATED {kind} {env}",flush=True)
+    for mode in ("native", "no-alias", "no-atomic64", "lowered", "lowered-no-alias"):
+        for env in ("spv1.5", "vulkan1.2"):
+            run([validator, "--target-env", env,
+                 str(OUT / f"synthetic-storage-exchange64-{mode}.spv")])
+            print(f"REAL_STORAGE_EXCHANGE64_SPIRV_VALIDATED {mode} {env}", flush=True)
     # G06: authentic native 64-bit global CAS router and CBUF/SSBO
     # addressing. Do not accept a header-only CAS conformance claim.
     for env in ("spv1.5", "vulkan1.2"):

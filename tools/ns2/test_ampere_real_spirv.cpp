@@ -557,6 +557,92 @@ static void VerifyRealGlobalCasSpirv(const std::string& prefix) {
                 words.size(),atomic,calls);
 }
 
+// Real reflection and SPIR-V emission for an exchange which is the only
+// 64-bit SSBO atomic. The lowered variants must not use undeclared aliases.
+static void VerifyStorageAtomicExchange64Spirv(const std::string& prefix) {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    struct Case { const char* name; bool int64, atomics, alias; };
+    for (const Case c : {Case{"native",true,true,true},
+                        Case{"no-alias",true,true,false},
+                        Case{"no-atomic64",true,false,true},
+                        Case{"lowered",false,false,true},
+                        Case{"lowered-no-alias",false,false,false}}) {
+        ObjectPool<IR::Inst> pool{32};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.stage=Stage::Compute;
+        program.workgroup_size={1,1,1};
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        auto& node=program.syntax_list.emplace_back();
+        node.type=IR::AbstractSyntaxNode::Type::Block;
+        node.data.block=&block;
+        program.syntax_list.emplace_back().type=IR::AbstractSyntaxNode::Type::Return;
+        const auto emit=[&](Opcode op,std::initializer_list<Value> args) {
+            block.AppendNewInst(op,args);
+            return Value{&block.back()};
+        };
+        const auto pair=emit(Opcode::CompositeConstructU32x2,
+                             {Value{0x12345678U},Value{0x9abcdef0U}});
+        const auto packed=emit(Opcode::PackUint2x32,{pair});
+        const auto old=emit(Opcode::StorageAtomicExchange64,
+                            {Value{0U},Value{0U},packed});
+        const auto unpacked=emit(Opcode::UnpackUint2x32,{old});
+        const auto low=emit(Opcode::CompositeExtractU32x2,{unpacked,Value{0U}});
+        emit(Opcode::WriteStorage32,{Value{0U},Value{8U},low});
+        // Only the resolved binding is supplied. Reflection must discover
+        // all the necessary storage views and capability bits itself.
+        program.info.storage_buffers_descriptors.push_back(
+            {.cbuf_index=0,.cbuf_offset=0x310U,.count=1,.is_written=true});
+        if (!c.int64) {
+            Optimization::LowerInt64ToInt32(program);
+            Optimization::IdentityRemovalPass(program);
+            Require(old.InstRecursive()->GetOpcode()==Opcode::StorageAtomicExchange32x2,
+                    "64-bit exchange did not lower to two words");
+        }
+        SyntheticSource env{Stage::Compute};
+        Optimization::CollectShaderInfoPass(env,program);
+        const auto required=c.int64 ? (IR::Type::U64 | IR::Type::U32x2) : IR::Type::U32x2;
+        Require((program.info.used_storage_buffer_types & required)==required &&
+                program.info.uses_int64_bit_atomics==c.int64,
+                "exchange-only shader lost typed SSBO reflection");
+        Profile profile{};
+        profile.supported_spirv=0x00010500;
+        profile.support_int64=c.int64;
+        profile.support_int64_atomics=c.atomics;
+        profile.support_descriptor_aliasing=c.alias;
+        profile.unified_descriptor_binding=true;
+        Backend::Bindings bindings{};
+        const auto words=Backend::SPIRV::EmitSPIRV(profile,RuntimeInfo{},program,bindings);
+        Require(words.size()>5 && words[0]==0x07230203U,"exchange SPIR-V missing");
+        u32 atomic{},stores{};
+        bool int64_atomic_cap{};
+        for (size_t i=5;i<words.size();) {
+            const u32 n=words[i]>>16;
+            Require(n && n<=words.size()-i,"malformed exchange module");
+            const auto op=static_cast<spv::Op>(words[i]&0xffffU);
+            atomic+=op==spv::Op::OpAtomicExchange;
+            stores+=op==spv::Op::OpStore;
+            if (op==spv::Op::OpCapability && n==2)
+                int64_atomic_cap|=words[i+1]==static_cast<u32>(spv::Capability::Int64Atomics);
+            i+=n;
+        }
+        Require(atomic==unsigned(c.int64 && c.atomics && c.alias) &&
+                int64_atomic_cap==(c.int64 && c.atomics) &&
+                stores==(c.alias && !c.atomics ? 2U : 1U),
+                "exchange native or explicit fallback emission differs");
+        std::ofstream file{prefix+"-storage-exchange64-"+c.name+".spv",
+                           std::ios::binary|std::ios::trunc};
+        Require(bool(file),"cannot create exchange SPIR-V");
+        file.write(reinterpret_cast<const char*>(words.data()),
+                   static_cast<std::streamsize>(words.size()*sizeof(u32)));
+        Require(bool(file),"cannot write exchange SPIR-V");
+    }
+    std::puts("REAL_STORAGE_ATOMIC_EXCHANGE64_SPIRV_PASS profiles=5");
+}
+
 static void VerifyRealFloatCasSpirv(const std::string& prefix) {
     using Shader::IR::Opcode;
     using Shader::IR::Value;
@@ -3206,6 +3292,7 @@ int main(int argc,char** argv) {
     VerifyNativeIndirectCbufSelectors(argv[1]);
     VerifyRealGlobalCasInvalidDescriptors();
     VerifyRealGlobalCasSpirv(argv[1]);
+    VerifyStorageAtomicExchange64Spirv(argv[1]);
     VerifyRealFloatCasSpirv(argv[1]);
     VerifyRealTaskMeshSpirv(argv[1]);
     VerifyTaskMeshInvalidDimensions();

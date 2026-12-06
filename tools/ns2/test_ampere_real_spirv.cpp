@@ -10,6 +10,7 @@
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
 #include <vector>
 #define CANNOT_EXPLICITLY_INSTANTIATE
@@ -759,15 +760,84 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
         const u32 required_opcode = static_cast<u32>(is_task
             ? spv::Op::OpEmitMeshTasksEXT : spv::Op::OpSetMeshOutputsEXT);
         u32 found{};
+        std::size_t terminal{};
         for (std::size_t pos = 5; pos < words.size();) {
             const u32 encoded = words[pos];
             const u32 count = encoded >> 16;
             Require(count && count <= words.size() - pos,
                     "invalid instruction length in real Task/Mesh SPIR-V");
-            found += (encoded & 0xffffU) == required_opcode;
+            if ((encoded & 0xffffU) == required_opcode) {
+                ++found;
+                terminal = pos;
+                Require(count == (is_task ? 5U : 3U), "invalid mesh terminal operand count");
+            }
             pos += count;
         }
         Require(found == 1, "native Task/Mesh terminal/output opcode missing");
+        const auto constant_is = [&](u32 id, u32 value) {
+            for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
+                if (static_cast<spv::Op>(words[pos] & 0xffffU) == spv::Op::OpConstant &&
+                    (words[pos] >> 16) == 4 && words[pos + 2] == id &&
+                    words[pos + 3] == value) return true;
+            }
+            return false;
+        };
+        if (is_task) {
+            u32 payload{}, count_pointer{};
+            bool before_barrier = true;
+            bool cleared{}, bounded{};
+            for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
+                const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
+                const u32 n = words[pos] >> 16;
+                if (op == spv::Op::OpVariable && n >= 4 &&
+                    words[pos + 3] == static_cast<u32>(spv::StorageClass::TaskPayloadWorkgroupEXT)) {
+                    payload = words[pos + 2];
+                }
+                if (before_barrier && payload && op == spv::Op::OpAccessChain && n == 5 &&
+                    words[pos + 3] == payload && constant_is(words[pos + 4], 1U)) {
+                    count_pointer = words[pos + 2];
+                }
+                if (before_barrier && count_pointer && op == spv::Op::OpStore && n >= 3 &&
+                    words[pos + 1] == count_pointer && constant_is(words[pos + 2], 0U)) {
+                    cleared = true;
+                }
+                if (op == spv::Op::OpControlBarrier) before_barrier = false;
+                if (op == spv::Op::OpExtInst && n == 7 &&
+                    words[pos + 2] == words[terminal + 1] &&
+                    words[pos + 4] == GLSLstd450UMin &&
+                    constant_is(words[pos + 6], 65535U)) {
+                    bounded = true;
+                }
+            }
+            Require(cleared && !before_barrier, "task count not initialized before guest execution");
+            Require(bounded, "task mesh workgroup count not bounded before dispatch");
+        } else {
+            u32 index_guards{};
+            u32 cull_output{};
+            for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
+                const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
+                const u32 n = words[pos] >> 16;
+                if (op == spv::Op::OpUGreaterThanEqual && n == 5 &&
+                    words[pos + 4] == words[terminal + 1]) ++index_guards;
+                if (op == spv::Op::OpDecorate && n == 4 &&
+                    words[pos + 2] == static_cast<u32>(spv::Decoration::BuiltIn) &&
+                    words[pos + 3] == static_cast<u32>(spv::BuiltIn::CullPrimitiveEXT)) {
+                    cull_output = words[pos + 1];
+                }
+            }
+            Require(index_guards == 3 && cull_output, "native triangle mesh index bounds missing");
+            u32 cull_pointer{};
+            bool cull_store{};
+            for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
+                const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
+                const u32 n = words[pos] >> 16;
+                if (op == spv::Op::OpAccessChain && n == 5 && words[pos + 3] == cull_output)
+                    cull_pointer = words[pos + 2];
+                if (cull_pointer && op == spv::Op::OpStore && n >= 3 &&
+                    words[pos + 1] == cull_pointer) cull_store = true;
+            }
+            Require(cull_store, "mesh CullPrimitive output is not written");
+        }
         const auto path = prefix + (is_task ? "-task.spv" : "-mesh.spv");
         std::ofstream file{path, std::ios::binary | std::ios::trunc};
         Require(bool(file), "cannot open Task/Mesh SPIR-V module output");

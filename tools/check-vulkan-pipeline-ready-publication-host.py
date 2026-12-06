@@ -41,6 +41,33 @@ for path in FILES:
     assert text.index("is_built.store(true, std::memory_order_release);") < text.index(GUARD)
     assert "build_condvar.wait(lock, [this] { return is_built.load(std::memory_order::relaxed); });" in text
 
+
+# The portable graphics and compute constructors share the same ownership
+# contract. Keep the existing native runtime publication witness intact.
+PORTABLE=tuple(path.with_name(path.name.replace("_cost.cpp",".cpp")) for path in FILES)
+for path in PORTABLE:
+    source=path.read_text()
+    ctor=source[source.index("::"+("GraphicsPipeline" if "graphics" in path.name else "ComputePipeline")+"("):]
+    ctor=ctor[:ctor.index("\n}\n")]
+    before=ctor.index("bool build_handed_off = false;")
+    guard=ctor.index("if (!build_handed_off && shader_notify)")
+    layout=ctor.index("DescriptorLayoutBuilder builder")
+    worker=ctor.index("auto func{")
+    completion=ctor.index("is_built.store(true, std::memory_order_release);",worker)
+    notify=ctor.index("build_condvar.notify_all();",completion)
+    queue=ctor.index("->QueueWork",notify)
+    handoff=ctor.index("build_handed_off = true;",queue)
+    assert before < guard < layout < worker < completion < notify < queue < handoff,path
+    assert ctor.count("shader_notify->MarkShaderComplete();")==2,path
+    assert "catch (const std::exception& exception)" in ctor and "catch (...)" in ctor,path
+    assert "pipeline_statistics && pipeline" in ctor,path
+    assert "build_condvar.notify_one()" not in ctor,path
+    if "graphics" in path.name:
+        assert ctor.index("configure_func = ConfigureFunc(") < queue,path
+    else:
+        assert "if (is_built.load(std::memory_order_acquire) && !pipeline)" in source,path
+print("ENCORE_PORTABLE_PIPELINE_COMPLETION_SOURCE_PASS sources=2")
+
 CPP=r"""
 #include <atomic>
 #include <cassert>

@@ -1560,6 +1560,61 @@ static void VerifyConstantFoldImmediates() {
             Require(bounded == 1, "dynamic BFE/BFI did not reach its bounded IR operation");
         }
     }
+    // Exercise the real register translators in both guest modes. The
+    // unselected arm must not contain a shift outside the 32-bit domain.
+    for (bool native : {false, true}) {
+        for (bool wrapped : {false, true}) {
+            for (u32 kind = 0; kind < 3; ++kind) {
+                ObjectPool<IR::Inst> pool{64};
+                IR::Block block{pool};
+                SyntheticSource env{Stage::Compute, native};
+                Maxwell::TranslatorVisitor translator{env, block};
+                const u64 word = (2ULL << 8) | (3ULL << 20) | 1ULL |
+                                 (wrapped ? 1ULL << 39 : 0ULL);
+                if (kind == 0) {
+                    translator.SHL_reg(word);
+                } else {
+                    translator.SHR_reg(word | (kind == 2 ? 1ULL << 48 : 0ULL));
+                }
+                const auto opcode = kind == 0 ? Opcode::ShiftLeftLogical32 :
+                                    kind == 1 ? Opcode::ShiftRightLogical32 :
+                                                Opcode::ShiftRightArithmetic32;
+                const IR::Inst* dynamic{};
+                for (auto& inst : block.Instructions()) {
+                    if (inst.GetOpcode() != opcode || inst.Arg(1).IsImmediate()) continue;
+                    Require(!dynamic, "duplicate dynamic guest shift");
+                    dynamic = &inst;
+                    const auto* amount = inst.Arg(1).InstRecursive();
+                    Require(amount && amount->GetOpcode() ==
+                                (wrapped ? Opcode::BitwiseAnd32 : Opcode::UMin32) &&
+                            amount->Arg(1).IsImmediate() && amount->Arg(1).U32() == 31U,
+                            "dynamic guest shift operand is not bounded");
+                }
+                Require(dynamic, "missing dynamic guest shift");
+                if (wrapped) continue;
+                u32 saturation{};
+                for (auto& inst : block.Instructions()) {
+                    if (inst.GetOpcode() != Opcode::SelectU32 || inst.Arg(1).IsImmediate() ||
+                        inst.Arg(1).InstRecursive() != dynamic) continue;
+                    const auto fallback = inst.Arg(2);
+                    if (kind != 2) {
+                        Require(fallback.IsImmediate() && fallback.U32() == 0U,
+                                "logical oversized shift does not return zero");
+                    } else {
+                        Require(!fallback.IsImmediate(), "signed saturation is not data dependent");
+                        const auto* sign = fallback.InstRecursive();
+                        Require(sign && sign->GetOpcode() == Opcode::ShiftRightArithmetic32 &&
+                                sign->Arg(1).IsImmediate() && sign->Arg(1).U32() == 31U &&
+                                !sign->Arg(0).IsImmediate() && !dynamic->Arg(0).IsImmediate() &&
+                                sign->Arg(0).InstRecursive() == dynamic->Arg(0).InstRecursive(),
+                                "signed oversized shift does not replicate the input sign");
+                    }
+                    ++saturation;
+                }
+                Require(saturation == 1, "missing guest shift saturation");
+            }
+        }
+    }
     std::puts("REAL_GUEST_CONSTANT_FOLD_IMMEDIATES_PASS");
 }
 

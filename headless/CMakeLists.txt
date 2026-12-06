@@ -5433,6 +5433,28 @@ endif()
 # ownership for the declaration/definition mismatches exposed by run
 # 46329077745.
 
+# Shared Maxwell integer translators: select each reviewed owner once in
+# both the native PS5 and portable builds. The manifest is a layout contract,
+# not a source selector; do not silently keep an immutable mirrored TU.
+set(eden_integer_shader_root "${PORT_ROOT}/vendor/encore-active/eden/src/shader_recompiler")
+get_target_property(eden_integer_shader_sources shader_recompiler SOURCES)
+foreach(unit IN ITEMS bitfield_extract bitfield_insert integer_shift_left integer_shift_right)
+    set(relative "frontend/maxwell/translate/impl/${unit}.cpp")
+    set(maintained "${eden_integer_shader_root}/${relative}")
+    if(NOT EXISTS "${maintained}")
+        message(FATAL_ERROR "Missing reviewed integer shader owner: ${relative}")
+    endif()
+    set(matches "${eden_integer_shader_sources}")
+    list(FILTER matches INCLUDE REGEX "(^|/)frontend/maxwell/translate/impl/${unit}[.]cpp$")
+    list(LENGTH matches owner_count)
+    if(NOT owner_count EQUAL 1)
+        message(FATAL_ERROR "Expected one integer shader owner for ${relative}: ${matches}")
+    endif()
+    list(REMOVE_ITEM eden_integer_shader_sources "${matches}")
+    list(APPEND eden_integer_shader_sources "${maintained}")
+endforeach()
+set_property(TARGET shader_recompiler PROPERTY SOURCES "${eden_integer_shader_sources}")
+
 # Final shipping owner check: run AFTER every encore-active replacement.
 # The launcher uses GL even when the guest uses RADV; G21 is a shared owner.
 # Checking an earlier video_sources list cannot detect a later shadow/re-add.

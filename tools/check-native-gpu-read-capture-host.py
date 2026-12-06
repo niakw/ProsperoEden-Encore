@@ -35,10 +35,23 @@ for filename in ("gpu_gl_host.cpp", "gpu_gl_host_dev.cpp",
     native_bodies[filename] = start + maintained.split(start, 1)[1].split(end, 1)[0]
 vulkan = (root/"vendor/encore-active/eden/src/video_core/gpu_vulkan.cpp").read_text()
 assert vulkan.count(fixed) == 1 and old not in vulkan
-assert 'set(EDEN_MAINTAINED_G21_GPU "${EDEN_G21_GPU_ROOT}/gpu_vulkan.cpp")' in cmake
+# The two old DEV units are not selected by the current CMake owner.
+# Keep their by-value capture check above, but require CPU-write publication
+# from every selectable production owner, including the host GL unit.
+selected_gpu = {
+    line.strip() for line in cmake.splitlines()
+    if line.strip().startswith("set(EDEN_MAINTAINED_G21_GPU ")
+}
+assert selected_gpu == {
+    'set(EDEN_MAINTAINED_G21_GPU "${EDEN_G21_GPU_ROOT}/gpu_gl_native.cpp")',
+    'set(EDEN_MAINTAINED_G21_GPU "${EDEN_G21_GPU_ROOT}/gpu_gl_host.cpp")',
+    'set(EDEN_MAINTAINED_G21_GPU "${EDEN_G21_GPU_ROOT}/gpu_vulkan.cpp")',
+}, selected_gpu
+assert cmake.count('list(APPEND video_sources "${EDEN_MAINTAINED_G21_GPU}")') == 1
 vulkan_body = start + vulkan.split(start, 1)[1].split(end, 1)[0]
 assert vulkan_body.count(fixed) == 1
-for source_body in (*native_bodies.values(), vulkan_body):
+for source_body in (native_bodies["gpu_gl_host.cpp"],
+                    native_bodies["gpu_gl_native.cpp"], vulkan_body):
     assert source_body.count("InvalidateGPUCache();") == 1
     assert source_body.index("InvalidateGPUCache();") < source_body.index("->FlushRegion(")
 wait_body = vulkan.split("    void WaitForSyncOperation(const u64 fence) {", 1)[1].split(
@@ -141,6 +154,7 @@ with tempfile.TemporaryDirectory(prefix="encore-read-capture-") as tmp:
     work = Path(tmp)
     for label, source_body, is_native in (
         ("pinned", body, False),
+        ("host-gl", native_bodies["gpu_gl_host.cpp"], True),
         ("native", native_bodies["gpu_gl_native.cpp"], True),
         ("native-vulkan", vulkan_body, True),
     ):
@@ -359,7 +373,7 @@ with tempfile.TemporaryDirectory(prefix="encore-fence-oom-") as tmp:
 print("NS1_GPU_SYNC_FENCE_OOM_PASS native_request=1 rejected_alloc=2 "
       "no_fence_gap=1 worker_ack=1 profiles=O0_O2 sanitizers=address_undefined")
 
-print("NATIVE_GPU_READ_CAPTURE_HOST_PASS original_stack_use_after_return=1 native_callback_owns_range=1 vulkan_real_owner=1 failure_aware_wait=1 shutdown_exit=1 normal_wait=1 preemptive_skip=1 sanitizer=address_undefined")
+print("NATIVE_GPU_READ_CAPTURE_HOST_PASS original_stack_use_after_return=1 native_callback_owns_range=1 vulkan_real_owner=1 host_gl_real_owner=1 failure_aware_wait=1 shutdown_exit=1 normal_wait=1 preemptive_skip=1 sanitizer=address_undefined")
 
 # The selected capture request must own its output across early shutdown or
 # failed waits. Test the actual method with a callback executed after return.

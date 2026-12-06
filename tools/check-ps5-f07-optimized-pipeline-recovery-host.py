@@ -13,7 +13,10 @@ root = Path(__file__).resolve().parents[1]
 src = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline_cost.cpp").read_text()
 gen = (root / "tools/prepare-vulkan-port.py").read_text()
 begin = "        // The worker must verify validity on EVERY draw:"
-end = "\n        cmdbuf.PushConstants"
+# The worker validity block ends before the real pipeline-specific
+# push-constant stage calculation, which requires the full Vulkan context.
+end = "\n        const VkShaderStageFlags push_stages = GraphicsPushConstantStages(stage_infos);"
+assert src.count(end) == 1
 assert src.count(begin) == 1
 callback = src[src.index(begin):src.index(end, src.index(begin))]
 assert callback.count("optimized_ready.load(std::memory_order_acquire)") == 1
@@ -23,6 +26,11 @@ assert "use_optimized ? *optimized_pipeline : *pipeline" in callback
 assert src.count("if (IsBuilt() && !pipeline && !optimized_ready.load(std::memory_order_acquire))") == 1
 assert "bind_pipeline, optimized_at_record, update_descriptors" in src
 assert "scheduler.UpdateGraphicsPipeline(this, optimized_at_record)" in src
+push_body = src[src.index(end, src.index(begin)):]
+assert "cmdbuf.PushConstants(*pipeline_layout, push_stages," in push_body
+assert "cmdbuf.PushConstants(*pipeline_layout, push_stages," in push_body.split("update_rescaling || bind_pipeline", 1)[1]
+assert callback.index("worker_draw_bind_valid = false;") < callback.index("if (!pipeline && !use_optimized)")
+assert callback.index("worker_draw_bind_valid = true;") > callback.index("cmdbuf.BindPipeline(")
 for anchor in (
     "F07 recover optimized built pipeline",
     "F07 snapshot optimized variant",
@@ -49,11 +57,22 @@ struct CommandBuffer {
 struct Mock {
     Pipeline pipeline{}, optimized_pipeline{};
     std::atomic_bool optimized_ready{false};
+#ifdef PS5_NATIVE
+    bool worker_draw_bind_valid{};
+#endif
     void Run(CommandBuffer& cmdbuf, bool bind_pipeline, bool optimized_at_record) {
+#ifdef PS5_NATIVE
+        // Every callback must clear a previous successful draw on failure.
+        worker_draw_bind_valid = true;
+        const int failures_before = Eden::Performance::failures;
+#endif
         auto work = [&]() {
 """ + callback + r"""
         };
         work();
+#ifdef PS5_NATIVE
+        assert(worker_draw_bind_valid == (Eden::Performance::failures == failures_before));
+#endif
     }
 };
 int main() {
@@ -105,10 +124,11 @@ assert compiler
 with tempfile.TemporaryDirectory(prefix="encore-f07-opt-recovery-") as folder:
     path = Path(folder) / "recovery.cpp"
     path.write_text(code)
-    for mode in ("-O0", "-O2"):
-        exe = Path(folder) / ("test" + mode[1:])
-        subprocess.run([compiler, "-std=c++20", mode, "-Wall", "-Wextra", "-Werror",
-                        "-fsanitize=undefined", "-fno-sanitize-recover=all",
-                        str(path), "-o", str(exe)], check=True, timeout=40)
-        subprocess.run([str(exe)], check=True, timeout=20)
-print("F07_OPTIMIZED_DRAW_RECOVERY_PASS baseline=1 optimized=1 recovered=1 late_ready=1 stale_handle_rejected=1 O0=1 O2=1")
+    for profile, flags in (("desktop", []), ("native", ["-DPS5_NATIVE"])):
+        for mode in ("-O0", "-O2"):
+            exe = Path(folder) / (profile + mode[1:])
+            subprocess.run([compiler, "-std=c++20", mode, "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=undefined", "-fno-sanitize-recover=all", *flags,
+                            str(path), "-o", str(exe)], check=True, timeout=40)
+            subprocess.run([str(exe)], check=True, timeout=20)
+print("F07_OPTIMIZED_DRAW_RECOVERY_PASS baseline=1 optimized=1 recovered=1 late_ready=1 stale_handle_rejected=1 native_worker_validity=1 desktop=1 O0=1 O2=1")

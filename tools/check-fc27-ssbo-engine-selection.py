@@ -248,6 +248,10 @@ assert compiler,"Clang required for GPU-53 syntax proof"
 layout_begin=layout.index("    void Add(const Shader::Info& info, VkShaderStageFlags stage, u32 color_attachments = 0) {")
 layout_end=layout.index("\nprivate:",layout_begin)
 layout_body=layout[layout_begin:layout_end]
+render_key=(V/"encore-active/eden/src/video_core/renderer_vulkan/vk_render_pass_cache.h").read_text()
+key_begin=render_key.index("    [[nodiscard]] u32 ColorAttachmentCount() const noexcept {")
+key_end=render_key.index("\n    }",key_begin)+len("\n    }")
+key_body=render_key[key_begin:key_end]
 layout_prefix=r'''#include <cassert>
 #include <cstdint>
 #include <limits>
@@ -277,6 +281,11 @@ struct Builder {
  void Add(int, VkShaderStageFlags, const List&) {++calls;}
  auto snapshot() const {return std::array<u32,7>{storage_descriptors,sampler_descriptors,sampled_descriptors,uniform_descriptors,image_descriptors,calls,is_compute};}
 '''
+layout_prefix=layout_prefix.replace("struct Desc {", """namespace VideoCore::Surface { enum class PixelFormat { Invalid, Color }; }
+struct RenderPassKey {
+ using PixelFormat=VideoCore::Surface::PixelFormat;
+ std::array<PixelFormat,8> color_formats{};
+"""+key_body+"\n};\nstruct Desc {",1)
 layout_suffix=r'''};
 int main(){
  using Shader::Info; Device d; unsigned cases=0;
@@ -305,7 +314,14 @@ int main(){
   assert(thrown&&before==b.snapshot());++cases;
   b.Add(i,VK_SHADER_STAGE_FRAGMENT_BIT,0);++cases;
  }
- assert(cases==56);
+ // Execute the same count used by the real render pass and both builders.
+ {RenderPassKey key{};using Format=RenderPassKey::PixelFormat;
+  assert(key.ColorAttachmentCount()==0);++cases;
+  key.color_formats[0]=Format::Color;assert(key.ColorAttachmentCount()==1);++cases;
+  key.color_formats[3]=Format::Color;assert(key.ColorAttachmentCount()==4);++cases;
+  key.color_formats[7]=Format::Color;assert(key.ColorAttachmentCount()==8);++cases;
+ }
+ assert(cases==60);
  std::cout << cases << " descriptor budget cases passed\n";
 }
 '''

@@ -2442,6 +2442,148 @@ static void VerifyRightShiftTextureHandles() {
     std::puts("REAL_RIGHT_SHIFT_TEXTURE_HANDLES_PASS NS1_NS2=1");
 }
 
+// XOR is not OR unless the variable bits are disjoint or the same
+// source cancels bit-for-bit. An unresolved Select cannot choose one arm.
+static void VerifyExactXorSelectTextureHandles() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false,true}) {
+        for (u32 mode : {0U,1U,2U,3U,4U,5U,6U,7U,8U,9U}) {
+            ObjectPool<IR::Inst> pool{128};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage = Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment,native};
+            env.texture_type = TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images = 64;
+            host.max_descriptor_set_sampled_images = 64;
+            host.max_per_stage_descriptor_samplers = 64;
+            host.max_descriptor_set_samplers = 64;
+            host.max_per_stage_resources = 64;
+            const auto emit = [&](Opcode op, std::initializer_list<Value> args) {
+                block.AppendNewInst(op,args);
+                return Value{&block.back()};
+            };
+            const auto word = [&](u32 bank,u32 offset) {
+                return emit(Opcode::GetCbufU32,{Value{bank},Value{offset}});
+            };
+            const auto mask = [&](Value a,u32 n) { return emit(Opcode::BitwiseAnd32,{a,Value{n}}); };
+            const auto bits = [&](Value a,u32 n) { return emit(Opcode::BitwiseOr32,{a,Value{n}}); };
+            const auto x = [&](Value a,Value b) { return emit(Opcode::BitwiseXor32,{a,b}); };
+            const auto a = word(0,64);
+            const auto same_a = word(0,64);
+            const auto b = word(1,128);
+            const auto condition = emit(Opcode::INotEqual,{word(2,0),Value{0U}});
+            constexpr u32 av = 0xabcdefabU;
+            constexpr u32 bv = 0x12345678U;
+            Value handle{};
+            u32 expected{};
+            switch (mode) {
+            case 0:
+                handle = x(Value{0xf0000012U},Value{0x00000010U});
+                expected = 0xf0000002U; env.reject_cbuf_reads = true; break;
+            case 1:
+                handle = x(mask(a,0xffU),mask(same_a,0xf0U));
+                expected = (av & 0xffU) ^ (av & 0xf0U); break;
+            case 2:
+                handle = x(bits(mask(a,0x0fU),0x80000000U),Value{0x80000100U});
+                expected = ((av & 0x0fU) | 0x80000000U) ^ 0x80000100U; break;
+            case 3:
+                handle = x(bits(mask(a,0x0fU),0x80000000U),
+                           bits(mask(b,0xf0U),0x80000000U));
+                expected = (av & 0x0fU) ^ (bv & 0xf0U); break;
+            case 4:
+                handle = emit(Opcode::SelectU32,{condition,mask(a,0xffU),mask(same_a,0xffU)});
+                expected = av & 0xffU; break;
+            case 5:
+                handle = emit(Opcode::SelectU32,{condition,a,b}); break;
+            case 6:
+                handle = x(a,Value{1U}); break;
+            case 7:
+                handle = x(a,b); break;
+            case 8:
+                // A forced-one bit suppresses the underlying word. Its
+                // cancellation must remove that position from both masks.
+                handle = x(bits(mask(a,0xffU),0x80U),bits(mask(same_a,0x80U),0x80U));
+                expected = ((av & 0xffU) | 0x80U) ^ ((av & 0x80U) | 0x80U); break;
+            default:
+                // Identical dynamic sources may be emitted twice by SSA.
+                const auto scaled = emit(Opcode::ShiftLeftLogical32,{word(2,4),Value{3U}});
+                const auto offset = emit(Opcode::IAdd32,{Value{64U},scaled});
+                const auto first = emit(Opcode::GetCbufU32,{Value{0U},offset});
+                const auto second = emit(Opcode::GetCbufU32,{Value{0U},offset});
+                handle = emit(Opcode::SelectU32,{condition,mask(first,0xffU),mask(second,0xffU)});
+                expected = av & 0xffU; break;
+            }
+            const auto coords = emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+            const auto mark = [&](TextureType type) {
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(type);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,{handle,coords,Value{},Value{}});
+            const auto* sample = mark(TextureType::Color2D);
+            if (mode == 1) {
+                block.AppendNewInst(Opcode::BindlessImageFetch,{handle,Value{1U},Value{},Value{0U},Value{}});
+                mark(TextureType::Buffer);
+                const auto icoords = emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
+                block.AppendNewInst(Opcode::BindlessImageRead,{handle,icoords});
+                mark(TextureType::Color2D);
+                block.AppendNewInst(Opcode::BindlessImageRead,{handle,Value{1U}});
+                mark(TextureType::Buffer);
+            }
+            if (mode >= 5 && mode <= 7) {
+                bool rejected{};
+                try { Optimization::TexturePass(env,program,host); }
+                catch (const std::exception& e) {
+                    const auto message = std::string(e.what());
+                    rejected = message.find(mode == 5 ? "Distinct bindless handle select arms" :
+                        (mode == 6 ? "Bindless handle XOR inverts variable bits" :
+                                     "Overlapping variable bindless handle XOR terms")) != std::string::npos;
+                }
+                Require(rejected && program.info.texture_descriptors.empty(),
+                        "unsupported XOR/select fell back to partial reflection");
+                continue;
+            }
+            Optimization::TexturePass(env,program,host);
+            Require(program.info.texture_descriptors.size() == 1,
+                    "exact XOR/select did not reflect a binding");
+            const auto& d = program.info.texture_descriptors[0];
+            if (mode == 0) {
+                Require(d.cbuf_index == IMMEDIATE_HANDLE_CBUF_INDEX && d.cbuf_offset == expected,
+                        "literal XOR was not folded exactly");
+                continue;
+            }
+            const auto raw = [&](u32 bank) { return bank == 0 ? av : bv; };
+            const u32 primary = TransformTextureHandleWord(raw(d.cbuf_index),d.primary_mask,d.shift_left);
+            const u32 secondary = d.has_secondary
+                ? TransformTextureHandleWord(raw(d.secondary_cbuf_index),d.secondary_mask,d.secondary_shift_left) : 0U;
+            Require((primary | secondary | d.literal_bits) == expected &&
+                    d.has_secondary == (mode == 3),
+                    "exact XOR/select reflection lost bits or introduced a source");
+            Require(mode != 9 || (d.count > 1 && d.size_shift == 3 && !sample->Arg(0).IsEmpty()),
+                    "equivalent dynamic select lost its table index");
+            if (mode == 1) {
+                const auto check = [&](const auto& descriptors) {
+                    return descriptors.size() == 1 && descriptors[0].cbuf_index == 0 &&
+                           descriptors[0].cbuf_offset == 64 && descriptors[0].primary_mask == 0x0fU &&
+                           descriptors[0].literal_bits == 0U;
+                };
+                Require(check(program.info.texture_buffer_descriptors) &&
+                        check(program.info.image_descriptors) &&
+                        check(program.info.image_buffer_descriptors),
+                        "same-word XOR not reflected in all descriptor families");
+            }
+        }
+    }
+    std::puts("REAL_EXACT_XOR_SELECT_TEXTURE_HANDLES_PASS NS1_NS2=1");
+}
+
 // Repeated reads of one source word must not occupy separate descriptors or
 // turn a representable nested OR into an arbitrary subset of its operands.
 static void VerifyRepeatedTextureHandleWords() {
@@ -3055,6 +3197,7 @@ int main(int argc,char** argv) {
     VerifyAffineTextureHandles();
     VerifyRepeatedTextureHandleWords();
     VerifyRightShiftTextureHandles();
+    VerifyExactXorSelectTextureHandles();
     VerifyVectorAndLiteralTextureHandles();
     VerifyBoundedHandleTracking();
     CheckNativeQmdIndirectCbufIR();

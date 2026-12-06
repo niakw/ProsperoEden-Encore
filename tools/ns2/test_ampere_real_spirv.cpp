@@ -1527,6 +1527,39 @@ static void VerifyConstantFoldImmediates() {
     check(Opcode::BitFieldSExtract, {Value{0x80000000U}, Value{32U}, Value{4U}}, 0xffffffffU);
     check(Opcode::ShiftRightArithmetic32, {Value{0x80000000U}, Value{0xfffffff0U}}, 0xffffffffU);
     check(Opcode::ShiftRightArithmetic32, {Value{0x7fffffffU}, Value{40U}}, 0U);
+    // Real dynamic register operands pass through the same shared Maxwell
+    // translator for both guest generations. Verify the actual bitfield IR
+    // is bounded before any backend sees it (not just selected afterward).
+    for (bool native : {false, true}) {
+        for (u32 kind = 0; kind < 3; ++kind) {
+            ObjectPool<IR::Inst> pool{64};
+            IR::Block block{pool};
+            SyntheticSource env{Stage::Compute, native};
+            Maxwell::TranslatorVisitor translator{env, block};
+            const u64 word = (2ULL << 8) | (3ULL << 20) | (4ULL << 39) | 1ULL;
+            if (kind == 2) {
+                translator.BFI_reg(word);
+            } else {
+                translator.BFE_reg(word | (kind == 1 ? 1ULL << 48 : 0ULL));
+            }
+            const auto opcode = kind == 2 ? Opcode::BitFieldInsert :
+                                kind == 1 ? Opcode::BitFieldSExtract : Opcode::BitFieldUExtract;
+            const size_t offset_arg = kind == 2 ? 2 : 1;
+            u32 bounded{};
+            for (auto& inst : block.Instructions()) {
+                if (inst.GetOpcode() != opcode || inst.Arg(offset_arg).IsImmediate()) continue;
+                const auto* offset = inst.Arg(offset_arg).InstRecursive();
+                const auto* count = inst.Arg(offset_arg + 1).InstRecursive();
+                Require(offset && offset->GetOpcode() == Opcode::UMin32 &&
+                        offset->Arg(1).IsImmediate() && offset->Arg(1).U32() == 31U,
+                        "dynamic BFE/BFI offset is not bounded before emission");
+                Require(count && count->GetOpcode() == Opcode::UMin32,
+                        "dynamic BFE/BFI width is not bounded before emission");
+                ++bounded;
+            }
+            Require(bounded == 1, "dynamic BFE/BFI did not reach its bounded IR operation");
+        }
+    }
     std::puts("REAL_GUEST_CONSTANT_FOLD_IMMEDIATES_PASS");
 }
 

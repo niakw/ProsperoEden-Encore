@@ -80,6 +80,8 @@ struct Memory {
     bool mapped{true}, contiguous{true};
     bool IsGranularRange(GPUVAddr,u64)const{return false;}
     bool IsContinuousRange(GPUVAddr,u64)const{return contiguous;}
+    // Indirect draws use the maintained mapping-revision-aware maximal span.
+    u64 MaxContinuousRange(GPUVAddr,u64 bytes)const{return contiguous ? bytes : 0;}
     unsigned queries{};
     std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr){
         ++queries;
@@ -203,6 +205,18 @@ int main(){
     ref.first=0;ref.count=16;
     cache.UpdateIndexBuffer();
     assert(state.index_buffer.size==0 && !cache.ValidateIndexBinding());
+    // Unlike direct indexed draws, an indirect command must authenticate
+    // the whole guest-declared index extent through MaxContinuousRange.
+    cache.current_draw_indirect=&cache;
+    ref.start=0x2000;ref.end=0x3000;ref.first=0;ref.count=0;
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==0 && !cache.ValidateIndexBinding());
+    mem.contiguous=true;
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==4096 && cache.ValidateIndexBinding());
+    cache.current_draw_indirect=nullptr;
 
     // Actual ValidateIndexBinding: Vulkan expansion ignores incomplete
     // trailing indices; GL native primitive support keeps its original

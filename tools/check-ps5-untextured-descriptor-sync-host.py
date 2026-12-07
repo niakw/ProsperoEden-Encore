@@ -363,9 +363,17 @@ kepler_fixture=r"""
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 using u32=std::uint32_t;
 using u64=std::uint64_t;
+using GPUVAddr=u64;
+struct GpuMemory {
+    bool mapped{true};
+    bool granular{true};
+    bool IsGranularRange(GPUVAddr,u64) const { return mapped && granular; }
+    bool IsFullyMappedRange(GPUVAddr,u64) const { return mapped; }
+};
 struct Shader {
     static constexpr u32 IMMEDIATE_HANDLE_CBUF_INDEX=0xfffe;
 };
@@ -386,14 +394,20 @@ struct Info {
     std::vector<Desc> image_descriptors;
 };
 struct Qmd {
+    struct Cbuf {
+        u64 size{u64{1} << 32};
+        GPUVAddr address{};
+        GPUVAddr Address() const { return address; }
+    };
     u32 const_buffer_enable_mask{0xff};
-    std::array<u32,8> const_buffer_config{};
+    std::array<Cbuf,8> const_buffer_config{};
 };
 struct Kepler {
     Qmd launch_description;
 };
 struct Checker {
     Kepler kepler_compute{};
+    GpuMemory gpu_memory{};
     bool Check(const Info& info) const {
         const auto& qmd{kepler_compute.launch_description};
         const auto& cbufs{qmd.const_buffer_config};
@@ -461,6 +475,20 @@ int main(){
     assert(!checker.Check(info)); // 64-bit multiplication rejects overflow
     info.texture_descriptors[0].count=1;
     assert(checker.Check(info));
+    checker.gpu_memory.granular=false;
+    assert(checker.Check(info)); // fully mapped but multi-page path
+    checker.gpu_memory.mapped=false;
+    assert(!checker.Check(info)); // reject unmapped CBUF words
+    checker.gpu_memory.mapped=true;
+    checker.gpu_memory.granular=true;
+    checker.kepler_compute.launch_description.const_buffer_config[0].size=3;
+    assert(!checker.Check(info)); // truncated final u32 word
+    checker.kepler_compute.launch_description.const_buffer_config[0].size=u64{1}<<32;
+    checker.kepler_compute.launch_description.const_buffer_config[0].address=
+        (std::numeric_limits<GPUVAddr>::max)()-3;
+    assert(!checker.Check(info)); // base + last word crosses GPUVAddr
+    checker.kepler_compute.launch_description.const_buffer_config[0].address=0;
+    assert(checker.Check(info));
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-kepler-cbuf-admit-") as directory:
@@ -470,9 +498,15 @@ with tempfile.TemporaryDirectory(prefix="encore-kepler-cbuf-admit-") as director
         owner=source[begin:end]
         assert owner.count("const auto& qmd{kepler_compute.launch_description};")==1
         assert owner.count("const auto& cbufs{qmd.const_buffer_config};")==1
-        first=owner.index("    const auto valid_handles{")
+        first=owner.index("    const auto mapped_handle_span =")
         last=owner.index("    }\n",owner.index("    if (!valid_handles(info.texture_buffer_descriptors)",first))+6
         actual=owner[first:last]
+        assert actual.count("const auto mapped_handle_span =") == 1
+        assert actual.count("const auto valid_handles{") == 1
+        assert actual.count("mapped_handle_span(desc.cbuf_index") == 1
+        assert actual.count("!mapped_handle_span(desc.secondary_cbuf_index") == 1
+        assert "IsGranularRange(begin, bytes)" in actual
+        assert "IsFullyMappedRange(begin, bytes)" in actual
         assert "desc.cbuf_index >= cbufs.size()" in actual
         assert "desc.secondary_cbuf_index >= cbufs.size()" in actual
         assert "desc.size_shift >= 32" in actual

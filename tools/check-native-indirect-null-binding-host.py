@@ -208,6 +208,7 @@ int main() {
     cache.BindHostDrawIndirectBuffers();
     assert(cache.syncs==7 && cache.touches==7); // command only
     cache.slot_buffers[2].fallback=false;
+    cache.slot_buffers[1].valid=false; // invalidate command owner for admission
     // Admission must fail before binding any geometry or storage resources.
     assert(!cache.UpdateGraphicsBuffers(false));
     assert(cache.span_admission_failed && cache.syncs==7);

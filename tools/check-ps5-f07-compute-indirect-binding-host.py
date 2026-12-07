@@ -50,6 +50,7 @@ assert chunk.index(guard) < chunk.index("scheduler.RequestOutsideRenderPassOpera
 assert chunk.index("scheduler.RequestOutsideRenderPassOperationContext();") < chunk.index("indirect_buffer = buffer->Handle()")
 assert chunk.count("scheduler.Record(") == 1
 assert chunk.index("COMPUTE_INPUT_BARRIER") < chunk.index("if (!pipeline->IsBound()) {")
+assert chunk.index("COMPUTE_INPUT_BARRIER") < chunk.index("if (::Eden::DevVulkan::compute_barriers)")
 assert "#ifdef PS5_NATIVE" not in chunk
 # The source marks the complete, validated indirect argument range as used
 # before recording; do not require the obsolete immediate #endif -> scheduler
@@ -202,7 +203,7 @@ int main(){
     assert(valid.scheduler.events.contexts==1);
     assert(valid.scheduler.events.records==1);
     assert(valid.scheduler.events.dispatches==1);
-    assert(valid.scheduler.events.barriers==0);
+    assert(valid.scheduler.events.barriers==1);
     assert(valid.scheduler.events.handle==91);
     assert(valid.scheduler.events.offset==24);
     assert(valid.storage.gpu_dirty && valid.storage.reads==1);
@@ -242,4 +243,4 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-indirect-compute-") as directo
             assert built.returncode==0,(native,opt,built.stderr[-6500:])
             ran=subprocess.run([str(exe)],capture_output=True,text=True,timeout=20)
             assert ran.returncode==0,(native,opt,ran.stderr[-5000:])
-print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 O0=1 O2=1")
+print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 mandatory_input_barrier=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 O0=1 O2=1")

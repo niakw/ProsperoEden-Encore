@@ -128,6 +128,27 @@ create_end = active.index("\ntemplate <class P>\nvoid BufferCache<P>::Register("
 create = active[create_start:create_end]
 assert create.index("DeleteBuffer(cut_id);") < create.index("slot_buffers.insert")
 assert "DownloadBufferMemory(" not in create
+assert "static_cast<u32>(device_addr_end - device_addr)" not in create
+assert "static_cast<u32>(overlap.end - overlap.begin)" not in create
+assert "const u64 size = overlap.end - overlap.begin;" in create
+assert create.index("if (!fits(overlap))") < create.index("DeleteBuffer(cut_id);")
+assert "ResolveOverlaps(device_addr, wanted_size, false)" in create
+assert "slot_buffers[id].Unpick();" in create
+owners = root / "vendor/encore-active/eden/src/video_core"
+for backend in ("renderer_vulkan/vk_graphics_pipeline.cpp",
+                "renderer_vulkan/vk_graphics_pipeline_cost.cpp",
+                "renderer_opengl/gl_graphics_pipeline.cpp"):
+    code = (owners / backend).read_text()
+    guard = code.index("if (!buffer_cache.UpdateGraphicsBuffers(is_indexed))")
+    assert guard < code.index("buffer_cache.BindHostGeometryBuffers(is_indexed);", guard)
+    assert "return false;" in code[guard:code.index("}", guard)]
+for backend in ("renderer_vulkan/vk_compute_pipeline.cpp",
+                "renderer_vulkan/vk_compute_pipeline_cost.cpp",
+                "renderer_opengl/gl_compute_pipeline.cpp"):
+    code = (owners / backend).read_text()
+    guard = code.index("if (!buffer_cache.UpdateComputeBuffers())")
+    assert guard < code.index("buffer_cache.BindHostComputeBuffers();", guard)
+    assert "return false;" in code[guard:code.index("}", guard)]
 lru = (root / "vendor/encore-active/eden/src/common/lru_cache.h").read_text()
 assert "TickType LastTouchTick(size_t id) const noexcept" in lru
 assert "return item_pool[id].tick;" in lru
@@ -141,15 +162,37 @@ overlap_fixture = r"""
 #include <vector>
 #include <cstdio>
 using DAddr=std::uint64_t; using u64=std::uint64_t; using u32=std::uint32_t; using s32=std::int32_t;
-namespace Common { template<class T> T DivCeil(T a,T b) { return a/b + (a%b!=0); } }
+namespace Common {
+template<class T> T DivCeil(T a,T b) { return a/b + (a%b!=0); }
+template<class T> T AlignDown(T a,T b) { return a & ~(b-1); }
+template<class T> T AlignUp(T a,T b) { return AlignDown(a+b-1,b); }
+}
 namespace Core { constexpr DAddr DEVICE_PAGESIZE=4096; }
 namespace Tegra { struct MaxwellDeviceMemoryManager { static constexpr unsigned AS_BITS=34; }; }
 namespace boost::container { template<class T,std::size_t N> using small_vector=std::vector<T>; }
 struct BufferId { std::size_t id{}; operator std::size_t() const {return id;} };
-struct Buffer { DAddr address{}; u32 size{}; int score{}; bool picked{};
-    DAddr CpuAddr() const{return address;} u32 SizeBytes() const{return size;}
+inline constexpr BufferId NULL_BUFFER_ID{};
+struct Buffer { DAddr address{}; u64 size{}; int score{}; bool picked{};
+    DAddr CpuAddr() const{return address;} u64 SizeBytes() const{return size;}
     int StreamScore() const{return score;} bool IsPicked() const{return picked;}
-    void Pick(){picked=true;} std::size_t getLRUID() const{return 0;}
+    void Pick(){picked=true;} void Unpick(){picked=false;}
+    std::size_t getLRUID() const{return 0;}
+    void MarkUsage(u64 offset,u64 n){assert(offset <= size && n <= size-offset);}
+};
+struct Runtime {
+    unsigned clears{};
+    void ClearBuffer(Buffer& buffer,u64 offset,u64 n,u32 value) {
+        assert(offset==0 && n==buffer.size && value==0); ++clears;
+    }
+};
+struct Slots : std::vector<Buffer> {
+    using std::vector<Buffer>::vector;
+    unsigned allocations{};
+    BufferId insert(Runtime&,DAddr addr,u64 size,bool) {
+        ++allocations;
+        push_back({addr,size,0,false});
+        return {this->size()-1};
+    }
 };
 struct RangeSet { bool dirty{}; bool Intersects(DAddr,size_t) const{return dirty;} };
 struct Tracker { bool dirty{}; bool IsRegionGpuModified(DAddr,size_t) const{return dirty;} };
@@ -161,16 +204,29 @@ public:
     static constexpr unsigned CACHING_PAGEBITS=16;
     static constexpr DAddr CACHING_PAGESIZE=DAddr{1}<<CACHING_PAGEBITS;
     struct OverlapResult { std::vector<BufferId> ids,cut; DAddr begin{},end{}; bool has_stream_leap{}; };
-    std::vector<BufferId> page_table=std::vector<BufferId>(8192);
-    std::vector<Buffer> slot_buffers=std::vector<Buffer>(1);
+    std::vector<BufferId> page_table=std::vector<BufferId>(1u << (34-CACHING_PAGEBITS));
+    Slots slot_buffers=Slots(1);
+    Runtime runtime;
+    bool span_admission_failed{};
+    unsigned cuts{}, joins{}, registrations{};
+    void DeleteBuffer(BufferId id){assert(!slot_buffers[id].picked);++cuts;}
+    void JoinOverlap(BufferId dst,BufferId src,bool) {
+        const auto& d=slot_buffers[dst]; const auto& s=slot_buffers[src];
+        assert(!s.picked && s.address >= d.address &&
+               s.address-d.address <= d.size && s.size <= d.size-(s.address-d.address));
+        ++joins;
+    }
+    void Register(BufferId){++registrations;}
+    void TouchBuffer(Buffer&,BufferId){}
     u64 frame_tick=2; LRU lru_cache{1}; bool gpu_dirty{}; Tracker memory_tracker;
     RangeSet uncommitted_gpu_modified_ranges; std::vector<RangeSet> committed_gpu_modified_ranges;
     std::vector<PendingDownload> pending_downloads;
     bool IsRegionGpuModified(DAddr,size_t) const{return gpu_dirty;}
-    OverlapResult ResolveOverlaps(DAddr,u32);
+    OverlapResult ResolveOverlaps(DAddr,u64,bool=true);
+    BufferId CreateBuffer(DAddr,u64,bool);
 };
 struct Vulkan { static constexpr bool gl=false; }; struct OpenGL { static constexpr bool gl=true; };
-""" + overlap + r"""
+""" + overlap + "\ntemplate <class P>\n" + create + r"""
 int main() {
     constexpr DAddr page=0x10000;
     constexpr u32 large=128*1024*1024;
@@ -223,7 +279,52 @@ int main() {
 #else
     assert(both.cut.empty() && both.ids.size()==2);
 #endif
-    std::puts("PASS: old clean cut, 8 exclusions, bridge, GL, stream boundaries");
+    // The following tests allocate only metadata, never multiple GiB of RAM.
+    constexpr u64 four_gib = u64{1} << 32;
+    BufferCache<Vulkan> valid;
+    const auto normal=valid.CreateBuffer(start+1,page,false);
+    assert(normal && valid.slot_buffers[normal].SizeBytes()==2*page);
+    assert(valid.slot_buffers.allocations==1 && valid.runtime.clears==1 && valid.registrations==1);
+
+    BufferCache<Vulkan> aligned_overflow;
+    assert(!aligned_overflow.CreateBuffer(start+1,four_gib-1,false));
+    assert(aligned_overflow.span_admission_failed && !aligned_overflow.slot_buffers.allocations);
+    assert(!aligned_overflow.runtime.clears && !aligned_overflow.cuts && !aligned_overflow.joins);
+    assert(!aligned_overflow.CreateBuffer((u64{1}<<34)-page,page+1,false));
+    assert(!aligned_overflow.CreateBuffer(start,0,false));
+    assert(!aligned_overflow.CreateBuffer(~u64{0},1,false));
+
+    // Two individually representable dirty owners have an unrepresentable
+    // union. No old owner can be cut or joined before that refusal.
+    BufferCache<Vulkan> union_overflow;
+    union_overflow.gpu_dirty=true;
+    constexpr u64 old_extent=3*(u64{1}<<30);
+    union_overflow.slot_buffers.push_back({start,old_extent,0,false});
+    union_overflow.slot_buffers.push_back({start+old_extent+page,old_extent,0,false});
+    for(u64 i=start/page;i<(start+old_extent)/page;++i)union_overflow.page_table[i]={1};
+    for(u64 i=(start+old_extent+page)/page;i<(start+2*old_extent+page)/page;++i)
+        union_overflow.page_table[i]={2};
+    assert(!union_overflow.CreateBuffer(start+old_extent-page,3*page,false));
+    assert(union_overflow.span_admission_failed && !union_overflow.slot_buffers.allocations);
+    assert(!union_overflow.runtime.clears && !union_overflow.cuts && !union_overflow.joins &&
+           !union_overflow.registrations);
+    assert(!union_overflow.slot_buffers[1].picked && !union_overflow.slot_buffers[2].picked);
+    assert(union_overflow.page_table[start/page].id==1 &&
+           union_overflow.page_table[(start+old_extent+page)/page].id==2);
+    // A speculative 8 MiB stream leap may exceed the ABI even though the
+    // mandatory union fits. Retry exactly once without speculative growth.
+    BufferCache<Vulkan> retry;
+    retry.gpu_dirty=true;
+    constexpr u64 almost=four_gib-2*page;
+    retry.slot_buffers.push_back({start+page,almost,17,false});
+    for(u64 i=(start+page)/page;i<(start+page+almost)/page;++i)retry.page_table[i]={1};
+    const auto merged=retry.CreateBuffer(start,2*page,false);
+    assert(merged && !retry.span_admission_failed);
+    assert(retry.slot_buffers[merged].address==start &&
+           retry.slot_buffers[merged].size==four_gib-page);
+    assert(retry.slot_buffers.allocations==1 && retry.joins==1 && !retry.cuts &&
+           !retry.slot_buffers[1].picked);
+    std::puts("PASS: old clean cut, 8 exclusions, bridge, GL, stream boundaries, wide owner refusal and retry");
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-buffer-stream-") as folder:

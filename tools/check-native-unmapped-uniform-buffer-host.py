@@ -9,12 +9,12 @@ root=Path(__file__).resolve().parents[1]
 active=(root/"vendor/encore-active/eden/src/video_core/buffer_cache/buffer_cache.h").read_text()
 backport=(root/"vendor/sources/eden/src/video_core/buffer_cache/buffer_cache.h").read_text()
 start="template <class P>\nvoid BufferCache<P>::BindGraphicsUniformBuffer("
-end="template <class P>\nvoid BufferCache<P>::UpdateGraphicsBuffers("
-def source_method(text):
+def source_method(text, result_type):
+    end="template <class P>\n"+result_type+" BufferCache<P>::UpdateGraphicsBuffers("
     assert text.count(start)==text.count(end)==1
     return text[text.index(start):text.index(end)]
-impl=source_method(active)
-original=source_method(backport)
+impl=source_method(active, "bool")
+original=source_method(backport, "void")
 assert "if (!device_addr)" in impl
 assert "channel_state->uniform_buffers[stage][index] = NULL_BINDING;" in impl
 assert "if (!device_addr)" not in original

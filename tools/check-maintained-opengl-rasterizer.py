@@ -96,6 +96,10 @@ body = body.replace(flush, flush+preflight, 1)
 direct = "    glDispatchCompute(qmd.grid_dim_x, qmd.grid_dim_y, qmd.grid_dim_z);"
 assert body.count(direct) == 1
 body = body.replace(direct, "    glDispatchCompute(dim[0], dim[1], dim[2]);", 1)
+configure_old = "    pipeline->Configure();"
+configure_new = "    if (!pipeline->Configure()) {\n        return;\n    }"
+assert body.count(configure_old) == 1
+body = body.replace(configure_old, configure_new, 1)
 baseline = baseline[:start]+body+baseline[end:]
 assert (maintained / "gl_rasterizer.cpp").read_text() == baseline
 dev = "#include \"dev_render_passes.inc\"\n#include \"performance.h\"\n" + baseline

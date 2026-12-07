@@ -80,7 +80,8 @@ template<class P>struct BufferCache {
     std::unordered_map<BufferId,TestBuffer> slot_buffers{};
     BufferId next_id=20;
     unsigned finds{};
-    BufferId CreateBuffer(DAddr,u32 size,bool){
+    bool span_admission_failed{};
+    BufferId CreateBuffer(DAddr,u64 size,bool){
         const BufferId id=++next_id;
         slot_buffers.insert_or_assign(id,TestBuffer{size});
         return id;

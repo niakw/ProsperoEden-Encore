@@ -153,7 +153,7 @@ public:
     void ClearDownload(DAddr, u32) { ++discards; }
     std::pair<Buffer*, u32> ObtainCPUBuffer(DAddr, u32, ObtainBufferSynchronize, ObtainBufferOperation);
     void SynchronizeBufferWrites(Buffer&) { ++synchronizations; }
-    BufferId CreateBuffer(DAddr, u32, bool) { ++creations; return 2; }
+    BufferId CreateBuffer(DAddr, u64, bool) { ++creations; return 2; }
     BufferId FindBuffer(DAddr device_addr, u32 size, bool sparse_compatible);
 };
 ''' + method + obtain_method + inline_method + inline_impl + cached_write + mark_method + r'''

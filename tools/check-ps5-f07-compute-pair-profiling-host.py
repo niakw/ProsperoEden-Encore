@@ -19,8 +19,11 @@ for p, n in zip(phases, names):
     assert p in generator, p
 assert "F07 compute paired GPU cache profiling" in generator
 start = '    SCOPE_EXIT { SyncProbe(scheduler, "dispatch", pipeline); };'
-end = '    const auto& qmd{kepler_compute->launch_description};'
+# The fragmented-argument snapshot now precedes the paired lock.
+# End at the actual contiguous indirect consumption, not the moved QMD declaration.
+end = '    if (indirect_address) {'
 assert ras.count(start) == 1
+assert ras.index("gpu_memory->ReadBlock(address, dim.data(), bytes);") < ras.index(start)
 code = ras[ras.index(start):ras.index(end, ras.index(start))]
 assert code.index("compute_pair_wait.Stop();") > code.index("std::scoped_lock lock{")
 assert code.index("compute_pair_wait.Stop();") < code.index("CachePhase::ComputePairHeld")

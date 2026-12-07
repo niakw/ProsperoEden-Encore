@@ -39,7 +39,14 @@ assert "std::atomic<long long> error_flushed_ms{-1000};" in logging
 assert 'const u32 layers = copy.image_subresource.num_layers * copy.image_extent.depth;' in astc
 assert 'input_offset.subspan(layer * layer_input)' in astc
 assert 'output.subspan(output_offset + layer * layer_output)' in astc
-assert 'decode_scratch.resize_destructive(level_size / (std::max)(layers, 1u));' in astc
+# Extract the actual successor expression; preserve the one-layer invariant.
+import re
+scratch = re.search(r"const size_t layer_scratch_bytes = [^;]+;", astc).group()
+assert 'decode_scratch.resize_destructive(layer_scratch_bytes);' in astc
+assert 'copy.buffer_size = layer_output * layers;' in astc
+assert 'size_t output_offset = 0;' in astc
+sizing = re.search(r"output_size \+= \(plane_dim / bpp_div\) \* mip_size.depth \* info.resources.layers;", astc).group()
+assert 'level_size / (std::max)(layers, 1u)' not in astc
 assert 'list(REMOVE_ITEM video_sources texture_cache/util.cpp)' in cmake
 assert 'list(APPEND video_sources "${EDEN_MAINTAINED_TEXTURE_UTIL}")' in cmake
 assert cmake.index('list(APPEND video_sources "${EDEN_MAINTAINED_TEXTURE_UTIL}")') < cmake.index(
@@ -65,7 +72,31 @@ std::vector<T> FixSmallVectorADL(
 #endif
 constexpr u32 DivideUp(u32 a,u32 b){return (a+b-1)/b;}
 constexpr u32 AlignUp(u32 a,u32 b){return DivideUp(a,b)*b;}
+using std::size_t;
+enum class PixelFormat { A8B8G8R8_UNORM };
+constexpr u32 BytesPerBlock(PixelFormat){return 4;}
+struct Extent { u32 width,height,depth; };
+struct Copy { Extent image_extent; };
+constexpr size_t ScratchBytes(Copy copy) {
+    __SCRATCH__
+    return layer_scratch_bytes;
+}
+struct Info { struct {u32 layers;} resources; };
+constexpr u32 MipBytes(Extent mip_size, Info info, u32 bpp_div) {
+    const u32 plane_dim=AlignUp(mip_size.width,4)*AlignUp(mip_size.height,4);
+    u32 output_size=0;
+    __SIZING__
+    return output_size;
+}
 int main(){
+    // Old aggregate RGBA size wraps to zero before dividing by layer count.
+    const u32 old_level=4096u*4096u*128u*4u;
+    assert(old_level==0);
+    assert(ScratchBytes({{4096,4096,128}})==64ull*1024*1024);
+    assert(ScratchBytes({{5,7,1}})==140);
+    assert(MipBytes({4096,4096,1},{{256}},2)==2147483648u);
+    assert(MipBytes({32,32,4},{{2}},2)==4096);
+    assert(MipBytes({16,16,2},{{2}},1)==1024);
     // First error flush is immediate, next flush at 100 ms, oversized log forces a flush.
     long long last_flush=-1000;
     const auto flush_error = [&](long long now, bool oversized) {
@@ -100,7 +131,7 @@ int main(){
 with tempfile.TemporaryDirectory(prefix="eden-r428-") as directory:
     src = Path(directory) / "fixture.cpp"
     binary = Path(directory) / "fixture"
-    src.write_text(cpp)
+    src.write_text(cpp.replace("__SCRATCH__", scratch).replace("__SIZING__", sizing))
     subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(binary)],
                    check=True, timeout=90)
     subprocess.run([str(binary)], check=True, timeout=90)

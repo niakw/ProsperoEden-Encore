@@ -28,18 +28,35 @@ bounds_begin = base_active.index("bool IsInBounds(VAddr addr, u64 size) const no
 bounds_method = base_active[bounds_begin:base_active.index("\n    }", bounds_begin) + len("\n    }")]
 obtain_begin = active.index("template <class P>\nstd::pair<typename P::Buffer*, u32> BufferCache<P>::ObtainCPUBuffer(")
 obtain_method = active[obtain_begin:active.index("\ntemplate <class P>", obtain_begin + 20)]
+def extract_method(marker):
+    i = active.index(marker)
+    return active[i:active.index("\ntemplate <class P>", i + len(marker))]
+inline_method = extract_method("template <class P>\nbool BufferCache<P>::InlineMemory(")
+inline_impl = extract_method("template <class P>\nbool BufferCache<P>::InlineMemoryImplementation(")
+cached_write = extract_method("template <class P>\nvoid BufferCache<P>::CachedWriteMemory(")
 fixture = r'''
 #include <cassert>
 #include <cstdint>
 #include <cstddef>
 #include <vector>
 #include <utility>
+#include <array>
+#include <span>
+#include <cstring>
+#include <algorithm>
+using u8 = std::uint8_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using DAddr = u64;
 using VAddr = u64;
 using BufferId = unsigned;
 constexpr BufferId NULL_BUFFER_ID = 0;
+constexpr DAddr DEVICE_PAGESIZE = 4096;
+namespace Common {
+DAddr AlignDown(DAddr x, DAddr p) { return x & ~(p - 1); }
+DAddr AlignUp(DAddr x, DAddr p) { return AlignDown(x + p - 1, p); }
+}
+struct BufferCopy { u64 src_offset, dst_offset, size; };
 namespace Settings { bool IsGPUFenceBehaviorAccurate() { return false; } }
 struct Buffer {
     DAddr cpu_addr{};
@@ -48,16 +65,66 @@ struct Buffer {
     u32 Offset(DAddr addr) const { return static_cast<u32>(addr - cpu_addr); }
 ''' + bounds_method + r'''
     bool IsSparseCompatible() const { return true; }
+    unsigned immediate_uploads{};
+    u64 last_offset{};
+    void ImmediateUpload(u64 offset, std::span<const u8> data) {
+        assert(offset <= bytes && data.size() <= bytes - offset);
+        ++immediate_uploads;
+        last_offset = offset;
+    }
 };
 enum class ObtainBufferSynchronize { None, FullSynchronize };
 enum class ObtainBufferOperation { DoNothing, MarkAsWritten, DiscardWrite, MarkQuery };
-struct Params { using Buffer = ::Buffer; };
+struct Params { using Buffer = ::Buffer; static constexpr bool UseMaps = false; };
+struct MappedParams : Params { static constexpr bool UseMaps = true; };
+struct Runtime {
+    std::array<u8, 128> bytes{};
+    unsigned copies{};
+    u64 offset{};
+    struct Staging { u64 offset; int buffer; std::span<u8> mapped_span; };
+    Staging UploadStagingBuffer(size_t n) {
+        assert(n <= bytes.size());
+        return {0, 1, std::span<u8>(bytes).first(n)};
+    }
+    bool CanReorderUpload(Buffer&, std::span<BufferCopy>) { return false; }
+    void CopyBuffer(Buffer& buffer, int, std::span<BufferCopy> regions, bool, bool) {
+        assert(regions.size() == 1 && regions[0].dst_offset <= buffer.bytes &&
+               regions[0].size <= buffer.bytes - regions[0].dst_offset);
+        ++copies;
+        offset = regions[0].dst_offset;
+    }
+};
+struct Scratch : std::vector<u8> {
+    void resize_destructive(size_t n) { resize(n); }
+};
 template<class P> class BufferCache {
 public:
     using Buffer = typename P::Buffer;
     static constexpr u32 CACHING_PAGEBITS = 16;
+    static constexpr bool USE_MEMORY_MAPS_FOR_UPLOADS = P::UseMaps;
+    Runtime runtime;
+    Scratch tmp_buffer;
+    struct DeviceMemory {
+        unsigned reads{};
+        void ReadBlockUnsafe(DAddr, u8* data, size_t n) {
+            ++reads;
+            std::fill_n(data, n, u8{0x5a});
+        }
+    } device_memory;
+    struct Tracker {
+        unsigned marks{};
+        void MarkRegionAsCpuModified(DAddr, u64) { ++marks; }
+    } memory_tracker;
+    unsigned fallbacks{};
+    bool registered{true}, gpu_dirty{true};
+    bool IsRegionRegistered(DAddr, size_t) { return registered; }
+    bool IsRegionGpuModified(DAddr, size_t) { return gpu_dirty; }
+    void WriteMemory(DAddr, u64) { ++fallbacks; }
+    bool InlineMemory(DAddr, size_t, std::span<const u8>);
+    bool InlineMemoryImplementation(DAddr, u32, std::span<const u8>);
+    void CachedWriteMemory(DAddr, u64);
     std::vector<BufferId> page_table = std::vector<BufferId>(1 << (34 - CACHING_PAGEBITS));
-    std::vector<Buffer> slot_buffers = {{}, {0x10000, 4096}};
+    std::vector<Buffer> slot_buffers = {{}, {0x10000, 4096}, {0x20000, 0}};
     unsigned creations{};
     unsigned synchronizations{};
     unsigned uploads{};
@@ -75,8 +142,41 @@ public:
     BufferId CreateBuffer(DAddr, u32, bool) { ++creations; return 2; }
     BufferId FindBuffer(DAddr device_addr, u32 size, bool sparse_compatible);
 };
-''' + method + obtain_method + r'''
+''' + method + obtain_method + inline_method + inline_impl + cached_write + r'''
+template<class P> void TestInline() {
+    BufferCache<P> b;
+    b.page_table[1] = 1;
+    const std::array<u8, 32> payload{};
+    assert(!b.InlineMemory(0x10020, 0, payload));
+    assert(!b.InlineMemory(0x10020, u64{1} << 32, payload));
+    assert(!b.InlineMemory(0x10020, 33, payload));
+    assert(!b.InlineMemory(0, 32, payload));
+    assert(!b.InlineMemory(0x20100, 32, payload));
+    assert(b.uploads == 0 && b.discards == 0 &&
+           b.gpu_modified_ranges.subtractions == 0 && b.runtime.copies == 0 &&
+           b.slot_buffers[1].immediate_uploads == 0);
+    assert(b.InlineMemory(0x10020, 32, payload));
+    assert(b.uploads == 1 && b.discards == 1 && b.gpu_modified_ranges.subtractions == 1);
+    if constexpr (P::UseMaps) {
+        assert(b.runtime.copies == 1 && b.runtime.offset == 32);
+        assert(b.slot_buffers[1].immediate_uploads == 0);
+    } else {
+        assert(b.slot_buffers[1].immediate_uploads == 1 && b.slot_buffers[1].last_offset == 32);
+        assert(b.runtime.copies == 0);
+    }
+    b.CachedWriteMemory(0x10020, u64{1} << 32);
+    assert(b.fallbacks == 1 && b.device_memory.reads == 0 && b.tmp_buffer.empty());
+    b.CachedWriteMemory(0x10020, 32);
+    assert(b.uploads == 2 && b.discards == 2 && b.device_memory.reads == 1);
+    b.CachedWriteMemory(0, 32);
+    assert(b.fallbacks == 2 && b.uploads == 2 && b.discards == 2);
+    b.gpu_dirty = false;
+    b.CachedWriteMemory(0x10020, 32);
+    assert(b.memory_tracker.marks == 1 && b.device_memory.reads == 2);
+}
 int main() {
+    TestInline<Params>();
+    TestInline<MappedParams>();
     BufferCache<Params> b;
     constexpr DAddr limit = DAddr{1} << 34;
     b.page_table[1] = 1;

@@ -195,6 +195,7 @@ cbuf_fixture=r"""
 #include <cstdint>
 #include <vector>
 using u32=std::uint32_t;
+using u64=std::uint64_t;
 struct Shader {
     static constexpr u32 IMMEDIATE_HANDLE_CBUF_INDEX=0xfffe;
     static constexpr u32 ATTRIBUTE_HANDLE_CBUF_INDEX=0xffff;
@@ -209,7 +210,10 @@ struct Desc {
     u32 cbuf_index{};
     u32 secondary_cbuf_index{};
     u32 size_shift{};
+    u32 cbuf_offset{};
+    u32 secondary_cbuf_offset{};
     bool has_secondary{};
+    bool secondary_is_dynamic{};
 };
 struct Info {
     std::vector<Desc> texture_buffer_descriptors;
@@ -268,6 +272,27 @@ int main(){
     info.image_buffer_descriptors[0].secondary_cbuf_index=19;
     info.image_buffer_descriptors[0].has_secondary=true;
     assert(!checker.Check(info));
+    info.image_buffer_descriptors[0].has_secondary=false;
+    info.texture_descriptors[0].count=3;
+    info.texture_descriptors[0].cbuf_index=0;
+    info.texture_descriptors[0].size_shift=2;
+    info.texture_descriptors[0].cbuf_offset=0xfffffffc;
+    assert(!checker.Check(info)); // final index wraps 32-bit word offset
+    info.texture_descriptors[0].cbuf_offset=0xfffffff4;
+    assert(checker.Check(info)); // last complete four-byte word fits
+    info.texture_descriptors[0].has_secondary=true;
+    info.texture_descriptors[0].secondary_cbuf_index=1;
+    info.texture_descriptors[0].secondary_is_dynamic=true;
+    info.texture_descriptors[0].secondary_cbuf_offset=0xfffffffc;
+    assert(!checker.Check(info)); // dynamic secondary overflows
+    info.texture_descriptors[0].secondary_is_dynamic=false;
+    assert(checker.Check(info)); // static secondary remains one word
+    info.texture_descriptors[0].has_secondary=false;
+    info.texture_descriptors[0].cbuf_offset=0;
+    info.texture_descriptors[0].size_shift=31;
+    assert(!checker.Check(info)); // 64-bit multiplication rejects overflow
+    info.texture_descriptors[0].count=1;
+    assert(checker.Check(info));
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-graphics-cbuf-admit-") as directory:
@@ -281,6 +306,9 @@ with tempfile.TemporaryDirectory(prefix="encore-graphics-cbuf-admit-") as direct
         assert "desc.cbuf_index >= cbufs.size()" in actual
         assert "desc.secondary_cbuf_index >= cbufs.size()" in actual
         assert "desc.size_shift >= 32" in actual
+        assert "last_index_offset > u64{~u32{0}} - desc.cbuf_offset" in actual
+        assert "last_index_offset > u64{~u32{0}} - desc.secondary_cbuf_offset" in actual
+        assert "desc.secondary_is_dynamic" in actual
         assert actual.index("desc.cbuf_index >= cbufs.size()") < owner.index(
             "ASSERT(cbufs[desc.cbuf_index].enabled)",begin)
         file=Path(directory)/(label+".cpp")
@@ -306,6 +334,7 @@ kepler_fixture=r"""
 #include <cstdint>
 #include <vector>
 using u32=std::uint32_t;
+using u64=std::uint64_t;
 struct Shader {
     static constexpr u32 IMMEDIATE_HANDLE_CBUF_INDEX=0xfffe;
 };
@@ -314,7 +343,10 @@ struct Desc {
     u32 cbuf_index{};
     u32 secondary_cbuf_index{};
     u32 size_shift{};
+    u32 cbuf_offset{};
+    u32 secondary_cbuf_offset{};
     bool has_secondary{};
+    bool secondary_is_dynamic{};
 };
 struct Info {
     std::vector<Desc> texture_buffer_descriptors;
@@ -377,6 +409,27 @@ int main(){
     info.image_descriptors[0].has_secondary=true;
     info.image_descriptors[0].secondary_cbuf_index=32;
     assert(!checker.Check(info));
+    info.image_descriptors[0].has_secondary=false;
+    info.texture_descriptors[0].count=3;
+    info.texture_descriptors[0].cbuf_index=0;
+    info.texture_descriptors[0].size_shift=2;
+    info.texture_descriptors[0].cbuf_offset=0xfffffffc;
+    assert(!checker.Check(info)); // final index wraps 32-bit word offset
+    info.texture_descriptors[0].cbuf_offset=0xfffffff4;
+    assert(checker.Check(info)); // last complete four-byte word fits
+    info.texture_descriptors[0].has_secondary=true;
+    info.texture_descriptors[0].secondary_cbuf_index=1;
+    info.texture_descriptors[0].secondary_is_dynamic=true;
+    info.texture_descriptors[0].secondary_cbuf_offset=0xfffffffc;
+    assert(!checker.Check(info)); // dynamic secondary overflows
+    info.texture_descriptors[0].secondary_is_dynamic=false;
+    assert(checker.Check(info)); // static secondary remains one word
+    info.texture_descriptors[0].has_secondary=false;
+    info.texture_descriptors[0].cbuf_offset=0;
+    info.texture_descriptors[0].size_shift=31;
+    assert(!checker.Check(info)); // 64-bit multiplication rejects overflow
+    info.texture_descriptors[0].count=1;
+    assert(checker.Check(info));
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-kepler-cbuf-admit-") as directory:
@@ -392,6 +445,9 @@ with tempfile.TemporaryDirectory(prefix="encore-kepler-cbuf-admit-") as director
         assert "desc.cbuf_index >= cbufs.size()" in actual
         assert "desc.secondary_cbuf_index >= cbufs.size()" in actual
         assert "desc.size_shift >= 32" in actual
+        assert "last_index_offset > u64{~u32{0}} - desc.cbuf_offset" in actual
+        assert "last_index_offset > u64{~u32{0}} - desc.secondary_cbuf_offset" in actual
+        assert "desc.secondary_is_dynamic" in actual
         assert owner.index("    if (!valid_handles(info.texture_buffer_descriptors)") < owner.index(
             "guest_descriptor_queue.Acquire",first)
         file=Path(directory)/(label+".cpp")

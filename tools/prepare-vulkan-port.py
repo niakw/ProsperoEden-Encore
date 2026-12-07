@@ -7581,3 +7581,18 @@ apply_reviewed_delta(
     "    const auto& qmd{kepler_compute.launch_description};\n    const auto& cbufs{qmd.const_buffer_config};\n    const bool via_header_index{qmd.linked_tsc != 0};",
     "    const bool via_header_index{qmd.linked_tsc != 0};",
     "P0 move valid Kepler QMD CBUF ownership before descriptor admission")
+
+
+# P0: the actual graphics/Kepler handle read adds CBUF array offsets as
+# unsigned 32-bit words. Validate the full array and dynamic secondary
+# endpoints before the first handle read; cost output must match native owner.
+apply_reviewed_delta(
+    "vk_graphics_pipeline_cost.cpp",
+    "                if (desc.has_secondary &&\n                    (desc.secondary_cbuf_index >= cbufs.size() ||\n                     !cbufs[desc.secondary_cbuf_index].enabled)) {\n                    return false;\n                }",
+    "                if (desc.has_secondary &&\n                    (desc.secondary_cbuf_index >= cbufs.size() ||\n                     !cbufs[desc.secondary_cbuf_index].enabled)) {\n                    return false;\n                }\n                // The GPU handle walker computes index << size_shift and\n                // then adds the CBUF word offset as u32. Reject a wrapping\n                // final array element instead of reading an earlier CBUF\n                // word or pairing two unrelated texture handles.\n                const u64 last_index_offset = u64{desc.count - 1} << desc.size_shift;\n                if (last_index_offset > u64{~u32{0}} - desc.cbuf_offset ||\n                    (desc.has_secondary && desc.secondary_is_dynamic &&\n                     last_index_offset > u64{~u32{0}} - desc.secondary_cbuf_offset)) {\n                    return false;\n                }",
+    "P0 handle-array last element offset cannot wrap CBUF word index graphics")
+apply_reviewed_delta(
+    "vk_compute_pipeline_cost.cpp",
+    "            if (desc.has_secondary &&\n                (desc.secondary_cbuf_index >= cbufs.size() ||\n                 ((qmd.const_buffer_enable_mask >> desc.secondary_cbuf_index) & 1U) == 0)) {\n                return false;\n            }",
+    "            if (desc.has_secondary &&\n                (desc.secondary_cbuf_index >= cbufs.size() ||\n                 ((qmd.const_buffer_enable_mask >> desc.secondary_cbuf_index) & 1U) == 0)) {\n                return false;\n            }\n            // The Kepler handle walker uses a u32 index shift/CBUF sum.\n            // Check the final element before publishing any descriptor\n            // queue entries, including dynamically indexed secondary words.\n            const u64 last_index_offset = u64{desc.count - 1} << desc.size_shift;\n            if (last_index_offset > u64{~u32{0}} - desc.cbuf_offset ||\n                (desc.has_secondary && desc.secondary_is_dynamic &&\n                 last_index_offset > u64{~u32{0}} - desc.secondary_cbuf_offset)) {\n                return false;\n            }",
+    "P0 handle-array last element offset cannot wrap CBUF word index compute")

@@ -508,3 +508,70 @@ with tempfile.TemporaryDirectory(prefix="encore-mme-interpreter-") as tmp:
                         str(binary)], check=True, timeout=45)
         subprocess.run([str(binary)], check=True, timeout=20)
         print("MME_INTERPRETER_OPCODE_BOUND_PASS", opt)
+
+
+# The native x64 JIT path is distinct from the MME interpreter. Upstream
+# logged exhausted parameters, then fell through into dword[PARAMETERS].
+# Check the actual emission ordering and taken-branch destination admission.
+jit_fetch = macro[macro.index("Xbyak::Reg32 MacroJITx64Impl::Compile_FetchParameter()"):
+                  macro.index("Xbyak::Reg32 MacroJITx64Impl::Compile_GetRegister(")]
+assert jit_fetch.index("cmp(PARAMETERS, MAX_PARAMETER)") < jit_fetch.index("jb(parameter_ok, T_NEAR)")
+assert jit_fetch.index("Common::X64::CallFarFunction(*this, &MacroJIT_ErrorThunk)") < jit_fetch.index(
+    "Common::X64::ABI_PopRegistersAndAdjustStack(*this, PersistentCallerSavedRegs(), 0)")
+assert jit_fetch.index("jmp(end_of_code, T_NEAR)") < jit_fetch.index("L(parameter_ok)")
+assert jit_fetch.index("L(parameter_ok)") < jit_fetch.index("mov(eax, dword[PARAMETERS])")
+jit_exec = macro[macro.index("void MacroJITx64Impl::Execute("):
+                 macro.index("void MacroJITx64Impl::Compile_ALU(")]
+assert jit_exec.index("if (parameters.empty())") < jit_exec.index("parameters.data() + parameters.size()")
+jit_branch = macro[macro.index("void MacroJITx64Impl::Compile_Branch("):
+                   macro.index("void MacroJITx64Impl::Optimizer_ScanFlags(")]
+assert "jump_address < 0 ? labels.size()" in jit_branch
+assert "target_index < code.size() && target_index < labels.size()" in jit_branch
+assert "labels[jump_address]" not in jit_branch
+assert jit_branch.count("target_label") == 5
+jit_exit = macro[macro.index("bool MacroJITx64Impl::Compile_NextInstruction("):
+                 macro.index("static void MacroJIT_ErrorThunk")]
+assert jit_exit.index("static_cast<size_t>(pc) + 1 < code.size()") < jit_exit.index(
+    "je(labels[pc + 1], T_NEAR)")
+assert "je(end_of_code, T_NEAR);" in jit_exit
+
+# Compile the same pure bounds used for resolving JIT code label slots. This
+# does not claim the generated x64 machine code was executed.
+branch_cpp = r"""
+#include <cassert>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+using s32=std::int32_t;
+using u32=std::uint32_t;
+int Target(s32 jump_address,size_t code_size,size_t slots) {
+    const size_t target_index =
+        jump_address < 0 ? slots : static_cast<size_t>(jump_address);
+    return target_index < code_size && target_index < slots ? int(target_index) : -1;
+}
+bool NextDelay(u32 pc,size_t code_size,size_t slots) {
+    return static_cast<size_t>(pc) + 1 < code_size &&
+           static_cast<size_t>(pc) + 1 < slots;
+}
+int main() {
+    assert(Target(-1,5,65536)==-1);
+    assert(Target(0,5,65536)==0);
+    assert(Target(4,5,65536)==4);
+    assert(Target(5,5,65536)==-1);
+    assert(Target(65536,70000,65536)==-1);
+    assert(NextDelay(3,5,65536));
+    assert(!NextDelay(4,5,65536));
+    assert(!NextDelay(65535,65536,65536));
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-mme-jit-bounds-") as tmp:
+    source = Path(tmp) / "jit_bounds.cpp"
+    source.write_text(branch_cpp)
+    for opt in ("-O0", "-O2"):
+        binary = Path(tmp) / ("jit" + opt)
+        subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra",
+                        "-Werror", "-fsanitize=undefined",
+                        "-fno-sanitize-recover=all", str(source), "-o",
+                        str(binary)], check=True, timeout=45)
+        subprocess.run([str(binary)], check=True, timeout=20)
+        print("MME_JIT_BOUNDARY_HOST_PASS", opt)

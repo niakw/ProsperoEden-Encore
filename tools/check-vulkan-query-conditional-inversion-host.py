@@ -33,7 +33,7 @@ cpp=r"""
 using u32=std::uint32_t;
 using u64=std::uint64_t;
 using VkBuffer=u32;
-constexpr VkBuffer VK_NULL_HANDLE=0;
+[[maybe_unused]] constexpr VkBuffer VK_NULL_HANDLE=0;
 using VkConditionalRenderingFlagsEXT=u32;
 constexpr u32 VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT=1;
 namespace VideoCommon {

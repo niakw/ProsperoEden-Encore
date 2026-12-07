@@ -91,7 +91,7 @@ template <class P> struct BufferCache {
         void MarkUsage(u64,u32 bytes) {assert(bytes);++marks;}
     };
     struct Slots : std::array<Buffer,3> {
-        bool contains(BufferId id) const {return id>0 && id<size();}
+        bool contains(BufferId id) const {return id>0 && id<this->size();}
     } slot_buffers{};
     std::pair<Buffer*,u64> LookupCPUBuffer(DAddr address,u32 bytes) {
         if(!bytes || address<100) return {nullptr,0};

@@ -309,6 +309,7 @@ template<class P>struct BufferCache {
     u64 frame_tick{},total_used_memory{},critical_memory{100};
     static constexpr bool USE_MEMORY_MAPS=true, IS_OPENGL=false;
     int downloads{},deletions{},published{};
+    BufferId inline_buffer_id{};
     struct Buffer {
         int value{};
         u64 CpuAddr() const {return 4096;}
@@ -377,6 +378,13 @@ int main(){
     assert(low.lru_cache.threshold==0);
     low.frame_tick=121;low.RunGarbageCollector();
     assert(low.lru_cache.threshold==1);
+    BufferCache<Mock> inline_only;
+    inline_only.inline_buffer_id=1;
+    inline_only.frame_tick=121;
+    inline_only.RunGarbageCollector();
+    assert(inline_only.deletions==1 && inline_only.downloads==0);
+    assert(inline_only.runtime.finishes==0 && inline_only.published==0);
+    assert(inline_only.memory_tracker.clears==0);
 }
 """
 with tempfile.TemporaryDirectory(prefix="eden-f07-buffer-gc-age-") as d:

@@ -16,6 +16,7 @@ source=source_bytes.decode()
 assert query_blob(source) in {
     '4bccce533165922e51d1eb3acf178cf83ab47c70',
     '90856963b896cd9d20bf8a30f5efee8bc51c2c90',
+    'e315a4c95b3d2fa3b935eba623ca7ec9ec52f048',
 }
 assert query_blob(strip_reviewed_samples_ranges(source))=='d6774e83bcbc75b67d296c31ac291d16cfe0c147'
 # Compare the current range resolver and current metadata producer with

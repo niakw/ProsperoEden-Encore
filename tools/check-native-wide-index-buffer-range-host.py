@@ -16,6 +16,10 @@ def method(s):
     return s[p:s.index(end,p+len(start))]
 body=method(native)
 legacy=method(backport)
+validate_start=native.index('bool BufferCache<P>::ValidateIndexBinding()')
+validate='template <class P>\n'+native[validate_start:native.index('\ntemplate <class P>',validate_start)]
+assert 'DeleteBuffer(inline_buffer_id);' in body
+assert 'slot_buffers.erase(inline_buffer_id)' not in body
 assert "const u64 index_count" in body
 assert "gpu_addr_end > gpu_addr_begin" in body
 assert "static_cast<u64>(~u32{0})" in body
@@ -49,12 +53,14 @@ constexpr BufferId NULL_BUFFER_ID=0;
 struct IndexReference {
     GPUVAddr start{0x1000},end{0x2000};
     u32 count{16},first{};
+    int format{};
     GPUVAddr StartAddress() const{return start;}
     GPUVAddr EndAddress() const{return end;}
     u32 FormatSizeInBytes() const{return 4;}
 };
 struct DrawState {
-    std::vector<u32> inline_index_draw_indexes{};
+    std::vector<std::uint8_t> inline_index_draw_indexes{};
+    int topology{};
     IndexReference index_buffer{};
 };
 struct Graphics {
@@ -62,7 +68,9 @@ struct Graphics {
     struct {std::array<bool,1> flags{true};} dirty{};
 };
 struct Memory {
-    bool mapped{true};
+    bool mapped{true}, contiguous{true};
+    bool IsGranularRange(GPUVAddr,u64)const{return false;}
+    bool IsContinuousRange(GPUVAddr,u64)const{return contiguous;}
     unsigned queries{};
     std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr){
         ++queries;
@@ -70,7 +78,16 @@ struct Memory {
         return addr+0x10000;
     }
 };
-struct TestBuffer {size_t sz{};size_t SizeBytes() const{return sz;}};
+struct TestBuffer {
+    size_t sz{};
+    DAddr base{};
+    bool fallback{};
+    size_t SizeBytes() const{return sz;}
+    u64 Handle()const{return 17;}
+    bool IsFallback()const{return fallback;}
+    bool IsInBounds(DAddr a,u64 n)const{return a>=base && a-base<=sz && n<=sz-(a-base);}
+    u64 Offset64(DAddr a)const{return a-base;}
+};
 template<class P>struct BufferCache {
     static constexpr u32 CACHING_PAGESIZE=4096;
     Graphics* maxwell3d;
@@ -79,19 +96,31 @@ template<class P>struct BufferCache {
     BufferId inline_buffer_id=NULL_BUFFER_ID;
     std::unordered_map<BufferId,TestBuffer> slot_buffers{};
     BufferId next_id=20;
-    unsigned finds{};
+    unsigned finds{},retired{};
     bool span_admission_failed{};
-    BufferId CreateBuffer(DAddr,u64 size,bool){
-        const BufferId id=++next_id;
-        slot_buffers.insert_or_assign(id,TestBuffer{size});
-        return id;
+    void* current_draw_indirect{};
+    struct Runtime{} runtime;
+    using Buffer=TestBuffer;
+    void CreateInlineBuffer(u64 size){
+        assert(!inline_buffer_id);
+        inline_buffer_id=++next_id;
+        slot_buffers.insert_or_assign(inline_buffer_id,TestBuffer{size,0,false});
     }
-    BufferId FindBuffer(DAddr,u32 size,bool){
-        assert(size>0);++finds;return 17;
+    void DeleteBuffer(BufferId id){
+        assert(id==inline_buffer_id);
+        ++retired;
+        slot_buffers.erase(id);
+        inline_buffer_id=0;
     }
+    BufferId FindBuffer(DAddr address,u32 size,bool){
+        assert(size>0);++finds;
+        slot_buffers.insert_or_assign(17,TestBuffer{size,address,false});
+        return 17;
+    }
+    bool ValidateIndexBinding();
     void UpdateIndexBuffer();
 };
-""" + body + r"""
+""" + body + validate + r"""
 int main(){
     Graphics g;
     Memory mem;
@@ -115,6 +144,7 @@ int main(){
     ref.start=0x2000;ref.end=0x3000;ref.first=0;ref.count=16;
     cache.UpdateIndexBuffer();
     assert(state.index_buffer.size==64 && cache.finds==1);
+    assert(cache.ValidateIndexBinding());
     // Previously end-start narrowed to zero before comparing draw bytes.
     // Every independent draw reasserts the IndexBuffer dirty register.
     g.dirty.flags[Dirty::IndexBuffer]=true;
@@ -128,6 +158,7 @@ int main(){
     ref.count=0xffffffffu;ref.first=1u;
     cache.UpdateIndexBuffer();
     assert(state.index_buffer.size==4096 && cache.finds==3);
+    assert(!cache.ValidateIndexBinding());
     // Invalid reversed GPU range safely disables the stale index binding.
     // Every independent draw reasserts the IndexBuffer dirty register.
     g.dirty.flags[Dirty::IndexBuffer]=true;
@@ -146,6 +177,22 @@ int main(){
     g.draw_manager.draw_state.inline_index_draw_indexes={0,1,2};
     cache.UpdateIndexBuffer();
     assert(state.index_buffer.size==3 && state.index_buffer.buffer_id!=0);
+    auto old_id=cache.inline_buffer_id;
+    g.draw_manager.draw_state.inline_index_draw_indexes.resize(8192);
+    ref.first=0;ref.count=2048;
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    cache.UpdateIndexBuffer();
+    assert(cache.retired==1 && cache.inline_buffer_id!=old_id && !cache.slot_buffers.contains(old_id));
+    assert(cache.ValidateIndexBinding());
+    cache.slot_buffers[cache.inline_buffer_id].fallback=true;
+    assert(!cache.ValidateIndexBinding());
+    cache.slot_buffers[cache.inline_buffer_id].fallback=false;
+    g.draw_manager.draw_state.inline_index_draw_indexes.clear();
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    mem.mapped=true;mem.contiguous=false;
+    ref.first=0;ref.count=16;
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==0 && !cache.ValidateIndexBinding());
 }
 """
 cpp=cpp.replace("#include <unordered_map>","#include <unordered_map>\n#include <type_traits>")

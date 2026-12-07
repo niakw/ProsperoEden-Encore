@@ -259,12 +259,23 @@ int main(){
     );
 }
 """.replace("__BATCH__",batch)
+# Exercise the portable owner's actual region filter using the same behavioral
+# expectations as the native path. The frozen upstream remains unmodified.
+portable_start=portable.index("    boost::container::small_vector<VkBufferCopy, 8> vk_copies;")
+portable_end=portable.index("    // Explicit transfer dependencies",portable_start)
+portable_batch=portable[portable_start:portable_end]
+assert "copy.size != 0" in portable_batch and "vk_copies.empty()" in portable_batch
+assert "dest_buffer == VK_NULL_HANDLE || size == 0" in clear_guards(portable)
+portable_cpp=copy_cpp.replace(batch,portable_batch)
+assert portable_cpp != copy_cpp
 with tempfile.TemporaryDirectory(prefix="f07-nonzero-vk-copies-") as tmp:
     source_file=Path(tmp)/"nonzero.cpp"
     source_file.write_text(copy_cpp)
     for opt in ("-O0","-O2"):
-        for ps5 in (False,True):
-            exe=Path(tmp)/("copies"+opt+("ps5" if ps5 else "desktop"))
+        for mode in ("desktop","ps5","portable"):
+            ps5=mode!="desktop"
+            source_file.write_text(portable_cpp if mode=="portable" else copy_cpp)
+            exe=Path(tmp)/("copies"+opt+mode)
             cmd=[compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
                  "-fsanitize=undefined","-fno-sanitize-recover=all",
                  *(["-DPS5_NATIVE=1"] if ps5 else []),str(source_file),"-o",str(exe)]

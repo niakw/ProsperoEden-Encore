@@ -164,3 +164,98 @@ with tempfile.TemporaryDirectory(prefix="encore-tic-host-") as tmp:
                 ran=subprocess.run([str(exe)],capture_output=True,text=True,timeout=15)
                 assert ran.returncode==0,(compiler,opt,label,ran.stderr[-5000:])
                 print("ENCORE_F04_TIC_LAYER_PASS",Path(compiler).name,opt,label)
+
+
+# Compile the actual image-base resolver alongside the TIC witness, with the
+# existing u32 guest-size ABI and the real full-width helper. No GPU is mocked
+# into reporting an image; these are address/subresource contract assertions.
+base_source = (root / "vendor/encore-active/eden/src/video_core/texture_cache/image_base.cpp").read_text()
+base_cmake = (root / "vendor/encore-active/eden/src/video_core/CMakeLists.txt").read_text()
+assert "texture_cache/image_base.cpp" in base_cmake
+helper_start = base_source.index("[[nodiscard]] std::pair", base_source.index("/// Returns the base layer"))
+helper = base_source[helper_start:base_source.index("\n[[nodiscard]] bool ValidateLayers", helper_start)]
+resolver_start = base_source.index("std::optional<SubresourceBase> ImageBase::TryFindBase(")
+resolver = base_source[resolver_start:base_source.index("\nImageViewId ImageBase::FindView", resolver_start)]
+base_fixture = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
+using u32=std::uint32_t;
+using u64=std::uint64_t;
+using s32=std::int32_t;
+using GPUVAddr=u64;
+enum class ImageType { e2D, e3D };
+struct ImageInfo {
+    ImageType type=ImageType::e2D;
+    u32 layer_stride=0x1000;
+    struct {s32 levels=2, layers=3;} resources;
+};
+struct SubresourceBase {s32 level{}, layer{};};
+struct ImageBase {
+    ImageInfo info;
+    u32 guest_size_bytes=0x3000;
+    GPUVAddr gpu_addr=0x100000;
+    std::array<u32,16> mip_level_offsets{0,0x800};
+    std::vector<u32> slice_offsets;
+    std::vector<SubresourceBase> slice_subresources;
+    std::optional<SubresourceBase> TryFindBase(GPUVAddr) const noexcept;
+};
+""" + helper + resolver + r"""
+int main() {
+    ImageBase image;
+    const auto base=image.gpu_addr;
+    auto first=image.TryFindBase(base);
+    assert(first && first->layer==0 && first->level==0);
+    auto mip=image.TryFindBase(base+0x1800);
+    assert(mip && mip->layer==1 && mip->level==1);
+    auto last=image.TryFindBase(base+0x2800);
+    assert(last && last->layer==2 && last->level==1);
+    assert(!image.TryFindBase(base-1));
+    assert(!image.TryFindBase(base+0x3000));
+    assert(!image.TryFindBase(base+0x100));
+    assert(!image.TryFindBase(base+(1ULL<<32)));
+    assert(!image.TryFindBase(base+(1ULL<<32)+0x1800));
+    image.guest_size_bytes=0x4000;
+    assert(!image.TryFindBase(base+0x3000)); // layer count is exclusive
+    image.info.resources.layers=0;
+    assert(!image.TryFindBase(base));
+    image.info.resources.layers=3;
+    image.info.layer_stride=0x40000000;
+    image.guest_size_bytes=0xc0000000;
+    auto wide=image.TryFindBase(base+0x80000800ULL);
+    assert(wide && wide->layer==2 && wide->level==1);
+    image.info.layer_stride=0;
+    image.guest_size_bytes=0x1000;
+    auto single=image.TryFindBase(base+0x800);
+    assert(single && single->layer==0 && single->level==1);
+    image.guest_size_bytes=0;
+    assert(!image.TryFindBase(base));
+    image.info.type=ImageType::e3D;
+    image.guest_size_bytes=0x2000;
+    image.slice_offsets={0,0x1000};
+    image.slice_subresources={{0,0},{1,2}};
+    auto slice=image.TryFindBase(base+0x1000);
+    assert(slice && slice->level==1 && slice->layer==2);
+    assert(!image.TryFindBase(base+0x2000));
+    assert(!image.TryFindBase(base+(1ULL<<32)+0x1000));
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-subresource-host-") as tmp:
+    cpp=Path(tmp)/"subresource.cpp"
+    cpp.write_text(base_fixture)
+    for compiler in compilers:
+        for opt in ("-O0","-O2"):
+            exe=Path(tmp)/(Path(compiler).name+opt)
+            built=subprocess.run(
+                [compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                 "-fsanitize=undefined","-fno-sanitize-recover=all",
+                 str(cpp),"-o",str(exe)],
+                capture_output=True,text=True,timeout=50)
+            assert built.returncode==0,(compiler,opt,built.stderr[-5000:])
+            ran=subprocess.run([str(exe)],capture_output=True,text=True,timeout=15)
+            assert ran.returncode==0,(compiler,opt,ran.stderr[-5000:])
+            print("ENCORE_F04_REAL_SUBRESOURCE_RANGE_PASS",Path(compiler).name,opt)

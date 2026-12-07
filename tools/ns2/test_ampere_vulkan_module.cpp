@@ -33,7 +33,8 @@ static std::vector<uint32_t> ReadSpirv(const char* file) {
 // storage buffer and require both the original atomic return value and the
 // final memory word. The shader is emitted from maintained native IR.
 static void VerifyRealHostCas(VkDevice device,VkPhysicalDevice gpu,
-                              uint32_t family,VkQueue queue,const char* path, bool global) {
+                              uint32_t family,VkQueue queue,const char* path, bool global,
+                              bool wide_store = false) {
     const auto code=ReadSpirv(path);
     uint32_t cas_count=0;
     for(std::size_t i=5;i<code.size();) {
@@ -159,10 +160,16 @@ static void VerifyRealHostCas(VkDevice device,VkPhysicalDevice gpu,
     for(uint32_t original : {7U,6U}) {
         for(uint32_t i=0;i<16;++i)values[i]=0;
         values[1]=original;values[2]=0xdeadbeefU;
+        if(wide_store) {
+            values[0]=original;
+            for(uint32_t i=1;i<=6;++i) values[i]=0x12340000U+i;
+            values[15]=0xfeedbeefU;
+        }
         if(global) {
             // Real CBUF descriptor at guest offset 0x100: 49-bit physical
             // address 0x100000 (low/high), followed by 64-byte SSBO extent.
-            values[64]=0x100000U;values[65]=0;values[66]=64U;
+            values[64]=wide_store ? 0x100004U : 0x100000U;
+            values[65]=0;values[66]=64U;
         }
         // This is an actual QMD3 PCAS transaction, rather than a free-
         // standing vkCmdDispatch. Its real maintained scheduler admits the
@@ -242,11 +249,26 @@ static void VerifyRealHostCas(VkDevice device,VkPhysicalDevice gpu,
         std::puts("G10_QMD3_SCHEDULER_REAL_VULKAN_DISPATCH_AND_FENCE_PASS"
                   " unknown_pcas=no_release denied_dispatch=no_release"
                   " duplicate_pcas=single_submission guest_after_vk_fence=1");
-        Require(values[1]==(original==7U?9U:6U),"CAS final SSBO word differs");
-        Require(values[2]==original,"CAS returned old SSBO value differs");
-        for(uint32_t other=0;other<16;++other)
-            if(other!=1 && other!=2)
-                Require(values[other]==0,"CAS corrupted an unrelated GPU storage word");
+        if(wide_store) {
+            const uint32_t expected[16]{
+                original==7U?9U:6U,
+                0x12340001U,0x12340002U,0x12340003U,0x12340004U,
+                0x12340005U,0x12340006U,original,0,
+                0x12340001U,0x12340002U,0x12340003U,0x12340004U,
+                0x12340005U,0x12340006U,0xfeedbeefU};
+            for(uint32_t i=0;i<16;++i) {
+                if(values[i]!=expected[i])
+                    std::fprintf(stderr,"wide store word %u: got %08x expected %08x\n",
+                                 i,values[i],expected[i]);
+                Require(values[i]==expected[i],"wide global store/read or rejection differs");
+            }
+        } else {
+            Require(values[1]==(original==7U?9U:6U),"CAS final SSBO word differs");
+            Require(values[2]==original,"CAS returned old SSBO value differs");
+            for(uint32_t other=0;other<16;++other)
+                if(other!=1 && other!=2)
+                    Require(values[other]==0,"CAS corrupted an unrelated GPU storage word");
+        }
         Require(vkResetFences(device,1,&fence)==VK_SUCCESS,"CAS fence reset");
         Require(vkResetCommandBuffer(command,0)==VK_SUCCESS,"CAS command reset");
     }
@@ -262,13 +284,14 @@ static void VerifyRealHostCas(VkDevice device,VkPhysicalDevice gpu,
     vkDestroyShaderModule(device,shader,nullptr);
     vkDestroyPipelineLayout(device,layout,nullptr);
     vkDestroyDescriptorSetLayout(device,dsl,nullptr);
-    std::puts(global
-        ? "G06_REAL_VULKAN_GLOBAL_CAS_WRITEBACK_PASS success=9 old=7 failure=6 old=6"
-        : "G06_REAL_VULKAN_CAS_WRITEBACK_PASS success=9 old=7 failure=6 old=6");
+    std::puts(wide_store
+        ? "REAL_NATIVE_GLOBAL_WIDE_STORE_VULKAN_READBACK_PASS u64=1 u128=1 bounds=1 alignment=1"
+        : global ? "G06_REAL_VULKAN_GLOBAL_CAS_WRITEBACK_PASS success=9 old=7 failure=6 old=6"
+                 : "G06_REAL_VULKAN_CAS_WRITEBACK_PASS success=9 old=7 failure=6 old=6");
 }
 
 int main(int argc,char** argv) {
-    Require(argc==8,"expected direct, dispatcher, Fragment, merged, Compute, storage CAS and global CAS");
+    Require(argc==9,"expected direct, dispatcher, Fragment, merged, Compute, storage CAS, global CAS and wide global store");
     VkApplicationInfo application{};
     application.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;
     application.pApplicationName="NS2 synthetic shader module smoke test";
@@ -331,9 +354,14 @@ int main(int argc,char** argv) {
     VkPhysicalDeviceVulkan12Features enabled12{};
     enabled12.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     enabled12.uniformBufferStandardLayout=VK_TRUE;
+    Require(supported.features.shaderInt64==VK_TRUE,
+            "real Vulkan device lacks shaderInt64 for global addressing");
+    VkPhysicalDeviceFeatures enabled{};
+    enabled.shaderInt64=VK_TRUE;
     VkDeviceCreateInfo device_info{};
     device_info.sType=VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     device_info.pNext=&enabled12;
+    device_info.pEnabledFeatures=&enabled;
     device_info.queueCreateInfoCount=1;
     device_info.pQueueCreateInfos=&queue_info;
     VkDevice device=VK_NULL_HANDLE;
@@ -355,7 +383,7 @@ int main(int argc,char** argv) {
     VkPipelineLayout layout=VK_NULL_HANDLE;
     Require(vkCreatePipelineLayout(device,&layout_info,nullptr,&layout)==VK_SUCCESS,
             "synthetic shader pipeline layout creation failed");
-    for (int i=1;i<argc-3;++i) {
+    for (int i=1;i<argc-4;++i) {
         auto code=ReadSpirv(argv[i]);
         VkShaderModuleCreateInfo module_info{};
         module_info.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -683,6 +711,7 @@ int main(int argc,char** argv) {
     std::puts("NS2 synthetic Ampere Compute Vulkan dispatch: PASS (host only; no QMD3 resources)");
     VerifyRealHostCas(device,selected,queue,compute_queue,argv[6],false);
     VerifyRealHostCas(device,selected,queue,compute_queue,argv[7],true);
+    VerifyRealHostCas(device,selected,queue,compute_queue,argv[8],true,true);
 
     vkDestroyPipelineLayout(device,layout,nullptr);
     vkDestroyRenderPass(device,render_pass,nullptr);

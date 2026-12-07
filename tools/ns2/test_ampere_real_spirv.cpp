@@ -486,7 +486,8 @@ static void VerifyRealGlobalCasInvalidDescriptors() {
 // authenticated CBUF address/extent and one 64-byte storage descriptor.
 // The shader is validated with SPIRV-Tools, then dispatched separately on
 // Vulkan; emitted code is never a hand-authored SPIR-V fixture.
-static void VerifyRealGlobalCasSpirv(const std::string& prefix, bool wide = false) {
+static void VerifyRealGlobalCasSpirv(const std::string& prefix, bool wide = false,
+                                     bool wide_store = false) {
     Shader::ObjectPool<Shader::IR::Inst> pool{12};
     Shader::IR::Block block{pool};
     Shader::IR::Program program{};
@@ -499,7 +500,8 @@ static void VerifyRealGlobalCasSpirv(const std::string& prefix, bool wide = fals
                          Shader::IR::Value{u32{9}}});
     const Shader::IR::Value old{&block.back()};
     block.AppendNewInst(Shader::IR::Opcode::WriteStorage32,
-                        {Shader::IR::Value{u32{0}},Shader::IR::Value{u32{8}},old});
+                        {Shader::IR::Value{u32{0}},
+                         Shader::IR::Value{wide_store ? u32{28} : u32{8}},old});
     if (wide) {
         for (const auto& [load, store, address, offset] : {
                  std::tuple{Shader::IR::Opcode::LoadGlobal64, Shader::IR::Opcode::WriteStorage64,
@@ -508,7 +510,24 @@ static void VerifyRealGlobalCasSpirv(const std::string& prefix, bool wide = fals
                             u64{0x100010}, u32{32}}}) {
             block.AppendNewInst(load, {Shader::IR::Value{address}});
             const Shader::IR::Value data{&block.back()};
-            block.AppendNewInst(store, {Shader::IR::Value{u32{0}}, Shader::IR::Value{offset}, data});
+            if (wide_store) {
+                const bool pair = offset == 16;
+                const auto global_store = pair ? Shader::IR::Opcode::WriteGlobal64
+                                               : Shader::IR::Opcode::WriteGlobal128;
+                // The Vulkan witness binds guest base 0x100004: both guest
+                // destinations are naturally aligned, but neither relative
+                // byte offset is aligned to the vector width.
+                block.AppendNewInst(global_store,
+                    {Shader::IR::Value{pair ? u64{0x100028} : u64{0x100030}}, data});
+                if (!pair) {
+                    // Neither a crossing-end access nor a guest-unaligned
+                    // access may write even the first word.
+                    block.AppendNewInst(global_store, {Shader::IR::Value{u64{0x100040}}, data});
+                    block.AppendNewInst(global_store, {Shader::IR::Value{u64{0x100014}}, data});
+                }
+            } else {
+                block.AppendNewInst(store, {Shader::IR::Value{u32{0}}, Shader::IR::Value{offset}, data});
+            }
         }
     }
     auto& node=program.syntax_list.emplace_back();
@@ -564,7 +583,9 @@ static void VerifyRealGlobalCasSpirv(const std::string& prefix, bool wide = fals
     Require(atomic>=1 && calls>=1 && stores>=1,
             "global address route did not call genuine storage CAS/writeback");
     if (wide) Require(calls >= 3, "wide global loads did not reach actual storage helpers");
-    const auto name=prefix+(wide ? "-global-wide-load.spv" : "-global-cas.spv");
+    if (wide_store) Require(calls >= 7, "wide global stores did not reach actual storage helpers");
+    const auto name=prefix+(wide_store ? "-global-wide-store.spv"
+                                      : wide ? "-global-wide-load.spv" : "-global-cas.spv");
     std::ofstream file{name,std::ios::binary|std::ios::trunc};
     Require(bool(file),"cannot create native global CAS SPIR-V");
     file.write(reinterpret_cast<const char*>(words.data()),
@@ -4274,6 +4295,7 @@ int main(int argc,char** argv) {
     VerifyRealGlobalCasInvalidDescriptors();
     VerifyRealGlobalCasSpirv(argv[1]);
     VerifyRealGlobalCasSpirv(argv[1], true);
+    VerifyRealGlobalCasSpirv(argv[1], true, true);
     VerifyStorageAtomicExchange64Spirv(argv[1]);
     VerifyRealFloatCasSpirv(argv[1]);
     VerifyRealTaskMeshSpirv(argv[1]);

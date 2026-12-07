@@ -225,6 +225,9 @@ def main():
         run([validator, "--target-env", env, *opts,
              str(OUT / "synthetic-global-wide-load.spv")])
         print(f"REAL_NATIVE_GLOBAL_WIDE_LOAD_SPIRV_VALIDATED {env}", flush=True)
+        run([validator, "--target-env", env, *opts,
+             str(OUT / "synthetic-global-wide-store.spv")])
+        print(f"REAL_NATIVE_GLOBAL_WIDE_STORE_SPIRV_VALIDATED {env}", flush=True)
     # P2.4: validate REAL EXT shader opcodes emitted from synthetic
     # Task and Mesh IR, not just a C++ compile or the legacy VertexB module.
     for stage in ("task", "mesh", "mesh-points", "mesh-lines",
@@ -301,7 +304,8 @@ def main():
                str(OUT / "synthetic-merged.spv"),
                str(OUT / "synthetic-compute.spv"),
                str(OUT / "synthetic-u32-cas.spv"),
-               str(OUT / "synthetic-global-cas.spv")]).stdout, end="")
+               str(OUT / "synthetic-global-cas.spv"),
+               str(OUT / "synthetic-global-wide-store.spv")]).stdout, end="")
     # G06: this genuine CAS shader runs a real Vulkan storage-buffer atomic
     # with old-value readback and fence-completed host memory visibility.
     print("SPIR-V validation and Vulkan CAS memory-readback passed; "

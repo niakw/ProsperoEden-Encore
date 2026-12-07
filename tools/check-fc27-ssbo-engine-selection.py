@@ -113,6 +113,10 @@ assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
 # Also reverse the exact reviewed native mesh CullPrimitive output delta
 # (54cd5a30). The FC27 historical blob is still the identical required hash.
 assert historical_blob(active_ctx, (
+    (b"        // Mirror the wide-load owner: route once and check the full guest\n        // access before writing any U32 word through the same SSBO.\n        const bool native_word_store = Shader::Ampere::NativeSpirvCbufBoundsActive() &&\n                                       shift > 2 && profile.min_ssbo_alignment >= sizeof(u32);\n        if (((!Shader::Ampere::NativeSpirvCbufBoundsActive() && shift > 2) ||\n             native_word_store) && profile.min_ssbo_alignment < (1U << shift)) {",
+     b"        if (!Shader::Ampere::NativeSpirvCbufBoundsActive() && shift > 2 &&\n            profile.min_ssbo_alignment < (1U << shift)) {"),
+    (b"                            OpReturn();\n                        }, shift);\n            OpReturn();\n            OpFunctionEnd();\n            return func_id;",
+     b"                            OpReturn();\n                        });\n            OpReturn();\n            OpFunctionEnd();\n            return func_id;"),
     (b"                                OpCompositeConstruct(type, std::span{words}.first(count)));\n                        }, shift);\n            OpReturnValue(ConstantNull(type));",
      b"                                OpCompositeConstruct(type, std::span{words}.first(count)));\n                        });\n            OpReturnValue(ConstantNull(type));"),
     (b"        // A wide guest load can start at any word of a less-aligned binding.\n        // Use the same routed SSBO for all words, with the original full access\n        // width and guest natural alignment checked by the native QMD3 guard.\n        const bool native_word_load = Shader::Ampere::NativeSpirvCbufBoundsActive() &&\n                                      shift > 2 && profile.min_ssbo_alignment >= sizeof(u32);\n        if (((!Shader::Ampere::NativeSpirvCbufBoundsActive() && shift > 2) ||\n             native_word_load) && profile.min_ssbo_alignment < (1U << shift)) {",
@@ -181,6 +185,10 @@ ctx_text=active_ctx.read_text()
 pinned_ctx_text=pinned_ctx.read_text()
 ns1_split="!Shader::Ampere::NativeSpirvCbufBoundsActive() && shift > 2"
 assert ctx_text.count(ns1_split)==2
+write_route=ctx_text.split("const auto define_write{",1)[1].split("const auto define{",1)[0]
+assert "native_word_store" in write_route
+assert "}, shift);" in write_route
+assert "OpCompositeExtract(U32[1], data, i)" in write_route
 assert "profile.min_ssbo_alignment < (1U << shift)" in ctx_text
 assert "std::array<Id, 4> words;" in ctx_text
 assert "OpCompositeConstruct(type, std::span{words}.first(count))" in ctx_text

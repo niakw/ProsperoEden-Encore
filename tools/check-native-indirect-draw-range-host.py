@@ -361,3 +361,55 @@ with tempfile.TemporaryDirectory(prefix="encore-hle-bounds-") as tmp:
                         str(binary)], check=True, timeout=45)
         subprocess.run([str(binary)], check=True, timeout=20)
         print("NATIVE_HLE_MACRO_BOUNDS_PASS", opt)
+
+
+# HLE ClearMemory must share the selected EngineUpload 64 MiB staging
+# admission and must round partial-word tails up, not leave them unwritten.
+upload = (root / "vendor/encore-active/eden/src/video_core/engines/engine_upload.cpp").read_text()
+assert "constexpr u64 MaxInlineUploadBytes = u64{64} << 20;" in upload
+clear_begin = macro.index("void HLE_ClearMemory::Execute(")
+clear_end = macro.index("void HLE_TransformFeedbackSetup::Execute(", clear_begin)
+clear = macro[clear_begin:clear_end]
+guard_begin = clear.index("    if (parameters.size() < 3)")
+guard_end = clear.index("    maxwell3d.RefreshParameters();", guard_begin)
+guard = clear[guard_begin:guard_end]
+assert "const u32 needed_memory" in guard
+assert guard.index("upload_bytes > MaxInlineUploadBytes") < clear.index("zero_memory.resize")
+assert "upload_bytes % sizeof(u32) != 0" in guard
+clear_cpp = r"""
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+using u32 = std::uint32_t;
+bool AdmitClearMemory(std::span<const u32> parameters, u32& words) {
+INJECT_CLEAR
+    words = needed_memory;
+    return true;
+}
+int main() {
+    u32 count = 0x55;
+    assert(!AdmitClearMemory({}, count) && count == 0x55);
+    u32 v[3]{0, 0, 0};
+    assert(!AdmitClearMemory(std::span<const u32>{v}.first(2), count));
+    assert(!AdmitClearMemory(v, count));
+    v[2]=1; assert(AdmitClearMemory(v,count) && count==1);
+    v[2]=3; assert(AdmitClearMemory(v,count) && count==1);
+    v[2]=4; assert(AdmitClearMemory(v,count) && count==1);
+    v[2]=5; assert(AdmitClearMemory(v,count) && count==2);
+    v[2]=64U<<20; assert(AdmitClearMemory(v,count) && count==(16U<<20));
+    v[2]=(64U<<20)+1; assert(!AdmitClearMemory(v,count) && count==(16U<<20));
+    v[2]=0xffffffffU; assert(!AdmitClearMemory(v,count));
+}
+""".replace("INJECT_CLEAR",guard.replace("return;", "return false;"))
+with tempfile.TemporaryDirectory(prefix="encore-hle-clear-size-") as tmp:
+    source = Path(tmp) / "clear.cpp"
+    source.write_text(clear_cpp)
+    for opt in ("-O0", "-O2"):
+        binary = Path(tmp) / ("clear" + opt)
+        subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra",
+                        "-Werror", "-fsanitize=undefined",
+                        "-fno-sanitize-recover=all", str(source), "-o",
+                        str(binary)], check=True, timeout=45)
+        subprocess.run([str(binary)], check=True, timeout=20)
+        print("MME_CLEAR_MEMORY_BOUND_PASS", opt)

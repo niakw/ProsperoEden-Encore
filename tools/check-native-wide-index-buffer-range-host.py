@@ -20,6 +20,12 @@ validate_start=native.index('bool BufferCache<P>::ValidateIndexBinding()')
 validate='template <class P>\n'+native[validate_start:native.index('\ntemplate <class P>',validate_start)]
 assert 'DeleteBuffer(inline_buffer_id);' in body
 assert 'slot_buffers.erase(inline_buffer_id)' not in body
+assert "u64 required_count = index.count;" in validate
+assert "if constexpr (!HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT)" in validate
+assert "draw_state.topology == Maxwell::PrimitiveTopology::QuadStrip" in validate
+assert "const u64 required = (u64{index.first} + required_count) * element_bytes;" in validate
+assert validate.index("u64 required_count = index.count;") < validate.index(
+    "const u64 required = (u64{index.first} + required_count) * element_bytes;")
 assert "const u64 index_count" in body
 assert "gpu_addr_end > gpu_addr_begin" in body
 assert "static_cast<u64>(~u32{0})" in body
@@ -40,6 +46,9 @@ using DAddr=u64;
 using GPUVAddr=u64;
 using BufferId=u32;
 namespace Dirty { constexpr u32 IndexBuffer=0; }
+namespace Maxwell {
+enum class PrimitiveTopology { Triangles, Quads, QuadStrip };
+}
 namespace Common {
 template<class T> T AlignUp(T n,T block){return n%block ? n + block - (n%block) : n;}
 }
@@ -60,7 +69,7 @@ struct IndexReference {
 };
 struct DrawState {
     std::vector<std::uint8_t> inline_index_draw_indexes{};
-    int topology{};
+    Maxwell::PrimitiveTopology topology{};
     IndexReference index_buffer{};
 };
 struct Graphics {
@@ -89,6 +98,7 @@ struct TestBuffer {
     u64 Offset64(DAddr a)const{return a-base;}
 };
 template<class P>struct BufferCache {
+    static constexpr bool HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT = !std::is_void_v<P>;
     static constexpr u32 CACHING_PAGESIZE=4096;
     Graphics* maxwell3d;
     Memory* gpu_memory;
@@ -193,6 +203,47 @@ int main(){
     ref.first=0;ref.count=16;
     cache.UpdateIndexBuffer();
     assert(state.index_buffer.size==0 && !cache.ValidateIndexBinding());
+
+    // Actual ValidateIndexBinding: Vulkan expansion ignores incomplete
+    // trailing indices; GL native primitive support keeps its original
+    // index-count admission. Never erase the source or relax old cases.
+    mem.contiguous=true;
+    ref.start=0x2000;ref.end=ref.start+16;ref.first=0;ref.count=5;
+    g.draw_manager.draw_state.topology=Maxwell::PrimitiveTopology::Quads;
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==16);
+    assert(cache.ValidateIndexBinding()); // one complete quad, fifth unused
+    ref.count=7;
+    assert(cache.ValidateIndexBinding()); // still only one complete quad
+    ref.count=8;
+    assert(!cache.ValidateIndexBinding()); // two quads need 32 bytes
+
+    g.draw_manager.draw_state.topology=Maxwell::PrimitiveTopology::QuadStrip;
+    ref.count=5;
+    assert(cache.ValidateIndexBinding()); // first quad requires four indices
+    ref.count=6;
+    assert(!cache.ValidateIndexBinding()); // second quad needs six indices
+    ref.end=ref.start+24;
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    ref.count=7;
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==24 && cache.ValidateIndexBinding());
+    ref.count=8;
+    assert(!cache.ValidateIndexBinding());
+
+    g.draw_manager.draw_state.topology=Maxwell::PrimitiveTopology::Triangles;
+    ref.end=ref.start+16;ref.count=5;
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    cache.UpdateIndexBuffer();
+    assert(!cache.ValidateIndexBinding()); // no non-quad relaxation
+    g.draw_manager.draw_state.topology=Maxwell::PrimitiveTopology::Quads;
+    BufferCache<int> gl{};
+    std::remove_pointer_t<decltype(gl.channel_state)> gl_state{};
+    gl.maxwell3d=&g;gl.gpu_memory=&mem;gl.channel_state=&gl_state;
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    gl.UpdateIndexBuffer();
+    assert(gl_state.index_buffer.size==16 && !gl.ValidateIndexBinding());
 }
 """
 cpp=cpp.replace("#include <unordered_map>","#include <unordered_map>\n#include <type_traits>")

@@ -229,10 +229,10 @@ struct Driver {
     u32 block_bytes{4};
     Buffer stored{};
     BufferCache buffer_cache{};
-    template<bool IS_IMAGE_UPLOAD> bool Check(bool present,int handle,u64 size,u32 offset) {
+    template<bool IS_IMAGE_UPLOAD> bool Check(bool present,int handle,u64 size,u32 input_offset) {
         stored.handle=handle;
         stored.size=size;
-        buffer_cache.offset=offset;
+        buffer_cache.offset=input_offset;
         buffer_cache.active=present?&stored:nullptr;
         struct Operand {u64 address{};} buffer_operand{12};
         const u32 buffer_size=48;

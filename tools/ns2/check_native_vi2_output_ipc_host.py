@@ -150,6 +150,7 @@ public:
     FakeEvent* m_event{};
     bool m_move_event_reply{};
     std::array<u32,32> m_notes{};
+    std::array<FakeEvent*,GraphicsSupervisorProtocol::RequestGroupCount> m_native_events{};
 __NOTIFICATIONLIMIT__
 __LIMIT__
 __EVENT__
@@ -232,8 +233,18 @@ int main() {
     assert(ctx.reply[0]==0 && notification_limit==31);
     // libounce reserves zero; one display and a layer require three indices.
     assert(notification_limit>=3 && notification_limit<32);
-    ctx.words[0]=19; service.Limit(ctx); assert(ctx.reply[1]==1);
-    ctx.words[0]=21; service.Limit(ctx); assert(ctx.reply[1]==7);
+    ctx.words[0]=19; service.Limit(ctx);
+    const auto max_event_slot=ctx.reply.at(1);
+    assert(ctx.reply[0]==0 && max_event_slot==7);
+    for (u32 slot=0;slot<=max_event_slot;++slot) {
+        const std::array<u32,3> request{47,1,slot};
+        assert(GraphicsSupervisorProtocol::DecodeVi2NativeEventSlot(request,31)==slot);
+    }
+    const std::array<u32,3> overflow{47,1,max_event_slot+1};
+    assert(!GraphicsSupervisorProtocol::DecodeVi2NativeEventSlot(overflow,31));
+    ctx.words[0]=20; service.Limit(ctx);
+    assert(ctx.reply[0]==Kernel::ResultInvalidCombination.raw && ctx.reply[1]==0);
+    ctx.words[0]=21; service.Limit(ctx); assert(ctx.reply[0]==0 && ctx.reply[1]==7);
     ctx.words[1]=1; service.Limit(ctx);
     assert(ctx.reply[0]==Kernel::ResultInvalidCombination.raw && ctx.reply[1]==0);
     ctx.words.fill(0);
@@ -253,7 +264,7 @@ int main() {
     assert(ctx.reply[0]==0 && ctx.copy_handles==1 && ctx.move_handles==0 &&
            service.m_event->readable.refs==1 && service.m_event->signaled);
     assert(!service.m_move_event_reply);
-    std::puts("H04_REAL_VI2_IPC_OWNER_PASS maxres=2 encoding=0x14 notification_limit=31 move=1 copy=1 move_oom_rollback=1");
+    std::puts("H04_REAL_VI2_IPC_OWNER_PASS maxres=2 encoding=0x14 notification_limit=31 event_slot_max=7 move=1 copy=1 move_oom_rollback=1");
 }
 """
 for key, value in members.items():

@@ -29,7 +29,7 @@ start = active.index(method_start)
 end = active.index(method_end, start)
 method = active[start:end]
 branch_start = "    if (indirect_address) {\n"
-branch_end = "    const std::array<u32, 3> dim{"
+branch_end = "    const std::array<u32, 3> max_dim{"
 direct_end = "    // Log compute dispatch"
 direct_chunk = method[method.index(branch_end):method.index(direct_end)]
 assert direct_chunk.count("scheduler.Record(") == 1
@@ -68,6 +68,7 @@ for name, handle_guard, consumer in (
     begin = owner.index("::DispatchCompute() {")
     end = owner.index("\n}\n", begin)
     method_other = owner[begin:end]
+    assert method_other.index("gpu_memory->ReadBlock(address, dim.data(), bytes);") < method_other.index("pipeline->Configure(")
     start_other = method_other.index(branch_start)
     stop_other = method_other.index("\n        return;\n    }", start_other)
     indirect = method_other[start_other:stop_other]
@@ -83,6 +84,70 @@ for name, handle_guard, consumer in (
     else:
         assert indirect.index("VK_ACCESS_INDIRECT_COMMAND_READ_BIT") < indirect.index("cmdbuf.DispatchIndirect(")
         assert "VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT" in indirect
+
+# Execute the actual pre-lock fragment from the maintained renderer.
+pre_start = "    const auto& qmd{kepler_compute->launch_description};"
+pre_end = "    ComputePipeline* pipeline{"
+gather = method[method.index(pre_start):method.index(pre_end)]
+assert method.index("gpu_memory->FlushCaching();") < method.index(pre_start)
+assert method.index("gpu_memory->ReadBlock(address, dim.data(), bytes);") < method.index("std::scoped_lock lock{texture_cache.mutex, buffer_cache.mutex};")
+assert "ReadBlockUnsafe" not in gather
+gather_cpp = r"""
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+using u32=std::uint32_t;
+using u64=std::uint64_t;
+struct Engine {
+    struct { u32 grid_dim_x=1,grid_dim_y=2,grid_dim_z=3; } launch_description;
+    std::optional<u64> address;
+    auto GetIndirectComputeAddress() const { return address; }
+};
+struct Memory {
+    bool granular=false, continuous=false, mapped=true;
+    unsigned reads=0;
+    std::array<u32,3> gpu_words{7,8,9};
+    bool IsGranularRange(u64,size_t n) { assert(n==12); return granular; }
+    bool IsContinuousRange(u64,size_t n) { assert(n==12); return continuous; }
+    bool IsFullyMappedRange(u64,size_t n) { assert(n==12); return mapped; }
+    void ReadBlock(u64,void* out,size_t n) {
+        assert(mapped && n==12); ++reads; std::memcpy(out,gpu_words.data(),n);
+    }
+};
+struct Fixture {
+    Engine engine;
+    Memory memory;
+    Engine* kepler_compute=&engine;
+    Memory* gpu_memory=&memory;
+    bool accepted=false, indirect=false;
+    std::array<u32,3> result{};
+    void Dispatch() {
+__GATHER__
+        accepted=true;
+        indirect=indirect_address.has_value();
+        result=dim;
+    }
+};
+int main(){
+    Fixture direct; direct.Dispatch();
+    assert(direct.accepted && !direct.indirect && direct.memory.reads==0);
+    assert((direct.result==std::array<u32,3>{1,2,3}));
+    Fixture contiguous; contiguous.engine.address=4092; contiguous.memory.continuous=true;
+    contiguous.Dispatch(); assert(contiguous.accepted && contiguous.indirect && contiguous.memory.reads==0);
+    Fixture granular; granular.engine.address=64; granular.memory.granular=true;
+    granular.Dispatch(); assert(granular.accepted && granular.indirect && granular.memory.reads==0);
+    Fixture fragmented; fragmented.engine.address=4092; fragmented.Dispatch();
+    assert(fragmented.accepted && !fragmented.indirect && fragmented.memory.reads==1);
+    assert((fragmented.result==std::array<u32,3>{7,8,9}));
+    Fixture missing; missing.engine.address=4092; missing.memory.mapped=false; missing.Dispatch();
+    assert(!missing.accepted && missing.memory.reads==0);
+    Fixture unaligned; unaligned.engine.address=4093; unaligned.Dispatch();
+    assert(!unaligned.accepted && unaligned.memory.reads==0);
+}
+""".replace("__GATHER__",gather)
 
 cpp = r"""
 #include <cassert>
@@ -232,6 +297,12 @@ assert compiler, "F07 compute indirect test requires C++20 compiler"
 with tempfile.TemporaryDirectory(prefix="eden-f07-indirect-compute-") as directory:
     source=Path(directory)/"indirect.cpp"
     source.write_text(cpp)
+    gather_source=Path(directory)/"gather.cpp"
+    gather_source.write_text(gather_cpp)
+    for opt in ("-O0","-O2"):
+        gather_exe=Path(directory)/("gather"+opt[1:])
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror","-fsanitize=undefined","-fno-sanitize-recover=all",str(gather_source),"-o",str(gather_exe)],check=True,timeout=45)
+        subprocess.run([str(gather_exe)],check=True,timeout=20)
     for opt in ("-O0","-O2"):
         for native in (False,True):
             exe=Path(directory)/("indirect"+opt[1:]+("-ps5" if native else "-desktop"))
@@ -243,4 +314,4 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-indirect-compute-") as directo
             assert built.returncode==0,(native,opt,built.stderr[-6500:])
             ran=subprocess.run([str(exe)],capture_output=True,text=True,timeout=20)
             assert ran.returncode==0,(native,opt,ran.stderr[-5000:])
-print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 mandatory_input_barrier=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 O0=1 O2=1")
+print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 mandatory_input_barrier=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 fragmented_gather=1 O0=1 O2=1")

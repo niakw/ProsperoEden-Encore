@@ -80,6 +80,23 @@ for before, after in (
 ):
     assert baseline.count(before) == 1, "DMA write admission anchor moved"
     baseline = baseline.replace(before, after, 1)
+# Replay the exact pre-lock fragmented indirect dispatch admission.
+dispatch_start = "void RasterizerOpenGL::DispatchCompute() {"
+dispatch_end = "\n}\n"
+start = baseline.index(dispatch_start)
+end = baseline.index(dispatch_end, start)
+body = baseline[start:end]
+decl = "    const auto& qmd{kepler_compute->launch_description};\n    auto indirect_address = kepler_compute->GetIndirectComputeAddress();\n"
+preflight = "    const auto& qmd{kepler_compute->launch_description};\n    auto indirect_address = kepler_compute->GetIndirectComputeAddress();\n    std::array<u32, 3> dim{qmd.grid_dim_x, qmd.grid_dim_y, qmd.grid_dim_z};\n    // An indirect command spans three guest words, not necessarily one\n    // physical allocation. Gather fragmented mappings before cache locks:\n    // ReadBlock flushes GPU owners and may acquire the same cache mutexes.\n    if (indirect_address.has_value()) {\n        const auto address = *indirect_address;\n        constexpr size_t bytes = 3 * sizeof(u32);\n        if (address % sizeof(u32) != 0) {\n            return;\n        }\n        if (!gpu_memory->IsGranularRange(address, bytes) &&\n            !gpu_memory->IsContinuousRange(address, bytes)) {\n            if (!gpu_memory->IsFullyMappedRange(address, bytes)) {\n                return;\n            }\n            gpu_memory->ReadBlock(address, dim.data(), bytes);\n            indirect_address.reset();\n        }\n    }\n    // The gathered dimensions now reach glDispatchCompute as direct counts.\n    // Check the real host limits only on this exceptional readback path.\n    if (kepler_compute->GetIndirectComputeAddress() && !indirect_address) {\n        for (GLuint axis = 0; axis < dim.size(); ++axis) {\n            GLint limit = 0;\n            glGetIntegeri_v(GL_MAX_COMPUTE_WORK_GROUP_COUNT, axis, &limit);\n            if (limit <= 0 || dim[axis] > static_cast<u32>(limit)) {\n                return;\n            }\n        }\n    }\n"
+assert body.count(decl) == 1
+body = body.replace(decl, "", 1)
+flush = "    gpu_memory->FlushCaching();\n"
+assert body.count(flush) == 1
+body = body.replace(flush, flush+preflight, 1)
+direct = "    glDispatchCompute(qmd.grid_dim_x, qmd.grid_dim_y, qmd.grid_dim_z);"
+assert body.count(direct) == 1
+body = body.replace(direct, "    glDispatchCompute(dim[0], dim[1], dim[2]);", 1)
+baseline = baseline[:start]+body+baseline[end:]
 assert (maintained / "gl_rasterizer.cpp").read_text() == baseline
 dev = "#include \"dev_render_passes.inc\"\n#include \"performance.h\"\n" + baseline
 assert dev.count("        static unsigned traced_draws{};") == 1

@@ -21,13 +21,13 @@ def method(source, signature, end="\ntemplate <class P>"):
 
 names = [
     "void BufferCache<P>::BindHostDrawIndirectBuffers() {",
-    "std::pair<typename BufferCache<P>::Buffer*, u32> BufferCache<P>::GetDrawIndirectCount() {",
-    "std::pair<typename BufferCache<P>::Buffer*, u32> BufferCache<P>::GetDrawIndirectBuffer() {"
+    "std::pair<typename BufferCache<P>::Buffer*, u64> BufferCache<P>::GetDrawIndirectCount() {",
+    "std::pair<typename BufferCache<P>::Buffer*, u64> BufferCache<P>::GetDrawIndirectBuffer() {"
 ]
 sections = [method(cache, name) for name in names]
 assert all("NULL_BUFFER_ID || binding.size == 0" in sec for sec in sections)
-assert all("NULL_BUFFER_ID || binding.size == 0" not in method(legacy, name)
-           for sec, name in zip(sections, names))
+assert all("NULL_BUFFER_ID || binding.size == 0" not in method(legacy, name.replace("Buffer*, u64>", "Buffer*, u32>"))
+           for name in names)
 draw = method(raster, "void RasterizerVulkan::DrawIndirect() {", "\nvoid RasterizerVulkan::DrawTexture()")
 assert draw.index("if (!buffer)") < draw.index("buffer->Handle()")
 assert draw.index("if (!draw_buffer)") < draw.index("draw_buffer->Handle()")
@@ -76,6 +76,7 @@ code = r"""
 #include <cstdint>
 #include <utility>
 using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 using DAddr = std::uint64_t;
 using BufferId = u32;
 constexpr BufferId NULL_BUFFER_ID = 0;
@@ -84,9 +85,21 @@ struct State { Binding count_buffer_binding{}; Binding indirect_buffer_binding{}
 struct Indirect { bool include_count{}; };
 template <class P> struct BufferCache {
     struct Buffer {
-        u32 Offset(DAddr addr) { return static_cast<u32>(addr-100); }
+        u64 base{100};
+        bool valid{true};
+        unsigned marks{};
+        void MarkUsage(u64,u32 bytes) {assert(bytes);++marks;}
     };
-    std::array<Buffer,3> slot_buffers{};
+    struct Slots : std::array<Buffer,3> {
+        bool contains(BufferId id) const {return id>0 && id<size();}
+    } slot_buffers{};
+    std::pair<Buffer*,u64> LookupCPUBuffer(DAddr address,u32 bytes) {
+        if(!bytes || address<100) return {nullptr,0};
+        auto id=address==124?2u:1u;
+        auto& b=slot_buffers[id];
+        if(!b.valid)return {nullptr,0};
+        return {&b,address-b.base};
+    }
     State* channel_state{};
     Indirect* current_draw_indirect{};
     unsigned touches{}, syncs{};
@@ -95,8 +108,8 @@ template <class P> struct BufferCache {
         assert(bytes); ++syncs;
     }
     void BindHostDrawIndirectBuffers();
-    std::pair<Buffer*,u32> GetDrawIndirectCount();
-    std::pair<Buffer*,u32> GetDrawIndirectBuffer();
+    std::pair<Buffer*,u64> GetDrawIndirectCount();
+    std::pair<Buffer*,u64> GetDrawIndirectBuffer();
 };
 """ + "\n\n".join("template <class P>\n"+s for s in sections) + r"""
 int main() {
@@ -133,6 +146,23 @@ int main() {
     params.include_count = false;
     cache.BindHostDrawIndirectBuffers();
     assert(cache.syncs == 5 && cache.touches == 5);
+    assert(cache.slot_buffers[1].marks==3);
+    assert(cache.slot_buffers[2].marks==2);
+    // A cached ID with the wrong owner or an unaligned offset cannot bind.
+    state.indirect_buffer_binding={112,64,2};
+    assert(cache.GetDrawIndirectBuffer().first==nullptr);
+    cache.BindHostDrawIndirectBuffers();
+    assert(cache.syncs==5);
+    state.indirect_buffer_binding={113,64,1};
+    assert(cache.GetDrawIndirectBuffer().first==nullptr);
+    cache.BindHostDrawIndirectBuffers();
+    assert(cache.syncs==5);
+    state.indirect_buffer_binding={100+(u64{1}<<32),64,1};
+    assert(cache.GetDrawIndirectBuffer().second==(u64{1}<<32));
+    cache.slot_buffers[1].valid=false;
+    assert(cache.GetDrawIndirectBuffer().first==nullptr);
+    cache.BindHostDrawIndirectBuffers();
+    assert(cache.syncs==5);
 }
 """
 compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")

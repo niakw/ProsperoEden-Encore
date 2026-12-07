@@ -19,7 +19,8 @@ legacy = method(backport)
 assert "if (size == 0 || size > static_cast<size_t>(~u32{0}))" in native
 assert "if (size == 0 || size > static_cast<size_t>(~u32{0}))" not in legacy
 assert native.index("if (size == 0") < native.index("GpuToCpuAddress(gpu_addr)")
-assert native.count("binding = NULL_BINDING;") == 2
+assert native.count("binding = NULL_BINDING;") == 3
+assert native.index("IsContinuousRange(gpu_addr, size)") < native.index("GpuToCpuAddress(gpu_addr)")
 
 cpp = r"""
 #include <cassert>
@@ -41,7 +42,9 @@ struct DrawIndirect {
     size_t buffer_size{64};
 };
 struct Memory {
-    bool mapped{true};
+    bool mapped{true}, contiguous{true}, granular{false};
+    bool IsGranularRange(GPUVAddr,size_t) const {return granular;}
+    bool IsContinuousRange(GPUVAddr,size_t) const {return contiguous;}
     unsigned translations{};
     std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr) {
         ++translations;
@@ -101,6 +104,20 @@ int main() {
     d.buffer_size = std::numeric_limits<size_t>::max();
     c.UpdateDrawIndirect();
     assert(m.translations == previous_translations && c.finds == 3);
+    m.mapped=true;
+    d.buffer_size=64;
+    m.contiguous=false;
+    c.UpdateDrawIndirect();
+    assert(c.finds==3 && s.indirect_buffer_binding.size==0);
+    m.granular=true;
+    c.UpdateDrawIndirect();
+    assert(c.finds==4 && s.indirect_buffer_binding.size==64);
+    d.indirect_start_address=0x2001;
+    c.UpdateDrawIndirect();
+    assert(c.finds==4 && s.indirect_buffer_binding.size==0);
+    d.indirect_start_address=std::numeric_limits<u64>::max()-3;
+    c.UpdateDrawIndirect();
+    assert(c.finds==4 && s.indirect_buffer_binding.size==0);
 }
 """
 compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")

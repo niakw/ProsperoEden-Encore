@@ -35,8 +35,15 @@ for method, next_method in methods:
     new = extract(native, method, next_method)
     assert new.count("changed_index_span") >= 2
     # DrawEnd already has the independent, always-dirty inline-index case.
-    expected_dirty_marks = 2 if method == "DrawEnd" else 1
+    expected_dirty_marks = 3 if method == "DrawEnd" else 1
     assert new.count("maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;") == expected_dirty_marks
+    if method == "DrawEnd":
+        # Two independent inline-index invalidations are intentional:
+        # one before consuming inline indices, one after discarding them.
+        inline = new[new.index("case DrawMode::InlineIndex:"):]
+        assert inline.count("maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;") == 2
+        assert inline.index("draw_state.inline_index_draw_indexes.clear();") < inline.rindex(
+            "maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;")
     expected = expected.replace(old, new)
 assert expected == native, "Unexpected change outside the three reviewed draw entrypoints"
 
@@ -124,6 +131,15 @@ int main() {
     d.DrawEnd(m, 1, true);
     assert(d.new_index_bindings == 6);
     assert(d.draw_state.inline_index_draw_indexes.empty());
+    // The following register-owned draw must rebind the index buffer even
+    // after the inline data is cleared and the host slot has been retired.
+    d.draw_state.draw_mode = Maxwell3D::DrawManager::DrawMode::General;
+    d.draw_state.draw_indexed = true;
+    d.DrawEnd(m, 1, true);
+    assert(d.new_index_bindings == 7);
+    d.draw_state.draw_indexed = true;
+    d.DrawEnd(m, 1, true);
+    assert(d.new_index_bindings == 7); // no duplicate dirty refresh
 }
 """
 compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")

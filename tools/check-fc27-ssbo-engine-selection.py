@@ -9,6 +9,7 @@ from pathlib import Path
 import hashlib
 import subprocess
 import shutil
+import sys
 import tempfile
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -62,13 +63,16 @@ pinned=V/"sources/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buf
 assert blob(bfs)=="fa5e7572ef99bba3db17154c63f60dddba7a87c6"
 # Replay only the reviewed LDG.CG delta to recover the exact historical owner.
 # All original selection/semantic checks and syntax checks still use live sources.
-def historical_blob(path, replacements):
-    raw=path.read_bytes()
+def historical_blob(path, replacements, source=None):
+    raw=path.read_bytes() if source is None else source
     for current, previous in replacements:
         assert raw.count(current)==1, (path, current)
         raw=raw.replace(current, previous)
     return hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
 
+sys.path.insert(0, str(V/"tests"))
+from native_msaa_handle_receipt import restore_dual_vertex_storage_budget
+historical_active=restore_dual_vertex_storage_budget(active.name, active.read_text()).encode()
 assert historical_blob(active, (
     (b"    const size_t limit = host_info.StorageBufferLimit(static_cast<u32>(Info::MAX_SSBOS));", b"    size_t limit = Info::MAX_SSBOS;\n    if (host_info.max_descriptor_set_storage_buffers != 0) {\n        limit = (std::min)(limit, static_cast<size_t>(host_info.max_descriptor_set_storage_buffers));\n    }"),
     (b"    // A value returned by a global memory operation can name a different\n    // storage buffer. Do not select the descriptor used to read that value.\n    // The resolver is applied to the root and every operand, before the\n    // shared exhausted-subgraph cache, in both bias domains.\n    const auto stop_at_memory = [](IR::Value operand) {\n        if (!operand.IsImmediate() && IsGlobalMemory(*operand.InstRecursive())) {\n            return IR::Value{};\n        }\n        return operand;\n    };\n    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory);",
@@ -77,7 +81,7 @@ assert historical_blob(active, (
      b"                                               inst.Flags<u32>())};",
      b"    const IR::Value value{&*block.PrependNewInst(it, new_opcode, {storage_index, offset})};"),
     (b"    base.requires_coherent_global_memory |= source.requires_coherent_global_memory;\n", b""),
-))=="91f8b99278624d6dfb10bbc45531cf9301ef112c"
+), source=historical_active)=="91f8b99278624d6dfb10bbc45531cf9301ef112c"
 assert blob(pinned)=="4ce1ff6c19c4937855d4460a515aec6a8a1e07e0"
 
 # R23 #58 already stages the maintained BFS header. This integration must
@@ -209,13 +213,18 @@ translate=(V/"encore-active/eden/src/shader_recompiler/frontend/maxwell/translat
 texture=(V/"encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp")
 merged=translate.read_text().split("IR::Program MergeDualVertexPrograms(",1)[1].split("void ConvertLegacyToGeneric(",1)[0]
 for required in (
-    "Optimization::JoinStorageInfo(result.info, vertex_b.info)",
+    "Optimization::JoinStorageInfo(\n        result.info, vertex_b.info, result.storage_buffer_limit)",
     "Optimization::JoinTextureInfo(result.info, vertex_b.info)",
     "Optimization::RemapStorageBindings(vertex_b, storage_bindings)",
     "Optimization::RemapTextureDescriptors(vertex_b, texture_bindings)",
 ):
     assert required in merged
     assert merged.index(required) < merged.index("Optimization::DeadCodeEliminationPass(result)")
+assert "normalized_host_info.StorageBufferLimit(static_cast<u32>(Info::MAX_SSBOS));" in translate.read_text()
+assert "(std::min)(vertex_a.storage_buffer_limit, vertex_b.storage_buffer_limit)" in merged
+assert "descriptor.count > limit - count" in source
+assert "desc.count > limit - count" in source
+assert "auto descriptors = base.storage_buffers_descriptors;" in source
 assert "bindings.push_back(first + element);" in source
 assert "info.set.size() > limit" in source
 assert "NVN storage fallback exceeds device capacity" in translate.read_text()

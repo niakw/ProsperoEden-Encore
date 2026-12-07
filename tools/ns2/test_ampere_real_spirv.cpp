@@ -4132,6 +4132,41 @@ static void VerifyNativeCoherentLoads() {
         }
         Require(loads == 1, "reviewed lowering did not emit one LDG");
     }
+    // Exercise the real reflection merge with flattened arrays and a small
+    // hardware budget. Equal byte offsets in different CBUFs stay distinct.
+    {
+        Info base{}, incoming{};
+        base.storage_buffers_descriptors.push_back({0, 0x100, 2, false});
+        incoming.storage_buffers_descriptors.push_back({0, 0x100, 2, true});
+        incoming.storage_buffers_descriptors.push_back({1, 0x100, 2, false});
+        incoming.requires_coherent_global_memory = true;
+        const auto mapping = Optimization::JoinStorageInfo(base, incoming, 4);
+        Require(mapping == std::vector<u32>{0, 1, 2, 3} &&
+                    base.storage_buffers_descriptors.size() == 2 &&
+                    base.storage_buffers_descriptors[0].is_written &&
+                    base.storage_buffers_descriptors[1].cbuf_index == 1 &&
+                    base.requires_coherent_global_memory,
+                "dual vertex SSBO deduplication or flattened binding map is incorrect");
+        Info rejected{};
+        rejected.storage_buffers_descriptors.push_back({0, 0x100, 2, false});
+        const auto reject = [&](Info& rhs, u32 limit) {
+            bool refused = false;
+            try {
+                (void)Optimization::JoinStorageInfo(rejected, rhs, limit);
+            } catch (const std::exception&) {
+                refused = true;
+            }
+            Require(refused && rejected.storage_buffers_descriptors.size() == 1 &&
+                        !rejected.storage_buffers_descriptors[0].is_written &&
+                        !rejected.requires_coherent_global_memory,
+                    "over-budget vertex merge published partial reflection");
+        };
+        reject(incoming, 3); // each half fits alone, but their union does not
+        reject(incoming, 1); // existing half already exceeds the limit
+        Info invalid{};
+        invalid.storage_buffers_descriptors.push_back({0, 0x200, 0, false});
+        reject(invalid, 4); // zero-length descriptor
+    }
     for (bool coherent : {false,true}) {
         ObjectPool<IR::Inst> pool{64};
         IR::Block block{pool};
@@ -4171,7 +4206,8 @@ static void VerifyNativeCoherentLoads() {
         Require(program.info.requires_coherent_global_memory == coherent,
                 "shader reflection discarded load coherence");
         Info merged{};
-        const auto map = Optimization::JoinStorageInfo(merged,program.info);
+        const auto map = Optimization::JoinStorageInfo(
+            merged, program.info, host.StorageBufferLimit(static_cast<u32>(Info::MAX_SSBOS)));
         Require(map.size() == 1 && merged.requires_coherent_global_memory == coherent,
                 "merged shader reflection discarded load coherence");
         Profile profile{};

@@ -53,13 +53,19 @@ assert "scratch.in_use" in method
 assert "last_descriptor_payload.reserve(num_descriptor_entries);" in method
 
 configure_start = src.index("bool ComputePipeline::Configure(")
-configure_end = src.index("    const auto& qmd{kepler_compute.launch_description};", configure_start)
+# Kepler CBUF admission now declares qmd/cbufs before handle lookup.
+# Bound the preflight at the unchanged first handle consumer, retaining
+# the whole scratch lease and newly guarded QMD descriptor work.
+configure_end = src.index("    const auto read_handle{", configure_start)
 configure = src[configure_start:configure_end]
 assert "ComputeDescriptorScratchLease scratch;" in configure
 assert "auto& views = scratch.Views();" in configure
 assert "auto& samplers = scratch.Samplers();" in configure
 assert "views.reserve(num_image_elements);" in configure
 assert "samplers.reserve(num_textures);" in configure
+assert configure.index("ComputeDescriptorScratchLease scratch;") < configure.index("    const auto valid_handles{")
+assert "    if (!valid_handles(info.texture_buffer_descriptors)" in configure
+assert "    const auto& qmd{kepler_compute.launch_description};" in configure
 assert "boost::container::small_vector<VideoCommon::ImageViewInOut, 64> views;" in configure
 assert configure.index("#ifdef PS5_NATIVE") < configure.index("ComputeDescriptorScratchLease scratch;")
 assert configure.index("#else") < configure.index("boost::container::small_vector<VideoCommon::ImageViewInOut, 64> views;")

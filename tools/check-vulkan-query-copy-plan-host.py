@@ -256,7 +256,12 @@ int main(int argc, char**) {
         try{Queue<true>(invalid,2,0);}catch(const std::runtime_error&){caught=true;}
         assert(caught && invalid.storage.scheduler.commands.empty() &&
                invalid.storage.buffer_cache.outdated==0 && !locked);
+        // Failed acquisition may allocate the prepared metadata, but never
+        // inside the lock or upload a payload. Isolate the subsequent
+        // successful-batch allocation benchmark from this negative test.
+        assert(copy_allocations==1 && locked_copies==0 && locked_uploads==0);
     }
+    copy_allocations=locked_copies=locked_uploads=0;
 #endif
     if (argc > 1) {
         runtime.storage.buffer_cache.repeat_next = true;

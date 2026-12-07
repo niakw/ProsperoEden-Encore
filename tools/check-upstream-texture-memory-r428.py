@@ -276,6 +276,8 @@ print("R428 PASS: actual Vulkan staging level helper, power-of-two boundaries an
 right_start = astc.index("[[nodiscard]] std::optional<SubresourceExtent> ResolveOverlapRightAddress2D(")
 right_end = astc.index("\n[[nodiscard]] std::optional<OverlapResult> ResolveOverlapRightAddress(", right_start)
 right_owner = astc[right_start:right_end]
+texture_types = (root / "vendor/encore-active/eden/src/video_core/texture_cache/types.h").read_text()
+mip_limit = re.search(r"constexpr size_t MAX_MIP_LEVELS = (\d+);", texture_types).group(1)
 right_cpp = r"""
 #include <algorithm>
 #include <array>
@@ -288,7 +290,7 @@ using u64=std::uint64_t;
 using u32=std::uint32_t;
 using s32=std::int32_t;
 using GPUVAddr=u64;
-constexpr unsigned MAX_MIP_LEVELS=14;
+constexpr unsigned MAX_MIP_LEVELS=__MIP_LIMIT__;
 struct SubresourceExtent { s32 levels,layers; };
 struct SubresourceBase { s32 level,layer; };
 struct ImageInfo {
@@ -332,10 +334,10 @@ int main() {
     right.gpu_addr=origin+(u64{1}<<32)+128;
     result=ResolveOverlapRightAddress2D(image,origin,right,true);
     assert(result && result->layers==4 && result->levels==3);
-    image.resources.levels=15;
+    image.resources.levels=MAX_MIP_LEVELS+1;
     assert(!ResolveOverlapRightAddress2D(image,origin,right,true));
     image.resources.levels=2;
-    right.info.resources.levels=14;
+    right.info.resources.levels=MAX_MIP_LEVELS;
     assert(!ResolveOverlapRightAddress2D(image,origin,right,true));
     right.info.resources.levels=2;
     right.gpu_addr=origin-1;
@@ -345,7 +347,7 @@ int main() {
 with tempfile.TemporaryDirectory(prefix="eden-r428-right-overlap-") as directory:
     src = Path(directory) / "overlap.cpp"
     binary = Path(directory) / "overlap"
-    src.write_text(right_cpp.replace("__OWNER__", right_owner))
+    src.write_text(right_cpp.replace("__OWNER__", right_owner).replace("__MIP_LIMIT__", mip_limit))
     subprocess.run([cxx, "-std=c++20", "-O2", "-fsanitize=undefined",
                     "-fno-sanitize-recover=all", str(src), "-o", str(binary)],
                    check=True, timeout=90)

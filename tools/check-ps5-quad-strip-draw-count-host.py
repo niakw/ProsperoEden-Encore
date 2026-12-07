@@ -55,8 +55,12 @@ bindname = "void BufferCacheRuntime::BindQuadIndexBuffer("
 beginbind = cost.index(bindname)
 endbind = cost.index("\nvoid BufferCacheRuntime::BindVertexBuffer(", beginbind)
 bind = cost[beginbind:endbind]
-assert bind.count("if (count < 4) {") == 1
-assert bind.index("if (count < 4) {") < bind.index("ReserveNullBuffer();")
+# Current native owner additionally rejects overflowing guest first+count
+# and excessively large converted LUTs BEFORE recording any Vulkan bind.
+guard = "if (count < 4 || u64{first} + count > ~u32{0} ||"
+assert bind.count(guard) == 1
+assert bind.count("QuadTriangleIndexCount(count, topology == PrimitiveTopology::QuadStrip) > ~u32{0}") == 1
+assert bind.index(guard) < bind.index("ReserveNullBuffer();")
 assert bind.index("ReserveNullBuffer();") < bind.index("return;")
 assert bind.index("return;") < bind.index("quad_array_index_buffer->UpdateBuffer(")
 assert "if (count == 0) {" in upstream_cost[upstream_cost.index(bindname):]

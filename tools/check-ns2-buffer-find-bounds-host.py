@@ -140,6 +140,7 @@ public:
     std::vector<BufferId> page_table = std::vector<BufferId>(1 << (34 - CACHING_PAGEBITS));
     std::vector<Buffer> slot_buffers = {{}, {0x10000, 4096}, {0x20000, 0}};
     unsigned creations{};
+    bool span_admission_failed{};
     unsigned synchronizations{};
     unsigned uploads{};
     unsigned writes{};
@@ -195,6 +196,8 @@ int main() {
     constexpr DAddr limit = DAddr{1} << 34;
     b.page_table[1] = 1;
     assert(b.FindBuffer(0, 16, false) == 0);
+    assert(b.FindBuffer(0x10020, 0, false) == 0);
+    assert(!b.span_admission_failed && b.creations == 0);
     assert(b.FindBuffer(0x10020, 32, false) == 1);
     assert(b.creations == 0 && b.synchronizations == 0);
     assert(b.FindBuffer(0x20100, 16, false) == 2);
@@ -202,12 +205,19 @@ int main() {
     assert(b.FindBuffer(limit - 64, 64, false) == 2);
     assert(b.creations == 2);
     assert(b.FindBuffer(limit - 64, 65, false) == 0);
+    assert(b.span_admission_failed);
+    b.span_admission_failed = false;
     assert(b.FindBuffer(limit - 1, 2, false) == 0);
+    assert(b.span_admission_failed);
+    b.span_admission_failed = false;
     assert(b.FindBuffer(limit, 1, false) == 0);
+    assert(b.span_admission_failed);
     assert(b.FindBuffer(limit + 65536, 1, false) == 0);
     assert(b.FindBuffer(~DAddr{0}, 1, false) == 0);
     assert(b.FindBuffer(limit - 1, ~u32{0}, false) == 0);
     assert(b.creations == 2 && b.synchronizations == 0);
+    assert(b.span_admission_failed);
+    b.span_admission_failed = false;
     const Buffer bounds{0x10000, 4096};
     assert(bounds.IsInBounds(0x10000, 4096));
     assert(bounds.IsInBounds(0x11000, 0));

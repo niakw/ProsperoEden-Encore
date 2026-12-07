@@ -244,3 +244,86 @@ with tempfile.TemporaryDirectory(prefix="encore-indirect-null-") as tmp:
                         str(binary)], check=True, timeout=45)
         subprocess.run([str(binary)], check=True, timeout=20)
         print("NATIVE_INDIRECT_NULL_BINDING_PASS", opt)
+
+# The maintained GPU gather is recorded BEFORE the indirect fetch barrier.
+# Compile the actual selected BufferCache member, not a copied implementation.
+base = (root / "vendor/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h").read_text()
+begin = "    [[nodiscard]] bool PrepareDrawIndirectGpuBuffer() {"
+end = "\n    template <typename Func>"
+assert base.count(begin) == 1
+at = base.index(begin)
+guard = base[at:base.index(end, at)]
+assert guard.count("GetDrawIndirectGpuBuffer().first") == 1
+assert guard.count("runtime.BarrierBeforeIndirectRead();") == 1
+assert guard.index("GetDrawIndirectGpuBuffer().first") < guard.index("runtime.BarrierBeforeIndirectRead();")
+runtime_h = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_buffer_cache.h").read_text()
+assert "VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT" in runtime_h
+assert "VK_ACCESS_INDIRECT_COMMAND_READ_BIT" in runtime_h
+gather_code = r"""
+#include <cassert>
+#include <cstdint>
+#include <utility>
+#include <vector>
+using u64=std::uint64_t;
+struct Binding {unsigned segment_count{};};
+struct State {Binding indirect_buffer_binding{};};
+struct Draw {};
+struct Runtime {
+    bool valid{true};
+    std::vector<char> order{};
+    unsigned PrepareMultiRangeIndirectBuffer(u64) {return 1;}
+    void BarrierBeforeIndirectRead() {order.push_back('B');}
+};
+struct RuntimeNoGather {
+    std::vector<char> order{};
+};
+template <class R>
+struct Cache {
+    R& runtime;
+    State* channel_state;
+    Draw* current_draw_indirect{};
+    bool span_admission_failed{};
+    std::pair<unsigned,u64> GetDrawIndirectGpuBuffer() {
+        runtime.order.push_back('G');
+        if constexpr (requires { runtime.valid; }) {
+            return {runtime.valid ? 1u : 0u, 0};
+        }
+        return {0,0};
+    }
+INJECT
+};
+int main() {
+    State state{};
+    Draw guest{};
+    Runtime rt{};
+    Cache<Runtime> cache{rt, &state, &guest};
+    assert(cache.PrepareDrawIndirectGpuBuffer());
+    assert(rt.order.empty()); // direct binding: no gather
+    state.indirect_buffer_binding.segment_count=2;
+    assert(cache.PrepareDrawIndirectGpuBuffer());
+    assert((rt.order == std::vector<char>{'G','B'}));
+    rt.order.clear(); rt.valid=false;
+    assert(!cache.PrepareDrawIndirectGpuBuffer());
+    assert(cache.span_admission_failed);
+    assert((rt.order == std::vector<char>{'G'})); // never barrier failed gather
+    rt.order.clear(); rt.valid=true;
+    cache.current_draw_indirect=nullptr;
+    assert(cache.PrepareDrawIndirectGpuBuffer());
+    assert(rt.order.empty());
+    RuntimeNoGather ng{};
+    Cache<RuntimeNoGather> other{ng, &state, &guest};
+    assert(other.PrepareDrawIndirectGpuBuffer());
+    assert(ng.order.empty());
+}
+""".replace("INJECT", guard)
+with tempfile.TemporaryDirectory(prefix="encore-indirect-gather-fence-") as tmp:
+    source = Path(tmp) / "gather.cpp"
+    source.write_text(gather_code)
+    for opt in ("-O0", "-O2"):
+        binary = Path(tmp) / ("gather"+opt)
+        subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra",
+                        "-Werror", "-fsanitize=undefined",
+                        "-fno-sanitize-recover=all", str(source), "-o",
+                        str(binary)], check=True, timeout=45)
+        subprocess.run([str(binary)], check=True, timeout=20)
+        print("NATIVE_INDIRECT_GATHER_BARRIER_PASS", opt)

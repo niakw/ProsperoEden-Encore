@@ -262,3 +262,102 @@ with tempfile.TemporaryDirectory(prefix="encore-mme-indirect-range-") as tmp:
                         str(binary)], check=True, timeout=45)
         subprocess.run([str(binary)], check=True, timeout=20)
         print("MME_INDIRECT_DRAW_RANGE_PASS", opt)
+
+
+# The same selected macro unit contains shader-stage/CBUF helpers. Check
+# exact native admission guards and compile their arithmetic, not a model.
+def macro_owner(name):
+    begin = macro.index("void " + name + "::Execute(")
+    end = macro.index("\nvoid ", begin)
+    return macro[begin:end]
+
+pair = macro_owner("HLE_D7333D26E0A93EDE")
+shader = macro_owner("HLE_BindShader")
+clear_cb = macro_owner("HLE_ClearConstBuffer")
+guard_pair = pair[pair.index("    if (parameters.empty()"):pair.index("    maxwell3d.RefreshParameters();")]
+guard_shader = shader[shader.index("    if (parameters.size() < 5)"):shader.index("    maxwell3d.RefreshParameters();")]
+guard_clear = clear_cb[clear_cb.index("    if (parameters.size() < 3)"):clear_cb.index("    maxwell3d.RefreshParameters();")]
+assert pair.index("if (parameters.empty()") < pair.index("shadow_scratch[42 + index]")
+assert shader.index("bind_group_id >= Maxwell3D::Regs::MaxShaderStage") < shader.index("regs.pipelines[index & 0xF]")
+assert clear_cb.index("clear_words > base_size / sizeof(u32)") < clear_cb.index("ProcessCBMultiData(")
+for name, check in (
+    ("HLE_C713C83D8F63CCF3", "parameters.empty()"),
+    ("HLE_SetRasterBoundingBox", "parameters.empty()"),
+    ("HLE_ClearMemory", "parameters.size() < 3"),
+    ("HLE_TransformFeedbackSetup", "parameters.size() < 2"),
+):
+    owner = macro_owner(name)
+    assert owner.index(check) < owner.index("maxwell3d.RefreshParameters();")
+layer = macro_owner("HLE_MultiLayerClear")
+assert layer.index("parameters.size() != 1") < layer.index("parameters[0]")
+interp = macro[macro.index("void MacroInterpreterImpl::Execute("):macro.index("void MacroInterpreterImpl::Reset(")]
+assert interp.index("if (params.empty())") < interp.index("params[0]")
+bounds_cpp = r"""
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <span>
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+struct Maxwell3D {
+    struct Regs { static constexpr size_t MaxShaderStage = 5; };
+    struct {
+        std::array<int, 6> pipelines{};
+        std::array<u32, 256> shadow_scratch{};
+    } regs;
+};
+bool CanPair(std::span<const u32> parameters) {
+INJECT_PAIR
+    return true;
+}
+bool CanBindShader(std::span<const u32> parameters, Maxwell3D& maxwell3d) {
+INJECT_SHADER
+    return true;
+}
+bool CanClearNativeMacro(std::span<const u32> parameters, size_t base_size) {
+    static constexpr std::array<u32, 0x7000> zeroes{};
+INJECT_CLEAR
+    return true;
+}
+int main() {
+    Maxwell3D graphics{};
+    std::array<u32, 5> a{};
+    assert(!CanPair(std::span<const u32>{a}.first(0)));
+    a[0]=4; assert(CanPair(std::span<const u32>{a}.first(1)));
+    a[0]=5; assert(!CanPair(std::span<const u32>{a}.first(1)));
+    a[0]=std::numeric_limits<u32>::max(); assert(!CanPair(std::span<const u32>{a}.first(1)));
+    a={};
+    assert(!CanBindShader(std::span<const u32>{a}.first(4),graphics));
+    assert(CanBindShader(a,graphics));
+    a[0]=5; assert(CanBindShader(a,graphics));
+    a[0]=6; assert(!CanBindShader(a,graphics));
+    a[0]=16; assert(CanBindShader(a,graphics));
+    a[0]=222; assert(!CanBindShader(a,graphics));
+    a[0]=0;a[3]=4; assert(CanBindShader(a,graphics));
+    a[3]=5; assert(!CanBindShader(a,graphics));
+    a[3]=0x84; assert(CanBindShader(a,graphics));
+    a[3]=0x85; assert(!CanBindShader(a,graphics));
+    a={};
+    assert(!CanClearNativeMacro(std::span<const u32>{a}.first(2),0x7000));
+    a[2]=0x700; assert(CanClearNativeMacro(a,0x7000));
+    a[2]=0x701; assert(!CanClearNativeMacro(a,0x7000));
+    a[2]=0x5f0; assert(CanClearNativeMacro(a,0x5f00));
+    a[2]=0x5f1; assert(!CanClearNativeMacro(a,0x5f00));
+    a[2]=std::numeric_limits<u32>::max(); assert(!CanClearNativeMacro(a,0x7000));
+}
+""".replace("INJECT_PAIR", guard_pair.replace("return;", "return false;")).replace(
+    "INJECT_SHADER", guard_shader.replace("return;", "return false;")).replace(
+    "INJECT_CLEAR", guard_clear.replace("return;", "return false;"))
+with tempfile.TemporaryDirectory(prefix="encore-hle-bounds-") as tmp:
+    source = Path(tmp) / "macro_bounds.cpp"
+    source.write_text(bounds_cpp)
+    for opt in ("-O0", "-O2"):
+        binary = Path(tmp) / ("bounds" + opt)
+        subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra",
+                        "-Werror", "-fsanitize=undefined",
+                        "-fno-sanitize-recover=all", str(source), "-o",
+                        str(binary)], check=True, timeout=45)
+        subprocess.run([str(binary)], check=True, timeout=20)
+        print("NATIVE_HLE_MACRO_BOUNDS_PASS", opt)

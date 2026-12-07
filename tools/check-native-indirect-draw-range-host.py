@@ -579,3 +579,52 @@ with tempfile.TemporaryDirectory(prefix="encore-mme-jit-bounds-") as tmp:
                         str(binary)], check=True, timeout=45)
         subprocess.run([str(binary)], check=True, timeout=20)
         print("MME_JIT_BOUNDARY_HOST_PASS", opt)
+
+
+# Guest MME read method indices must be admitted BEFORE looking up the
+# Maxwell register bank in either the interpreter or the x64 JIT.
+interpreter_step = macro[macro.index("bool MacroInterpreterImpl::Step("):
+                         macro.index("u32 MacroInterpreterImpl::GetALUResult(")]
+read_case = interpreter_step[interpreter_step.index("    case Macro::Operation::Read: {"):
+                             interpreter_step.index("    case Macro::Operation::Branch: {")]
+reg_guard_begin = read_case.index("        if (method >= Engines::Maxwell3D::Regs::NUM_REGS)")
+reg_guard_end = read_case.index("        u32 result = Read(maxwell3d, method);", reg_guard_begin)
+reg_guard = read_case[reg_guard_begin:reg_guard_end]
+assert "pc = (std::numeric_limits<u32>::max)();" in reg_guard
+jit_read = macro[macro.index("void MacroJITx64Impl::Compile_Read("):
+                 macro.index("static void MacroJIT_SendThunk")]
+assert jit_read.index("cmp(RESULT, static_cast<u32>(Engines::Maxwell3D::Regs::NUM_REGS))") < jit_read.index(
+    "mov(RESULT, dword[rax + offsetof(Engines::Maxwell3D, regs)")
+assert "jae(end_of_code, T_NEAR);" in jit_read
+assert "jmp(end_of_code, T_NEAR);" in jit_read
+reg_cpp = r"""
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+using u32=std::uint32_t;
+namespace Engines { struct Maxwell3D { struct Regs { static constexpr size_t NUM_REGS=0xe00; }; }; }
+bool AdmitRegister(u32 method,u32& pc) {
+INJECT_REG
+    return true;
+}
+int main() {
+    u32 pc=0;
+    assert(AdmitRegister(0,pc));
+    assert(AdmitRegister(0xdff,pc));
+    assert(pc==0);
+    assert(!AdmitRegister(0xe00,pc) && pc==std::numeric_limits<u32>::max());
+    pc=0;
+    assert(!AdmitRegister(0xffffffffU,pc) && pc==std::numeric_limits<u32>::max());
+}
+""".replace("INJECT_REG",reg_guard)
+with tempfile.TemporaryDirectory(prefix="encore-mme-reg-bounds-") as tmp:
+    source=Path(tmp)/"reg.cpp"
+    source.write_text(reg_cpp)
+    for opt in ("-O0","-O2"):
+        exe=Path(tmp)/("reg"+opt)
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined","-fno-sanitize-recover=all",
+                        str(source),"-o",str(exe)],check=True,timeout=45)
+        subprocess.run([str(exe)],check=True,timeout=20)
+        print("MME_REGISTER_READ_BOUND_PASS", opt)

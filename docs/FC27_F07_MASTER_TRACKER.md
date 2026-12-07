@@ -1008,3 +1008,6 @@ Vendor `13e698d2d51b74826742e2a18e12178b08949fdd`. Comparaison Lichii `9be47e58`
 
 
 07/12 — **MME JIT x64 / taille du code invité** : vendor `0b68f87d7ca72e09b5c67036619cbbabe1da0c6f`. `MacroEngine::Compile` n'admet le JIT que lorsque le nombre d'opcodes tient dans `labels` et `delay_skip` (deux tableaux réels de `MAX_CODE_SIZE` éléments). Les macroprogrammes plus longs réutilisent l'interpréteur actif au lieu de dépasser les tableaux durant la compilation. Vérification statique couplée au témoin MME déjà présent ; pas d'affirmation de performance ni de succès console.
+
+
+07/12 — **MME READ / index de registre Maxwell (NS1/NS2)** : vendor `f5061cc51921c249bbaac887c3aca7fedfb9b049`. `MacroInterpreterImpl::Step` arrête la macro avant `GetRegisterValue` pour tout index >= `Regs::NUM_REGS` ; `MacroJITx64Impl::Compile_Read` émet désormais une comparaison inconditionnelle avant la lecture `reg_array[RESULT]`, même avec `optimizer.enable_asserts=false`. L'assertion de diagnostic en mode debug est conservée. Le témoin C++ source-extrait vérifie la limite exclusive `0xE00` et les index invalides ; validation JIT/console toujours ouverte.

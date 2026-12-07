@@ -296,6 +296,12 @@ for path in (vk_root/"vk_buffer_cache.cpp",vk_root/"vk_buffer_cache_cost.cpp",
     assert "first % VerticesPerStep()" in code
 shader=(vk_root.parent/"host_shaders/vulkan_quad_indexed.comp").read_text()
 assert "uint input_bias;" in shader and "output_indexes[primitive * 6u + vertex] = index;" in shader
+assert "primitive * 4u + uint(quads_swizzle[vertex])" in shader
+assert "primitive * 2u + uint(quad_strip_swizzle[vertex])" in shader
+assert "const u64 consumed_indexes = strip ? complete_primitives * 2 + 2" in quad_plan
+assert "const u64 used = consumed_indexes * element;" in quad_plan
+assert quad_plan.index("const u64 used = consumed_indexes * element;") < quad_plan.index(
+    "first_bytes > size || used > size - first_bytes")
 cmake=(root/"headless/vulkan.cmake").read_text()
 assert "eden-quad-index-spv" in cmake and "VULKAN_QUAD_INDEXED_COMP_SPV" in cmake
 quad_fixture=r"""
@@ -332,13 +338,28 @@ int main() {
     using T=Maxwell::PrimitiveTopology;
     auto p=PlanQuadIndexConversion(F::UnsignedByte,4099,12,3,7,false,256,4096,1);
     assert(p && p->input_offset==4096 && p->input_bias==6 &&
-           p->input_size==16 && p->output_size==24 && p->groups==1);
+           p->input_size==12 && p->output_size==24 && p->groups==1);
     p=PlanQuadIndexConversion(F::UnsignedShort,4098,16,1,6,true,256,4096,1);
     assert(p && p->input_offset==4096 && p->input_bias==2 &&
            p->input_size==16 && p->output_size==48 && p->groups==1);
     p=PlanQuadIndexConversion(F::UnsignedInt,(u64{1}<<32)+4,32,1,4,false,256,4096,1);
     assert(p && p->input_offset==(u64{1}<<32) && p->input_bias==2 &&
            p->input_size==24 && p->output_size==24);
+    // Incomplete tail vertices are not fetched by the real quad compute
+    // shader. Accept only the complete primitive's actual guest bytes.
+    p=PlanQuadIndexConversion(F::UnsignedByte,0,4,0,5,false,256,4096,1);
+    assert(p && p->input_size==4 && p->output_size==24 && p->groups==1);
+    p=PlanQuadIndexConversion(F::UnsignedShort,0,8,0,7,false,256,4096,1);
+    assert(p && p->input_size==8 && p->output_size==24);
+    p=PlanQuadIndexConversion(F::UnsignedByte,0,4,0,5,true,256,4096,1);
+    assert(p && p->input_size==4 && p->output_size==24);
+    p=PlanQuadIndexConversion(F::UnsignedShort,0,12,0,7,true,256,4096,1);
+    assert(p && p->input_size==12 && p->output_size==48);
+    // Last complete primitive still needs every byte it consumes.
+    assert(!PlanQuadIndexConversion(F::UnsignedByte,0,3,0,5,false,256,4096,1));
+    assert(!PlanQuadIndexConversion(F::UnsignedShort,0,6,0,7,false,256,4096,1));
+    assert(!PlanQuadIndexConversion(F::UnsignedByte,0,3,0,5,true,256,4096,1));
+    assert(!PlanQuadIndexConversion(F::UnsignedShort,0,10,0,7,true,256,4096,1));
     assert(!PlanQuadIndexConversion(F::UnsignedByte,0,3,0,3,true,256,4096,1));
     assert(!PlanQuadIndexConversion(F::UnsignedByte,0,8,5,4,false,256,4096,1));
     assert(!PlanQuadIndexConversion(F::UnsignedShort,1,16,0,4,false,256,4096,1));

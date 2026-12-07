@@ -36,6 +36,11 @@ write_prefix=source[write_start:source.index(write_until,write_start)]
 assert 'size > address_space_size - gpu_dest_addr' in write_prefix
 assert 'accumulator.Add(gpu_dest_addr, size);' in source[write_start:source.index('}\n',write_start)]
 
+mapped_start='bool MemoryManager::IsFullyMappedRange(GPUVAddr gpu_addr, std::size_t size) const {'
+mapped_end='\nboost::container::small_vector<std::pair<GPUVAddr, std::size_t>, 32>'
+assert source.count(mapped_start)==1
+mapped_method=source[source.index(mapped_start):source.index(mapped_end,source.index(mapped_start))]
+
 fixture='''
 #include <algorithm>
 #include <array>
@@ -57,9 +62,17 @@ public:
     static constexpr u64 page_mask=page_size-1,big_page_mask=big_page_size-1;
     mutable unsigned probes{},reads{};
     unsigned cached_writes{};
-    EntryType GetEntry(GPUVAddr address,bool) const {
+    bool test_entries{};
+    EntryType big_entry{EntryType::Unmapped};
+    std::array<EntryType,16> small_entries{};
+    bool IsFullyMappedRange(GPUVAddr,std::size_t) const;
+    EntryType GetEntry(GPUVAddr address,bool big) const {
         ++probes;
         assert(address<address_space_size);
+        if (test_entries) {
+            assert(address<big_page_size);
+            return big ? big_entry : small_entries.at(address >> page_bits);
+        }
         return EntryType::Mapped;
     }
     template<typename FuncMapped,typename FuncReserved,typename FuncUnmapped>
@@ -67,7 +80,7 @@ public:
     void ReadBlockImpl(GPUVAddr,void*,std::size_t,VideoCommon::CacheType,bool) const;
     void WriteBlockCached(GPUVAddr,const void*,std::size_t);
 };
-'''+method+'\n'+read_prefix+'''    ++reads;
+'''+method+'\n'+mapped_method+'\n'+read_prefix+'''    ++reads;
     std::memset(dest_buffer,0x7f,size);
 }
 '''+write_prefix+'''    ++cached_writes;
@@ -115,6 +128,25 @@ int main() {
         assert(m.cached_writes==dirty_before);
         m.WriteBlockCached(limit-8,bytes.data(),8);
         assert(m.cached_writes==dirty_before+1);
+        // Execute the real mapped-range predicate and real PTE walker.
+        using E=MemoryManager::EntryType;
+        m.test_entries=true;
+        m.small_entries.fill(E::Mapped);
+        assert(m.IsFullyMappedRange(0xffc,12));
+        m.small_entries[1]=E::Reserved;
+        assert(!m.IsFullyMappedRange(0xffc,12));
+        assert(!m.IsFullyMappedRange(0x1000,4));
+        m.small_entries[1]=E::Unmapped;
+        assert(!m.IsFullyMappedRange(0xffc,12));
+        m.small_entries[1]=E::Mapped;
+        m.small_entries[0]=E::Reserved;
+        assert(!m.IsFullyMappedRange(0xffc,12));
+        m.small_entries.fill(E::Mapped);
+        m.big_entry=E::Reserved;
+        assert(!m.IsFullyMappedRange(0xffc,12));
+        m.big_entry=E::Mapped;
+        m.small_entries.fill(E::Reserved);
+        assert(m.IsFullyMappedRange(0xffc,12));
     }
 }
 '''
@@ -137,4 +169,4 @@ with tempfile.TemporaryDirectory(prefix='encore-gmmu-walker-') as folder:
         assert result.returncode==0,result.stderr[-4000:]
         print('P1_2_SHARED_GPU_WALKER_BOUNDS_PASS','O'+str(level),
               'VA=40/49','invalid_ranges=6','read_zero=2',
-              'cached_write_guard=4','ASan_UBSan=pass')
+              'cached_write_guard=4','mapped_reserved_cases=7','ASan_UBSan=pass')

@@ -22,6 +22,13 @@ def blob(content: str) -> str:
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
 def recover_prior_memory_manager(actual: str) -> str:
+    # Reverse only the reviewed 4K reserved-PTE admission delta.
+    if blob(actual) == "f68ab2b6077c8739c5f0cd984d958d2d63833e68":
+        newer = "        // A sparse reservation is not mapped backing, regardless of PTE size.\n        MemoryOperation(base, copy_amount, false, pass, fail, fail);"
+        older = "        MemoryOperation(base, copy_amount, false, pass, pass, fail);"
+        assert actual.count(newer) == 1
+        actual = actual.replace(newer, older, 1)
+        assert blob(actual) == "db9cbd0c84ea7b6b25f6c544d8493cf1732399a3"
     # VI2 extends only the native virtual counter window and its read
     # source. Keep all previously audited mapping/invalidation bytes exact.
     if blob(actual) == "db9cbd0c84ea7b6b25f6c544d8493cf1732399a3":

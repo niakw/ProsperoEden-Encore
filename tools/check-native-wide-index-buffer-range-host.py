@@ -271,3 +271,106 @@ with tempfile.TemporaryDirectory(prefix="encore-uint8-align-") as d:
                        check=True,timeout=45)
         subprocess.run([str(exe)],check=True,timeout=20)
         print("NATIVE_UINT8_ALIGNED_PLAN_PASS",opt)
+
+
+# Compile the actual shared indexed quad admission and the real draw parameters.
+# These cover the contract between the packed SSBO and vkCmdDrawIndexed.
+quad_start=header.index("struct QuadIndexConversionPlan {")
+quad_end=header.index("class QuadIndexedPass final",quad_start)
+quad_plan=header[quad_start:quad_end]
+for path in (vk_root/"vk_compute_pass.cpp",vk_root/"vk_compute_pass_cost.cpp"):
+    code=path.read_text()
+    start=code.index("QuadIndexedPass::Assemble(")
+    end=code.index("ConditionalRenderingResolvePass::",start)
+    method=code[start:end]
+    assert "plan.input_offset, plan.input_size" in method
+    assert "plan.input_bias, plan.index_shift" in method
+    assert "cmdbuf.Dispatch(plan.groups" in method
+    assert "VK_ACCESS_INDEX_READ_BIT" in method
+for path in (vk_root/"vk_buffer_cache.cpp",vk_root/"vk_buffer_cache_cost.cpp",
+             root/"headless/vk_buffer_cache_shutdown_ps5.cpp"):
+    code=path.read_text()
+    assert "quad_index_pass.Assemble(*plan, buffer, strip)" in code
+    assert "plan->input_size <= backing_size - plan->input_offset" in code
+    assert "first / VerticesPerStep()" in code
+    assert "first % VerticesPerStep()" in code
+shader=(vk_root.parent/"host_shaders/vulkan_quad_indexed.comp").read_text()
+assert "uint input_bias;" in shader and "output_indexes[primitive * 6u + vertex] = index;" in shader
+cmake=(root/"headless/vulkan.cmake").read_text()
+assert "eden-quad-index-spv" in cmake and "VULKAN_QUAD_INDEXED_COMP_SPV" in cmake
+quad_fixture=r"""
+#include <cassert>
+#include <cstdint>
+#include <optional>
+using u32=std::uint32_t;
+using u64=std::uint64_t;
+using VkDeviceSize=u64;
+namespace Tegra::Engines {
+struct Maxwell3D {
+    struct Regs {
+        enum class IndexFormat { UnsignedByte, UnsignedShort, UnsignedInt };
+        enum class PrimitiveTopology { Triangles, Quads, QuadStrip };
+    };
+    struct DrawManager {
+        struct State {
+            u32 base_instance{},base_index{};
+            Regs::PrimitiveTopology topology{};
+            struct { u32 first{},count{}; } index_buffer,vertex_buffer;
+        };
+    };
+};
+}
+using Maxwell=Tegra::Engines::Maxwell3D::Regs;
+struct DrawParams {
+    u32 base_instance,num_instances,base_vertex,num_vertices,first_index;
+    bool is_indexed;
+};
+"""+quad_plan
+draw_cases=r"""
+int main() {
+    using F=Maxwell::IndexFormat;
+    using T=Maxwell::PrimitiveTopology;
+    auto p=PlanQuadIndexConversion(F::UnsignedByte,4099,12,3,7,false,256,4096,1);
+    assert(p && p->input_offset==4096 && p->input_bias==6 &&
+           p->input_size==16 && p->output_size==24 && p->groups==1);
+    p=PlanQuadIndexConversion(F::UnsignedShort,4098,16,1,6,true,256,4096,1);
+    assert(p && p->input_offset==4096 && p->input_bias==2 &&
+           p->input_size==16 && p->output_size==48 && p->groups==1);
+    p=PlanQuadIndexConversion(F::UnsignedInt,(u64{1}<<32)+4,32,1,4,false,256,4096,1);
+    assert(p && p->input_offset==(u64{1}<<32) && p->input_bias==2 &&
+           p->input_size==24 && p->output_size==24);
+    assert(!PlanQuadIndexConversion(F::UnsignedByte,0,3,0,3,true,256,4096,1));
+    assert(!PlanQuadIndexConversion(F::UnsignedByte,0,8,5,4,false,256,4096,1));
+    assert(!PlanQuadIndexConversion(F::UnsignedShort,1,16,0,4,false,256,4096,1));
+    assert(!PlanQuadIndexConversion(F::UnsignedByte,0,4,0,4,false,256,23,1));
+    assert(!PlanQuadIndexConversion(F::UnsignedByte,0,4100,0,4100,false,256,1<<20,1));
+    assert(!PlanQuadIndexConversion(F::UnsignedInt,~u64{0}-3,16,1,4,false,256,4096,1));
+    assert(QuadTriangleIndexCount(0,true)==0 && QuadTriangleIndexCount(1,true)==0);
+    assert(QuadTriangleIndexCount(3,true)==0 && QuadTriangleIndexCount(4,true)==6);
+    assert(QuadTriangleIndexCount(6,true)==12 && QuadTriangleIndexCount(7,false)==6);
+    assert(QuadTriangleIndexCount(~u32{0},true)>~u32{0});
+    Tegra::Engines::Maxwell3D::DrawManager::State state{};
+    state.topology=T::Quads;state.index_buffer={5,4};state.base_index=~u32{3};
+    auto d=MakeDrawParams(state,2,true);
+    assert(d.first_index==0 && d.base_vertex==~u32{3} && d.num_vertices==6 && d.num_instances==2);
+    state.topology=T::QuadStrip;state.index_buffer={7,1};
+    d=MakeDrawParams(state,1,true);assert(d.num_vertices==0);
+    state.vertex_buffer={3,6};
+    d=MakeDrawParams(state,1,false);assert(d.first_index==0 && d.base_vertex==0 && d.num_vertices==12);
+    state.vertex_buffer={~u32{0},4};
+    d=MakeDrawParams(state,1,false);assert(d.num_vertices==0);
+    state.topology=T::Triangles;state.index_buffer={7,3};state.base_index=12;
+    d=MakeDrawParams(state,1,true);assert(d.first_index==7 && d.base_vertex==12 && d.num_vertices==3);
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-quad-plan-") as d:
+    for name in ("vk_rasterizer.cpp","vulkan_rasterizer.cpp","vk_rasterizer_deferred.cpp"):
+        source=(vk_root/name).read_text()
+        start=source.index("DrawParams MakeDrawParams(")
+        end=source.index("\n}",start)+2
+        path=Path(d)/"quad.cpp";path.write_text(quad_fixture+source[start:end]+draw_cases)
+        exe=Path(d)/"quad"
+        subprocess.run([compiler,"-std=c++20","-O2","-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined",str(path),"-o",str(exe)],check=True,timeout=45)
+        subprocess.run([str(exe)],check=True,timeout=20)
+        print("NATIVE_QUAD_INDEX_PLAN_PASS",name)

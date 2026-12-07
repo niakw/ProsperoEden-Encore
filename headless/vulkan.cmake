@@ -1139,6 +1139,27 @@ add_custom_target(eden-ns1-x8d24-spv DEPENDS
     "${EDEN_NS1_X8D24_TO_ABGR8_HEADER}")
 add_dependencies(video_core eden-ns1-x8d24-spv)
 
+# Quad conversion's packed-input ABI is owned by the active shader, not
+# the pinned Eden shader. Generate the matching native SPIR-V.
+set(EDEN_QUAD_INDEX_SHADER
+    "${EDEN_ACTIVE_EDEN_SRC}/video_core/host_shaders/vulkan_quad_indexed.comp")
+set(EDEN_QUAD_INDEX_HEADER
+    "${PORT_BUILD_DIR}/include/video_core/host_shaders/vulkan_quad_indexed_comp_spv.h")
+add_custom_command(
+    OUTPUT "${EDEN_QUAD_INDEX_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory
+            "${PORT_BUILD_DIR}/include/video_core/host_shaders"
+    COMMAND "${EDEN_NS1_X8D24_GLSLANG}" -V --target-env spirv1.3
+            --variable-name VULKAN_QUAD_INDEXED_COMP_SPV
+            -o "${EDEN_QUAD_INDEX_HEADER}" "${EDEN_QUAD_INDEX_SHADER}"
+    DEPENDS "${EDEN_QUAD_INDEX_SHADER}"
+    VERBATIM)
+add_custom_target(eden-quad-index-spv DEPENDS "${EDEN_QUAD_INDEX_HEADER}")
+add_dependencies(video_core eden-quad-index-spv)
+set_property(SOURCE "${PORT_BUILD_DIR}/vk_compute_pass_cost.cpp"
+    TARGET_DIRECTORY video_core APPEND PROPERTY OBJECT_DEPENDS
+    "${EDEN_QUAD_INDEX_HEADER}")
+
 configure_file("${EDEN_PORT_DIR}/vk_blit_screen_r08.h"
     "${PORT_BUILD_DIR}/include/video_core/renderer_vulkan/vk_blit_screen.h" COPYONLY)
 # The native build driver explicitly re-runs CMake before every build,

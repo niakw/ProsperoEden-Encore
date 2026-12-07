@@ -22,6 +22,16 @@ def blob(content: str) -> str:
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
 
 def recover_prior_memory_manager(actual: str) -> str:
+    # Preserve the reviewed predecessor of the reserved big-PTE lookup fix.
+    if blob(actual) == "769804e380baff5d537ccf9767d4bb7be9a2b7d8":
+        for newer, older in (
+            ("    const auto big_entry = GetEntry(gpu_addr, true);\n    if (big_entry != EntryType::Mapped) [[unlikely]] {\n        // Match the block walker: a reserved big PTE masks old small PTEs.\n        if (big_entry == EntryType::Reserved || GetEntry(gpu_addr, false) != EntryType::Mapped)\n            return std::nullopt;", "    if (GetEntry(gpu_addr, true) != EntryType::Mapped) [[unlikely]] {\n        if (GetEntry(gpu_addr, false) != EntryType::Mapped)\n            return std::nullopt;"),
+            ("    const auto big_entry = GetEntry(gpu_addr, true);\n    if (big_entry == EntryType::Mapped) [[likely]] {\n        size_t page_index = gpu_addr >> big_page_bits;", "    if (GetEntry(gpu_addr, true) == EntryType::Mapped) [[likely]] {\n        size_t page_index = gpu_addr >> big_page_bits;"),
+            ("    if (big_entry == EntryType::Reserved || GetEntry(gpu_addr, false) != EntryType::Mapped) {\n        return false;\n    }\n        return size <= Core::DEVICE_PAGESIZE - (gpu_addr & Core::DEVICE_PAGEMASK);", "    if (GetEntry(gpu_addr, false) != EntryType::Mapped) {\n        return false;\n    }\n        return size <= Core::DEVICE_PAGESIZE - (gpu_addr & Core::DEVICE_PAGEMASK);"),
+        ):
+            assert actual.count(newer) == 1
+            actual = actual.replace(newer, older, 1)
+        assert blob(actual) == "f68ab2b6077c8739c5f0cd984d958d2d63833e68"
     # Reverse only the reviewed 4K reserved-PTE admission delta.
     if blob(actual) == "f68ab2b6077c8739c5f0cd984d958d2d63833e68":
         newer = "        // A sparse reservation is not mapped backing, regardless of PTE size.\n        MemoryOperation(base, copy_amount, false, pass, fail, fail);"

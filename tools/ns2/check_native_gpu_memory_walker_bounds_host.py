@@ -41,6 +41,13 @@ mapped_end='\nboost::container::small_vector<std::pair<GPUVAddr, std::size_t>, 3
 assert source.count(mapped_start)==1
 mapped_method=source[source.index(mapped_start):source.index(mapped_end,source.index(mapped_start))]
 
+translate_start='std::optional<DAddr> MemoryManager::GpuToCpuAddress(GPUVAddr gpu_addr) const {'
+translate_end='\nstd::optional<DAddr> MemoryManager::GpuToCpuAddress(GPUVAddr addr,'
+granular_start='bool MemoryManager::IsGranularRange(GPUVAddr gpu_addr, std::size_t size) const {'
+granular_end='\nbool MemoryManager::IsContinuousRange('
+translate_method=source[source.index(translate_start):source.index(translate_end)]
+granular_method=source[source.index(granular_start):source.index(granular_end)]
+
 fixture='''
 #include <algorithm>
 #include <array>
@@ -49,9 +56,12 @@ fixture='''
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <type_traits>
 using u64=std::uint64_t;
 using GPUVAddr=u64;
+using DAddr=u64;
+namespace Core { constexpr u64 DEVICE_PAGESIZE=4096, DEVICE_PAGEMASK=4095; }
 namespace VideoCommon { enum class CacheType {None}; }
 class MemoryManager {
 public:
@@ -65,6 +75,15 @@ public:
     bool test_entries{};
     EntryType big_entry{EntryType::Unmapped};
     std::array<EntryType,16> small_entries{};
+    static constexpr u64 cpu_page_bits=12;
+    std::array<u64,16> page_table{};
+    std::array<u64,1> big_page_table_dev{0x100};
+    bool big_continuous=true;
+    bool IsWithinGPUAddressRange(GPUVAddr a) const { return a<address_space_size; }
+    std::size_t PageEntryIndex(GPUVAddr a,bool big) const { return a>>(big?big_page_bits:page_bits); }
+    bool IsBigPageContinuous(std::size_t i) const { assert(i==0); return big_continuous; }
+    std::optional<DAddr> GpuToCpuAddress(GPUVAddr) const;
+    bool IsGranularRange(GPUVAddr,std::size_t) const;
     bool IsFullyMappedRange(GPUVAddr,std::size_t) const;
     EntryType GetEntry(GPUVAddr address,bool big) const {
         ++probes;
@@ -80,7 +99,7 @@ public:
     void ReadBlockImpl(GPUVAddr,void*,std::size_t,VideoCommon::CacheType,bool) const;
     void WriteBlockCached(GPUVAddr,const void*,std::size_t);
 };
-'''+method+'\n'+mapped_method+'\n'+read_prefix+'''    ++reads;
+'''+method+'\n'+mapped_method+'\n'+translate_method+'\n'+granular_method+'\n'+read_prefix+'''    ++reads;
     std::memset(dest_buffer,0x7f,size);
 }
 '''+write_prefix+'''    ++cached_writes;
@@ -147,6 +166,25 @@ int main() {
         m.big_entry=E::Mapped;
         m.small_entries.fill(E::Reserved);
         assert(m.IsFullyMappedRange(0xffc,12));
+        // A big reserved PTE must mask underlying old small backing on
+        // scalar, granular and full-span paths, just as on block I/O.
+        m.small_entries.fill(E::Mapped);
+        m.page_table[0]=0x20;
+        m.page_table[1]=0x40;
+        m.big_entry=E::Reserved;
+        assert(!m.GpuToCpuAddress(0xffc));
+        assert(!m.IsGranularRange(0xffc,4));
+        assert(!m.IsFullyMappedRange(0xffc,4));
+        m.big_entry=E::Unmapped;
+        assert(m.GpuToCpuAddress(0xffc)==DAddr{0x20ffc});
+        assert(m.IsGranularRange(0xffc,4));
+        assert(!m.IsGranularRange(0xffc,12));
+        m.big_entry=E::Mapped;
+        assert(m.GpuToCpuAddress(0xffc)==DAddr{0x100ffc});
+        assert(m.IsGranularRange(0xffc,12));
+        m.big_continuous=false;
+        assert(!m.IsGranularRange(0xffc,12));
+        assert(m.IsGranularRange(0xffc,4));
     }
 }
 '''
@@ -169,4 +207,4 @@ with tempfile.TemporaryDirectory(prefix='encore-gmmu-walker-') as folder:
         assert result.returncode==0,result.stderr[-4000:]
         print('P1_2_SHARED_GPU_WALKER_BOUNDS_PASS','O'+str(level),
               'VA=40/49','invalid_ranges=6','read_zero=2',
-              'cached_write_guard=4','mapped_reserved_cases=7','ASan_UBSan=pass')
+              'cached_write_guard=4','mapped_reserved_cases=7','big_pte_precedence_cases=10','ASan_UBSan=pass')

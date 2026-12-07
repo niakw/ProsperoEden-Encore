@@ -91,6 +91,10 @@ struct Memory {
 };
 template<class P>
 struct BufferCache {
+    static constexpr u32 CACHING_PAGEBITS = 16;
+    struct PageTable {
+        constexpr std::size_t size() const { return (u64{1} << 34) >> CACHING_PAGEBITS; }
+    } page_table;
     Memory owner;
     Memory* gpu_memory=&owner;
     bool DMACopy(
@@ -201,6 +205,17 @@ int main() {
     assert(inner.owner.translations==before_alias_translations+4);
     assert(inner.DMACopy(0x1000,0x5000,16));
     inner.owner.aliased_gpu_pages=false;
+    // The source-extracted admission must independently reject both endpoints,
+    // before the stub reaches the first dirty-state query.
+    constexpr u64 limit = u64{1} << 34;
+    for (const u64 bad : {u64{0}, limit, limit+1, std::numeric_limits<u64>::max()}) {
+        assert(!inner.DMACopy(bad,0x2000,16));
+        assert(!inner.DMACopy(0x1000,bad,16));
+    }
+    assert(!inner.DMACopy(limit-15,0x2000,16));
+    assert(!inner.DMACopy(0x1000,limit-15,16));
+    assert(inner.DMACopy(limit-16,0x2000,16));
+    assert(inner.DMACopy(0x1000,limit-16,16));
     // Sparse GMMU spans leave the fast path before CPU address translation.
     inner.owner.mapped=false;
     const auto before=inner.owner.translations;

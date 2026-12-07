@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 ROOT=Path(__file__).resolve().parents[1]
 SOURCE=(ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_multi_range_buffer_cost.cpp").read_text()
+PORTABLE=(ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_multi_range_buffer.cpp").read_text()
 PIN=(ROOT/"vendor/sources/eden/src/video_core/renderer_vulkan/vk_multi_range_buffer.cpp").read_text()
 GEN=(ROOT/"tools/prepare-vulkan-port.py").read_text()
 CI=(ROOT/".github/workflows/encore-core-preflight.yml").read_text()
@@ -28,7 +29,11 @@ assert "source.offset > std::numeric_limits<VkDeviceSize>::max() - source.size" 
 assert "source.handle == VK_NULL_HANDLE" not in baseline[baseline.index(start):baseline.index(end)]
 native_ref="return MultiRangeRef{};"
 assert preflight.count(native_ref)==2
-program=r"""
+portable=PORTABLE[PORTABLE.index(method):]
+portable_preflight=portable[portable.index(start):portable.index(end)]
+assert "source.handle == VK_NULL_HANDLE" in portable_preflight
+assert portable_preflight.count(native_ref)==2
+program_template=r"""
 #include <array>
 #include <cassert>
 #include <cstddef>
@@ -66,13 +71,16 @@ int main(){
     assert(Validate(bad,128)); // exact upper edge does not overflow
     std::puts("ENCORE_MULTIRANGE_GATHER_INPUT_BOUNDS_PASS");
 }
-""".replace("INJECT",preflight.replace(native_ref,"return false;"))
+"""
 compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")
 assert compiler
 with tempfile.TemporaryDirectory(prefix="encore-multirange-gather-") as folder:
-    f=Path(folder);p=f/"test.cpp";exe=f/"test";p.write_text(program)
-    subprocess.run([compiler,"-std=c++20","-O1","-g","-Wall","-Wextra","-Werror",
-                    "-fsanitize=address,undefined","-fno-sanitize-recover=all",
-                    str(p),"-o",str(exe)],check=True,timeout=90)
-    subprocess.run([str(exe)],check=True,timeout=30)
+    f=Path(folder);p=f/"test.cpp";exe=f/"test"
+    for label, fragment in (("native",preflight),("portable",portable_preflight)):
+        p.write_text(program_template.replace("INJECT",fragment.replace(native_ref,"return false;")))
+        subprocess.run([compiler,"-std=c++20","-O1","-g","-Wall","-Wextra","-Werror",
+                        "-fsanitize=address,undefined","-fno-sanitize-recover=all",
+                        str(p),"-o",str(exe)],check=True,timeout=90)
+        subprocess.run([str(exe)],check=True,timeout=30)
+        print("MULTIRANGE_GATHER_BOUNDS_OWNER",label)
 print("HOST_MULTIRANGE_GATHER_BOUNDS_PASS; PS5 frametimes unmeasured")

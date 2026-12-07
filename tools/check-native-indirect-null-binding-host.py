@@ -37,10 +37,33 @@ assert all(sec.index("!buffer->Handle()") < sec.index("TouchBuffer") if
 assert all("NULL_BUFFER_ID || binding.size == 0" not in method(legacy, name.replace("Buffer*, u64>", "Buffer*, u32>"))
            for name in names)
 draw = method(raster, "void RasterizerVulkan::DrawIndirect() {", "\nvoid RasterizerVulkan::DrawTexture()")
-assert draw.index("if (!buffer)") < draw.index("buffer->Handle()")
+# The selected Vulkan owner now accepts either a direct cache handle or a
+# post-gather GPU handle. The older pointer-based null test belongs solely to
+# the disabled bridge, not to the active rasterizer.
+assert draw.count("buffer_cache.GetDrawIndirectGpuBuffer()") == 1
+assert draw.count("if (buffer_obj == VK_NULL_HANDLE)") == 1
+assert draw.index("if (buffer_obj == VK_NULL_HANDLE)") < draw.index("scheduler.Record(")
 assert draw.index("if (!draw_buffer)") < draw.index("draw_buffer->Handle()")
-assert draw.count("if (!buffer)") == draw.count("if (!draw_buffer)") == 1
+assert draw.count("if (!draw_buffer)") == 1
+assert draw.count("CanExecuteRecordedDraw()") == 3
+assert draw.count("buffer_obj, offset") >= 3
+assert draw.count("buffer_cache.SetDrawIndirect(") == 2
 assert "buffer_cache.SetDrawIndirect(nullptr);" in draw
+# Vulkan feature/stride admission is now before resource/descriptor binding.
+for required in ("device.CanDrawIndirectCount()", "device.CanDrawIndirectMulti(",
+                 "device.CanDrawIndirectByteCount(", "maxDrawIndirectCount"):
+    assert required in draw
+assert draw.index("device.CanDrawIndirectCount()") < draw.index("buffer_cache.SetDrawIndirect(&params);")
+# The portable owner owns the identical command/feature validation contract.
+portable=(root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer.cpp").read_text()
+portable_draw=method(portable,"void RasterizerVulkan::DrawIndirect() {",
+                     "\nvoid RasterizerVulkan::DrawTexture()")
+assert "buffer_cache.GetDrawIndirectGpuBuffer()" in portable_draw
+assert portable_draw.index("if (buffer_obj == VK_NULL_HANDLE)") < portable_draw.index("scheduler.Record(")
+assert portable_draw.index("if (!draw_buffer || draw_buffer->Handle() == VK_NULL_HANDLE)") < portable_draw.index("draw_buffer_obj = draw_buffer->Handle()")
+for required in ("device.CanDrawIndirectCount()", "device.CanDrawIndirectMulti(",
+                 "device.CanDrawIndirectByteCount(", "maxDrawIndirectCount"):
+    assert required in portable_draw
 # Both native OpenGL profiles also use this shared BufferCache getter.
 for profile in ("gl_rasterizer.cpp", "gl_rasterizer_dev.cpp"):
     gl = (root / "vendor/encore-active/eden/src/video_core/renderer_opengl" / profile).read_text()
@@ -51,30 +74,28 @@ for profile in ("gl_rasterizer.cpp", "gl_rasterizer_dev.cpp"):
 # Disabled post-store experiment must not reintroduce a null Vulkan submit.
 deferred = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer_deferred.cpp").read_text()
 guest_draw = method(deferred, "void RasterizerVulkan::DrawIndirect() {", "\nvoid RasterizerVulkan::DrawTexture()")
-# The native command worker checks the pipeline bound by ConfigureDraw;
-# the disabled guest-bridge keeps its original CanExecuteDraw accessor.
-# Only that intentional three-call accessor difference is permitted.
-assert draw.count("CanExecuteRecordedDraw()") == 3
+# The disabled bridge is a historical pointer-based owner. Preserve its
+# original null and pipeline checks, without incorrectly claiming that its
+# command source semantics match current GPU-gathered Vulkan.
 assert guest_draw.count("CanExecuteDraw()") == 3
-# P2.4 introduces an additional *fail-closed* mesh indirect ABI guard.
-# Replay that single exact addition before checking legacy null bindings;
-# a data-format mismatch may never be submitted as an indexed draw.
+assert guest_draw.index("if (!buffer)") < guest_draw.index("buffer->Handle()")
+assert guest_draw.index("if (!draw_buffer)") < guest_draw.index("draw_buffer->Handle()")
+# The native mesh indirect ABI remains an explicit refusal, not a legacy draw.
 native_indirect_mesh_guard = "        // A native mesh indirect command has a different buffer ABI.\n        // Reject it explicitly; invoking legacy DrawIndirect would use the\n        // wrong command format and could corrupt the render stream.\n        if (mesh_draw) {\n            ::Eden::Performance::RecordGraphicsDrawDrop(\n                ::Eden::Performance::GraphicsDrawDrop::ConfigureRejected);\n            LOG_ERROR(Render_Vulkan, \"Task/Mesh indirect draw unsupported\");\n            return;\n        }\n"
 assert draw.count(native_indirect_mesh_guard) == 1
-assert draw.index("if (mesh_draw)") < draw.index("GetDrawIndirectBuffer()")
-without_mesh_guard = draw.replace(native_indirect_mesh_guard, "")
-# The active owner rejects the indirect ABI before configuring descriptors.
-# The historical disabled bridge deliberately lacks the optional count.
+assert draw.index("if (mesh_draw)") < draw.index("GetDrawIndirectGpuBuffer()")
+# The active owner refuses mesh and unsupported Vulkan indirect extensions
+# before attempting a live GPU handle; the legacy bridge lacks those gates.
 native_indirect_admission = "PrepareDraw(params.is_indexed, std::nullopt, [this, &params] {"
 legacy_indirect_admission = "PrepareDraw(params.is_indexed, [this, &params] {"
-assert without_mesh_guard.count(native_indirect_admission) == 1
+assert draw.count(native_indirect_admission) == 1
 assert guest_draw.count(legacy_indirect_admission) == 1
+assert "GetDrawIndirectGpuBuffer()" not in guest_draw
+assert "CanDrawIndirectCount()" not in guest_draw
 prepare = method(raster, "void RasterizerVulkan::PrepareDraw(bool is_indexed,",
                  "\nvoid RasterizerVulkan::CollectAttributeHandleRuns(")
 assert prepare.index("if (!mesh_group_count)") < prepare.index("pipeline->Configure(is_indexed)")
 assert prepare.index("if (!validate_mesh_pipeline()) return;") < prepare.index("pipeline->Configure(is_indexed)")
-assert guest_draw.replace("CanExecuteDraw()", "CanExecuteRecordedDraw()") == without_mesh_guard.replace(
-    native_indirect_admission, legacy_indirect_admission, 1)
 
 
 code = r"""

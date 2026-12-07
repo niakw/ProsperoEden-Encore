@@ -136,3 +136,87 @@ with tempfile.TemporaryDirectory(prefix="eden-r428-") as directory:
                    check=True, timeout=90)
     subprocess.run([str(binary)], check=True, timeout=90)
 print("R428 PASS: pinned Boost type and ASTC per-layer scratch/output arithmetic")
+
+# Compile the actual CPU decoder's dispatch/addressing function. Only the worker
+# scheduler and individual ASTC block reconstruction are substituted: the real
+# span validation, layer, block, edge-tile and destination indexing execute.
+decoder_source = (root / "vendor/encore-active/eden/src/video_core/textures/astc.cpp").read_text()
+decoder_start = decoder_source.index("void Decompress(std::span<const uint8_t> data,")
+decoder_end = decoder_source.index("\n} // namespace Tegra::Texture::ASTC", decoder_start)
+decoder = decoder_source[decoder_start:decoder_end]
+depth_expr = re.search(r"const size_t depth_offset = [^;]+;", decoder).group()
+block_expr = re.search(r"const size_t block_index = [^;]+;", decoder).group()
+decoder_cpp = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <new>
+#include <span>
+#include <utility>
+#include <vector>
+using u8 = std::uint8_t;
+using u32 = std::uint32_t;
+using std::size_t;
+namespace Common {
+struct ThreadWorker {
+    size_t queued = 0;
+    template<class F> void QueueWork(F&& f) { ++queued; f(); }
+    void WaitForRequests() {}
+};
+}
+Common::ThreadWorker worker;
+Common::ThreadWorker& GetThreadWorkers() { return worker; }
+void DecompressBlock(std::span<const u8,16> in, u32, u32, std::array<u32,144>& out) {
+    out.fill(u32{in[0]} * 0x01010101u);
+}
+__DECODER__
+constexpr size_t LayerOffset(u32 z, u32 height, u32 width) {
+    __DEPTH__
+    return depth_offset;
+}
+constexpr size_t BlockIndex(u32 z, u32 rows, u32 cols, u32 y_index, u32 x_index) {
+    __BLOCK__
+    return block_index;
+}
+static_assert(LayerOffset(64,4096,4096) == (size_t{1} << 32));
+static_assert(LayerOffset(127,4096,4096) == 127ull*64*1024*1024);
+static_assert(BlockIndex(4096,1024,1024,0,0) == (size_t{1} << 32));
+int main() {
+    constexpr u32 width=5, height=7, depth=2;
+    std::vector<u8> data(2*2*depth*16);
+    for (size_t i=0;i<data.size()/16;++i) data[i*16]=static_cast<u8>(i+1);
+    std::vector<u8> output(width*height*depth*4,0);
+    Decompress(data,width,height,depth,4,4,output);
+    assert(worker.queued==4);
+    for (u32 z=0;z<depth;++z)
+        for (u32 y=0;y<height;++y)
+            for (u32 x=0;x<width;++x)
+                for (u32 c=0;c<4;++c)
+                    assert(output[((z*height+y)*width+x)*4+c] == 1+z*4+(y/4)*2+x/4);
+    const auto expect_reject = [&](auto in, auto out, u32 w, u32 h, u32 d, u32 bw, u32 bh) {
+        const auto queued = worker.queued;
+        const auto before = output;
+        bool rejected=false;
+        try { Decompress(in,w,h,d,bw,bh,out); }
+        catch (const std::bad_alloc&) { rejected=true; }
+        assert(rejected && worker.queued==queued && before==output);
+    };
+    expect_reject(std::span<const u8>{data}.first(data.size()-1),std::span<u8>{output},width,height,depth,4,4);
+    expect_reject(std::span<const u8>{data},std::span<u8>{output}.first(output.size()-1),width,height,depth,4,4);
+    expect_reject(std::span<const u8>{data},std::span<u8>{output},width,height,depth,0,4);
+    expect_reject(std::span<const u8>{data},std::span<u8>{output},width,height,depth,13,4);
+    expect_reject(std::span<const u8>{data},std::span<u8>{output},0xffffffffu,0xffffffffu,0xffffffffu,4,4);
+    Decompress({},0,height,depth,4,4,{});
+    assert(worker.queued==4);
+}
+"""
+with tempfile.TemporaryDirectory(prefix="eden-r428-decode-") as directory:
+    src = Path(directory) / "decode.cpp"
+    binary = Path(directory) / "decode"
+    src.write_text(decoder_cpp.replace("__DECODER__", decoder).replace("__DEPTH__", depth_expr).replace("__BLOCK__", block_expr))
+    subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(binary)], check=True, timeout=90)
+    subprocess.run([str(binary)], check=True, timeout=90)
+print("R428 PASS: actual CPU ASTC dispatch addressing and preflight; block decoder/worker substituted")

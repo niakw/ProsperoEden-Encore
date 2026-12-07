@@ -31,7 +31,8 @@ pinned=extract(PIN)
 assert portable == current.replace('    impl->sync_order.resize(values.size());', '    std::vector<size_t> sync_order(values.size());').replace('impl->sync_order', 'sync_order')
 assert "last_page" not in pinned and "last_page" in current
 assert "loc.second = (std::max)(loc.second, base_end);" in current
-assert "static_cast<u32>(pair.second - pair.first)" in SRC
+assert "const auto bytes = static_cast<u32>(pair.second - pair.first);" in SRC
+assert "pair.first, bytes, sync_info, post_op" in SRC
 cpp=r"""
 #include <algorithm>
 #include <array>

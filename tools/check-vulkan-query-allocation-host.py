@@ -39,10 +39,13 @@ cpp = r"""
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 using VkBuffer = std::uint64_t;
+constexpr VkBuffer VK_NULL_HANDLE=0;
 using VkDeviceSize = std::uint64_t;
 using DAddr = std::uint64_t;
 static bool locked = false;
@@ -65,12 +68,21 @@ enum class ObtainBufferOperation { DoNothing };
 }
 struct Buffer {
     VkBuffer handle{};
+    DAddr base{};
+    u64 capacity{};
+    bool fallback{};
+    unsigned uses{};
     VkBuffer Handle() const { return handle; }
+    bool IsFallback()const{return fallback;}
+    DAddr CpuAddr()const{return base;}
+    bool IsInBounds(DAddr address,u64 size)const{return address>=base && address-base<=capacity && size<=capacity-(address-base);}
+    void MarkUsage(u64 offset,u64 size){assert(locked && offset<=capacity && size<=capacity-offset);++uses;}
 };
 struct Cache {
     Mutex mutex;
     Buffer buffer;
     unsigned operations = 0;
+    DAddr reject_address = ~DAddr{0};
     std::vector<std::pair<DAddr, u32>> requests;
     template <class F> void BufferOperations(F&& f) {
         assert(locked);
@@ -85,6 +97,9 @@ struct Cache {
         assert(op == VideoCommon::ObtainBufferOperation::DoNothing);
         requests.emplace_back(address, size);
         buffer.handle = address + 17;
+        buffer.base = address - address % 4096;
+        buffer.capacity = size + address % 4096;
+        buffer.fallback = address == reject_address;
         return std::pair{&buffer, address % 4096};
     }
 };
@@ -141,6 +156,12 @@ int main() {
             assert(old_recorded == recorded);
         }
     }
+    Impl rejected;
+    rejected.little_cache={{4096,8192},{12288,16384}};
+    rejected.buffer_cache.reject_address=12288;
+    bool caught=false;
+    try{maintained(&rejected);}catch(const std::runtime_error&){caught=true;}
+    assert(caught && !locked && rejected.buffers_to_upload_to.size()==1);
     std::printf("QUERY_DESTINATIONS_PASS ranges=1024 before_locked=%u "
                 "after_locked=0 after_total=1 repeated_batches=3\n", worst_before);
 }

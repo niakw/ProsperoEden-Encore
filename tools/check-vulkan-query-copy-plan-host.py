@@ -15,6 +15,17 @@ NORMALIZED = "            const auto group = copies.subspan(copy_offsets[i], cop
 PRE_NORMALIZATION = "            cmdbuf.CopyBuffer(src_buffer, dst_buffers[i].first,\n                             copies.subspan(copy_offsets[i], copy_offsets[i + 1] - copy_offsets[i]));"
 assert method.count(NORMALIZED) == 1
 pre_normalization = method.replace(NORMALIZED, PRE_NORMALIZATION)
+ADMISSION_START = "            const auto bytes = static_cast<u32>(pair.second - pair.first);"
+ADMISSION_END = "            impl->buffers_to_upload_to.emplace_back(buffer->Handle(), offset);"
+assert pre_normalization.count(ADMISSION_START)==pre_normalization.count(ADMISSION_END)==1
+admission = pre_normalization[pre_normalization.index(ADMISSION_START):pre_normalization.index(ADMISSION_END)]
+assert "buffer->IsFallback()" in admission and "buffer->MarkUsage(offset, bytes);" in admission
+pre_normalization = pre_normalization.replace(admission,
+    "            const auto [buffer, offset] = impl->buffer_cache.ObtainCPUBuffer(\n"
+    "                pair.first, static_cast<u32>(pair.second - pair.first), sync_info, post_op);\n")
+OUTDATE = "    // Only an accepted copy supersedes an older readback of these bytes.\n    for (const auto& value : values) {\n        impl->buffer_cache.OutdateQueryDownloads(value.address, value.size);\n    }\n"
+assert pre_normalization.count(OUTDATE)==1
+pre_normalization = pre_normalization.replace(OUTDATE, "")
 header = (ROOT / 'vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_query_copy.h').read_text()
 helper = header[header.index('namespace Vulkan {'):]
 # Use the actual helper with the fixture's VkBufferCopy ABI.
@@ -51,6 +62,7 @@ cpp = r'''
 #include <vector>
 using u32 = std::uint32_t; using u64 = std::uint64_t; using DAddr = u64;
 using VkBuffer = u64; using VkDeviceSize = u64;
+constexpr VkBuffer VK_NULL_HANDLE=0;
 struct VkBufferCopy { u64 srcOffset, dstOffset, size; };
 __NORMALIZER__
 using Vulkan::NonOverlappingQueryCopies;
@@ -129,7 +141,20 @@ struct BufferCache {
     Mutex mutex;
     Registry* registry;
     bool repeat_next = false, merged = false;
-    struct Buffer { VkBuffer handle; VkBuffer Handle() const { return handle; } } current;
+    struct Buffer {
+        VkBuffer handle{};
+        DAddr base{};
+        u64 capacity{};
+        bool fallback{};
+        VkBuffer Handle() const { return handle; }
+        bool IsFallback()const{return fallback;}
+        DAddr CpuAddr()const{return base;}
+        bool IsInBounds(DAddr address,u64 size)const{return address>=base && address-base<=capacity && size<=capacity-(address-base);}
+        void MarkUsage(u64 offset,u64 size){assert(locked && offset<=capacity && size<=capacity-offset);}
+    } current;
+    DAddr reject_address=~DAddr{0};
+    unsigned outdated{};
+    void OutdateQueryDownloads(DAddr,u64 size){assert(locked && size);++outdated;}
     template <class F> void BufferOperations(F&& operation) {
         assert(locked); operation();
         if (repeat_next) {
@@ -140,12 +165,17 @@ struct BufferCache {
     auto ObtainCPUBuffer(DAddr address, u32 size, VideoCommon::ObtainBufferSynchronize,
                          VideoCommon::ObtainBufferOperation) {
         assert(locked && size && address % 4096 == 0);
+        current.fallback=address==reject_address;
         if (merged) {
             current.handle = 1;
+            current.base=0;
+            current.capacity=address+size;
             registry->destinations[1] = Registry::Destination{0, 0};
             return std::pair{&current, address};
         }
         current.handle = registry->next_destination++;
+        current.base=address-64;
+        current.capacity=u64{size}+64;
         registry->destinations.emplace(current.handle, Registry::Destination{address, 64});
         return std::pair{&current, u64{64}};
     }
@@ -193,7 +223,7 @@ template <bool Upload> void Queue(QueryCacheRuntime& runtime, unsigned count, un
     for (std::size_t i = 0; i < base.size(); ++i) base[i] = static_cast<unsigned char>(i * 17);
     std::vector<Value<Upload>> values;
     for (unsigned i = 0; i < count; ++i)
-        values.push_back({u64(i) * 8192 + (seed ? 4092 : 16), i % 2 ? 4u : 8u,
+        values.push_back({u64(i+1) * 8192 + (seed ? 4092 : 16), i % 2 ? 4u : 8u,
                           0xabcd123400000000ULL + i, u64(i) * 16});
     if (seed) { std::mt19937 rng(seed); std::shuffle(values.begin(), values.end(), rng); }
     // Multiple query results at one address must retain their original order.
@@ -218,6 +248,16 @@ template <bool Upload> void Queue(QueryCacheRuntime& runtime, unsigned count, un
 }
 int main(int argc, char**) {
     QueryCacheRuntime runtime;
+#ifndef OLD_COPY_SETUP
+    {
+        QueryCacheRuntime invalid;
+        invalid.storage.buffer_cache.reject_address=16384;
+        bool caught=false;
+        try{Queue<true>(invalid,2,0);}catch(const std::runtime_error&){caught=true;}
+        assert(caught && invalid.storage.scheduler.commands.empty() &&
+               invalid.storage.buffer_cache.outdated==0 && !locked);
+    }
+#endif
     if (argc > 1) {
         runtime.storage.buffer_cache.repeat_next = true;
         Queue<true>(runtime, 2, 0);
@@ -240,6 +280,9 @@ int main(int argc, char**) {
     // any worker command executes; captures must still contain the old plan.
     runtime.storage.scheduler.Execute();
     assert(runtime.storage.registry.written == runtime.storage.registry.expected);
+#ifndef OLD_COPY_SETUP
+    assert(runtime.storage.buffer_cache.outdated==1024+128+3+17+3);
+#endif
     std::printf("QUERY_COPY_PLAN_PASS first_allocations=%u locked_copy_allocations=%u "
                 "payload_copies_under_lock=%u upload_and_existing_buffer=1 deferred_batches=3\n",
                 first_allocations, locked_copies, locked_uploads);

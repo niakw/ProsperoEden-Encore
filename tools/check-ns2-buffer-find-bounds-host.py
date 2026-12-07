@@ -26,7 +26,7 @@ assert "page >= page_table.size()" not in legacy  # selected native-only change
 base_active = (ROOT / "vendor/encore-active/eden/src/video_core/buffer_cache/buffer_base.h").read_text()
 bounds_begin = base_active.index("bool IsInBounds(VAddr addr, u64 size) const noexcept {")
 bounds_method = base_active[bounds_begin:base_active.index("\n    }", bounds_begin) + len("\n    }")]
-obtain_begin = active.index("template <class P>\nstd::pair<typename P::Buffer*, u32> BufferCache<P>::ObtainCPUBuffer(")
+obtain_begin = active.index("template <class P>\nstd::pair<typename P::Buffer*, u64> BufferCache<P>::ObtainCPUBuffer(")
 obtain_method = active[obtain_begin:active.index("\ntemplate <class P>", obtain_begin + 20)]
 def extract_method(marker):
     i = active.index(marker)
@@ -116,7 +116,7 @@ public:
         }
     } mapping;
     Mapping* gpu_memory = &mapping;
-    bool MarkObtainedBufferWritten(GPUVAddr, u32, const Buffer&, u32);
+    bool MarkObtainedBufferWritten(GPUVAddr, u32, const Buffer&, u64);
     Scratch tmp_buffer;
     struct DeviceMemory {
         unsigned reads{};
@@ -152,7 +152,7 @@ public:
     void SynchronizeBuffer(Buffer&, DAddr, u32) { ++uploads; }
     void MarkWrittenBuffer(BufferId, DAddr, u32) { ++writes; }
     void ClearDownload(DAddr, u32) { ++discards; }
-    std::pair<Buffer*, u32> ObtainCPUBuffer(DAddr, u32, ObtainBufferSynchronize, ObtainBufferOperation);
+    std::pair<Buffer*, u64> ObtainCPUBuffer(DAddr, u32, ObtainBufferSynchronize, ObtainBufferOperation);
     void SynchronizeBufferWrites(Buffer&) { ++synchronizations; }
     BufferId CreateBuffer(DAddr, u64, bool) { ++creations; return 2; }
     BufferId FindBuffer(DAddr device_addr, u32 size, bool sparse_compatible);
@@ -239,15 +239,20 @@ int main() {
         auto empty = b.ObtainCPUBuffer(0x10020, 0, ObtainBufferSynchronize::FullSynchronize, op);
         assert(empty.first == &b.slot_buffers[0] && empty.second == 0);
     }
-    // A real allocation may cover a physical address whose relative offset
-    // is not yet representable by the public u32 consumer ABI.
+    // Metadata-only wide owner: acquisition must preserve its relative
+    // offset, even though CreateBuffer still caps real owner sizes.
     b.slot_buffers[1].bytes = (u64{1} << 32) + 4096;
     const DAddr far = 0x10000 + (u64{1} << 32);
     b.page_table[far >> b.CACHING_PAGEBITS] = 1;
     auto wide_offset = b.ObtainCPUBuffer(far, 32, ObtainBufferSynchronize::FullSynchronize,
-                                         ObtainBufferOperation::MarkAsWritten);
-    assert(wide_offset.first == &b.slot_buffers[0] && wide_offset.second == 0);
-    assert(b.uploads == 0 && b.writes == 0 && b.discards == 0 && b.gpu_modified_ranges.subtractions == 0);
+                                         ObtainBufferOperation::DoNothing);
+    assert(wide_offset.first == &b.slot_buffers[1] && wide_offset.second == (u64{1} << 32));
+    assert(b.uploads == 1 && b.writes == 0 && b.discards == 0 && b.gpu_modified_ranges.subtractions == 0);
+    assert(b.MarkObtainedBufferWritten(far, 32, *wide_offset.first, wide_offset.second));
+    assert(!b.MarkObtainedBufferWritten(far, 32, *wide_offset.first, 0));
+    assert(b.writes == 1);
+    b.uploads = 0;
+    b.writes = 0;
     b.slot_buffers[1].bytes = 4096;
     auto [owner, offset] = b.ObtainCPUBuffer(0x10020, 32, ObtainBufferSynchronize::FullSynchronize,
                                             ObtainBufferOperation::MarkAsWritten);

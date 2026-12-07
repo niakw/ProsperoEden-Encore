@@ -413,3 +413,98 @@ with tempfile.TemporaryDirectory(prefix="encore-hle-clear-size-") as tmp:
                         str(binary)], check=True, timeout=45)
         subprocess.run([str(binary)], check=True, timeout=20)
         print("MME_CLEAR_MEMORY_BOUND_PASS", opt)
+
+
+# The guest macro interpreter must stop before an out-of-range opcode or
+# parameter read. Execute the maintained FetchParameter and Send methods,
+# plus the exact Step admission guard; JIT execution is NOT inferred.
+step_begin = macro.index("bool MacroInterpreterImpl::Step(")
+step_end = macro.index("u32 MacroInterpreterImpl::GetALUResult(", step_begin)
+step_body = macro[step_begin:step_end]
+guard_begin = step_body.index("    if ((pc % sizeof(u32)) != 0")
+guard_end = step_body.index("    u32 base_address = pc;", guard_begin)
+opcode_guard = step_body[guard_begin:guard_end]
+assert "pc = (std::numeric_limits<u32>::max)();" in opcode_guard
+assert "return pc != (std::numeric_limits<u32>::max)();" in step_body
+send_begin = macro.index("void MacroInterpreterImpl::Send(")
+send_end = macro.index("\nu32 MacroInterpreterImpl::Read(", send_begin)
+send = macro[send_begin:send_end]
+fetch_begin = macro.index("u32 MacroInterpreterImpl::FetchParameter()")
+fetch_end = macro.index("\n#ifdef ARCHITECTURE_x86_64", fetch_begin)
+fetch = macro[fetch_begin:fetch_end]
+assert "if (pc == (std::numeric_limits<u32>::max)())" in send
+assert fetch.index("next_parameter_index >= parameters.size()") < fetch.index("parameters[next_parameter_index++]")
+execute = macro[macro.index("void MacroInterpreterImpl::Execute("):macro.index("void MacroInterpreterImpl::Reset(")]
+assert "ASSERT(pc == (std::numeric_limits<u32>::max)() ||" in execute
+
+interp_cpp = r"""
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <vector>
+using u32 = std::uint32_t;
+namespace Core { struct System {}; }
+namespace Engines {
+struct Maxwell3D {
+    unsigned sends{};
+    void CallMethod(Core::System&,u32,u32,bool){++sends;}
+};
+}
+struct Bit {
+    u32 raw{};
+    operator u32() const { return raw; }
+    u32 Value() const { return raw; }
+    void Assign(u32 v) { raw=v; }
+};
+struct MacroInterpreterImpl {
+    std::vector<u32> parameters;
+    u32 next_parameter_index{};
+    u32 pc{};
+    struct { Bit address{},increment{}; } method_address{};
+    u32 FetchParameter();
+    void Send(Core::System&,Engines::Maxwell3D&,u32);
+};
+INJECT_FETCH
+INJECT_SEND
+bool AdmitOpcode(u32& pc, std::span<const u32> code) {
+INJECT_GUARD
+    return true;
+}
+int main() {
+    std::array<u32,2> ops{};
+    u32 pc=0;
+    assert(AdmitOpcode(pc,ops));
+    pc=4; assert(AdmitOpcode(pc,ops));
+    pc=8; assert(!AdmitOpcode(pc,ops) && pc==std::numeric_limits<u32>::max());
+    pc=2; assert(!AdmitOpcode(pc,ops) && pc==std::numeric_limits<u32>::max());
+    pc=0; assert(!AdmitOpcode(pc,std::span<const u32>{}) && pc==std::numeric_limits<u32>::max());
+    MacroInterpreterImpl macro{};
+    Core::System core{};
+    Engines::Maxwell3D gpu{};
+    macro.parameters={0x1234};
+    assert(macro.FetchParameter()==0x1234);
+    assert(macro.next_parameter_index==1);
+    macro.pc=1;
+    assert(macro.FetchParameter()==0);
+    assert(macro.pc==std::numeric_limits<u32>::max());
+    macro.Send(core,gpu,7);
+    assert(gpu.sends==0);
+    macro.pc=0;
+    macro.Send(core,gpu,7);
+    assert(gpu.sends==1);
+}
+""".replace("INJECT_FETCH",fetch).replace("INJECT_SEND",send).replace("INJECT_GUARD",opcode_guard)
+with tempfile.TemporaryDirectory(prefix="encore-mme-interpreter-") as tmp:
+    source = Path(tmp) / "interp.cpp"
+    source.write_text(interp_cpp)
+    for opt in ("-O0", "-O2"):
+        binary = Path(tmp) / ("interp" + opt)
+        subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra",
+                        "-Werror", "-fsanitize=undefined",
+                        "-fno-sanitize-recover=all", str(source), "-o",
+                        str(binary)], check=True, timeout=45)
+        subprocess.run([str(binary)], check=True, timeout=20)
+        print("MME_INTERPRETER_OPCODE_BOUND_PASS", opt)

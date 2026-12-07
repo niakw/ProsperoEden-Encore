@@ -534,6 +534,10 @@ jit_exit = macro[macro.index("bool MacroJITx64Impl::Compile_NextInstruction("):
 assert jit_exit.index("static_cast<size_t>(pc) + 1 < code.size()") < jit_exit.index(
     "je(labels[pc + 1], T_NEAR)")
 assert "je(end_of_code, T_NEAR);" in jit_exit
+jit_compile = macro[macro.index("AnyCachedMacro MacroEngine::Compile("):]
+assert "if (!is_interpreted && code.size() <= MAX_CODE_SIZE)" in jit_compile
+assert "std::array<Xbyak::Label, MAX_CODE_SIZE> labels;" in macro
+assert "std::array<Xbyak::Label, MAX_CODE_SIZE> delay_skip;" in macro
 
 # Compile the same pure bounds used for resolving JIT code label slots. This
 # does not claim the generated x64 machine code was executed.

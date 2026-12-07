@@ -467,3 +467,54 @@ with tempfile.TemporaryDirectory(prefix="encore-f04-astc-layout-") as folder:
                         "-fsanitize=undefined","-fno-sanitize-recover=all",
                         str(file),"-o",str(exe)],check=True,timeout=60)
         subprocess.run([str(exe)],check=True,timeout=15)
+
+# Test the production range planner used by the bounded full-array upload.
+range_cpp=r"""
+#include "astc_layer_batches.h"
+#include <cassert>
+#include <cstdio>
+using namespace Vulkan::Astc;
+int main() {
+    constexpr std::uint64_t stride=21ull*1024*1024, limit=64ull*1024*1024;
+    constexpr std::uint32_t layers=68;
+    std::uint64_t bytes=0;
+    unsigned batches=0;
+    for(std::uint32_t first=0;first<layers;) {
+        const auto count=std::min<std::uint32_t>(layers-first,limit/stride);
+        const auto r=PlanUploadRange(layers,stride,layers*stride,first,count);
+        assert(r && r->first==first && r->count==count);
+        assert(r->bytes==count*stride && r->bytes<=limit);
+        for(std::uint64_t mip : {0ull,16ull,1024ull}) {
+            const auto plan=PlanLayers(0,r->bytes,r->bytes,stride,mip,count,limit,16,65535);
+            assert(plan && plan->Range(0)<=r->bytes && plan->Offset(0)==mip);
+        }
+        bytes+=r->bytes;
+        first+=r->count;
+        ++batches;
+    }
+    assert(bytes==layers*stride && batches==23);
+    assert(PlanUploadRange(1,0,16,0,0)->bytes==16);
+    assert(!PlanUploadRange(layers,stride,layers*stride,layers,1));
+    assert(!PlanUploadRange(layers,stride,layers*stride,67,2));
+    assert(!PlanUploadRange(layers,stride,layers*stride,1,0));
+    assert(!PlanUploadRange(layers,stride,layers*stride-1,0,2));
+    assert(!PlanUploadRange(0,stride,0,0,0));
+    for(std::uint32_t n=1;n<80;++n)
+        for(std::uint32_t first=0;first<n;++first)
+            for(std::uint32_t count=1;count<=n-first;++count) {
+                const auto r=PlanUploadRange(n,64,n*64,first,count);
+                assert(r && r->first==first && r->count==count && r->bytes==64*count);
+            }
+    std::puts("F04_ASTC_STAGING_RANGE_PASS batches=23 max_request=64MiB GPU_dispatch=unverified");
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-f04-astc-range-") as folder:
+    file=Path(folder)/"range.cpp"
+    file.write_text(range_cpp)
+    for opt in ("-O0","-O2"):
+        exe=Path(folder)/("range"+opt)
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined","-fno-sanitize-recover=all",
+                        "-I",str(ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan"),
+                        str(file),"-o",str(exe)],check=True,timeout=60)
+        subprocess.run([str(exe)],check=True,timeout=15)

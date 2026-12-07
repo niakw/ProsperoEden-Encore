@@ -178,3 +178,117 @@ with tempfile.TemporaryDirectory(prefix="encore-nontexture-tic-") as tmp:
                         str(cpp),"-o",str(exe)],check=True)
         subprocess.run([str(exe)],check=True)
         print("ENCORE_UNTEXTURED_GRAPHICS_TIC_SKIP_PASS",optimization)
+
+
+# Compile the maintained graphics descriptor CBUF admission against actual
+# stage/descriptor shapes. The GPU driver is not emulated by this fixture.
+portable=(root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp").read_text()
+cost_config=src[src.index("bool GraphicsPipeline::ConfigureImpl(bool is_indexed)"):
+                src.index("bool GraphicsPipeline::ConfigureDraw(")]
+portable_config=portable[portable.index("bool GraphicsPipeline::ConfigureImpl(bool is_indexed)"):
+                         portable.index("bool GraphicsPipeline::ConfigureDraw(")]
+assert "P0 reject invalid guest graphics CBUF handle tables" in oracle
+cbuf_fixture=r"""
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+using u32=std::uint32_t;
+struct Shader {
+    static constexpr u32 IMMEDIATE_HANDLE_CBUF_INDEX=0xfffe;
+    static constexpr u32 ATTRIBUTE_HANDLE_CBUF_INDEX=0xffff;
+};
+struct Spec {
+    static constexpr bool has_texture_buffers=true;
+    static constexpr bool has_image_buffers=true;
+    static constexpr bool has_images=true;
+};
+struct Desc {
+    u32 count{1};
+    u32 cbuf_index{};
+    u32 secondary_cbuf_index{};
+    u32 size_shift{};
+    bool has_secondary{};
+};
+struct Info {
+    std::vector<Desc> texture_buffer_descriptors;
+    std::vector<Desc> image_buffer_descriptors;
+    std::vector<Desc> texture_descriptors;
+    std::vector<Desc> image_descriptors;
+};
+struct Checker {
+    struct Cbuf { bool enabled{true}; };
+    std::array<Cbuf,18> cbufs{};
+    bool Check(const Info& info) const {
+INJECT
+        return true;
+    }
+};
+int main(){
+    Checker checker;
+    Info info{};
+    info.texture_descriptors.push_back({});
+    info.image_descriptors.push_back({});
+    info.texture_buffer_descriptors.push_back({});
+    info.image_buffer_descriptors.push_back({});
+    assert(checker.Check(info));
+    info.texture_descriptors[0].cbuf_index=18;
+    assert(!checker.Check(info));
+    info.texture_descriptors[0].cbuf_index=2;
+    checker.cbufs[2].enabled=false;
+    assert(!checker.Check(info));
+    checker.cbufs[2].enabled=true;
+    info.texture_descriptors[0].has_secondary=true;
+    info.texture_descriptors[0].secondary_cbuf_index=18;
+    assert(!checker.Check(info));
+    info.texture_descriptors[0].secondary_cbuf_index=3;
+    checker.cbufs[3].enabled=false;
+    assert(!checker.Check(info));
+    checker.cbufs[3].enabled=true;
+    info.texture_descriptors[0].has_secondary=false;
+    info.texture_descriptors[0].size_shift=32;
+    assert(!checker.Check(info));
+    info.texture_descriptors[0].count=0;
+    assert(checker.Check(info)); // no read for a zero-count descriptor
+    info.texture_descriptors[0].count=1;
+    info.texture_descriptors[0].size_shift=0;
+    info.texture_descriptors[0].cbuf_index=Shader::IMMEDIATE_HANDLE_CBUF_INDEX;
+    assert(checker.Check(info));
+    info.texture_descriptors[0].count=2;
+    assert(!checker.Check(info)); // immediate CBUF handles are one element
+    info.texture_descriptors[0].count=1;
+    info.texture_descriptors[0].cbuf_index=Shader::ATTRIBUTE_HANDLE_CBUF_INDEX;
+#ifdef NATIVE_COST
+    assert(checker.Check(info));
+#else
+    assert(!checker.Check(info)); // portable lacks attribute-handle consumer
+#endif
+    info.texture_descriptors[0].cbuf_index=0;
+    info.image_buffer_descriptors[0].secondary_cbuf_index=19;
+    info.image_buffer_descriptors[0].has_secondary=true;
+    assert(!checker.Check(info));
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-graphics-cbuf-admit-") as directory:
+    for label, owner, extra in (
+        ("native-cost",cost_config,["-DNATIVE_COST"]),
+        ("desktop",portable_config,[]),
+    ):
+        begin=owner.index("        const auto valid_handles{")
+        end=owner.index("        const auto read_handle{",begin)
+        actual=owner[begin:end]
+        assert "desc.cbuf_index >= cbufs.size()" in actual
+        assert "desc.secondary_cbuf_index >= cbufs.size()" in actual
+        assert "desc.size_shift >= 32" in actual
+        assert actual.index("desc.cbuf_index >= cbufs.size()") < owner.index(
+            "ASSERT(cbufs[desc.cbuf_index].enabled)",begin)
+        file=Path(directory)/(label+".cpp")
+        file.write_text(cbuf_fixture.replace("INJECT",actual))
+        for opt in ("-O0","-O2"):
+            binary=Path(directory)/(label+opt)
+            subprocess.run(["c++","-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                            "-fsanitize=undefined","-fno-sanitize-recover=all",
+                            *extra,str(file),"-o",str(binary)],check=True,timeout=45)
+            subprocess.run([str(binary)],check=True,timeout=20)
+            print("GRAPHICS_CBUF_HANDLE_ADMISSION_PASS",label,opt)

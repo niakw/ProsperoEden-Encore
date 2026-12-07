@@ -207,3 +207,67 @@ with tempfile.TemporaryDirectory(prefix="encore-wide-index-") as d:
                        check=True,timeout=45)
         subprocess.run([str(exe)],check=True,timeout=20)
         print("NATIVE_WIDE_INDEX_RANGE_PASS",opt)
+
+
+# Compile the actual shared UINT8 plan (also used by the PS5 overlay).
+# The old shader still widens bytes starting at descriptor offset zero;
+# only the output binding skips the converted alignment prefix.
+vk_root=root/"vendor/encore-active/eden/src/video_core/renderer_vulkan"
+header=(vk_root/"vk_compute_pass.h").read_text()
+start=header.index("struct Uint8IndexConversionPlan {")
+end=header.index("class Uint8Pass final",start)
+plan=header[start:end]
+for path in (vk_root/"vk_compute_pass.cpp",vk_root/"vk_compute_pass_cost.cpp"):
+    code=path.read_text()
+    start=code.index("Uint8Pass::Assemble(")
+    end=code.index("QuadIndexedPass::QuadIndexedPass",start)
+    method=code[start:end]
+    assert "PlanUint8IndexConversion(" in method
+    assert "plan->input_offset, plan->input_count" in method
+    assert "staging.offset + plan->output_bias" in method
+    assert "VK_ACCESS_INDEX_READ_BIT" in method
+    assert "VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT" not in method
+for path in (vk_root/"vk_buffer_cache.cpp",vk_root/"vk_buffer_cache_cost.cpp",
+             root/"headless/vk_buffer_cache_shutdown_ps5.cpp"):
+    code=path.read_text()
+    start=code.index("bool BufferCacheRuntime::CanBindIndexBuffer(")
+    end=code.index("void BufferCacheRuntime::BindIndexBuffer(",start)
+    assert "PlanUint8IndexConversion(" in code[start:end]
+    assert "uint8_pass->Assemble(size, buffer, offset)" in code[end:]
+plan_cpp=r"""
+#include <cassert>
+#include <cstdint>
+#include <limits>
+#include <optional>
+using u16=std::uint16_t;
+using u32=std::uint32_t;
+using u64=std::uint64_t;
+using VkDeviceSize=u64;
+"""+plan+r"""
+int main() {
+    auto p=PlanUint8IndexConversion(4096,1024,256,1<<20,1024);
+    assert(p && p->input_offset==4096 && p->input_count==1024 &&
+           p->output_size==2048 && p->output_bias==0);
+    p=PlanUint8IndexConversion(4099,1024,256,1<<20,1024);
+    assert(p && p->input_offset==4096 && p->input_count==1027 &&
+           p->output_size==2054 && p->output_bias==6);
+    // Metadata-only wide host offset; no allocation.
+    p=PlanUint8IndexConversion((u64{1}<<32)+255,1,256,512,1);
+    assert(p && p->input_offset==(u64{1}<<32) && p->input_count==256 &&
+           p->output_size==512 && p->output_bias==510);
+    assert(!PlanUint8IndexConversion(255,1,256,511,1));
+    assert(!PlanUint8IndexConversion(1,1024,256,4096,1));
+    assert(!PlanUint8IndexConversion(0,0,256,4096,1));
+    assert(!PlanUint8IndexConversion(0,1,0,4096,1));
+    assert(!PlanUint8IndexConversion(255,~u32{0},256,~u64{0},~u32{0}));
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-uint8-align-") as d:
+    path=Path(d)/"plan.cpp";path.write_text(plan_cpp)
+    for opt in ("-O0","-O2"):
+        exe=Path(d)/("plan"+opt)
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined",str(path),"-o",str(exe)],
+                       check=True,timeout=45)
+        subprocess.run([str(exe)],check=True,timeout=20)
+        print("NATIVE_UINT8_ALIGNED_PLAN_PASS",opt)

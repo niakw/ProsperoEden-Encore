@@ -28,11 +28,11 @@ assert "source.size > total - covered" in preflight
 assert "source.offset > std::numeric_limits<VkDeviceSize>::max() - source.size" in preflight
 assert "source.handle == VK_NULL_HANDLE" not in baseline[baseline.index(start):baseline.index(end)]
 native_ref="return MultiRangeRef{};"
-assert preflight.count(native_ref)==2
+assert preflight.count(native_ref)==3
 portable=PORTABLE[PORTABLE.index(method):]
 portable_preflight=portable[portable.index(start):portable.index(end)]
 assert "source.handle == VK_NULL_HANDLE" in portable_preflight
-assert portable_preflight.count(native_ref)==2
+assert portable_preflight.count(native_ref)==3
 program_template=r"""
 #include <array>
 #include <cassert>
@@ -57,8 +57,9 @@ int main(){
     constexpr auto MAX=std::numeric_limits<VkDeviceSize>::max();
     std::array<MultiRangeSource,2> valid={{{17,0,64},{23,128,64}}};
     assert(Validate(valid,128));
-    assert(Validate(valid,256)); // padding is legal
+    assert(!Validate(valid,256)); // a trailing hole has no source bytes
     assert(!Validate(valid,127));
+    assert(!Validate(valid,129));
     assert(!Validate(valid,0));
     assert(!Validate(std::span<const MultiRangeSource>{},128));
     auto bad=valid;

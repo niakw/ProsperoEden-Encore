@@ -82,7 +82,7 @@ int main() {
    auto x=cache.Preflight(sources,total);
    assert(x.handle==1 && x.geometry==cache.HashSources(sources));
    auto y=cache.Preflight(sources,total+1024);
-   assert(y.handle==1 && y.geometry==x.geometry);
+   assert(y.handle==0); // uncovered tail is not a valid binding
    sources[0].handle=0;
    assert(cache.Preflight(sources,total).handle==0);
    sources[0].handle=1;

@@ -69,7 +69,8 @@ for name, handle_guard, consumer in (
     begin = owner.index("::DispatchCompute() {")
     end = owner.index("\n}\n", begin)
     method_other = owner[begin:end]
-    assert method_other.index("gpu_memory->ReadBlock(address, dim.data(), bytes);") < method_other.index("pipeline->Configure(")
+    empty_guard = "if (!indirect_address && (dim[0] == 0 || dim[1] == 0 || dim[2] == 0))"
+    assert method_other.index("gpu_memory->ReadBlock(address, dim.data(), bytes);") < method_other.index(empty_guard) < method_other.index("pipeline->Configure(")
     start_other = method_other.index(branch_start)
     stop_other = method_other.index("\n        return;\n    }", start_other)
     indirect = method_other[start_other:stop_other]
@@ -93,7 +94,7 @@ for name, handle_guard, consumer in (
 pre_start = "    const auto& qmd{kepler_compute->launch_description};"
 pre_end = "    ComputePipeline* pipeline{"
 gather = method[method.index(pre_start):method.index(pre_end)]
-assert gather.index("indirect_address.reset();") < gather.index("device.GetMaxComputeWorkGroupCount()")
+assert gather.index("indirect_address.reset();") < gather.index(empty_guard) < gather.index("device.GetMaxComputeWorkGroupCount()")
 assert method.index("device.GetMaxComputeWorkGroupCount()") < method.index("pipeline->Configure(")
 assert method.count("device.GetMaxComputeWorkGroupCount()") == 1
 assert method.index("gpu_memory->FlushCaching();") < method.index(pre_start)
@@ -154,6 +155,20 @@ int main(){
     Fixture fragmented; fragmented.engine.address=4092; fragmented.Dispatch();
     assert(fragmented.accepted && !fragmented.indirect && fragmented.memory.reads==1);
     assert((fragmented.result==std::array<u32,3>{7,8,9}));
+    Fixture empty_x; empty_x.engine.launch_description.grid_dim_x=0;
+    empty_x.Dispatch(); assert(!empty_x.accepted && empty_x.memory.reads==0);
+    Fixture empty_y; empty_y.engine.launch_description.grid_dim_y=0;
+    empty_y.Dispatch(); assert(!empty_y.accepted && empty_y.memory.reads==0);
+    Fixture empty_z; empty_z.engine.launch_description.grid_dim_z=0;
+    empty_z.Dispatch(); assert(!empty_z.accepted && empty_z.memory.reads==0);
+    Fixture gathered_empty; gathered_empty.engine.address=4092;
+    gathered_empty.memory.gpu_words={7,0,9}; gathered_empty.Dispatch();
+    assert(!gathered_empty.accepted && gathered_empty.memory.reads==1);
+    Fixture indirect_empty_qmd; indirect_empty_qmd.engine.address=64;
+    indirect_empty_qmd.memory.granular=true;
+    indirect_empty_qmd.engine.launch_description.grid_dim_y=0;
+    indirect_empty_qmd.Dispatch();
+    assert(indirect_empty_qmd.accepted && indirect_empty_qmd.indirect && indirect_empty_qmd.memory.reads==0);
     Fixture too_large; too_large.engine.launch_description.grid_dim_x=17;
     too_large.Dispatch(); assert(!too_large.accepted && too_large.memory.reads==0);
     Fixture at_limit; at_limit.engine.launch_description.grid_dim_x=16;
@@ -336,4 +351,4 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-indirect-compute-") as directo
             assert built.returncode==0,(native,opt,built.stderr[-6500:])
             ran=subprocess.run([str(exe)],capture_output=True,text=True,timeout=20)
             assert ran.returncode==0,(native,opt,ran.stderr[-5000:])
-print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 mandatory_input_barrier=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 fragmented_gather=1 direct_admission_before_configure=1 gathered_limit_reject=1 O0=1 O2=1")
+print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 mandatory_input_barrier=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 fragmented_gather=1 direct_admission_before_configure=1 gathered_limit_reject=1 empty_direct_and_gathered_reject=1 indirect_qmd_zero_preserved=1 O0=1 O2=1")

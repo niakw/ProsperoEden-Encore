@@ -25,6 +25,11 @@ assert stage_code.index("const auto& info{stage_infos[stage]};") < stage_code.in
 assert "PushImageDescriptors(texture_cache, guest_descriptor_queue, info, rescaling," in stage_code
 assert stage_code.count("CachePhase::StageHostBuffers") == 1
 assert stage_code.count("CachePhase::StageImageDescriptors") == 1
+assert stage_code.count("buffer_cache.HasBufferAdmissionFailure()") == 2
+assert stage_code.index("buffer_cache.HasBufferAdmissionFailure()") < stage_code.index(
+    "buffer_cache.BindHostStageBuffers(stage);")
+assert stage_code.rindex("buffer_cache.HasBufferAdmissionFailure()") > stage_code.index(
+    "buffer_cache.BindHostStageBuffers(stage);")
 oracle=(root/"tools/prepare-vulkan-port.py").read_text()
 assert "Source-proven no-image stage fast path" in oracle
 assert "std::array<bool, NUM_STAGES> stage_has_image_bindings{};" in oracle
@@ -50,7 +55,14 @@ struct Info {
 namespace Shader { using Info=::Info; }
 struct BufferCache {
     unsigned calls{};
-    void BindHostStageBuffers(std::size_t) { ++calls; }
+    bool admission_failed{}, reject_next{};
+    [[nodiscard]] bool HasBufferAdmissionFailure() const noexcept {
+        return admission_failed;
+    }
+    void BindHostStageBuffers(std::size_t) {
+        ++calls;
+        if (reject_next) admission_failed=true;
+    }
 };
 struct Clip { int width=1920,height=1080; };
 struct RenderTarget { u32 width=1920,height=1080; };
@@ -159,6 +171,21 @@ int main() {
     assert(p.stage_has_host_buffer_bindings[2] && !p.stage_has_image_bindings[2]);
     p.DrawStage(2);
     assert(p.buffer_cache.calls==4 && push_calls==4);
+    // Buffer admission failure must stop image descriptor publication,
+    // including subsequent stages with no host buffer bindings.
+    Pipeline rejected;
+    rejected.Init(1,&buffer_only);
+    rejected.buffer_cache.reject_next=true;
+    const auto pushed_before=push_calls;
+    rejected.DrawStage(1);
+    assert(rejected.buffer_cache.calls==1);
+    assert(rejected.buffer_cache.HasBufferAdmissionFailure());
+    assert(push_calls==pushed_before);
+    assert(rejected.views_it==rejected.views.data());
+    rejected.Init(2,&sampled);
+    rejected.DrawStage(2);
+    assert(push_calls==pushed_before);
+    assert(rejected.views_it==rejected.views.data());
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-empty-graphics-stage-") as tmp:

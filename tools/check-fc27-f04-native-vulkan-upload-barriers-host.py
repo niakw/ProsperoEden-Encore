@@ -80,7 +80,7 @@ def astc_admission(name):
     text=(base/name).read_text()
     start=text.index("void ASTCDecoderPass::Assemble(")
     a=text.index("    scheduler.RequestOutsideRenderPassOperationContext();",start)
-    b=text.index("    for (const VideoCommon::SwizzleParameters& swizzle : swizzles)",a)
+    b=text.index("    for (size_t i = 0; i < swizzles.size(); ++i) {",a)
     return text[a:b]
 admission=astc_admission("vk_compute_pass_cost.cpp")
 assert admission==astc_admission("vk_compute_pass.cpp")

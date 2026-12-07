@@ -21,6 +21,13 @@ static void CheckBoundedAstcGroups() {
     assert(!PlanLayers(UINT64_MAX-100,1024,1024,0,0,1,1024,1,1));
     assert(!PlanLayers(0,UINT64_C(1)<<32,UINT64_C(1)<<32,0,0,1,UINT64_MAX,256,1));
     assert(!PlanLayers(0,5*384,5*384,384,0,5,384,256,1));
+    // Dirty-layer staging packs only the requested layers, with one dispatch per layer.
+    auto partial = PlanLayers(256,12288,12288,4096,256,3,4096,256,1);
+    assert(partial && partial->batch_layers==1 && partial->Count(2)==1);
+    assert(partial->Offset(0)==512 && partial->Offset(2)==8704 && partial->Range(2)==3840);
+    assert(!PlanLayers(257,12288,12288,4096,256,3,4096,256,1));
+    assert(!PlanLayers(256,12288,12287,4096,256,3,4096,256,1));
+    assert(!PlanLayers(256,12288,12288,4096,256,3,2048,256,1));
     auto align = PlanLayers(0,5*384,5*384,384,0,5,1024,256,5);
     assert(align && align->batch_layers==2 && align->Offset(4)==1536);
     for (unsigned stride=16;stride<=1024;stride+=16) for(unsigned layers=1;layers<=32;layers++)

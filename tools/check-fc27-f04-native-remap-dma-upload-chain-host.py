@@ -63,12 +63,12 @@ def replace_once(old,new,label):
     assert n==1,(label,n)
     cpp=cpp.replace(old,new)
 
-replace_once('#include <memory>\n','#include <memory>\n#include <limits>\n#include <optional>\n#include <ranges>\n',"headers")
-replace_once('using u8 = std::uint8_t;\nusing u64 = std::uint64_t;',
+replace_once('#include <memory>\n','#include <memory>\n#include <limits>\n#include <ranges>\n',"headers")
+replace_once('using u8 = std::uint8_t;\nusing u32 = std::uint32_t;\nusing u64 = std::uint64_t;',
              'using u8 = std::uint8_t;\nusing u32 = std::uint32_t;\nusing u64 = std::uint64_t;\nusing s32 = std::int32_t;\nusing s64 = std::int64_t;\nusing DAddr = u64;\nusing ImageViewId = std::size_t;\nconstexpr ImageViewId NULL_IMAGE_VIEW_ID = 0;\nconstexpr std::size_t NUM_RT = 4;\nnamespace Dirty {constexpr std::size_t ZetaBuffer=0,ColorBuffer0=1,RenderTargets=10;}\nnamespace boost::container {template<class T,std::size_t N> using small_vector=std::vector<T>;}',
              "types")
-replace_once('    Converted=16,Tracked=32,IsDecoding=64\n};',
-             '    Converted=16,Tracked=32,IsDecoding=64,Rescaled=128,Remapped=256\n};',
+replace_once('    Converted=16,Tracked=32,IsDecoding=64,Remapped=128\n};',
+             '    Converted=16,Tracked=32,IsDecoding=64,Remapped=128,Rescaled=256\n};',
              "flags enum")
 # The upload fixture already defines native Flags::operator|=; retain it unchanged.
 replace_once('struct Image {\n',
@@ -116,9 +116,9 @@ replace_once('    std::array<u8,256> bytes{};\n    unsigned read_calls=0;',
 # all no-op host counters; do not rewrite the fixture's timer vocabulary.
 assert "TextureAliasScan" in cpp and "TextureUploadStaging" in cpp
 assert "void Stop() noexcept {}" in cpp
+replace_once('    std::array<Image,2> slot_images;', '    std::array<Image,3> slot_images{};', 'image slots')
 replace_once('    Runtime runtime{};\n',
              '''    Runtime runtime{};
-    std::vector<Image> slot_images{3};
     Maxwell maxwell_instance{};
     Maxwell* maxwell3d=&maxwell_instance;
     FramebufferState render_targets{};
@@ -187,7 +187,7 @@ __UNMAP__
 ''',"integrated methods")
 # Use a single source-extracted end-to-end path, then keep all earlier
 # standalone upload assertions as regressions in the same compiled fixture.
-replace_once('int main(){\n    TextureCache<int> cache;',
+replace_once('int main(){\n    TestAsyncRetirement();\n    TestAstcPartialAdmission();\n    TextureCache<int> cache;',
              '''static void IntegratedRemapDmaUpload(){
     TextureCache<int> cache;
     Image& img=cache.slot_images[0];
@@ -272,11 +272,22 @@ replace_once('int main(){\n    TextureCache<int> cache;',
 }
 int main(){
     IntegratedRemapDmaUpload();
+    TestAsyncRetirement();
+    TestAstcPartialAdmission();
     TextureCache<int> cache;''',"call main")
+async_start="template <class P>\nvoid TextureCache<P>::TickAsyncDecode()"
+async_pos=cache.index(async_start)
+async_tick=cache[async_pos:cache.index("\ntemplate <class P>",async_pos+len(async_start))]
+bridge=(ROOT/"vendor/encore-active/eden/src/video_core/texture_cache/ns2_astc_texture_cache_bridge.inc").read_text()
+batch_start="[&](u32, u64 bytes) {"
+batch_end=",\n            [&](u64 guest"
+assert bridge.count(batch_start)==1 and bridge.count(batch_end)==1
+astc_begin_batch=bridge[bridge.index(batch_start):bridge.index(batch_end,bridge.index(batch_start))]
+cpp=cpp.replace("__ASYNC_TICK__",async_tick).replace("__ASTC_BEGIN_BATCH__",astc_begin_batch)
 cpp=cpp.replace("__METHODS__",methods).replace("__COALESCE__",coalesce)
 cpp=cpp.replace("__ALIAS__",alias)
 cpp=cpp.replace("__WRITE__",write).replace("__UNMAP__",unmap)
-assert not any(v in cpp for v in ("__METHODS__","__COALESCE__","__ALIAS__","__WRITE__","__UNMAP__"))
+assert not any(v in cpp for v in ("__METHODS__","__COALESCE__","__ALIAS__","__WRITE__","__UNMAP__","__ASYNC_TICK__","__ASTC_BEGIN_BATCH__"))
 assert cpp.count("void TextureCache<P>::UnmapGPUMemory(")==1
 assert cpp.count("void TextureCache<P>::RefreshContents(")==1
 assert cpp.count("void TextureCache<P>::SynchronizeAliases(")==1

@@ -78,6 +78,60 @@ int main() {
     Require(((gpr_word>>20)&255)==22, "native register source unchanged");
     Require(Bridge(register_form).Ready(), "normal FRND remains accepted in the full bridge");
 
+    // nxnative 622f58fe: movie upscaler uses I2F.F32.U64.RP c[1][0].
+    // Exercise the real reviewed bridge, all four rounding modes, both signs,
+    // and exact source encoding. Numerical IR/SPIR-V execution is separate.
+    for (const u32 round : {0U, 1U, 2U, 3U}) {
+        for (const u32 sign : {0U, 1U}) {
+            for (const auto& [op, bits, expected] :
+                 std::array<std::array<u32,3>,5>{{
+                     {{0x312U, 4U, 4U}},
+                     {{0xb12U, 1U << 22, 0U}},
+                     {{0xb12U, (0xfff8U << 6) | (17U << 22), 0x3ffeU}},
+                     {{0xd12U, 4U, 220U}},
+                     {{0xd12U, 18U, 202U}}
+                 }}}) {
+                const Instruction inst{{(7U<<12)|op|(6U<<16),bits,
+                    0x00301000U|(sign<<10)|(round<<14),0x000e3000U}};
+                Require(Reviewed(inst), "I2F64 encoding in actual ISA table");
+                const auto out=Bridge(inst);
+                Require(out.Ready(),out.reason.data());
+                const u64 word=out.maxwell_instructions[out.source_instruction_offsets[0]];
+                Require((word>>51)==(op==0xb12U?0x997U:0xb97U) &&
+                        (word&255)==6 && ((word>>8)&3)==2 && ((word>>10)&3)==3 &&
+                        ((word>>13)&1)==sign && ((word>>39)&3)==round &&
+                        ((word>>20)&(op==0xb12U?0x3fffU:255U))==expected,
+                        "I2F64 retains signedness, pair, rounding, and F32 destination");
+                if(op==0xb12U)
+                    Require(((word>>34)&31)==((bits>>22)&31),"I2F64 CBUF binding retained");
+            }
+        }
+    }
+    const Instruction game_i2f{{0x00067b12U,0x00400000U,0x00309000U,0x000e3000U}};
+    const auto game_i2f_out=Bridge(game_i2f);
+    Require(game_i2f_out.Ready() &&
+            game_i2f_out.maxwell_instructions[game_i2f_out.source_instruction_offsets[0]] ==
+                (0x4cb8000000000000ULL | (7ULL<<16) | (1ULL<<34) | (2ULL<<39) | 0xe06ULL),
+            "observed movie-upscaler I2F.F32.U64.RP exact CBUF lowering");
+    auto invalid_i2f=game_i2f;
+    invalid_i2f.words[1]|=4U<<6;
+    Require(!Bridge(invalid_i2f).Ready(),"I2F64 refuses unaligned CBUF pair");
+    invalid_i2f=game_i2f;
+    invalid_i2f.words[1]=18U<<22;
+    Require(!Bridge(invalid_i2f).Ready(),"I2F64 refuses invalid CBUF bank");
+    invalid_i2f=game_i2f;
+    invalid_i2f.words[0]=(invalid_i2f.words[0]&~0xfffU)|0x912U;
+    Require(!Bridge(invalid_i2f).Ready(),"I2F64 refuses unknown immediate semantics");
+    invalid_i2f=game_i2f;
+    invalid_i2f.words[0]=(invalid_i2f.words[0]&~0xfffU)|0xd12U;
+    invalid_i2f.words[1]=63U;
+    Require(!Bridge(invalid_i2f).Ready(),"I2F64 refuses a uniform pair crossing URZ");
+    invalid_i2f.words[1]=3U;
+    Require(!Bridge(invalid_i2f).Ready(),"I2F64 refuses unaligned UR pair");
+    invalid_i2f.words[1]=4U;
+    invalid_i2f.words[0]=(invalid_i2f.words[0]&~0x00ff0000U)|(220U<<16);
+    Require(!Bridge(invalid_i2f).Ready(),"I2F64 protects both uniform words from a GPR alias");
+
     // The canonical F2F.F16.F32 conversion shares the original Maxwell
     // F2F opcode for GPR, 32-bit literal, direct CBUF, and uniform source.
     for (const u32 bits : {0U,0x3f800000U,0xbf800000U,0x7fc00001U}) {

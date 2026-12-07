@@ -46,6 +46,21 @@ clear_after = "    texture_cache.UpdateRenderTargets(true, layer_count);\n"
 assert baseline.count(clear_before) == 1
 baseline = baseline.replace(clear_before, clear_after, 1)
 
+# The accelerated DMA owner rejects non-representable transfers before
+# cache mutation. Replay this reviewed delta in both source copies; only
+# the normal owner is selected by CMake.
+dma_edits = (
+    ("#include <array>\n#include <bitset>",
+     "#include <array>\n#include <limits>\n#include <bitset>"),
+    ("const Tegra::DMA::ImageOperand& image_operand) {\n    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};",
+     "const Tegra::DMA::ImageOperand& image_operand) {\n    // The buffer cache accepts u32 sizes, and GL transfer lengths are signed.\n    // Reject an unrepresentable copy before touching cache state; the DMA\n    // engine retains its bounded software fallback.\n    if (!buffer_operand.FitsByteSize((std::numeric_limits<GLsizei>::max)())) {\n        return false;\n    }\n    const u32 buffer_size = static_cast<u32>(buffer_operand.SizeBytes());\n    std::scoped_lock lock{buffer_cache.mutex, texture_cache.mutex};"),
+    ("    const u32 buffer_size = static_cast<u32>(buffer_operand.pitch * buffer_operand.height);\n",
+     ""),
+)
+for before, after in dma_edits:
+    assert baseline.count(before) == 1, "pinned OpenGL DMA owner moved"
+    baseline = baseline.replace(before, after, 1)
+
 assert (maintained / "gl_rasterizer.cpp").read_text() == baseline
 dev = "#include \"dev_render_passes.inc\"\n#include \"performance.h\"\n" + baseline
 assert dev.count("        static unsigned traced_draws{};") == 1

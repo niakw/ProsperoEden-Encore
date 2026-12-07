@@ -70,6 +70,10 @@ for before, after in (
 ):
     assert baseline.count(before) == 1, "pinned OpenGL inline/indirect owner moved"
     baseline = baseline.replace(before, after, 1)
+dma_acquire = "        buffer_cache.ObtainBuffer(buffer_operand.address, buffer_size, sync_info, post_op);"
+dma_guard = "\n    // The fallback buffer may have a valid backend handle but no guest storage.\n    if (!buffer || buffer_size == 0 || buffer->SizeBytes() < buffer_size ||\n        offset > buffer->SizeBytes() - buffer_size || buffer->Handle() == 0) {\n        return false;\n    }"
+assert baseline.count(dma_acquire) == 1
+baseline = baseline.replace(dma_acquire, dma_acquire + dma_guard, 1)
 assert (maintained / "gl_rasterizer.cpp").read_text() == baseline
 dev = "#include \"dev_render_passes.inc\"\n#include \"performance.h\"\n" + baseline
 assert dev.count("        static unsigned traced_draws{};") == 1

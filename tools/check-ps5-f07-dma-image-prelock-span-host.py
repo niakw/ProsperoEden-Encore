@@ -160,8 +160,8 @@ int main(){
 dma_method = source[source.index(needle):source.index("\nbool AccelerateDMA::ImageToBuffer(",source.index(needle))]
 dma_mirror = variant[variant.index(needle):variant.index("\nbool AccelerateDMA::ImageToBuffer(",variant.index(needle))]
 assert dma_method == dma_mirror.replace(lock_anchor,lock_anchor+fragment_guard)
-assert dma_method.count("if (!buffer || buffer->Handle() == VK_NULL_HANDLE)") == 1
-assert dma_method.index("if (!buffer || buffer->Handle() == VK_NULL_HANDLE)") < dma_method.index("texture_cache.DmaBufferImageCopy(")
+assert dma_method.count("if (!buffer || buffer_size == 0 || buffer->SizeBytes() < buffer_size ||") == 1
+assert dma_method.index("if (!buffer || buffer_size == 0 || buffer->SizeBytes() < buffer_size ||") < dma_method.index("texture_cache.DmaBufferImageCopy(")
 assert "F07 DMA image reject null Vulkan handles" in gen
 compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")
 assert compiler
@@ -188,7 +188,7 @@ def extract_guard(src):
     return src[src.index(first,begin):src.index(last,begin)]
 guard_code=extract_guard(source)
 assert guard_code==extract_guard(variant)
-assert guard_code.count("if (!buffer || buffer->Handle() == VK_NULL_HANDLE)") == 1
+assert guard_code.count("if (!buffer || buffer_size == 0 || buffer->SizeBytes() < buffer_size ||") == 1
 cpp_guard=r"""
 #include <cassert>
 #include <cstdint>
@@ -201,19 +201,22 @@ namespace VideoCommon {
 enum class ObtainBufferSynchronize { FullSynchronize };
 enum class ObtainBufferOperation { DoNothing, MarkAsWritten };
 }
-struct Buffer {int handle{9};int Handle()const{return handle;}};
+struct Buffer {int handle{9};u64 size{48};int Handle()const{return handle;} u64 SizeBytes()const{return size;}};
 struct BufferCache {
     Buffer* active{};
+    u32 offset{};
     std::pair<Buffer*,u32> ObtainBuffer(u64,u32,
         VideoCommon::ObtainBufferSynchronize,VideoCommon::ObtainBufferOperation){
-        return {active,0};
+        return {active,offset};
     }
 };
 struct Driver {
     Buffer stored{};
     BufferCache buffer_cache{};
-    template<bool IS_IMAGE_UPLOAD> bool Check(bool present,int handle) {
+    template<bool IS_IMAGE_UPLOAD> bool Check(bool present,int handle,u64 size,u32 offset) {
         stored.handle=handle;
+        stored.size=size;
+        buffer_cache.offset=offset;
         buffer_cache.active=present?&stored:nullptr;
         struct Operand {u64 address{};} buffer_operand{12};
         const u32 buffer_size=48;
@@ -224,15 +227,17 @@ struct Driver {
 };
 int main(){
     for (bool upload:{true,false}) {
-        const auto check=[&](bool present,int handle){
+        const auto check=[&](bool present,int handle,u64 size=48,u32 offset=0){
             Driver driver;
-            return upload?driver.Check<true>(present,handle):
-                          driver.Check<false>(present,handle);
+            return upload?driver.Check<true>(present,handle,size,offset):
+                          driver.Check<false>(present,handle,size,offset);
         };
-#ifdef PS5_NATIVE
         assert(!check(false,9));
         assert(!check(true,VK_NULL_HANDLE));
-#endif
+        assert(!check(true,9,0));
+        assert(!check(true,9,47));
+        assert(!check(true,9,48,1));
+        assert(check(true,9,64,16));
         assert(check(true,9));
     }
 }

@@ -62,6 +62,7 @@ struct Buffer {
     DAddr cpu_addr{};
     u64 bytes{};
     u64 SizeBytes() const { return bytes; }
+    DAddr CpuAddr() const { return cpu_addr; }
     u32 Offset(DAddr addr) const { return static_cast<u32>(addr - cpu_addr); }
 ''' + bounds_method + r'''
     bool IsSparseCompatible() const { return true; }
@@ -209,6 +210,22 @@ int main() {
         assert(owner == &b.slot_buffers[0] && offset == 0);
     }
     assert(b.uploads == 0 && b.writes == 0 && b.discards == 0 && b.gpu_modified_ranges.subtractions == 0);
+    for (auto op : {ObtainBufferOperation::MarkAsWritten, ObtainBufferOperation::DiscardWrite}) {
+        auto invalid = b.ObtainCPUBuffer(0x20100, 32, ObtainBufferSynchronize::FullSynchronize, op);
+        assert(invalid.first == &b.slot_buffers[0] && invalid.second == 0);
+        auto empty = b.ObtainCPUBuffer(0x10020, 0, ObtainBufferSynchronize::FullSynchronize, op);
+        assert(empty.first == &b.slot_buffers[0] && empty.second == 0);
+    }
+    // A real allocation may cover a physical address whose relative offset
+    // is not yet representable by the public u32 consumer ABI.
+    b.slot_buffers[1].bytes = (u64{1} << 32) + 4096;
+    const DAddr far = 0x10000 + (u64{1} << 32);
+    b.page_table[far >> b.CACHING_PAGEBITS] = 1;
+    auto wide_offset = b.ObtainCPUBuffer(far, 32, ObtainBufferSynchronize::FullSynchronize,
+                                         ObtainBufferOperation::MarkAsWritten);
+    assert(wide_offset.first == &b.slot_buffers[0] && wide_offset.second == 0);
+    assert(b.uploads == 0 && b.writes == 0 && b.discards == 0 && b.gpu_modified_ranges.subtractions == 0);
+    b.slot_buffers[1].bytes = 4096;
     auto [owner, offset] = b.ObtainCPUBuffer(0x10020, 32, ObtainBufferSynchronize::FullSynchronize,
                                             ObtainBufferOperation::MarkAsWritten);
     assert(owner == &b.slot_buffers[1] && offset == 32);

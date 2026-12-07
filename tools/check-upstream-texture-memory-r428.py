@@ -220,3 +220,53 @@ with tempfile.TemporaryDirectory(prefix="eden-r428-decode-") as directory:
     subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(binary)], check=True, timeout=90)
     subprocess.run([str(binary)], check=True, timeout=90)
 print("R428 PASS: actual CPU ASTC dispatch addressing and preflight; block decoder/worker substituted")
+
+# The pooled Vulkan allocation and cache lookup must use the same wide level.
+stage = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp").read_text()
+assert "GetCache(usage)[CheckedStagingLevel(size)]" in stage
+assert "const u32 log2_size = CheckedStagingLevel(size);" in stage
+assert ".size = VkDeviceSize{1} << log2_size," in stage
+assert "GetCache(usage)[log2_size].entries.emplace_back" in stage
+assert "Common::Log2Ceil<u32>(u32(size))" not in stage
+start = stage.index("constexpr u32 CheckedStagingLevel(")
+helper = stage[start:stage.index("\n}", start)+2]
+stage_cpp = r"""
+#include <bit>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <new>
+using std::size_t;
+using u32 = std::uint32_t;
+using VkDeviceSize = std::uint64_t;
+__HELPER__
+static_assert(CheckedStagingLevel(1)==0);
+static_assert(CheckedStagingLevel(2)==1);
+static_assert(CheckedStagingLevel(3)==2);
+static_assert(CheckedStagingLevel(size_t{1}<<32)==32);
+static_assert(CheckedStagingLevel((size_t{1}<<32)+1)==33);
+static_assert(CheckedStagingLevel(size_t{1}<<63)==63);
+int main() {
+    for (u32 n=1;n<63;++n) {
+        const size_t p=size_t{1}<<n;
+        assert(CheckedStagingLevel(p)==n);
+        assert(CheckedStagingLevel(p+1)==n+1);
+        assert(CheckedStagingLevel(p-1)==(n==1?0:n));
+    }
+    for (size_t size : {size_t{0}, (size_t{1}<<63)+1, std::numeric_limits<size_t>::max()}) {
+        bool rejected=false;
+        try { (void)CheckedStagingLevel(size); }
+        catch (const std::bad_alloc&) { rejected=true; }
+        assert(rejected);
+    }
+}
+"""
+stage_cpp = stage_cpp.replace("#include <new>", "#include <new>\n#include <initializer_list>")
+with tempfile.TemporaryDirectory(prefix="eden-r428-stage-") as directory:
+    src = Path(directory) / "stage.cpp"
+    binary = Path(directory) / "stage"
+    src.write_text(stage_cpp.replace("__HELPER__", helper))
+    subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(binary)], check=True, timeout=90)
+    subprocess.run([str(binary)], check=True, timeout=90)
+print("R428 PASS: actual Vulkan staging level helper, power-of-two boundaries and rejection")

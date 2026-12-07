@@ -63,7 +63,13 @@ assert "auto& views = scratch.Views();" in configure
 assert "auto& samplers = scratch.Samplers();" in configure
 assert "views.reserve(num_image_elements);" in configure
 assert "samplers.reserve(num_textures);" in configure
-assert configure.index("ComputeDescriptorScratchLease scratch;") < configure.index("    const auto valid_handles{")
+# Invalid guest CBUF descriptors must be rejected before reserving
+# descriptor queue entries OR leasing scratch storage. The scratch lease
+# remains after admission, before the actual handle consumer.
+assert configure.index("    const auto valid_handles{") < configure.index(
+    "guest_descriptor_queue.Acquire")
+assert configure.index("guest_descriptor_queue.Acquire") < configure.index(
+    "ComputeDescriptorScratchLease scratch;")
 assert "    if (!valid_handles(info.texture_buffer_descriptors)" in configure
 assert "    const auto& qmd{kepler_compute.launch_description};" in configure
 assert "boost::container::small_vector<VideoCommon::ImageViewInOut, 64> views;" in configure

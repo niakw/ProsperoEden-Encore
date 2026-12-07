@@ -363,6 +363,18 @@ with tempfile.TemporaryDirectory(prefix="encore-gfx-bound-") as directory:
         print("NATIVE_GRAPHICS_SLOT_BOUNDS_PASS", opt)
 
 
+# The two GMMU translations must refer to the same physical aligned
+# descriptor prefix. Upstream's unchecked subtraction could wrap and bind an
+# unrelated host owner, especially across a remap inside the alignment.
+ssbo_owner = grab(current, "Binding BufferCache<P>::StorageBufferBinding(")
+assert "const u64 prefix_bytes = gpu_addr - aligned_gpu_addr;" in ssbo_owner
+assert "*aligned_device_addr > (std::numeric_limits<DAddr>::max)() - prefix_bytes" in ssbo_owner
+assert "*device_addr != *aligned_device_addr + prefix_bytes" in ssbo_owner
+assert ssbo_owner.index("if (!device_addr)") < ssbo_owner.index(
+    "const u64 prefix_bytes = gpu_addr - aligned_gpu_addr;")
+assert ssbo_owner.index("const u64 prefix_bytes = gpu_addr - aligned_gpu_addr;") < ssbo_owner.index(
+    "u64 binding_size = aligned_size;")
+
 # Compile the actual SSBO extent method, independent of the slot-index mock.
 ssbo = r"""
 #include <algorithm>
@@ -413,6 +425,11 @@ int main(){
     m.actual=0x20020;m.aligned.reset();assert(get(true).size==0&&get(false).size==0);
     m.aligned=0x20000;m.actual=~u64{0}-100;assert(get(false).size==0);
     m.actual=0x1000;assert(get(false).size==0);
+    // A translated aligned pointer near UINT64_MAX cannot add the
+    // alignment prefix without overflowing physical address space.
+    m.actual=0x20020;m.aligned=~u64{0}-16;
+    assert(get(true).size==0&&get(false).size==0);
+    m.aligned=0x20000;
     m.actual=0x20020;m.layout=0;assert(get(true).size==0&&get(false).size==0);
     m.layout=128_MiB;m.gpu=0;assert(get(true).size==0&&get(false).size==0);
 }

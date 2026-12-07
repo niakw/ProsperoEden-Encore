@@ -1011,3 +1011,6 @@ Vendor `13e698d2d51b74826742e2a18e12178b08949fdd`. Comparaison Lichii `9be47e58`
 
 
 07/12 — **MME READ / index de registre Maxwell (NS1/NS2)** : vendor `f5061cc51921c249bbaac887c3aca7fedfb9b049`. `MacroInterpreterImpl::Step` arrête la macro avant `GetRegisterValue` pour tout index >= `Regs::NUM_REGS` ; `MacroJITx64Impl::Compile_Read` émet désormais une comparaison inconditionnelle avant la lecture `reg_array[RESULT]`, même avec `optimizer.enable_asserts=false`. L'assertion de diagnostic en mode debug est conservée. Le témoin C++ source-extrait vérifie la limite exclusive `0xE00` et les index invalides ; validation JIT/console toujours ouverte.
+
+
+07/12 — **P0 SSBO alignement/GMMU discontinu (CI)** : vendor `323548a85fa008649702ad4dc98ac9d87bcc7fc4`. Échec avéré de `Encore core fast gate`, job `47870055609`, témoin `check-native-graphics-buffer-slot-bounds-host.py` / `ssbo.cpp:114` : une translation GPU réelle désalignée peut pointer vers une adresse physique incompatible avec la translation alignée. `StorageBufferBinding` vérifie maintenant `aligned_cpu + (gpu - aligned_gpu) == cpu` avec addition bornée avant toute publication `Binding`. La CI ne doit plus accepter un mauvais buffer ou un wrap physique. Témoin C++ source-extrait enrichi pour remap, incohérence et overflow, test hôte à mesurer ; pas de console PS5 exécutée.

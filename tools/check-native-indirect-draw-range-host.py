@@ -133,3 +133,66 @@ with tempfile.TemporaryDirectory(prefix="encore-indirect-range-") as tmp:
                         str(binary)], check=True, timeout=45)
         subprocess.run([str(binary)], check=True, timeout=20)
         print("NATIVE_INDIRECT_DRAW_RANGE_PASS", opt)
+
+
+# Exercise the exact MME admission arithmetic in the active shared macro owner.
+macro = (root / "vendor/encore-active/eden/src/video_core/macro.cpp").read_text()
+hle_start = macro.index("        const u64 stride = (u64{5} + padding)")
+hle_end = macro.index("        const u32 estimate", hle_start)
+hle = macro[hle_start:hle_end]
+fallback_start = macro.index("    const u64 indirect_words = u64{5} + padding;")
+fallback_end = macro.index("    for (std::size_t index = first_draw;", fallback_start)
+fallback = macro[fallback_start:fallback_end]
+macro_cpp = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <span>
+using u32=std::uint32_t;
+using u64=std::uint64_t;
+bool AdmitHLE(u32 start_indirect, u32 end_indirect, u32 padding) {
+    if (start_indirect >= end_indirect) return false;
+INJECT_HLE
+    return true;
+}
+bool AdmitFallback(u32 start_indirect, u32 end_indirect, u32 padding,
+                   std::size_t max_draws, std::span<const u32> parameters) {
+    if (start_indirect >= end_indirect) return false;
+INJECT_FALLBACK
+    return true;
+}
+int main() {
+    constexpr u32 max = std::numeric_limits<u32>::max();
+    assert(AdmitHLE(0,1,0));
+    assert(AdmitHLE(1,2,7));
+    assert(!AdmitHLE(0,1,max));
+    assert(!AdmitHLE(0,1,max/4));
+    assert(AdmitHLE(0,1,max/4-5));
+    assert(!AdmitHLE(0,max,0));
+    assert(!AdmitHLE(1,1,0));
+    std::array<u32,10> one{};
+    std::array<u32,18> two{};
+    assert(AdmitFallback(0,1,0,1,one));
+    assert(AdmitFallback(0,2,3,2,two));
+    assert(!AdmitFallback(0,2,3,2,one));
+    assert(!AdmitFallback(0,1,0,1,std::span<const u32>{one}.first(9)));
+    assert(!AdmitFallback(0,1,0,0,one));
+    assert(!AdmitFallback(max-1,max,max,1,two));
+    assert(!AdmitFallback(1,2,max,1,two));
+}
+""".replace("INJECT_HLE", hle.replace("return;", "return false;")).replace(
+    "INJECT_FALLBACK", fallback.replace("return;", "return false;"))
+with tempfile.TemporaryDirectory(prefix="encore-mme-indirect-range-") as tmp:
+    source = Path(tmp) / "mme.cpp"
+    source.write_text(macro_cpp)
+    for opt in ("-O0", "-O2"):
+        binary = Path(tmp) / ("mme" + opt)
+        subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra",
+                        "-Werror", "-fsanitize=undefined",
+                        "-fno-sanitize-recover=all", str(source), "-o",
+                        str(binary)], check=True, timeout=45)
+        subprocess.run([str(binary)], check=True, timeout=20)
+        print("MME_INDIRECT_DRAW_RANGE_PASS", opt)

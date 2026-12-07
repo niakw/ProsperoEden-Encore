@@ -140,6 +140,7 @@ macro = (root / "vendor/encore-active/eden/src/video_core/macro.cpp").read_text(
 hle_start = macro.index("        const u64 stride = (u64{5} + padding)")
 hle_end = macro.index("        const u32 estimate", hle_start)
 hle = macro[hle_start:hle_end]
+assert "params.buffer_size = buffer_size;" in macro[hle_end:macro.index("void HLE_MultiDrawIndexedIndirectCount::Fallback", hle_end)]
 fallback_start = macro.index("    const u64 indirect_words = u64{5} + padding;")
 fallback_end = macro.index("    for (std::size_t index = first_draw;", fallback_start)
 fallback = macro[fallback_start:fallback_end]
@@ -153,9 +154,10 @@ macro_cpp = r"""
 #include <span>
 using u32=std::uint32_t;
 using u64=std::uint64_t;
-bool AdmitHLE(u32 start_indirect, u32 end_indirect, u32 padding) {
+bool AdmitHLE(u32 start_indirect, u32 end_indirect, u32 padding, u64* mapped_bytes = nullptr) {
     if (start_indirect >= end_indirect) return false;
 INJECT_HLE
+    if (mapped_bytes) *mapped_bytes = buffer_size;
     return true;
 }
 bool AdmitFallback(u32 start_indirect, u32 end_indirect, u32 padding,
@@ -173,6 +175,14 @@ int main() {
     assert(AdmitHLE(0,1,max/4-5));
     assert(!AdmitHLE(0,max,0));
     assert(!AdmitHLE(1,1,0));
+    // The final record requires its five words, not its trailing padding.
+    u64 mapped_bytes = 0;
+    assert(AdmitHLE(0,1,7,&mapped_bytes) && mapped_bytes == 20);
+    assert(AdmitHLE(0,2,7,&mapped_bytes) && mapped_bytes == 68);
+    assert(AdmitHLE(0,2,0,&mapped_bytes) && mapped_bytes == 40);
+    assert(AdmitHLE(0,1,max/4-5,&mapped_bytes) && mapped_bytes == 20);
+    assert(AdmitHLE(0,2,max/4-10,&mapped_bytes) && mapped_bytes == u64{max}-3);
+    assert(!AdmitHLE(0,2,max/4-9,&mapped_bytes));
     std::array<u32,10> one{};
     std::array<u32,18> two{};
     assert(AdmitFallback(0,1,0,1,one));

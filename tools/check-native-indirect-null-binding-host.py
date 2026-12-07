@@ -29,6 +29,11 @@ admission = method(cache, "bool BufferCache<P>::UpdateGraphicsBuffers(bool is_in
 assert admission.index("while (channel_state->has_deleted_buffers)") < admission.index("GetDrawIndirectBuffer()") < admission.index("if (span_admission_failed)")
 assert "current_draw_indirect->include_count && !GetDrawIndirectCount().first" in admission
 assert all("NULL_BUFFER_ID || binding.size == 0" in sec for sec in sections)
+assert all("!buffer->Handle()" in sec for sec in sections)
+assert all("buffer->IsFallback()" in sec for sec in sections)
+assert all(sec.index("!buffer->Handle()") < sec.index("TouchBuffer") if
+           "TouchBuffer" in sec else sec.index("!buffer->Handle()") < sec.index("return {buffer, offset}")
+           for sec in sections)
 assert all("NULL_BUFFER_ID || binding.size == 0" not in method(legacy, name.replace("Buffer*, u64>", "Buffer*, u32>"))
            for name in names)
 draw = method(raster, "void RasterizerVulkan::DrawIndirect() {", "\nvoid RasterizerVulkan::DrawTexture()")
@@ -92,8 +97,10 @@ struct Indirect { bool include_count{}; };
 template <class P> struct BufferCache {
     struct Buffer {
         u64 base{100};
-        bool valid{true};
+        bool valid{true}, ready{true}, fallback{};
         unsigned marks{};
+        u64 Handle() const { return ready ? 17u : 0u; }
+        bool IsFallback() const { return fallback; }
         void MarkUsage(u64,u32 bytes) {assert(bytes);++marks;}
     };
     struct Slots : std::array<Buffer,3> {
@@ -175,9 +182,35 @@ int main() {
     assert(cache.GetDrawIndirectBuffer().first==nullptr);
     cache.BindHostDrawIndirectBuffers();
     assert(cache.syncs==5);
+    // Slot ownership and a non-null C++ pointer are insufficient: a driver
+    // allocation may have failed, or this may be the deliberate null buffer.
+    cache.slot_buffers[1].valid=true;
+    state.indirect_buffer_binding={112,64,1};
+    cache.slot_buffers[1].ready=false;
+    assert(cache.GetDrawIndirectBuffer().first==nullptr);
+    cache.BindHostDrawIndirectBuffers();
+    assert(cache.syncs==5 && cache.touches==5);
+    cache.slot_buffers[1].ready=true;
+    cache.slot_buffers[1].fallback=true;
+    assert(cache.GetDrawIndirectBuffer().first==nullptr);
+    cache.BindHostDrawIndirectBuffers();
+    assert(cache.syncs==5 && cache.touches==5);
+    cache.slot_buffers[1].fallback=false;
+    params.include_count=true;
+    state.count_buffer_binding={124,4,2};
+    cache.slot_buffers[2].ready=false;
+    assert(cache.GetDrawIndirectCount().first==nullptr);
+    cache.BindHostDrawIndirectBuffers();
+    assert(cache.syncs==6 && cache.touches==6); // command only
+    cache.slot_buffers[2].ready=true;
+    cache.slot_buffers[2].fallback=true;
+    assert(cache.GetDrawIndirectCount().first==nullptr);
+    cache.BindHostDrawIndirectBuffers();
+    assert(cache.syncs==7 && cache.touches==7); // command only
+    cache.slot_buffers[2].fallback=false;
     // Admission must fail before binding any geometry or storage resources.
     assert(!cache.UpdateGraphicsBuffers(false));
-    assert(cache.span_admission_failed && cache.syncs==5);
+    assert(cache.span_admission_failed && cache.syncs==7);
     for (bool dirty : cache.engine.dirty.flags) assert(dirty);
     cache.slot_buffers[1].valid=true;
     state.indirect_buffer_binding={112,64,1};
@@ -194,7 +227,7 @@ int main() {
     assert(cache.UpdateGraphicsBuffers(false));
     cache.current_draw_indirect=nullptr; state.indirect_buffer_binding={};
     assert(cache.UpdateGraphicsBuffers(false));
-    assert(cache.syncs==5);
+    assert(cache.syncs==7);
 }
 """
 compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")

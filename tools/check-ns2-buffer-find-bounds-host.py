@@ -31,6 +31,7 @@ obtain_method = active[obtain_begin:active.index("\ntemplate <class P>", obtain_
 def extract_method(marker):
     i = active.index(marker)
     return active[i:active.index("\ntemplate <class P>", i + len(marker))]
+obtain_gpu_method = extract_method("template <class P>\nstd::pair<typename P::Buffer*, u64> BufferCache<P>::ObtainBuffer(")
 inline_method = extract_method("template <class P>\nbool BufferCache<P>::InlineMemory(")
 inline_impl = extract_method("template <class P>\nbool BufferCache<P>::InlineMemoryImplementation(")
 cached_write = extract_method("template <class P>\nvoid BufferCache<P>::CachedWriteMemory(")
@@ -110,8 +111,12 @@ public:
     static constexpr bool USE_MEMORY_MAPS_FOR_UPLOADS = P::UseMaps;
     Runtime runtime;
     struct Mapping {
-        bool present{true};
+        bool present{true}, granular{true}, continuous{true};
+        unsigned translations{};
+        bool IsGranularRange(GPUVAddr, u32 n) { return present && n && granular; }
+        bool IsContinuousRange(GPUVAddr, u32 n) { return present && n && continuous; }
         std::optional<DAddr> GpuToCpuAddress(GPUVAddr a) {
+            ++translations;
             return present ? std::optional<DAddr>{a} : std::nullopt;
         }
     } mapping;
@@ -152,12 +157,13 @@ public:
     void SynchronizeBuffer(Buffer&, DAddr, u32) { ++uploads; }
     void MarkWrittenBuffer(BufferId, DAddr, u32) { ++writes; }
     void ClearDownload(DAddr, u32) { ++discards; }
+    std::pair<Buffer*, u64> ObtainBuffer(GPUVAddr, u32, ObtainBufferSynchronize, ObtainBufferOperation);
     std::pair<Buffer*, u64> ObtainCPUBuffer(DAddr, u32, ObtainBufferSynchronize, ObtainBufferOperation);
     void SynchronizeBufferWrites(Buffer&) { ++synchronizations; }
     BufferId CreateBuffer(DAddr, u64, bool) { ++creations; return 2; }
     BufferId FindBuffer(DAddr device_addr, u32 size, bool sparse_compatible);
 };
-''' + method + obtain_method + inline_method + inline_impl + cached_write + mark_method + r'''
+''' + method + obtain_gpu_method + obtain_method + inline_method + inline_impl + cached_write + mark_method + r'''
 template<class P> void TestInline() {
     BufferCache<P> b;
     b.page_table[1] = 1;
@@ -276,6 +282,39 @@ int main() {
     assert(b.writes == 1);
     assert(b.MarkObtainedBufferWritten(0x10020, 32, *owner, 32));
     assert(b.writes == 2 && b.uploads == 1 && b.discards == 1);
+    // A translated first page is not proof of a physical span. Exercise
+    // both actual single-owner acquisition and write publication methods.
+    BufferCache<Params> g;
+    g.page_table[1]=1;
+    g.slot_buffers[1].bytes=8192;
+    g.mapping.granular=false;
+    g.mapping.continuous=false;
+    for (auto op : {ObtainBufferOperation::DoNothing, ObtainBufferOperation::MarkAsWritten,
+                    ObtainBufferOperation::DiscardWrite}) {
+        auto rejected=g.ObtainBuffer(0x10ff0,32,ObtainBufferSynchronize::FullSynchronize,op);
+        assert(rejected.first==&g.slot_buffers[0] && rejected.second==0);
+    }
+    assert(!g.MarkObtainedBufferWritten(0x10ff0,32,g.slot_buffers[1],0xff0));
+    assert(g.mapping.translations==0 && g.creations==0 && g.uploads==0 && g.writes==0 &&
+           g.discards==0 && g.gpu_modified_ranges.subtractions==0);
+    g.mapping.continuous=true;
+    auto valid=g.ObtainBuffer(0x10ff0,32,ObtainBufferSynchronize::FullSynchronize,
+                              ObtainBufferOperation::DoNothing);
+    assert(valid.first==&g.slot_buffers[1] && valid.second==0xff0 && g.uploads==1);
+    assert(g.MarkObtainedBufferWritten(0x10ff0,32,*valid.first,valid.second));
+    g.mapping.continuous=false;
+    assert(!g.MarkObtainedBufferWritten(0x10ff0,32,*valid.first,valid.second));
+    assert(g.writes==1);
+    g.mapping.granular=true;
+    auto granular=g.ObtainBuffer(0x10020,32,ObtainBufferSynchronize::None,
+                                 ObtainBufferOperation::DoNothing);
+    assert(granular.first==&g.slot_buffers[1] && granular.second==32);
+    g.gpu_memory=nullptr;
+    auto missing=g.ObtainBuffer(0x10020,32,ObtainBufferSynchronize::FullSynchronize,
+                                ObtainBufferOperation::MarkAsWritten);
+    assert(missing.first==&g.slot_buffers[0] && missing.second==0);
+    assert(!g.MarkObtainedBufferWritten(0x10020,32,*granular.first,granular.second));
+    assert(g.writes==1 && g.uploads==1);
 }
 '''
 compiler = shutil.which("clang++") or shutil.which("c++") or shutil.which("g++")

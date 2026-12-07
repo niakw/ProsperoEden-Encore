@@ -628,3 +628,100 @@ with tempfile.TemporaryDirectory(prefix="encore-mme-reg-bounds-") as tmp:
                         str(source),"-o",str(exe)],check=True,timeout=45)
         subprocess.run([str(exe)],check=True,timeout=20)
         print("MME_REGISTER_READ_BOUND_PASS", opt)
+
+# The active indirect-draw Vulkan owners must publish CPU staging uploads to
+# DRAW_INDIRECT, not merely to shader stages. Replay the exact maintained
+# control-flow fragments with both native and portable pipeline owners.
+base = (root / "vendor/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h").read_text()
+member_begin = "    [[nodiscard]] bool HasDirectIndirectInput() const noexcept {"
+member_end = "    // Only direct owners need a shader/transfer-write -> indirect-read barrier."
+assert base.count(member_begin) == 1
+at = base.index(member_begin)
+direct_owner = base[at:base.index(member_end, at)]
+assert "current_draw_indirect" in direct_owner
+assert "indirect_buffer_binding.segment_count < 2" in direct_owner
+
+for pipeline_name in ("vk_graphics_pipeline_cost.cpp", "vk_graphics_pipeline.cpp"):
+    pipeline = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan" / pipeline_name).read_text()
+    upload_begin = "    const bool uploaded_direct_indirect ="
+    upload_end = "    if (buffer_cache.HasBufferAdmissionFailure())"
+    final_begin = "    if (uploaded_direct_indirect) {"
+    final_end = "    if (!buffer_cache.PrepareDrawIndirectGpuBuffer()) {"
+    assert pipeline.count(upload_begin) == pipeline.count(final_begin) == 1, pipeline_name
+    i = pipeline.index(upload_begin)
+    j = pipeline.index(upload_end, i)
+    k = pipeline.index(final_begin, j)
+    l = pipeline.index(final_end, k)
+    upload_fragment = pipeline[i:j]
+    final_fragment = pipeline[k:l]
+    assert upload_fragment.index("HasDirectIndirectInput()") < upload_fragment.index("runtime.PostCopyBarrier()")
+    assert upload_fragment.index("runtime.PostCopyBarrier()") < upload_fragment.index("any_buffer_uploaded = false")
+    assert "buffer_cache.runtime.BarrierBeforeIndirectRead();" in final_fragment
+    # Compile the exact maintained member and both boundary fragments.
+    ordering_cpp = r"""
+#include <cassert>
+#include <vector>
+struct Binding { unsigned segment_count{}; };
+struct State { Binding indirect_buffer_binding{}; };
+struct Draw {};
+struct Runtime {
+    std::vector<char> observed{};
+    void PostCopyBarrier() { observed.push_back('S'); }
+    void BarrierBeforeIndirectRead() { observed.push_back('I'); }
+};
+struct BufferCache {
+    Runtime runtime{};
+    bool any_buffer_uploaded{};
+    State* channel_state{};
+    Draw* current_draw_indirect{};
+DIRECT_MEMBER
+};
+struct Pipeline {
+    BufferCache buffer_cache{};
+    void Configure() {
+UPLOAD_FRAGMENT
+FINAL_FRAGMENT
+    }
+};
+int main() {
+    State state{};
+    Draw draw{};
+    Pipeline p{};
+    p.buffer_cache.channel_state=&state;
+    p.buffer_cache.any_buffer_uploaded=true;
+    p.buffer_cache.current_draw_indirect=&draw;
+    p.Configure();
+    assert((p.buffer_cache.runtime.observed==std::vector<char>{'S','I'}));
+    assert(!p.buffer_cache.any_buffer_uploaded);
+    p.buffer_cache.runtime.observed.clear();
+    p.Configure();
+    assert(p.buffer_cache.runtime.observed.empty());
+    // Direct count/command uploads are present only when an indirect
+    // command is actually pending.
+    p.buffer_cache.current_draw_indirect=nullptr;
+    p.buffer_cache.any_buffer_uploaded=true;
+    p.Configure();
+    assert((p.buffer_cache.runtime.observed==std::vector<char>{'S'}));
+    p.buffer_cache.runtime.observed.clear();
+    p.buffer_cache.current_draw_indirect=&draw;
+    state.indirect_buffer_binding.segment_count=2;
+    p.buffer_cache.any_buffer_uploaded=true;
+    p.Configure();
+    assert((p.buffer_cache.runtime.observed==std::vector<char>{'S'}));
+    p.buffer_cache.runtime.observed.clear();
+    state.indirect_buffer_binding.segment_count=1;
+    p.buffer_cache.any_buffer_uploaded=true;
+    p.Configure();
+    assert((p.buffer_cache.runtime.observed==std::vector<char>{'S','I'}));
+}
+""".replace("DIRECT_MEMBER", direct_owner).replace("UPLOAD_FRAGMENT", upload_fragment).replace("FINAL_FRAGMENT", final_fragment)
+    with tempfile.TemporaryDirectory(prefix="encore-direct-indirect-upload-") as directory:
+        path = Path(directory) / "indirect_upload.cpp"
+        path.write_text(ordering_cpp)
+        for opt in ("-O0", "-O2"):
+            binary = Path(directory) / ("indirect-upload"+opt)
+            subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                            str(path), "-o", str(binary)], check=True, timeout=45)
+            subprocess.run([str(binary)], check=True, timeout=20)
+            print("DIRECT_INDIRECT_CPU_UPLOAD_BARRIER_PASS", pipeline_name, opt)

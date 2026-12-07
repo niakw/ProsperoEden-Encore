@@ -366,6 +366,9 @@ def normalize_for_historical_proof(source: str) -> tuple[str, bool]:
     The normalized output is only used by source-integrity comparison.
     It must NOT replace the compiled production vendor file.
     """
+    if git_blob(source) == "4f6f13318f27436a04964bcb98e8fee3b720db7e":
+        source = reverse_reviewed_source(source, [("        .max_per_stage_descriptor_samplers = device.GetMaxPerStageDescriptorSamplers(),\n        .max_per_stage_descriptor_storage_buffers = device.GetMaxPerStageDescriptorStorageBuffers(),", "        .max_per_stage_descriptor_samplers = device.GetMaxPerStageDescriptorSamplers(),")], "SSBO stage capacity")
+        assert git_blob(source) == "24da5e7f7a11828c177fff959ea72f3dbe95dd6e"
     source = reverse_distinct_prewarm(source)
     current = git_blob(source)
     if current == "c92e3dbbf4de08030589d9776dded974accf11eb":

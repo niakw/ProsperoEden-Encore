@@ -70,6 +70,7 @@ def historical_blob(path, replacements):
     return hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
 
 assert historical_blob(active, (
+    (b"    const size_t limit = host_info.StorageBufferLimit(static_cast<u32>(Info::MAX_SSBOS));", b"    size_t limit = Info::MAX_SSBOS;\n    if (host_info.max_descriptor_set_storage_buffers != 0) {\n        limit = (std::min)(limit, static_cast<size_t>(host_info.max_descriptor_set_storage_buffers));\n    }"),
     (b"    // A value returned by a global memory operation can name a different\n    // storage buffer. Do not select the descriptor used to read that value.\n    // The resolver is applied to the root and every operand, before the\n    // shared exhausted-subgraph cache, in both bias domains.\n    const auto stop_at_memory = [](IR::Value operand) {\n        if (!operand.IsImmediate() && IsGlobalMemory(*operand.InstRecursive())) {\n            return IR::Value{};\n        }\n        return operand;\n    };\n    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory);",
      b"    return BreadthFirstSearchPruned(value, pred, exhausted);"),
     (b"    const IR::Value value{&*block.PrependNewInst(it, new_opcode, {storage_index, offset},\n"

@@ -1697,6 +1697,44 @@ static void VerifyNativeFormattedSurface(const std::string& prefix) {
 }
 
 // Exercise the real late IR budget pass on multiple reflected programs.
+static void VerifyFinalStorageBudget() {
+    using namespace Shader;
+    IR::Program first{}, second{};
+    first.stage = Stage::VertexB;
+    second.stage = Stage::Fragment;
+    first.info.storage_buffers_descriptors.push_back({0, 0, 2, false});
+    second.info.storage_buffers_descriptors.push_back({0, 0, 1, false});
+    HostTranslateInfo host{};
+    host.max_per_stage_descriptor_storage_buffers = 2;
+    host.max_descriptor_set_storage_buffers = 3;
+    const std::array programs{&first, &second};
+    const auto check = [&](u32 a, u32 b, bool expected) {
+        first.info.storage_buffers_descriptors[0].count = a;
+        second.info.storage_buffers_descriptors[0].count = b;
+        bool accepted = true;
+        try {
+            Optimization::LimitPipelineSampledTextureArrays(programs, host);
+        } catch (const std::exception&) {
+            accepted = false;
+        }
+        Require(accepted == expected, "fixed SSBO stage/set capacity mismatch");
+        Require(first.info.storage_buffers_descriptors[0].count == a &&
+                second.info.storage_buffers_descriptors[0].count == b,
+                "fixed SSBO descriptors must never be truncated");
+    };
+    check(2, 1, true);
+    check(3, 1, false);
+    check(2, 2, false);
+    check(0, 1, false);
+    host.max_per_stage_descriptor_storage_buffers = 0;
+    host.max_descriptor_set_storage_buffers = 0;
+    check(2, 2, true);
+    Require(host.StorageBufferLimit(8) == 8, "default host SSBO capacity changed");
+    host.max_descriptor_set_storage_buffers = 2;
+    Require(host.StorageBufferLimit(8) == 2, "set capacity must limit reflection");
+    std::puts("REAL_FINAL_STORAGE_BUDGET_IR_PASS");
+}
+
 static void VerifyFinalSampledBudget(const std::string& prefix) {
     using namespace Shader;
     using IR::Opcode;
@@ -4244,6 +4282,7 @@ int main(int argc,char** argv) {
     VerifyNativeTexelSsboSpirv(argv[1]);
     VerifyNativeByteAddressedStore(argv[1]);
     VerifyNativeFormattedSurface(argv[1]);
+    VerifyFinalStorageBudget();
     VerifyFinalSampledBudget(argv[1]);
     VerifyRealTransformFeedbackSpirv(argv[1]);
     VerifyRealTessPatchSpirv(argv[1]);

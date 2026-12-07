@@ -188,14 +188,25 @@ cost_config=src[src.index("bool GraphicsPipeline::ConfigureImpl(bool is_indexed)
 portable_config=portable[portable.index("bool GraphicsPipeline::ConfigureImpl(bool is_indexed)"):
                          portable.index("bool GraphicsPipeline::ConfigureDraw(")]
 assert "P0 reject invalid guest graphics CBUF handle tables" in oracle
+# Verify neither configured draw path tries to validate stale stage-local CBUF data.
+for source_owner in (src, portable):
+    configure_draw = source_owner[source_owner.index("bool GraphicsPipeline::ConfigureDraw("):]
+    assert "mapped_handle_span(" not in configure_draw
 cbuf_fixture=r"""
 #include <array>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 using u32=std::uint32_t;
 using u64=std::uint64_t;
+using GPUVAddr=u64;
+struct GpuMemory {
+    bool mapped{true};
+    bool IsGranularRange(GPUVAddr,u64) const { return mapped; }
+    bool IsFullyMappedRange(GPUVAddr,u64) const { return mapped; }
+};
 struct Shader {
     static constexpr u32 IMMEDIATE_HANDLE_CBUF_INDEX=0xfffe;
     static constexpr u32 ATTRIBUTE_HANDLE_CBUF_INDEX=0xffff;
@@ -222,8 +233,10 @@ struct Info {
     std::vector<Desc> image_descriptors;
 };
 struct Checker {
-    struct Cbuf { bool enabled{true}; };
+    struct Cbuf { bool enabled{true}; u64 size{u64{1} << 32}; GPUVAddr address{}; };
     std::array<Cbuf,18> cbufs{};
+    GpuMemory memory{};
+    GpuMemory* gpu_memory{&memory};
     bool Check(const Info& info) const {
 INJECT
         return true;
@@ -293,6 +306,16 @@ int main(){
     assert(!checker.Check(info)); // 64-bit multiplication rejects overflow
     info.texture_descriptors[0].count=1;
     assert(checker.Check(info));
+    checker.memory.mapped=false;
+    assert(!checker.Check(info));
+    checker.memory.mapped=true;
+    checker.cbufs[0].size=3;
+    assert(!checker.Check(info));
+    checker.cbufs[0].size=u64{1} << 32;
+    checker.cbufs[0].address=(std::numeric_limits<GPUVAddr>::max)()-3;
+    assert(!checker.Check(info));
+    checker.cbufs[0].address=0;
+    assert(checker.Check(info));
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-graphics-cbuf-admit-") as directory:
@@ -300,15 +323,23 @@ with tempfile.TemporaryDirectory(prefix="encore-graphics-cbuf-admit-") as direct
         ("native-cost",cost_config,["-DNATIVE_COST"]),
         ("desktop",portable_config,[]),
     ):
-        begin=owner.index("        const auto valid_handles{")
+        begin=owner.index("    const auto mapped_handle_span =")
         end=owner.index("        const auto read_handle{",begin)
         actual=owner[begin:end]
+        assert actual.count("const auto mapped_handle_span =") == 1
+        assert actual.count("const auto valid_handles{") == 1
+        assert actual.count("mapped_handle_span(desc.cbuf_index") == 1
+        assert actual.count("!mapped_handle_span(desc.secondary_cbuf_index") == 1
+        assert "IsGranularRange(begin, bytes)" in actual
+        assert "IsFullyMappedRange(begin, bytes)" in actual
         assert "desc.cbuf_index >= cbufs.size()" in actual
         assert "desc.secondary_cbuf_index >= cbufs.size()" in actual
         assert "desc.size_shift >= 32" in actual
         assert "last_index_offset > u64{~u32{0}} - desc.cbuf_offset" in actual
         assert "last_index_offset > u64{~u32{0}} - desc.secondary_cbuf_offset" in actual
         assert "desc.secondary_is_dynamic" in actual
+        assert owner.index("mapped_handle_span(desc.cbuf_index",begin) < owner.index(
+            "const auto read_handle{",begin)
         assert actual.index("desc.cbuf_index >= cbufs.size()") < owner.index(
             "ASSERT(cbufs[desc.cbuf_index].enabled)",begin)
         file=Path(directory)/(label+".cpp")

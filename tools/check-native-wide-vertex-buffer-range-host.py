@@ -33,6 +33,12 @@ assert "static_cast<u64>(~u32{0})" in body
 assert "if (size == 0)" in body
 assert "const u32 address_size = static_cast<u32>(gpu_addr_end - gpu_addr_begin)" in old
 assert "UpdateVertexBufferSlot(index, NULL_BINDING);" in body
+guard_sig="[[nodiscard]] constexpr bool IsValidVertexStreamEnd(GPUVAddr begin, u64 size) noexcept {"
+assert native.count(guard_sig)==1
+guard_begin=native.index(guard_sig)
+guard_end=native.index("\n}\n",guard_begin)+2
+vertex_guard=native[guard_begin:guard_end]
+assert "size <= (std::numeric_limits<GPUVAddr>::max)() - begin" in vertex_guard
 fixture=r"""
 #include <algorithm>
 #include <array>
@@ -86,8 +92,11 @@ struct NativeGpuChannelRegistry {
 struct Channel {std::array<Binding,2> vertex_buffers{};};
 struct Memory {
     bool mapped{true},inside{true};
+    bool granular{true},continuous{true};
     u64 max_bytes{2*1024*1024};
     u32 ranges{},lookups{};
+    bool IsGranularRange(GPUVAddr,u64) {return mapped && granular;}
+    bool IsContinuousRange(GPUVAddr,u64) {return mapped && continuous;}
     std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr) {
         ++lookups; if(!mapped)return std::nullopt;return DAddr{0x10000}+addr;
     }
@@ -206,8 +215,25 @@ int main() {
     regs.dirty.flags[0]=false;
     cache.UpdateVertexBuffer(0);
     assert(cache.finds==5);
+    // Mapped but discontinuous vertex spans must be clipped to the
+    // contiguous prefix before a host binding is published.
+    regs.native=false;
+    regs.dirty.flags[0]=true;
+    mem.granular=false; mem.continuous=false;
+    mem.max_bytes=1024;
+    set(0x2000,4096);
+    cache.UpdateVertexBuffer(0);
+    assert(channel.vertex_buffers[0].size==1024);
+    mem.max_bytes=0;
+    cache.UpdateVertexBuffer(0);
+    assert(channel.vertex_buffers[0].size==0);
 }
 """
+# Replay the real overflow predicate in the same fixture as UpdateVertexBuffer.
+fixture=fixture.replace(
+    "namespace Dirty { constexpr u32 VertexBuffer0=0; }",
+    vertex_guard+"\nnamespace Dirty { constexpr u32 VertexBuffer0=0; }",1)
+assert fixture.count(guard_sig)==1
 compiler=shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
 assert compiler
 with tempfile.TemporaryDirectory(prefix="encore-wide-vertex-range-") as d:

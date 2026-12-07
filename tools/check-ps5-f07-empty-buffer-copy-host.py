@@ -86,6 +86,22 @@ assert "vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, WRITE_BARRIER" in copy_
 assert "vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, WRITE_BARRIER" in post_body
 assert "Lichii #1245" in copy_body
 
+# Verify the actual portable TU, not the frozen reference or native overlay.
+portable=(ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_buffer_cache.cpp").read_text()
+for owner in (source, portable):
+    start=owner.index("void BufferCacheRuntime::CopyBuffer(")
+    end=owner.index("\nbool BufferCacheRuntime::BindMultiRangeStorageBuffer(",start)
+    transfer=owner[start:end]
+    for first,last in (("CopyBuffer(", "PreCopyBarrier("),
+                       ("PostCopyBarrier(", "ClearBuffer("),
+                       ("ClearBuffer(", None)):
+        begin=transfer.index("void BufferCacheRuntime::"+first)
+        stop=transfer.index("void BufferCacheRuntime::"+last,begin) if last else len(transfer)
+        body=transfer[begin:stop]
+        assert "VK_PIPELINE_STAGE_TRANSFER_BIT," in body
+        assert "vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER, 0, WRITE_BARRIER" in " ".join(body.split())
+    assert "can_reorder_upload && !barrier" in transfer
+
 cpp=r"""
 #include <cassert>
 #include <cstddef>

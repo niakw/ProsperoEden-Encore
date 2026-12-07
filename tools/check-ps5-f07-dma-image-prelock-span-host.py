@@ -189,6 +189,11 @@ def extract_guard(src):
 guard_code=extract_guard(source)
 assert guard_code==extract_guard(variant)
 assert guard_code.count("if (!buffer || buffer_size == 0 || buffer->SizeBytes() < buffer_size ||") == 1
+gate_begin = dma_method.index("        const u32 block_bytes = BytesPerBlock(")
+gate_end = dma_method.index("        texture_cache.DownloadImageIntoBuffer(", gate_begin)
+download_gate = dma_method[gate_begin:gate_end]
+assert download_gate == dma_mirror[dma_mirror.index("        const u32 block_bytes = BytesPerBlock("):dma_mirror.index("        texture_cache.DownloadImageIntoBuffer(")]
+assert "ObtainBufferOperation::MarkAsWritten" not in guard_code
 cpp_guard=r"""
 #include <cassert>
 #include <cstdint>
@@ -205,12 +210,23 @@ struct Buffer {int handle{9};u64 size{48};int Handle()const{return handle;} u64 
 struct BufferCache {
     Buffer* active{};
     u32 offset{};
+    unsigned writes{};
+    bool owner_valid{true};
     std::pair<Buffer*,u32> ObtainBuffer(u64,u32,
-        VideoCommon::ObtainBufferSynchronize,VideoCommon::ObtainBufferOperation){
+        VideoCommon::ObtainBufferSynchronize,VideoCommon::ObtainBufferOperation op){
+        assert(op == VideoCommon::ObtainBufferOperation::DoNothing);
         return {active,offset};
     }
+    bool MarkObtainedBufferWritten(u64,u32,const Buffer& expected,u32 o) {
+        assert(&expected == active && o == offset);
+        if (!owner_valid) return false;
+        ++writes;
+        return true;
+    }
 };
+u32 BytesPerBlock(u32 format) { return format; }
 struct Driver {
+    u32 block_bytes{4};
     Buffer stored{};
     BufferCache buffer_cache{};
     template<bool IS_IMAGE_UPLOAD> bool Check(bool present,int handle,u64 size,u32 offset) {
@@ -221,16 +237,26 @@ struct Driver {
         struct Operand {u64 address{};} buffer_operand{12};
         const u32 buffer_size=48;
 """ + guard_code + r"""
+        if constexpr (!IS_IMAGE_UPLOAD) {
+            struct Image { struct Info { u32 format; } info; } img{{block_bytes}};
+            const auto* image = &img;
+""" + download_gate + r"""
+        }
         (void)offset;
         return true;
     }
 };
 int main(){
     for (bool upload:{true,false}) {
-        const auto check=[&](bool present,int handle,u64 size=48,u32 offset=0){
+        const auto check=[&](bool present,int handle,u64 size=48,u32 offset=0,
+                             u32 block=4,bool owner_valid=true){
             Driver driver;
-            return upload?driver.Check<true>(present,handle,size,offset):
-                          driver.Check<false>(present,handle,size,offset);
+            driver.block_bytes=block;
+            driver.buffer_cache.owner_valid=owner_valid;
+            const bool ok=upload?driver.Check<true>(present,handle,size,offset):
+                                 driver.Check<false>(present,handle,size,offset);
+            assert(driver.buffer_cache.writes == unsigned(ok && !upload));
+            return ok;
         };
         assert(!check(false,9));
         assert(!check(true,VK_NULL_HANDLE));
@@ -239,6 +265,9 @@ int main(){
         assert(!check(true,9,48,1));
         assert(check(true,9,64,16));
         assert(check(true,9));
+        assert(check(true,9,64,2) == upload);
+        assert(check(true,9,64,16,0) == upload);
+        assert(check(true,9,64,16,4,false) == upload);
     }
 }
 """

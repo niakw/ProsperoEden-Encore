@@ -74,6 +74,12 @@ dma_acquire = "        buffer_cache.ObtainBuffer(buffer_operand.address, buffer_
 dma_guard = "\n    // The fallback buffer may have a valid backend handle but no guest storage.\n    if (!buffer || buffer_size == 0 || buffer->SizeBytes() < buffer_size ||\n        offset > buffer->SizeBytes() - buffer_size || buffer->Handle() == 0) {\n        return false;\n    }"
 assert baseline.count(dma_acquire) == 1
 baseline = baseline.replace(dma_acquire, dma_acquire + dma_guard, 1)
+for before, after in (
+    ("    const auto post_op = IS_IMAGE_UPLOAD ? VideoCommon::ObtainBufferOperation::DoNothing\n                                         : VideoCommon::ObtainBufferOperation::MarkAsWritten;", "    // Acquisition alone must not publish a GPU write: alignment and the\n    // backend handle still need to be accepted.\n    static constexpr auto post_op = VideoCommon::ObtainBufferOperation::DoNothing;"),
+    ("        if (offset % BytesPerBlock(image->info.format)) {\n            return false;\n        }\n        texture_cache.DownloadImageIntoBuffer(", "        const u32 block_bytes = BytesPerBlock(image->info.format);\n        if (block_bytes == 0 || offset % block_bytes != 0 ||\n            !buffer_cache.MarkObtainedBufferWritten(buffer_operand.address, buffer_size,\n                                                   *buffer, offset)) {\n            return false;\n        }\n        texture_cache.DownloadImageIntoBuffer("),
+):
+    assert baseline.count(before) == 1, "DMA write admission anchor moved"
+    baseline = baseline.replace(before, after, 1)
 assert (maintained / "gl_rasterizer.cpp").read_text() == baseline
 dev = "#include \"dev_render_passes.inc\"\n#include \"performance.h\"\n" + baseline
 assert dev.count("        static unsigned traced_draws{};") == 1

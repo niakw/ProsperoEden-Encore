@@ -20,6 +20,9 @@ for pattern in ("FindBuffer(*cpu_src_address, static_cast<u32>(amount), false)",
                 "FindBuffer(*cpu_dest_address, static_cast<u32>(amount), false)",
                 "SynchronizeBuffer(src_buffer, *cpu_src_address, static_cast<u32>(amount))"):
     assert pattern in rest
+assert rest.index("buffer_a == NULL_BUFFER_ID || buffer_b == NULL_BUFFER_ID") < rest.index("ClearDownload(*cpu_dest_address, amount)")
+assert rest.index("!src_buffer.IsInBounds(source, amount)") < rest.index("ClearDownload(*cpu_dest_address, amount)")
+assert rest.index("destination - dest_buffer.CpuAddr() > u64{~u32{0}}") < rest.index("ClearDownload(*cpu_dest_address, amount)")
 assert "*gpu_written_dest = tmp_intervals;" in rest
 assert "gpu_written_dest->clear();" in block
 wrap_begin="bool AccelerateDMA::BufferCopy(GPUVAddr src_address, GPUVAddr dest_address, u64 amount) {"

@@ -33,10 +33,17 @@ using u64 = std::uint64_t;
 using DAddr = u64;
 using GPUVAddr = u64;
 using BufferId = unsigned;
+constexpr BufferId NULL_BUFFER_ID = 0;
 namespace Common { u64 DivCeil(u64 n, u64 d) { return n / d + (n % d != 0); } }
 struct Buffer {
     DAddr base{};
     std::size_t size{}, marked{};
+    bool handle{true};
+    bool Handle() const { return handle; }
+    bool IsInBounds(DAddr address, u64 bytes) const {
+        return address >= base && address - base <= size &&
+               bytes <= size - (address - base);
+    }
     DAddr CpuAddr() { return base; }
     std::size_t SizeBytes() { return size; }
     u32 Offset(DAddr address) { assert(address >= base); return address - base; }
@@ -82,6 +89,7 @@ template <class P> struct BufferCache {
         }
     } runtime;
     unsigned downloads{}, finds{}, syncs{};
+    bool refuse_owner{}, short_owner{}, null_handle{};
     std::size_t download_size{};
     void ClearDownload(DAddr, std::size_t size) { ++downloads; download_size = size; }
     // DMA Clear calls the maintained BufferCache upload synchronization.
@@ -93,7 +101,11 @@ template <class P> struct BufferCache {
     }
     BufferId FindBuffer(DAddr address, u32 size, bool insert) {
         assert(!insert); ++finds;
-        slot_buffers[2] = Buffer{address, size, 0}; return 2;
+        if (refuse_owner) return NULL_BUFFER_ID;
+        const DAddr base = address & ~u64{3};
+        slot_buffers[2] = Buffer{base, short_owner ? 1 : size + (address - base), 0,
+                                 !null_handle};
+        return 2;
     }
     bool DMAClear(GPUVAddr, u64, u32);
     bool IsRegionRegistered(DAddr, std::size_t);
@@ -138,6 +150,16 @@ int main() {
     assert(!sparse.DMAClear(address, 8, pattern));
     assert(sparse.mapping.continuity_checks == 2);
     assert(!sparse.runtime.calls && !sparse.finds && !sparse.downloads && !sparse.syncs);
+    for (unsigned kind = 0; kind < 4; ++kind) {
+        BufferCache<int> rejected;
+        rejected.slot_buffers[1] = Buffer{0, 65536, 0}; rejected.page_table[0] = 1;
+        rejected.refuse_owner = kind == 0;
+        rejected.short_owner = kind == 1;
+        rejected.null_handle = kind == 2;
+        assert(!rejected.DMAClear(address + (kind == 3), 8, pattern));
+        assert(rejected.finds == 1 && !rejected.downloads && !rejected.syncs);
+        assert(!rejected.runtime.calls && !rejected.gpu_modified_ranges.calls);
+    }
     for (const auto invalid : std::array<u64, 4>{0, (u64{1} << 30),
                                                (u64{1} << 30) + 1, ~u64{0}}) {
         BufferCache<int> bounded;

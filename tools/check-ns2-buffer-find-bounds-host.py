@@ -34,6 +34,7 @@ def extract_method(marker):
 inline_method = extract_method("template <class P>\nbool BufferCache<P>::InlineMemory(")
 inline_impl = extract_method("template <class P>\nbool BufferCache<P>::InlineMemoryImplementation(")
 cached_write = extract_method("template <class P>\nvoid BufferCache<P>::CachedWriteMemory(")
+mark_method = extract_method("template <class P>\nbool BufferCache<P>::MarkObtainedBufferWritten(")
 fixture = r'''
 #include <cassert>
 #include <cstdint>
@@ -44,11 +45,13 @@ fixture = r'''
 #include <span>
 #include <cstring>
 #include <algorithm>
+#include <optional>
 using u8 = std::uint8_t;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using DAddr = u64;
 using VAddr = u64;
+using GPUVAddr = u64;
 using BufferId = unsigned;
 constexpr BufferId NULL_BUFFER_ID = 0;
 constexpr DAddr DEVICE_PAGESIZE = 4096;
@@ -66,6 +69,8 @@ struct Buffer {
     u32 Offset(DAddr addr) const { return static_cast<u32>(addr - cpu_addr); }
 ''' + bounds_method + r'''
     bool IsSparseCompatible() const { return true; }
+    bool handle{true};
+    bool Handle() const { return handle; }
     unsigned immediate_uploads{};
     u64 last_offset{};
     void ImmediateUpload(u64 offset, std::span<const u8> data) {
@@ -104,6 +109,14 @@ public:
     static constexpr u32 CACHING_PAGEBITS = 16;
     static constexpr bool USE_MEMORY_MAPS_FOR_UPLOADS = P::UseMaps;
     Runtime runtime;
+    struct Mapping {
+        bool present{true};
+        std::optional<DAddr> GpuToCpuAddress(GPUVAddr a) {
+            return present ? std::optional<DAddr>{a} : std::nullopt;
+        }
+    } mapping;
+    Mapping* gpu_memory = &mapping;
+    bool MarkObtainedBufferWritten(GPUVAddr, u32, const Buffer&, u32);
     Scratch tmp_buffer;
     struct DeviceMemory {
         unsigned reads{};
@@ -143,7 +156,7 @@ public:
     BufferId CreateBuffer(DAddr, u32, bool) { ++creations; return 2; }
     BufferId FindBuffer(DAddr device_addr, u32 size, bool sparse_compatible);
 };
-''' + method + obtain_method + inline_method + inline_impl + cached_write + r'''
+''' + method + obtain_method + inline_method + inline_impl + cached_write + mark_method + r'''
 template<class P> void TestInline() {
     BufferCache<P> b;
     b.page_table[1] = 1;
@@ -234,6 +247,20 @@ int main() {
                                      ObtainBufferOperation::DiscardWrite);
     assert(discard.first == owner && discard.second == offset);
     assert(b.discards == 1 && b.gpu_modified_ranges.subtractions == 1);
+    assert(!b.MarkObtainedBufferWritten(0x10020, 0, *owner, 32));
+    assert(!b.MarkObtainedBufferWritten(0x10020, 32, *owner, 31));
+    assert(!b.MarkObtainedBufferWritten(0x10020, 32, b.slot_buffers[2], 32));
+    assert(!b.MarkObtainedBufferWritten(limit, 32, *owner, 32));
+    assert(!b.MarkObtainedBufferWritten(0x10ff0, 32, *owner, 0xff0));
+    owner->handle = false;
+    assert(!b.MarkObtainedBufferWritten(0x10020, 32, *owner, 32));
+    owner->handle = true;
+    b.mapping.present = false;
+    assert(!b.MarkObtainedBufferWritten(0x10020, 32, *owner, 32));
+    b.mapping.present = true;
+    assert(b.writes == 1);
+    assert(b.MarkObtainedBufferWritten(0x10020, 32, *owner, 32));
+    assert(b.writes == 2 && b.uploads == 1 && b.discards == 1);
 }
 '''
 compiler = shutil.which("clang++") or shutil.which("c++") or shutil.which("g++")

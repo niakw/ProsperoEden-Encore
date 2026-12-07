@@ -135,6 +135,13 @@ if(PS5_NATIVE)
     target_include_directories(common BEFORE PUBLIC "${EDEN_MAINTAINED_BUFFER_HOTPATH}")
     target_include_directories(core BEFORE PRIVATE "${EDEN_MAINTAINED_BUFFER_HOTPATH}")
     target_include_directories(video_core BEFORE PRIVATE "${EDEN_MAINTAINED_BUFFER_HOTPATH}")
+    # The PS5 BufferCache must resolve the maintained GMMU virtual-range
+    # owner from this same header root, not the pinned baseline.
+    if(NOT EXISTS "${EDEN_MAINTAINED_BUFFER_HOTPATH}/video_core/buffer_cache/virtual_range_cache.h")
+        message(FATAL_ERROR "Missing native GMMU VirtualRangeCache owner")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${EDEN_MAINTAINED_BUFFER_HOTPATH}/video_core/buffer_cache/virtual_range_cache.h")
 endif()
 # Eglantine #462: PS5 Vulkan BufferCache::CanReorderUpload must see
 # every 64-byte bucket touched by a guest upload, even for sub-64-byte spans.

@@ -223,3 +223,131 @@ for signature, walk in (
     assert "size == 0 || gpu_addr >= address_space_size" in section
     assert "size > address_space_size - gpu_addr" in section
 print("P1_2_NATIVE_SPARSE_RANGE_SOURCE_PASS guards_before_unmap=1 guards_before_readwalk=1")
+
+
+# Compile the actual maintained VirtualRangeCache class, substituting only
+# unordered_map/small_vector infrastructure and GMMU lookups. The mapping,
+# invalidation, coalescing and overlap decisions are the shipping C++.
+virtual_owner=(ROOT/"vendor/encore-active/eden/src/video_core/buffer_cache/virtual_range_cache.h").read_text()
+assert 'target_include_directories(video_core BEFORE PRIVATE' in cmake
+assert 'vendor/encore-active/eden/src' in cmake
+virtual_start=virtual_owner.index("struct VirtualSegment {")
+virtual_end=virtual_owner.index("} // namespace VideoCommon",virtual_start)
+virtual_body=virtual_owner[virtual_start:virtual_end].replace(
+    "using VirtualSegments = boost::container::small_vector<VirtualSegment, 8>;",
+    "using VirtualSegments = std::vector<VirtualSegment>;",1)
+for required in (
+    "size > std::numeric_limits<GPUVAddr>::max() - gpu_addr",
+    "range_size > size - (expected - gpu_addr)",
+    "range_size > std::numeric_limits<DAddr>::max() - *device_addr",
+    "deferred_overflow = true;",
+    "unmap.gpu_addr - entry.gpu_addr < entry.size",
+    "entry.gpu_addr - unmap.gpu_addr < unmap.size",
+):
+    assert required in virtual_body, required
+
+virtual_unit=r"""
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+using u64=std::uint64_t;
+using u32=std::uint32_t;
+using GPUVAddr=u64;
+using DAddr=u64;
+namespace Common {
+template<class K,class V>using unordered_map=std::unordered_map<K,V>;
+}
+namespace Tegra {
+struct MemoryManager {
+    size_t asid{7};
+    std::vector<std::pair<GPUVAddr,size_t>> ranges{};
+    std::unordered_map<GPUVAddr,DAddr> mappings{};
+    unsigned walks{};
+    size_t GetID() const { return asid; }
+    std::vector<std::pair<GPUVAddr,size_t>> GetSubmappedRange(GPUVAddr,u32) {
+        ++walks; return ranges;
+    }
+    std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr) const {
+        auto it=mappings.find(addr);
+        return it==mappings.end()?std::nullopt:std::optional<DAddr>(it->second);
+    }
+};
+}
+namespace VideoCommon {
+@@OWNER@@
+}
+int main() {
+    Tegra::MemoryManager memory;
+    VideoCommon::VirtualRangeCache cache;
+    memory.ranges={{0x1000,64},{0x1040,64}};
+    memory.mappings[0x1000]=0x5000;
+    memory.mappings[0x1040]=0x7000;
+    auto read=[&](){return cache.Query(memory,0x1000,128);};
+    const auto* segments=read();
+    assert(segments && segments->size()==2);
+    assert((*segments)[0].device_addr==0x5000);
+    assert((*segments)[1].device_addr==0x7000);
+    assert(memory.walks==1);
+    assert(read()==segments && memory.walks==1);
+    cache.Unmap(memory.GetID(),0x8000,32);
+    assert(read()->size()==2 && memory.walks==1);
+    memory.mappings[0x1000]=0x9000;
+    cache.Unmap(memory.GetID(),0x1000,16);
+    segments=read();
+    assert(segments && segments->size()==2);
+    assert((*segments)[0].device_addr==0x9000 && memory.walks==2);
+    cache.Unmap(memory.GetID(),0x1000,64);
+    cache.Unmap(memory.GetID(),0x1040,64);
+    memory.mappings[0x1040]=0xa000;
+    segments=read();
+    assert(segments && (*segments)[1].device_addr==0xa000);
+    assert(memory.walks==3);
+    const auto before=memory.walks;
+    assert(!cache.Query(memory,std::numeric_limits<u64>::max()-7,16));
+    assert(!cache.Query(memory,0x1000,0));
+    assert(memory.walks==before);
+    memory.mappings[0x1000]=0xb000;
+    cache.Unmap(memory.GetID(),std::numeric_limits<u64>::max()-8,64);
+    assert(read()->at(0).device_addr==0xb000 && memory.walks==before+1);
+    cache.Unmap(memory.GetID(),0x1000,128);
+    memory.ranges={{0x1000,129}};
+    assert(read()->empty());
+    cache.Unmap(memory.GetID(),0x1000,128);
+    memory.ranges={{0x1000,128}};
+    memory.mappings[0x1000]=std::numeric_limits<u64>::max()-16;
+    assert(read()->empty());
+    cache.Unmap(memory.GetID(),0x1000,128);
+    memory.ranges={{0x1000,64},{0x1080,64}};
+    memory.mappings[0x1000]=0x5000;
+    memory.mappings[0x1080]=0x6000;
+    assert(read()->empty());
+    const GPUVAddr high=std::numeric_limits<u64>::max()-100;
+    memory.ranges={{high,64}};
+    memory.mappings[high]=0x7000;
+    segments=cache.Query(memory,high,64);
+    assert(segments && segments->size()==1);
+    const auto high_walk=memory.walks;
+    cache.Unmap(memory.GetID(),high+50,16);
+    memory.mappings[high]=0x7100;
+    assert(cache.Query(memory,high,64)->at(0).device_addr==0x7100);
+    assert(memory.walks==high_walk+1);
+}
+""".replace("@@OWNER@@",virtual_body)
+with tempfile.TemporaryDirectory(prefix="encore-virtual-gmmu-range-") as directory:
+    cpp=Path(directory)/"gmmu_virtual.cpp"
+    cpp.write_text(virtual_unit)
+    for compiler in compilers:
+        for opt in ("-O0","-O2"):
+            binary=Path(directory)/(Path(compiler).name+opt)
+            subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                            "-fsanitize=undefined","-fno-sanitize-recover=all",
+                            str(cpp),"-o",str(binary)],check=True,timeout=45)
+            subprocess.run([str(binary)],check=True,timeout=20)
+            print("NATIVE_VIRTUAL_GMMU_RANGE_PASS",Path(compiler).name,opt)

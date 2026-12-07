@@ -29,14 +29,15 @@ start = active.index(method_start)
 end = active.index(method_end, start)
 method = active[start:end]
 branch_start = "    if (indirect_address) {\n"
-branch_end = "    const std::array<u32, 3> max_dim{"
+branch_end = "\n    }\n    scheduler.RequestOutsideRenderPassOperationContext();"
+branch_stop = method.index(branch_end) + len("\n    }\n")
 direct_end = "    // Log compute dispatch"
-direct_chunk = method[method.index(branch_end):method.index(direct_end)]
+direct_chunk = method[branch_stop:method.index(direct_end)]
 assert direct_chunk.count("scheduler.Record(") == 1
 assert "Lichii #1246" in direct_chunk
 assert direct_chunk.index("cmdbuf.PipelineBarrier") < direct_chunk.index("if (!pipeline->IsBound()) {")
 assert method.count(branch_start) == method.count(branch_end) == 1
-chunk = method[method.index(branch_start):method.index(branch_end)]
+chunk = method[method.index(branch_start):branch_stop]
 assert chunk.count("buffer_cache.ObtainBuffer(*indirect_address, 12, sync_info, post_op)") == 1
 assert "ObtainBufferOperation::DoNothing" in chunk
 assert "ObtainBufferOperation::DiscardWrite" not in chunk
@@ -77,6 +78,9 @@ for name, handle_guard, consumer in (
     assert guard in indirect
     assert "offset > buffer->SizeBytes() - 12 || buffer->Handle() == " + handle_guard in indirect
     assert indirect.index(guard) < indirect.index("buffer->MarkUsage(offset, 12);") < indirect.index(consumer)
+    if handle_guard != "0":
+        assert method_other.index("device.GetMaxComputeWorkGroupCount()") < method_other.index("pipeline->Configure(")
+        assert method_other.count("device.GetMaxComputeWorkGroupCount()") == 1
     if handle_guard == "0":
         assert indirect.index("GL_COMMAND_BARRIER_BIT") < indirect.index(consumer)
         assert "++num_queued_commands;" in indirect
@@ -89,6 +93,9 @@ for name, handle_guard, consumer in (
 pre_start = "    const auto& qmd{kepler_compute->launch_description};"
 pre_end = "    ComputePipeline* pipeline{"
 gather = method[method.index(pre_start):method.index(pre_end)]
+assert gather.index("indirect_address.reset();") < gather.index("device.GetMaxComputeWorkGroupCount()")
+assert method.index("device.GetMaxComputeWorkGroupCount()") < method.index("pipeline->Configure(")
+assert method.count("device.GetMaxComputeWorkGroupCount()") == 1
 assert method.index("gpu_memory->FlushCaching();") < method.index(pre_start)
 assert method.index("gpu_memory->ReadBlock(address, dim.data(), bytes);") < method.index("std::scoped_lock lock{texture_cache.mutex, buffer_cache.mutex};")
 assert "ReadBlockUnsafe" not in gather
@@ -117,9 +124,14 @@ struct Memory {
         assert(mapped && n==12); ++reads; std::memcpy(out,gpu_words.data(),n);
     }
 };
+struct Device {
+    std::array<u32,3> limits{16,16,16};
+    std::array<u32,3> GetMaxComputeWorkGroupCount() const { return limits; }
+};
 struct Fixture {
     Engine engine;
     Memory memory;
+    Device device;
     Engine* kepler_compute=&engine;
     Memory* gpu_memory=&memory;
     bool accepted=false, indirect=false;
@@ -142,6 +154,16 @@ int main(){
     Fixture fragmented; fragmented.engine.address=4092; fragmented.Dispatch();
     assert(fragmented.accepted && !fragmented.indirect && fragmented.memory.reads==1);
     assert((fragmented.result==std::array<u32,3>{7,8,9}));
+    Fixture too_large; too_large.engine.launch_description.grid_dim_x=17;
+    too_large.Dispatch(); assert(!too_large.accepted && too_large.memory.reads==0);
+    Fixture at_limit; at_limit.engine.launch_description.grid_dim_x=16;
+    at_limit.Dispatch(); assert(at_limit.accepted);
+    Fixture gathered_too_large; gathered_too_large.engine.address=4092;
+    gathered_too_large.memory.gpu_words={7,17,9}; gathered_too_large.Dispatch();
+    assert(!gathered_too_large.accepted && gathered_too_large.memory.reads==1);
+    Fixture indirect_unknown; indirect_unknown.engine.address=64;
+    indirect_unknown.memory.granular=true; indirect_unknown.engine.launch_description.grid_dim_z=17;
+    indirect_unknown.Dispatch(); assert(indirect_unknown.accepted && indirect_unknown.indirect);
     Fixture missing; missing.engine.address=4092; missing.memory.mapped=false; missing.Dispatch();
     assert(!missing.accepted && missing.memory.reads==0);
     Fixture unaligned; unaligned.engine.address=4093; unaligned.Dispatch();
@@ -314,4 +336,4 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-indirect-compute-") as directo
             assert built.returncode==0,(native,opt,built.stderr[-6500:])
             ran=subprocess.run([str(exe)],capture_output=True,text=True,timeout=20)
             assert ran.returncode==0,(native,opt,ran.stderr[-5000:])
-print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 mandatory_input_barrier=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 fragmented_gather=1 O0=1 O2=1")
+print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 mandatory_input_barrier=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 fragmented_gather=1 direct_admission_before_configure=1 gathered_limit_reject=1 O0=1 O2=1")

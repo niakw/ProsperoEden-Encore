@@ -24,8 +24,11 @@ call = "python3 -B tools/check-ps5-f07-multirange-write-preflight-host.py"
 assert call in fast and call in pre
 assert "F07 reject unsupported native writable multirange before fallback allocation" in generator
 begin = "bool BufferCacheRuntime::BindMultiRangeStorageBuffer(u64 key, bool is_written) {"
-end = "\nvoid BufferCacheRuntime::BindIndexBuffer("
+end = "\nbool BufferCacheRuntime::CanBindIndexBuffer("
 assert source.count(begin)==1
+# BindMultiRangeStorageBuffer ends at the next actual C++ method.
+# The formerly used BindIndexBuffer anchor swallowed CanBindIndexBuffer too,
+# giving the isolated source-extracted fixture unrelated Vulkan symbols.
 body = source[source.index(begin):source.index(end,source.index(begin))]
 assert "if (is_written && !multi_range_buffers.use_sparse)" in body
 assert "multi_range_sources, multi_range_total, is_written);" in body

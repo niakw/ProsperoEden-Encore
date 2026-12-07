@@ -36,6 +36,19 @@ budget = """#ifdef PS5_NATIVE
 """
 assert body.count(budget) == 1
 historical = body.replace(budget, "", 1)
+# The later deferred BCn readback lease is also a reviewed runtime delta.
+# Reverse it only on the historical audit copy, not the compiled body.
+lease = """        // Deferred BCn guest reads can flush GPU-owned texture pages. The
+        // frame already owns texture_cache.mutex; retain the readback without
+        // attempting to acquire that non-recursive mutex again.
+        NativeTextureReadLockScope frame_texture_read_scope{this};
+"""
+assert historical.count(lease) == 1
+historical = historical.replace(lease, "", 1)
+assert (body.index("std::scoped_lock lock{texture_cache.mutex};") <
+        body.index("NativeTextureReadLockScope frame_texture_read_scope{this};") <
+        body.index("texture_cache.TickFrame(frame_memory_usage);") <
+        body.index("std::scoped_lock lock{buffer_cache.mutex};"))
 for cache in ("texture_cache", "buffer_cache"):
     newer = ("#ifdef PS5_NATIVE\n"
              f"        {cache}.TickFrame(frame_memory_usage);\n"
@@ -71,6 +84,9 @@ assert body.index("buffer_wait.Stop();") < body.index("buffer_held{")
 phase_start = perf.index("enum class CachePhase : unsigned {")
 phase_end = perf.index("// V01:", phase_start)
 phase_source = perf[phase_start:phase_end]
+scope_start = raster.index("thread_local const RasterizerVulkan* native_texture_read_lock_owner{};")
+scope_end = raster.index("\n#endif", scope_start)
+scope_source = raster[scope_start:scope_end]
 
 cpp = r"""
 #include <array>
@@ -97,6 +113,10 @@ namespace Eden::Performance {
 inline std::atomic<bool> detailed_gpu_profile{false};
 __PHASE_SOURCE__
 }
+class RasterizerVulkan;
+#ifdef PS5_NATIVE
+__REAL_READ_SCOPE__
+#endif
 struct Tracker {
     std::mutex inner;
     std::atomic_bool held{false};
@@ -126,6 +146,11 @@ struct Cache {
     std::optional<u64> last_budget;
     void TickFrame(std::optional<u64> budget = std::nullopt) {
         assert(mutex.held.load(std::memory_order_acquire));
+#ifdef PS5_NATIVE
+        // Texture housekeeping holds the actual scoped readback owner;
+        // the buffer phase must never inherit it.
+        assert((native_texture_read_lock_owner != nullptr) == (number == 6));
+#endif
         last_budget = budget;
         sequence->push_back(number);
         std::this_thread::sleep_for(std::chrono::microseconds(150));
@@ -170,6 +195,7 @@ int main() {
     assert(raster.draw_counter == 0);
     assert(raster.sequence.size() == 16 * 7);
 #ifdef PS5_NATIVE
+    assert(native_texture_read_lock_owner == nullptr);
     assert(raster.texture_cache_runtime.queries == 16);
     assert(raster.texture_cache.last_budget == std::optional<u64>{0x12345678u});
     assert(raster.buffer_cache.last_budget == raster.texture_cache.last_budget);
@@ -220,7 +246,8 @@ int main() {
     assert(samples(CachePhase::FrameTextureWait) == 2);
 #endif
 }
-""".replace("__PHASE_SOURCE__", phase_source).replace("__REAL_TICK__", body)
+""".replace("__PHASE_SOURCE__", phase_source).replace(
+    "__REAL_READ_SCOPE__", scope_source).replace("__REAL_TICK__", body)
 
 # Cache's members are aggregates but Tracker contains a nonmovable std::mutex;
 # aggregate initialization of a prvalue Tracker in place is supported in C++20.

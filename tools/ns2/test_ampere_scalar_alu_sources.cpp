@@ -90,7 +90,7 @@ int main() {
                      {{0xb12U, (0xfff8U << 6) | (17U << 22), 0x3ffeU}},
                      {{0xd12U, 4U, 220U}},
                      {{0xd12U, 18U, 202U}}
-                 }}}) {
+                 }}) {
                 const Instruction inst{{(7U<<12)|op|(6U<<16),bits,
                     0x00301000U|(sign<<10)|(round<<14),0x000e3000U}};
                 Require(Reviewed(inst), "I2F64 encoding in actual ISA table");

@@ -3,7 +3,7 @@
 
 The test compiles the actual queue/cancel/throttle prefix of TickAsyncUnswizzle.
 It proves deferred release of initialized staging, preservation of pending CPU
-revisions, rejection of remapped bytes, and desktop's unchanged cooldown.
+revisions, rejection of remapped bytes on both owners, and desktop's unchanged cooldown ordering.
 No claim is made about GPU command completion or console frame latency.
 """
 from pathlib import Path
@@ -187,7 +187,22 @@ int main(){
     assert(c.unswizzle_queue.size()==1 && c.runtime.deferred_free==0);
     c.current_unswizzle_frame=0;
     c.TickAsyncUnswizzle();
-    assert(c.reached_normal==1);
+    assert(c.reached_normal==0 && c.unswizzle_queue.empty());
+    assert(c.runtime.deferred_free==1 && c.untracked==1);
+    assert(True(c.slot_images[0].flags&ImageFlagBits::CpuModified));
+    assert(!True(c.slot_images[0].flags&ImageFlagBits::IsDecoding));
+    assert(c.current_unswizzle_frame==0);
+    // Portable cancellation now protects stale bytes too, but the
+    // existing pre-cancellation cooldown and idle behavior are unchanged.
+    Submit(c,1,true,false,true,false);
+    c.TickAsyncUnswizzle();
+    assert(c.reached_normal==0 && c.unswizzle_queue.empty());
+    assert(c.runtime.deferred_free==2);
+    assert(True(c.slot_images[1].flags&ImageFlagBits::CpuModified));
+    assert(!True(c.slot_images[1].flags&ImageFlagBits::IsDecoding));
+    Submit(c,2,true,false,false,false);
+    c.TickAsyncUnswizzle();
+    assert(c.reached_normal==1 && c.unswizzle_queue.size()==1);
     c.unswizzle_queue.clear();
     c.current_unswizzle_frame=4;
     c.TickAsyncUnswizzle();
@@ -227,7 +242,7 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-stale-unswizzle-") as d:
             run=subprocess.run([str(exe)],capture_output=True,text=True,timeout=15)
             assert run.returncode==0,(opt,native,run.stdout,run.stderr[-5000:])
 print("F07_UNSWIZZLE_STALE_HOST_PASS native_cancel=1 uninitialized=1 zero_budget_recovery=1"
-      " remap=1 deferred_staging=1 desktop_unchanged=1 idle_reset=1 queued_throttle=1 O0=1 O2=1")
+      " remap=1 deferred_staging=1 desktop_cancel=1 desktop_cooldown_unchanged=1 idle_reset=1 queued_throttle=1 O0=1 O2=1")
 
 # P0.4: compile the actual native batch-submit branch, including exceptions.
 method = active[active.index(method_start):active.index(

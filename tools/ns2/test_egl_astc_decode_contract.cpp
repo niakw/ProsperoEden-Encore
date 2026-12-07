@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include <array>
 #include <cassert>
+#include <span>
 #include <cstdint>
 #include <limits>
 #include <vector>
@@ -7,6 +9,35 @@
 #include "video_core/renderer_vulkan/astc_layer_batches.h"
 using Eden::NS2::Eglantine::AstcMipSlice;
 using Eden::NS2::Eglantine::PreflightAstcLayerDecode;
+// Dense admission and compact staging now execute the same sequence predicate.
+static void CheckMipSequence() {
+    using Vulkan::Astc::ValidMipSequence;
+    struct Mip { std::uint64_t buffer_offset; std::int32_t level; };
+    const std::array<Mip,3> mips{{{0,0},{256,1},{512,2}}};
+    assert(ValidMipSequence(mips,3));
+    assert(!ValidMipSequence(mips,2));
+    assert(!ValidMipSequence(mips,0));
+    assert(!ValidMipSequence(mips,17));
+    auto bad=mips;
+    bad[0].level=-1; assert(!ValidMipSequence(bad,3));
+    bad=mips; bad[0].buffer_offset=16; assert(!ValidMipSequence(bad,3));
+    bad=mips; bad[2].buffer_offset=256; assert(!ValidMipSequence(bad,3));
+    bad=mips; bad[2].buffer_offset=128; assert(!ValidMipSequence(bad,3));
+    bad=mips; bad[2].buffer_offset=513; assert(!ValidMipSequence(bad,3));
+    bad=mips; bad[2].level=1; assert(!ValidMipSequence(bad,3));
+    assert(!ValidMipSequence(std::span<const Mip>{},1));
+    std::array<Mip,16> all{};
+    for (unsigned i=0;i<16;++i) all[i]={16ull*i,static_cast<int>(i)};
+    assert(ValidMipSequence(all,16));
+    const std::array<std::uint32_t,2> layers{0,2};
+    const std::array<AstcMipSlice,3> partial{{{0,0},{256,1},{512,2}}};
+    assert(PreflightAstcLayerDecode(3,3,1024,2048,layers,partial));
+    assert(!PreflightAstcLayerDecode(3,3,512,1024,layers,partial));
+    assert(!PreflightAstcLayerDecode(3,3,1024,1024,layers,partial));
+    auto invalid=partial; invalid[2].buffer_offset=256;
+    assert(!PreflightAstcLayerDecode(3,3,1024,2048,layers,invalid));
+}
+
 // The tested owner is the same header used by both Vulkan compute TUs.
 static void CheckBoundedAstcGroups() {
     using Vulkan::Astc::PlanLayers;
@@ -41,6 +72,7 @@ static void CheckBoundedAstcGroups() {
 }
 
 int main() {
+    CheckMipSequence();
     CheckBoundedAstcGroups();
     const std::vector<std::uint32_t> layers{0,3,20,42,67};
     const std::vector<AstcMipSlice> mips{{0,0},{4096,1},{8192,2}};

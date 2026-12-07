@@ -42,7 +42,8 @@ assert chunk.count("buffer_cache.ObtainBuffer(*indirect_address, 12, sync_info, 
 assert "ObtainBufferOperation::DoNothing" in chunk
 assert "ObtainBufferOperation::DiscardWrite" not in chunk
 assert chunk.count("buffer->MarkUsage(offset, 12);") == 1
-guard = "if (!buffer || buffer->SizeBytes() < 12 || offset % 4 != 0 ||"
+guard = "if (!buffer || buffer->IsFallback() || buffer->SizeBytes() < 12 || offset % 4 != 0 ||"
+legacy_gl_guard = "if (!buffer || buffer->SizeBytes() < 12 || offset % 4 != 0 ||"
 assert chunk.count(guard) == 1
 assert "offset > buffer->SizeBytes() - 12 || buffer->Handle() == VK_NULL_HANDLE" in chunk
 assert chunk.count("scheduler.RequestOutsideRenderPassOperationContext();") == 1
@@ -76,9 +77,10 @@ for name, handle_guard, consumer in (
     indirect = method_other[start_other:stop_other]
     assert "ObtainBufferOperation::DoNothing" in indirect
     assert "ObtainBufferOperation::DiscardWrite" not in indirect
-    assert guard in indirect
+    expected_guard = legacy_gl_guard if handle_guard == "0" else guard
+    assert expected_guard in indirect
     assert "offset > buffer->SizeBytes() - 12 || buffer->Handle() == " + handle_guard in indirect
-    assert indirect.index(guard) < indirect.index("buffer->MarkUsage(offset, 12);") < indirect.index(consumer)
+    assert indirect.index(expected_guard) < indirect.index("buffer->MarkUsage(offset, 12);") < indirect.index(consumer)
     if handle_guard != "0":
         assert method_other.index("device.GetMaxComputeWorkGroupCount()") < method_other.index("pipeline->Configure(")
         assert method_other.count("device.GetMaxComputeWorkGroupCount()") == 1
@@ -224,6 +226,8 @@ inline constexpr int VK_NULL_HANDLE=0;
 struct Buffer {
     int value{91};
     std::size_t capacity{36};
+    bool synthetic{};
+    bool IsFallback() const { return synthetic; }
     std::size_t SizeBytes() const { return capacity; }
     bool gpu_dirty{true};
     unsigned reads{};
@@ -286,6 +290,17 @@ int main(){
     assert(missing_vk.scheduler.events.contexts==0);
     assert(missing_vk.scheduler.events.records==0);
     assert(missing_vk.scheduler.events.dispatches==0);
+    // Synthetic fallback has a *valid* Vulkan handle and sufficient nominal
+    // bytes, but does not own the guest's indirect command words.
+    Cache synthetic;
+    synthetic.storage.synthetic=true;
+    synthetic.Dispatch();
+    assert(synthetic.storage.Handle()!=VK_NULL_HANDLE);
+    assert(synthetic.storage.SizeBytes()>=12);
+    assert(synthetic.storage.reads==0);
+    assert(synthetic.scheduler.events.contexts==0);
+    assert(synthetic.scheduler.events.records==0);
+    assert(synthetic.scheduler.events.dispatches==0);
     for (const auto capacity : {0u, 11u, 35u}) {
         Cache invalid;
         invalid.storage.capacity=capacity;
@@ -351,4 +366,4 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-indirect-compute-") as directo
             assert built.returncode==0,(native,opt,built.stderr[-6500:])
             ran=subprocess.run([str(exe)],capture_output=True,text=True,timeout=20)
             assert ran.returncode==0,(native,opt,ran.stderr[-5000:])
-print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 mandatory_input_barrier=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 fragmented_gather=1 direct_admission_before_configure=1 gathered_limit_reject=1 empty_direct_and_gathered_reject=1 indirect_qmd_zero_preserved=1 O0=1 O2=1")
+print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_resource_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 mandatory_input_barrier=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 fragmented_gather=1 direct_admission_before_configure=1 gathered_limit_reject=1 empty_direct_and_gathered_reject=1 indirect_qmd_zero_preserved=1 O0=1 O2=1")

@@ -254,3 +254,109 @@ with tempfile.TemporaryDirectory(prefix="f07-multirange-writes-") as d:
             assert result.returncode==0,(native,opt,result.stderr[-5000:])
             print("F07_MULTIRANGE_WRITE_PREFLIGHT_PASS native="+str(int(native)),opt)
 print("F07_NO_PS5_GPU_OR_FPS_PROOF")
+
+
+# Compile the EXACT maintained sparse-upgrade branch, preserving its original
+# gather on failure and retiring it only after successful replacement creation.
+upgrade_template = r"""
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <utility>
+using u64=std::uint64_t;
+using VkDeviceSize=u64;
+using VkBuffer=u64;
+struct MultiRangeSource { VkBuffer handle{}; };
+struct MultiRangeRef {
+    bool accepted{};
+    explicit operator bool() const { return accepted; }
+};
+struct SparseBuffer {
+    VkBuffer handle{};
+    explicit operator bool() const { return handle != 0; }
+    VkBuffer operator*() const { return handle; }
+};
+struct Entry {
+    SparseBuffer sparse_handle{};
+    VkBuffer gathered{99};
+    u64 address{55};
+    bool dirty{true};
+};
+struct Logical {
+    u64 GetBufferDeviceAddress(VkBuffer handle) { return handle + 100; }
+};
+struct Device {
+    bool bda{true};
+    Logical logical{};
+    bool IsBufferDeviceAddressSupported() const { return bda; }
+    Logical& GetLogical() { return logical; }
+};
+struct Scheduler {};
+struct Owner {
+    bool allow{};
+    unsigned creates{}, retires{};
+    SparseBuffer CreateSparse(Device&,Scheduler&,std::span<const MultiRangeSource>,
+                              VkDeviceSize) {
+        ++creates;
+        return SparseBuffer{allow ? 17u : 0u};
+    }
+    void RetireEntry(Scheduler&,Entry& entry) {
+        ++retires;
+        entry.gathered=0;
+        entry.sparse_handle={};
+    }
+    MultiRangeRef Upgrade(bool require_sparse,Entry& entry,Device& device,
+                          Scheduler& scheduler,std::span<const MultiRangeSource> sources,
+                          VkDeviceSize total) {
+INJECT
+        return {true};
+    }
+};
+int main() {
+    Owner cache{};
+    Entry entry{};
+    Device device{};
+    Scheduler scheduler{};
+    assert(cache.Upgrade(false,entry,device,scheduler,{},4096));
+    assert(cache.creates==0 && cache.retires==0 && entry.gathered==99);
+    assert(!cache.Upgrade(true,entry,device,scheduler,{},4096));
+    assert(cache.creates==1 && cache.retires==0);
+    assert(entry.gathered==99 && !entry.sparse_handle && entry.address==55);
+    cache.allow=true;
+    assert(cache.Upgrade(true,entry,device,scheduler,{},4096));
+    assert(cache.creates==2 && cache.retires==1);
+    assert(entry.gathered==0 && entry.sparse_handle && *entry.sparse_handle==17);
+    assert(entry.address==117 && !entry.dirty);
+    assert(cache.Upgrade(true,entry,device,scheduler,{},4096));
+    assert(cache.creates==2 && cache.retires==1);
+    Owner without_bda{};
+    without_bda.allow=true;
+    Entry another{};
+    device.bda=false;
+    assert(without_bda.Upgrade(true,another,device,scheduler,{},4096));
+    assert(another.address==0 && without_bda.retires==1);
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-sparse-upgrade-") as directory:
+    for label, owner in (("native", cost), ("portable", portable)):
+        get_start=owner.index("MultiRangeRef MultiRangeBufferCache::Get(")
+        get_end=owner.index("void MultiRangeBufferCache::MarkGathered(",get_start)
+        get=owner[get_start:get_end]
+        start=get.index("        // An earlier read-only bind may have cached a gather")
+        end=get.index("        if (entry.content != content)",start)
+        fragment=get[start:end]
+        assert fragment.index("SparseBuffer replacement = CreateSparse(") < fragment.index(
+            "RetireEntry(scheduler, entry);")
+        assert fragment.index("if (!replacement)") < fragment.index(
+            "RetireEntry(scheduler, entry);")
+        assert "entry.dirty = false;" in fragment
+        source_file=Path(directory)/(label+".cpp")
+        source_file.write_text(upgrade_template.replace("INJECT",fragment))
+        for opt in ("-O0","-O2"):
+            binary=Path(directory)/(label+opt)
+            subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                            "-fsanitize=undefined","-fno-sanitize-recover=all",
+                            str(source_file),"-o",str(binary)],check=True,timeout=45)
+            subprocess.run([str(binary)],check=True,timeout=20)
+            print("F07_MULTIRANGE_SPARSE_UPGRADE_PASS",label,opt)

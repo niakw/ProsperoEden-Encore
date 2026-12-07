@@ -7547,3 +7547,12 @@ apply_reviewed_delta(
     "                                                     multi_range_sources, multi_range_total);",
     "                                                     multi_range_sources, multi_range_total, is_written);",
     "P0 native multirange pass actual SSBO write intent to sparse owner")
+
+
+# P0: a cached read gather may later become a valid writable sparse alias
+# after a transient Vulkan allocation failure. Create before retiring.
+apply_reviewed_delta(
+    "vk_multi_range_buffer_cost.cpp",
+    "        // A previous read-only gather is never a writable alias. Do not\n        // change its content/dirty bookkeeping on a rejected write attempt.\n        if (require_sparse && !entry.sparse_handle) {\n            return MultiRangeRef{};\n        }",
+    "        // An earlier read-only bind may have cached a gather when sparse\n        // creation failed temporarily. Upgrade to a real sparse alias on a\n        // later writable bind. The old gather stays live if CreateSparse\n        // fails, and is retired under the scheduler's GPU tick only AFTER\n        // the replacement has been successfully bound.\n        if (require_sparse && !entry.sparse_handle) {\n            SparseBuffer replacement = CreateSparse(device, scheduler, sources, total);\n            if (!replacement) {\n                return MultiRangeRef{};\n            }\n            RetireEntry(scheduler, entry);\n            entry.sparse_handle = std::move(replacement);\n            entry.address = device.IsBufferDeviceAddressSupported()\n                                ? device.GetLogical().GetBufferDeviceAddress(*entry.sparse_handle)\n                                : 0;\n            entry.dirty = false;\n        }",
+    "P0 native retry cached gathered alias with sparse write recovery")

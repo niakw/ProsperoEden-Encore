@@ -138,14 +138,18 @@ template<class P> void CheckDisabledStream() {
     const auto before=mem.lookups;
     for (unsigned draw=0; draw<100; ++draw)
         cache.UpdateVertexBuffer(0);
+    // Disabled streams must never translate a GPU address or allocate a
+    // host buffer. Native Vulkan retires the dirty flag; desktop/OpenGL
+    // retains it for its existing register-update semantics.
     assert(channel.vertex_buffers[0].size==0 && cache.last.size==0);
+    assert(mem.lookups==before && cache.finds==1);
 #ifdef PS5_NATIVE
     if constexpr (!BufferCache<P>::IS_OPENGL) {
-        assert(mem.lookups==before && !regs.dirty.flags[0]);
+        assert(!regs.dirty.flags[0]);
     } else
 #endif
     {
-        assert(mem.lookups==before+100 && regs.dirty.flags[0]);
+        assert(regs.dirty.flags[0]);
     }
     // Register writes rearm the dirty flag when enabling the stream.
     stream.enable=true;

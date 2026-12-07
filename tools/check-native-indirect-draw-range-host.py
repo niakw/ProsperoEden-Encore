@@ -144,6 +144,20 @@ assert "params.buffer_size = buffer_size;" in macro[hle_end:macro.index("void HL
 fallback_start = macro.index("    const u64 indirect_words = u64{5} + padding;")
 fallback_end = macro.index("    for (std::size_t index = first_draw;", fallback_start)
 fallback = macro[fallback_start:fallback_end]
+route_start = macro.index("        if (start_indirect != 0) {")
+route_end = macro.index("        const u32 padding", route_start)
+route = macro[route_start:route_end]
+assert route_end < hle_start
+guards = []
+for owner, words in (("HLE_DrawArraysIndirect", 5), ("HLE_DrawIndexedIndirect", 6)):
+    for entry in ("Execute", "Fallback"):
+        begin = macro.index(" {\n", macro.index("void " + owner + "::" + entry + "(")) + 3
+        guard = macro[begin:macro.index("\n    }", begin) + len("\n    }")]
+        assert guard.startswith(f"    if (parameters.size() < {words})")
+        guards.append(
+            f"bool Args{len(guards)}(std::span<const u32> parameters) {{\n"
+            + guard.replace("return;", "return false;") + "\n    return true;\n}\n"
+        )
 macro_cpp = r"""
 #include <algorithm>
 #include <array>
@@ -166,7 +180,26 @@ bool AdmitFallback(u32 start_indirect, u32 end_indirect, u32 padding,
 INJECT_FALLBACK
     return true;
 }
+bool RouteIndirect(u32 start_indirect, int& calls) {
+    const int system = 0, maxwell3d = 0, parameters = 0;
+    auto Fallback = [&](int, int, int) { ++calls; };
+INJECT_ROUTE
+    return true;
+}
+INJECT_GUARDS
 int main() {
+    int fallback_calls = 0;
+    assert(RouteIndirect(0, fallback_calls) && fallback_calls == 0);
+    assert(!RouteIndirect(1, fallback_calls) && fallback_calls == 1);
+    assert(!RouteIndirect(0xffffffffU, fallback_calls) && fallback_calls == 2);
+    std::array<u32,6> args{};
+    for (size_t n = 0; n <= args.size(); ++n) {
+        const auto span = std::span<const u32>{args}.first(n);
+        assert(Args0(span) == (n >= 5));
+        assert(Args1(span) == (n >= 5));
+        assert(Args2(span) == (n >= 6));
+        assert(Args3(span) == (n >= 6));
+    }
     constexpr u32 max = std::numeric_limits<u32>::max();
     assert(AdmitHLE(0,1,0));
     assert(AdmitHLE(1,2,7));
@@ -194,7 +227,9 @@ int main() {
     assert(!AdmitFallback(1,2,max,1,two));
 }
 """.replace("INJECT_HLE", hle.replace("return;", "return false;")).replace(
-    "INJECT_FALLBACK", fallback.replace("return;", "return false;"))
+    "INJECT_FALLBACK", fallback.replace("return;", "return false;")).replace(\
+    "INJECT_ROUTE", route.replace("return;", "return false;")).replace(\
+    "INJECT_GUARDS", "\n".join(guards))
 with tempfile.TemporaryDirectory(prefix="encore-mme-indirect-range-") as tmp:
     source = Path(tmp) / "mme.cpp"
     source.write_text(macro_cpp)

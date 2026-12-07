@@ -11,7 +11,12 @@ source_path=ROOT/'vendor/encore-active/eden/src/video_core/renderer_vulkan/vulka
 source_bytes=source_path.read_bytes()
 source=source_bytes.decode()
 # Seal the active multi-window owner and its exact reviewed predecessor.
-assert query_blob(source)=='4bccce533165922e51d1eb3acf178cf83ab47c70'
+# fb549a58 changes only ordered guest copy normalization, outside SamplesStreamer.
+# Its exact two-hunk inverse and historical blob remain checked by the shared helper.
+assert query_blob(source) in {
+    '4bccce533165922e51d1eb3acf178cf83ab47c70',
+    '90856963b896cd9d20bf8a30f5efee8bc51c2c90',
+}
 assert query_blob(strip_reviewed_samples_ranges(source))=='d6774e83bcbc75b67d296c31ac291d16cfe0c147'
 # Compare the current range resolver and current metadata producer with
 # and without the reviewed scratch-vector reuse, not obsolete offsets.

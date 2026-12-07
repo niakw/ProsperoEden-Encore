@@ -95,3 +95,30 @@ assert "num_storage_buffers <= device.GetMaxGLASMStorageBufferBlocks()" in shade
 assert "!is_glasm || num_storage_buffers <= device.GetMaxGLASMStorageBufferBlocks()" in compute
 assert "!assembly_shaders || num_storage_buffers <= device.GetMaxGLASMStorageBufferBlocks()" in graphics
 print("MAINTAINED_OPENGL_STORAGE_REFLECTION_SOURCE_PASS")
+
+# Actual hardware limits must reach the same translation and emission owners.
+device_source = (maintained / "gl_device.cpp").read_text()
+device_header = (maintained / "gl_device.h").read_text()
+for limit in ("GL_MAX_VERTEX_SHADER_STORAGE_BLOCKS",
+              "GL_MAX_TESS_CONTROL_SHADER_STORAGE_BLOCKS",
+              "GL_MAX_TESS_EVALUATION_SHADER_STORAGE_BLOCKS",
+              "GL_MAX_GEOMETRY_SHADER_STORAGE_BLOCKS",
+              "GL_MAX_FRAGMENT_SHADER_STORAGE_BLOCKS",
+              "GL_MAX_COMPUTE_SHADER_STORAGE_BLOCKS",
+              "GL_MAX_COMBINED_SHADER_STORAGE_BLOCKS",
+              "GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS"):
+    assert limit in device_source
+assert "GetMaxStorageBuffers(Shader::Stage stage)" in device_header
+assert "GetMaxCombinedStorageBuffers() const noexcept" in device_header
+assert "std::ranges::transform(LIMIT_SSBOS, max_storage_buffers.begin(), storage_limit);" in device_source
+assert "info.max_per_stage_descriptor_storage_buffers = device.GetMaxStorageBuffers(stage);" in shader_cache
+assert "info.max_descriptor_set_storage_buffers = device.GetMaxCombinedStorageBuffers();" in shader_cache
+assert shader_cache.count("Shader::StageFromIndex(index == 0 ? 0 : index - 1)") == 2
+assert shader_cache.count("TranslateProgram(pools.inst, pools.block, env, cfg, stage_host_info)") == 3
+assert "if (!assembly && count > device.GetMaxStorageBuffers(stage))" in shader_cache
+assert "if (!assembly && total_storage_buffers > device.GetMaxCombinedStorageBuffers())" in shader_cache
+assert "num_storage_buffers > device.GetMaxStorageBuffers(Shader::Stage::Compute)" in shader_cache
+assert "num_storage_buffers > device.GetMaxCombinedStorageBuffers()" in shader_cache
+assert "video_core/renderer_opengl/gl_device.cpp" in (
+    root / "vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text()
+print("MAINTAINED_OPENGL_HARDWARE_STORAGE_LIMIT_SOURCE_PASS")

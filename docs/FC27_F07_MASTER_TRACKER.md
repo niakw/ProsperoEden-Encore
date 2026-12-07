@@ -990,3 +990,6 @@ Vendor `13e698d2d51b74826742e2a18e12178b08949fdd`. Comparaison Lichii `9be47e58`
 
 
 07/12 — **MME / nonzero indexed indirect start and incomplete arguments** : vendor `29593971ead93c26f0b2f19dab9e4396078a55c4`. Active native macro owner previously bound command zero for all starts although its indexed fallback (also present in Lichii and Eglantine) indexes the absolute command and writes the absolute DrawID. Nonzero starts now use that existing fallback before mutation; start zero retains indirect execution. Array/indexed single-draw Execute and Fallback validate five/six argument words before indexing. Existing extracted C++ witness extended; no host or PS5 execution claimed. This is a correctness fallback, not GPU gather or a performance improvement.
+
+
+07/12 — **MME byte-count / topology indirecte non native (NS1/NS2)** : vendor `1508f1c93df4ccc44c78a53c710ebd67ba8c59ed`. L'entrée HLE byte-count ne vérifiait pas Quads/QuadStrip/Polygon avant DrawArrayIndirect ; le rasterizer Vulkan actif écarte explicitement Quads/QuadStrip. Routage vers le fallback DrawArray existant, avant la publication de l'état indirect. Comparaison Lichii `d0d1d659` et EglantinePS5 `75a552ff` ; divergence conservée volontairement pour la fidélité Encore. Le témoin C++ hôte réutilisé vérifie la décision de routage ; build PS5 et image console non qualifiés.

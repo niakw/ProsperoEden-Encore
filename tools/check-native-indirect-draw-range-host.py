@@ -158,6 +158,15 @@ for owner, words in (("HLE_DrawArraysIndirect", 5), ("HLE_DrawIndexedIndirect", 
             f"bool Args{len(guards)}(std::span<const u32> parameters) {{\n"
             + guard.replace("return;", "return false;") + "\n    return true;\n}\n"
         )
+# Guard the native byte-count HLE before it publishes unsupported indirect topology.
+byte_begin = macro.index("void HLE_DrawIndirectByteCount::Execute(")
+byte_end = macro.index("void HLE_DrawIndirectByteCount::Fallback(", byte_begin)
+byte_body = macro[byte_begin:byte_end]
+byte_guard_start = byte_body.index("        if (!IsTopologySafe(topology)) {")
+byte_guard_end = byte_body.index("        auto& params", byte_guard_start)
+assert byte_guard_start < byte_body.index("params.is_byte_count = true;")
+byte_guard = byte_body[byte_guard_start:byte_guard_end]
+
 macro_cpp = r"""
 #include <algorithm>
 #include <array>
@@ -187,7 +196,18 @@ INJECT_ROUTE
     return true;
 }
 INJECT_GUARDS
+bool RouteByteCount(u32 topology, unsigned& fallbacks) {
+    const int system = 0, maxwell3d = 0, parameters = 0;
+    auto Fallback = [&](int, int, int) { ++fallbacks; };
+    auto IsTopologySafe = [](u32 value) { return value == 4; };
+INJECT_BYTE_ROUTE
+    return true;
+}
 int main() {
+    unsigned byte_fallbacks = 0;
+    assert(RouteByteCount(4, byte_fallbacks) && byte_fallbacks == 0);
+    assert(!RouteByteCount(5, byte_fallbacks) && byte_fallbacks == 1);
+    assert(!RouteByteCount(6, byte_fallbacks) && byte_fallbacks == 2);
     int fallback_calls = 0;
     assert(RouteIndirect(0, fallback_calls) && fallback_calls == 0);
     assert(!RouteIndirect(1, fallback_calls) && fallback_calls == 1);
@@ -229,7 +249,8 @@ int main() {
 """.replace("INJECT_HLE", hle.replace("return;", "return false;")).replace(
     "INJECT_FALLBACK", fallback.replace("return;", "return false;")).replace(\
     "INJECT_ROUTE", route.replace("return;", "return false;")).replace(\
-    "INJECT_GUARDS", "\n".join(guards))
+    "INJECT_GUARDS", "\n".join(guards)).replace(\
+    "INJECT_BYTE_ROUTE", byte_guard.replace("return;", "return false;"))
 with tempfile.TemporaryDirectory(prefix="encore-mme-indirect-range-") as tmp:
     source = Path(tmp) / "mme.cpp"
     source.write_text(macro_cpp)

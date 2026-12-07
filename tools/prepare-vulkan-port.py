@@ -7492,3 +7492,58 @@ apply_reviewed_delta(
     "    if (freshest_found) [[likely]] {\n        return GetImageViewForFramebuffer(freshest_id);\n    }",
     "    if (freshest_found) [[likely]] {\n        // A newer incompatible alias must not create an invalid Vulkan view,\n        // nor silently promote an older compatible image. Preserve the raw\n        // framebuffer fallback when the freshest candidate cannot be viewed.\n        if (!VideoCore::Surface::IsViewCompatible(\n                slot_images[freshest_id].info.format, view_format,\n                runtime.HasBrokenTextureViewFormats(), runtime.HasNativeBgr())) {\n            return {};\n        }\n        return GetImageViewForFramebuffer(freshest_id);\n    }",
     "native framebuffer view format compatibility")
+
+
+# P0 writable SSBO physical ownership: a gathered copy has no scatter-back.
+# These precise reviewed deltas keep the generated Vulkan cost owner aligned
+# with the maintained native and portable implementations. They run after the
+# earlier F07 changes; no alternate runtime or activation flag is introduced.
+apply_reviewed_delta(
+    "vk_multi_range_buffer_cost.cpp",
+    "                                         VkDeviceSize total) {\n    if (sources.empty() || total == 0) {",
+    "                                         VkDeviceSize total, bool require_sparse) {\n    if (sources.empty() || total == 0) {",
+    "P0 native multi-range Get writable sparse admission ABI")
+apply_reviewed_delta(
+    "vk_multi_range_buffer_cost.cpp",
+    "    if (!retired.empty()) {\n        DrainRetired(scheduler);\n    }\n",
+    "    if (!retired.empty()) {\n        DrainRetired(scheduler);\n    }\n"
+    "    // A writable SSBO cannot use a gathered copy: it would lose GPU\n"
+    "    // writes to the original guest pages. Refuse an incompatible sparse\n"
+    "    // layout before hashing, allocating or evicting cached owners.\n"
+    "    if (require_sparse && !CanBindSparse(sources)) {\n"
+    "        return MultiRangeRef{};\n"
+    "    }\n",
+    "P0 native multi-range reject unwritable sources before allocation")
+apply_reviewed_delta(
+    "vk_multi_range_buffer_cost.cpp",
+    "        Entry& entry = it->second;\n        if (entry.content != content) {",
+    "        Entry& entry = it->second;\n"
+    "        // A previous read-only gather is never a writable alias. Do not\n"
+    "        // change its content/dirty bookkeeping on a rejected write attempt.\n"
+    "        if (require_sparse && !entry.sparse_handle) {\n"
+    "            return MultiRangeRef{};\n"
+    "        }\n"
+    "        if (entry.content != content) {",
+    "P0 native multi-range reject cached read-only gather on writable bind")
+apply_reviewed_delta(
+    "vk_multi_range_buffer_cost.cpp",
+    "    if (CanBindSparse(sources)) {\n"
+    "        entry.sparse_handle = CreateSparse(device, scheduler, sources, total);\n"
+    "    }\n"
+    "    if (!entry.sparse_handle) {",
+    "    if (CanBindSparse(sources)) {\n"
+    "        entry.sparse_handle = CreateSparse(device, scheduler, sources, total);\n"
+    "    }\n"
+    "    // Sparse device-memory binding can fail even with compatible sources.\n"
+    "    // The usual gathered fallback is read-only and MUST NOT be allocated or\n"
+    "    // inserted for a writable descriptor that cannot scatter back.\n"
+    "    if (require_sparse && !entry.sparse_handle) {\n"
+    "        return MultiRangeRef{};\n"
+    "    }\n"
+    "    if (!entry.sparse_handle) {",
+    "P0 native multi-range stop failed sparse bind before read-only fallback")
+apply_reviewed_delta(
+    "vk_buffer_cache_cost.cpp",
+    "                                                     multi_range_sources, multi_range_total);",
+    "                                                     multi_range_sources, multi_range_total, is_written);",
+    "P0 native multirange pass actual SSBO write intent to sparse owner")

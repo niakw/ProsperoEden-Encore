@@ -13,6 +13,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 source = (ROOT / "headless/vk_buffer_cache_shutdown_ps5.cpp").read_text()
 generator = (ROOT / "tools/prepare-vulkan-port.py").read_text()
+cost = (ROOT / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_multi_range_buffer_cost.cpp").read_text()
+portable = (ROOT / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_multi_range_buffer.cpp").read_text()
+header = (ROOT / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_multi_range_buffer.h").read_text()
 cmake = (ROOT / "headless/vulkan.cmake").read_text()
 assert 'configure_file("${EDEN_PORT_DIR}/vk_buffer_cache_shutdown_ps5.cpp"' in cmake
 fast = (ROOT / ".github/workflows/encore-core-fast-gate.yml").read_text()
@@ -25,6 +28,19 @@ end = "\nvoid BufferCacheRuntime::BindIndexBuffer("
 assert source.count(begin)==1
 body = source[source.index(begin):source.index(end,source.index(begin))]
 assert "if (is_written && !multi_range_buffers.use_sparse)" in body
+assert "multi_range_sources, multi_range_total, is_written);" in body
+assert "VkDeviceSize total, bool require_sparse = false);" in header
+for owner in (cost, portable):
+    begin_get = owner.index("MultiRangeRef MultiRangeBufferCache::Get(")
+    end_get = owner.index("void MultiRangeBufferCache::MarkGathered(", begin_get)
+    get = owner[begin_get:end_get]
+    assert "VkDeviceSize total, bool require_sparse)" in get
+    assert "if (require_sparse && !CanBindSparse(sources))" in get
+    assert get.count("if (require_sparse && !entry.sparse_handle)") == 2
+    assert get.index("if (require_sparse && !CanBindSparse(sources))") < get.index("const u64 content")
+    assert get.rindex("if (require_sparse && !entry.sparse_handle)") < get.index(
+        "entry.gathered = memory_allocator.CreateBuffer(")
+assert "P0 native multirange pass actual SSBO write intent to sparse owner" in generator
 assert body.index("if (is_written && !multi_range_buffers.use_sparse)") < body.index("multi_range_buffers.Get(")
 assert body.count("if (is_written && !ref.sparse)") == 1
 assert "#ifdef PS5_NATIVE" in body and "std::array<VideoCommon::BufferCopy, 8> grouped_copies{};" in body
@@ -59,12 +75,17 @@ namespace VideoCommon {
 struct BufferCopy { u64 src_offset{},dst_offset{}; std::size_t size{}; };
 }
 struct MultiRangeBufferCache {
-    bool use_sparse{};
-    unsigned gets{},marked{};
+    bool use_sparse{},compatible{true},sparse_failure{};
+    unsigned gets{},marked{},gathered_allocations{};
     MultiRangeRef Get(Device&,Scheduler&,Allocator&,u64,
-                      const std::vector<MultiRangeSource>&,VkDeviceSize total) {
+                      const std::vector<MultiRangeSource>&,VkDeviceSize total,
+                      bool require_sparse) {
         ++gets;
-        return MultiRangeRef{5,11,total,use_sparse,!use_sparse};
+        const bool bound_sparse=use_sparse && compatible && !sparse_failure;
+        if (require_sparse && !bound_sparse)
+            return MultiRangeRef{VK_NULL_HANDLE,0,0,false,false};
+        if (!bound_sparse) ++gathered_allocations;
+        return MultiRangeRef{5,11,total,bound_sparse,!bound_sparse};
     }
     void MarkGathered(u64) {++marked;}
 };
@@ -176,6 +197,30 @@ int main() {
         assert(c.BindMultiRangeStorageBuffer(1,true));
         assert(c.multi_range_buffers.gets==1 && c.copies==0);
         assert(c.before==0 && c.after==0 && c.guest_descriptor_queue.adds==1);
+    }
+    {
+        // Sparse support may exist globally while THIS guest mapping has
+        // incompatible offsets. Writable binds must not allocate a gather.
+        BufferCacheRuntime c;
+        c.multi_range_buffers.use_sparse=true;
+        c.multi_range_buffers.compatible=false;
+        assert(!c.BindMultiRangeStorageBuffer(3,true));
+        assert(c.multi_range_buffers.gets==1);
+        assert(c.multi_range_buffers.gathered_allocations==0);
+        assert(c.guest_descriptor_queue.adds==0);
+        // A read-only descriptor remains eligible for a real gathered copy.
+        assert(c.BindMultiRangeStorageBuffer(3,false));
+        assert(c.multi_range_buffers.gathered_allocations==1);
+        assert(c.guest_descriptor_queue.adds==1);
+    }
+    {
+        // A compatible sparse source can still fail vkQueueBindSparse.
+        BufferCacheRuntime c;
+        c.multi_range_buffers.use_sparse=true;
+        c.multi_range_buffers.sparse_failure=true;
+        assert(!c.BindMultiRangeStorageBuffer(4,true));
+        assert(c.multi_range_buffers.gathered_allocations==0);
+        assert(c.guest_descriptor_queue.adds==0);
     }
     {
         BufferCacheRuntime c;

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """F07 P0.3: execute selected Vulkan compute-indirect command path on the host.
 
-The source fragment is taken verbatim from active DispatchCompute. In PS5 mode
-an absent guest buffer must return before recording barriers or using Handle().
-Valid buffers, existing compute barriers, and desktop semantics are preserved.
+The source fragment is taken verbatim from active DispatchCompute. In either mode an absent or undersized guest buffer must return before
+recording barriers or using Handle(). Valid dispatch and barriers are preserved.
 No actual PS5 Vulkan device, guest compute program, or FC27 is emulated.
 """
 from pathlib import Path
@@ -42,25 +41,54 @@ assert chunk.count("buffer_cache.ObtainBuffer(*indirect_address, 12, sync_info, 
 assert "ObtainBufferOperation::DoNothing" in chunk
 assert "ObtainBufferOperation::DiscardWrite" not in chunk
 assert chunk.count("buffer->MarkUsage(offset, 12);") == 1
-assert chunk.count("if (!buffer || buffer->Handle() == VK_NULL_HANDLE) {") == 1
+guard = "if (!buffer || buffer->SizeBytes() < 12 || offset % 4 != 0 ||"
+assert chunk.count(guard) == 1
+assert "offset > buffer->SizeBytes() - 12 || buffer->Handle() == VK_NULL_HANDLE" in chunk
 assert chunk.count("scheduler.RequestOutsideRenderPassOperationContext();") == 1
 assert chunk.count("indirect_buffer = buffer->Handle()") == 1
-assert chunk.index("if (!buffer || buffer->Handle() == VK_NULL_HANDLE) {") < chunk.index("scheduler.RequestOutsideRenderPassOperationContext();")
+assert chunk.index(guard) < chunk.index("scheduler.RequestOutsideRenderPassOperationContext();")
 assert chunk.index("scheduler.RequestOutsideRenderPassOperationContext();") < chunk.index("indirect_buffer = buffer->Handle()")
 assert chunk.count("scheduler.Record(") == 1
 assert chunk.index("COMPUTE_INPUT_BARRIER") < chunk.index("if (!pipeline->IsBound()) {")
-assert "#ifdef PS5_NATIVE\n        // A guest indirect-command address" in chunk
+assert "#ifdef PS5_NATIVE" not in chunk
 # The source marks the complete, validated indirect argument range as used
 # before recording; do not require the obsolete immediate #endif -> scheduler
 # adjacency. Neither MarkUsage nor a Vulkan command may run on a null handle.
-assert "#endif\n        buffer->MarkUsage(offset, 12);\n        scheduler.RequestOutsideRenderPassOperationContext();" in chunk
-assert chunk.index("if (!buffer || buffer->Handle() == VK_NULL_HANDLE) {") < chunk.index("buffer->MarkUsage(offset, 12);") < chunk.index("scheduler.RequestOutsideRenderPassOperationContext();")
+assert "buffer->MarkUsage(offset, 12);\n        scheduler.RequestOutsideRenderPassOperationContext();" in chunk
+assert chunk.index(guard) < chunk.index("buffer->MarkUsage(offset, 12);") < chunk.index("scheduler.RequestOutsideRenderPassOperationContext();")
+
+# Check the actual portable/GL owners as well; their driver calls are not
+# exercised by the native fragment fixture below.
+for name, handle_guard, consumer in (
+    ("renderer_vulkan/vk_rasterizer.cpp", "VK_NULL_HANDLE", "scheduler.Record("),
+    ("renderer_opengl/gl_rasterizer.cpp", "0", "glDispatchComputeIndirect("),
+):
+    owner = (path.parents[1] / name).read_text()
+    begin = owner.index("::DispatchCompute() {")
+    end = owner.index("\n}\n", begin)
+    method_other = owner[begin:end]
+    start_other = method_other.index(branch_start)
+    stop_other = method_other.index("\n        return;\n    }", start_other)
+    indirect = method_other[start_other:stop_other]
+    assert "ObtainBufferOperation::DoNothing" in indirect
+    assert "ObtainBufferOperation::DiscardWrite" not in indirect
+    assert guard in indirect
+    assert "offset > buffer->SizeBytes() - 12 || buffer->Handle() == " + handle_guard in indirect
+    assert indirect.index(guard) < indirect.index("buffer->MarkUsage(offset, 12);") < indirect.index(consumer)
+    if handle_guard == "0":
+        assert indirect.index("GL_COMMAND_BARRIER_BIT") < indirect.index(consumer)
+        assert "++num_queued_commands;" in indirect
+        assert "has_written_global_memory |= pipeline->WritesGlobalMemory();" in indirect
+    else:
+        assert indirect.index("VK_ACCESS_INDIRECT_COMMAND_READ_BIT") < indirect.index("cmdbuf.DispatchIndirect(")
+        assert "VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT" in indirect
 
 cpp = r"""
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <initializer_list>
 #include <utility>
 namespace VideoCommon {
 enum class ObtainBufferSynchronize { FullSynchronize };
@@ -92,6 +120,8 @@ struct CommandBuffer {
 inline constexpr int VK_NULL_HANDLE=0;
 struct Buffer {
     int value{91};
+    std::size_t capacity{36};
+    std::size_t SizeBytes() const { return capacity; }
     bool gpu_dirty{true};
     unsigned reads{};
     int argument{73};
@@ -104,13 +134,14 @@ struct Buffer {
 };
 struct BufferCache {
     Buffer* active{};
+    std::size_t offset{24};
     std::pair<Buffer*,std::size_t> ObtainBuffer(
         std::uint64_t address,std::size_t size,
         VideoCommon::ObtainBufferSynchronize,
         VideoCommon::ObtainBufferOperation op) {
         assert(address==48 && size==12);
         if (active && op==VideoCommon::ObtainBufferOperation::DiscardWrite) active->gpu_dirty=false;
-        return {active,24};
+        return {active,offset};
     }
 };
 struct Pipeline {
@@ -140,7 +171,6 @@ __EXTRACTED_BRANCH__
     }
 };
 int main(){
-#ifdef PS5_NATIVE
     Cache missing;
     missing.mapped=false;
     missing.Dispatch();
@@ -153,7 +183,20 @@ int main(){
     assert(missing_vk.scheduler.events.contexts==0);
     assert(missing_vk.scheduler.events.records==0);
     assert(missing_vk.scheduler.events.dispatches==0);
-#endif
+    for (const auto capacity : {0u, 11u, 35u}) {
+        Cache invalid;
+        invalid.storage.capacity=capacity;
+        invalid.Dispatch();
+        assert(invalid.storage.reads==0);
+        assert(invalid.scheduler.events.records==0);
+        assert(invalid.scheduler.events.contexts==0);
+    }
+    Cache misaligned;
+    misaligned.buffer_cache.offset=25;
+    misaligned.storage.capacity=64;
+    misaligned.Dispatch();
+    assert(misaligned.storage.reads==0);
+    assert(misaligned.scheduler.events.records==0);
     Cache valid;
     valid.Dispatch();
     assert(valid.scheduler.events.contexts==1);
@@ -199,4 +242,4 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-indirect-compute-") as directo
             assert built.returncode==0,(native,opt,built.stderr[-6500:])
             ran=subprocess.run([str(exe)],capture_output=True,text=True,timeout=20)
             assert ran.returncode==0,(native,opt,ran.stderr[-5000:])
-print("F07_COMPUTE_INDIRECT_BINDING_PASS native_null_reject=1 native_null_vk_reject=1 no_barrier_on_null=1 valid_dispatch=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 O0=1 O2=1")
+print("F07_COMPUTE_INDIRECT_BINDING_PASS null_reject=1 null_vk_reject=1 fallback_size_reject=1 offset_range_reject=1 offset_alignment_reject=1 no_barrier_on_null=1 valid_dispatch=1 full_barriers=1 folded_scheduler_command=1 unbound_pipeline=1 indirect_gpu_dirty_preserved=1 read_usage=1 O0=1 O2=1")

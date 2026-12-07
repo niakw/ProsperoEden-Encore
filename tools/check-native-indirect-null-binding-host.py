@@ -25,6 +25,9 @@ names = [
     "std::pair<typename BufferCache<P>::Buffer*, u64> BufferCache<P>::GetDrawIndirectBuffer() {"
 ]
 sections = [method(cache, name) for name in names]
+admission = method(cache, "bool BufferCache<P>::UpdateGraphicsBuffers(bool is_indexed) {")
+assert admission.index("while (channel_state->has_deleted_buffers)") < admission.index("GetDrawIndirectBuffer()") < admission.index("if (span_admission_failed)")
+assert "current_draw_indirect->include_count && !GetDrawIndirectCount().first" in admission
 assert all("NULL_BUFFER_ID || binding.size == 0" in sec for sec in sections)
 assert all("NULL_BUFFER_ID || binding.size == 0" not in method(legacy, name.replace("Buffer*, u64>", "Buffer*, u32>"))
            for name in names)
@@ -81,7 +84,10 @@ using DAddr = std::uint64_t;
 using BufferId = u32;
 constexpr BufferId NULL_BUFFER_ID = 0;
 struct Binding { DAddr device_addr{}; u32 size{}; BufferId buffer_id{}; };
-struct State { Binding count_buffer_binding{}; Binding indirect_buffer_binding{}; };
+struct State { Binding count_buffer_binding{}; Binding indirect_buffer_binding{}; bool has_deleted_buffers{}; };
+namespace Dirty { enum : unsigned { IndexBuffer, VertexBuffers, VertexBuffer0 }; }
+constexpr u32 NUM_VERTEX_BUFFERS=4;
+struct Maxwell { struct { std::array<bool, NUM_VERTEX_BUFFERS+2> flags{}; } dirty; };
 struct Indirect { bool include_count{}; };
 template <class P> struct BufferCache {
     struct Buffer {
@@ -102,7 +108,13 @@ template <class P> struct BufferCache {
     }
     State* channel_state{};
     Indirect* current_draw_indirect{};
-    unsigned touches{}, syncs{};
+    Maxwell engine{};
+    Maxwell* maxwell3d=&engine;
+    bool span_admission_failed{}, index_valid{true}, retry_once{};
+    unsigned updates{}, touches{}, syncs{};
+    void DoUpdateGraphicsBuffers(bool) { ++updates; if (retry_once) { retry_once=false; channel_state->has_deleted_buffers=true; } }
+    bool ValidateIndexBinding() const { return index_valid; }
+    bool UpdateGraphicsBuffers(bool);
     void TouchBuffer(Buffer&, BufferId id) { assert(id); ++touches; }
     void SynchronizeBuffer(Buffer&, DAddr, u32 bytes) {
         assert(bytes); ++syncs;
@@ -111,7 +123,7 @@ template <class P> struct BufferCache {
     std::pair<Buffer*,u64> GetDrawIndirectCount();
     std::pair<Buffer*,u64> GetDrawIndirectBuffer();
 };
-""" + "\n\n".join("template <class P>\n"+s for s in sections) + r"""
+""" + "\n\n".join("template <class P>\n"+s for s in sections+[admission]) + r"""
 int main() {
     State state{};
     Indirect params{};
@@ -162,6 +174,26 @@ int main() {
     cache.slot_buffers[1].valid=false;
     assert(cache.GetDrawIndirectBuffer().first==nullptr);
     cache.BindHostDrawIndirectBuffers();
+    assert(cache.syncs==5);
+    // Admission must fail before binding any geometry or storage resources.
+    assert(!cache.UpdateGraphicsBuffers(false));
+    assert(cache.span_admission_failed && cache.syncs==5);
+    for (bool dirty : cache.engine.dirty.flags) assert(dirty);
+    cache.slot_buffers[1].valid=true;
+    state.indirect_buffer_binding={112,64,1};
+    params.include_count=true;
+    state.count_buffer_binding={};
+    assert(!cache.UpdateGraphicsBuffers(false));
+    state.count_buffer_binding={124,4,2};
+    cache.retry_once=true;
+    auto previous_updates=cache.updates;
+    assert(cache.UpdateGraphicsBuffers(true));
+    assert(cache.updates==previous_updates+2 && !cache.span_admission_failed);
+    // Non-count draws ignore an absent count owner, and direct draws ignore both.
+    params.include_count=false; state.count_buffer_binding={};
+    assert(cache.UpdateGraphicsBuffers(false));
+    cache.current_draw_indirect=nullptr; state.indirect_buffer_binding={};
+    assert(cache.UpdateGraphicsBuffers(false));
     assert(cache.syncs==5);
 }
 """

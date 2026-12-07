@@ -518,3 +518,25 @@ with tempfile.TemporaryDirectory(prefix="encore-f04-astc-range-") as folder:
                         "-I",str(ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan"),
                         str(file),"-o",str(exe)],check=True,timeout=60)
         subprocess.run([str(exe)],check=True,timeout=15)
+
+
+# Bounded ASTC has a single submission/completion owner. The cache's Finish
+# submits recorded commands and waits before reusing the staging allocation.
+# Legacy whole-image behavior and the partial-dirty API remain unchanged.
+for name, legacy in (
+    ("vk_compute_pass.cpp", "scheduler.Finish();"),
+    ("vk_compute_pass_cost.cpp", "scheduler.Flush();"),
+):
+    source=(base/name).read_text()
+    method=function_body(source, "void ASTCDecoderPass::Assemble(")
+    assert method.count(legacy)==1, name
+    gate=method.index("if (layer_count == 0)")
+    assert gate < method.index(legacy), name
+    assert legacy in method[gate:method.index("}",gate)], name
+cache=(video/"texture_cache"/"texture_cache.h").read_text()
+begin=cache.index("bool bounded_astc_upload = false;")
+end=cache.index("bounded_astc_upload = true;",begin)
+bounded=cache[begin:end]
+assert bounded.count("runtime.Finish();")==1
+assert bounded.index("runtime.AccelerateImageUpload(")<bounded.index("runtime.Finish();")<bounded.index("first += count;")
+print("F04_ASTC_RANGE_SINGLE_COMPLETION_SOURCE_PASS")

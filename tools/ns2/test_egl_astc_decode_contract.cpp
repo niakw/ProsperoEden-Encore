@@ -4,9 +4,37 @@
 #include <limits>
 #include <vector>
 #include "video_core/renderer_vulkan/ns2_astc_decode_preflight.h"
+#include "video_core/renderer_vulkan/astc_layer_batches.h"
 using Eden::NS2::Eglantine::AstcMipSlice;
 using Eden::NS2::Eglantine::PreflightAstcLayerDecode;
+// The tested owner is the same header used by both Vulkan compute TUs.
+static void CheckBoundedAstcGroups() {
+    using Vulkan::Astc::PlanLayers;
+    auto p = PlanLayers(256, 5*1024, 8192, 1024, 256, 5, 2048, 256, 65535);
+    assert(p && p->batch_layers == 2 && p->Count(4)==1 && p->Offset(2)==2560 && p->Range(4)==768);
+    auto one = PlanLayers(0, 1024, 2048, 0, 256, 1, 768, 256, 1);
+    assert(one && one->Range(0)==768);
+    assert(!PlanLayers(0,1024,1024,0,0,1,512,256,1));
+    assert(!PlanLayers(0,4096,4095,1024,0,4,4096,256,4));
+    assert(!PlanLayers(0,4097,4097,1024,0,4,4096,256,4));
+    assert(!PlanLayers(0,4096,4096,1024,0,4,4096,0,4));
+    assert(!PlanLayers(UINT64_MAX-100,1024,1024,0,0,1,1024,1,1));
+    assert(!PlanLayers(0,UINT64_C(1)<<32,UINT64_C(1)<<32,0,0,1,UINT64_MAX,256,1));
+    assert(!PlanLayers(0,5*384,5*384,384,0,5,384,256,1));
+    auto align = PlanLayers(0,5*384,5*384,384,0,5,1024,256,5);
+    assert(align && align->batch_layers==2 && align->Offset(4)==1536);
+    for (unsigned stride=16;stride<=1024;stride+=16) for(unsigned layers=1;layers<=32;layers++)
+      for(unsigned mip=0;mip<stride;mip+=16) for(unsigned lim=256;lim<=2048;lim+=256) {
+        auto q=PlanLayers(256, stride*layers, stride*layers, stride, mip, layers, lim, 256, 7);
+        if(!q) continue;
+        unsigned n=0;
+        while(n<layers) { auto c=q->Count(n); assert(c>0 && c<=7 && q->Offset(n)%256==0 && q->Range(n)<=lim && q->Offset(n)+q->Range(n)<=256+stride*layers); n+=c; }
+        assert(n==layers);
+      }
+}
+
 int main() {
+    CheckBoundedAstcGroups();
     const std::vector<std::uint32_t> layers{0,3,20,42,67};
     const std::vector<AstcMipSlice> mips{{0,0},{4096,1},{8192,2}};
     assert(PreflightAstcLayerDecode(68,3,21ULL<<20,5ULL*(21ULL<<20),layers,mips));

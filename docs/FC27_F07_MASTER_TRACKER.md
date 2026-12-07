@@ -1020,3 +1020,6 @@ Vendor `13e698d2d51b74826742e2a18e12178b08949fdd`. Comparaison Lichii `9be47e58`
 
 
 07/12 — **P0 reprise d'une écriture SSBO sparse après échec transitoire** : vendor `0d254ce35819b3c47748a07da3951d372cf52415`. Lorsqu'un gather lu avait été conservé au cache après une tentative sparse infructueuse, les écritures ultérieures sur la même géométrie restaient refusées. `MultiRangeBufferCache::Get` tente désormais de créer l'alias sparse, ne détruit pas l'ancien gather si l'opération échoue, et ne retire le gather (tick GPU) qu'après réussite. Adresse BDA et dirty flag renouvelés. Implémentations natives et portables synchronisées ; générateur et témoin C++ source-extrait UBSan O0/O2 mis en parité. Limites : pas de scatter-back, pas de test GPU PS5.
+
+
+07/12 — **P0 SSBO en bout d'espace GPU virtuel (NS1/NS2)** : vendor `b89a98637a54bbdf857095f5f6044ff650a5f2bf`. `StorageBufferBinding` refusait les dépassements de `gpu_addr+size` pour une lecture arrondie en pages, mais pas pour les écritures. Protection commune avant AlignDown, GMMU, cache virtuel et publication descripteur : borne exclusive `size <= maxGPUVA - gpu_addr`. Témoin natif existant étendu pour frontière exacte et débordement d'un octet, sans relâcher les vérifications GMMU antérieures. À confirmer CI et PS5.

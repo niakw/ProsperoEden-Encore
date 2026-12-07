@@ -270,3 +270,84 @@ with tempfile.TemporaryDirectory(prefix="eden-r428-stage-") as directory:
     subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(binary)], check=True, timeout=90)
     subprocess.run([str(binary)], check=True, timeout=90)
 print("R428 PASS: actual Vulkan staging level helper, power-of-two boundaries and rejection")
+
+# Execute the real right-side overlap resolver with only format/geometry
+# compatibility and precomputed mip tables substituted.
+right_start = astc.index("[[nodiscard]] std::optional<SubresourceExtent> ResolveOverlapRightAddress2D(")
+right_end = astc.index("\n[[nodiscard]] std::optional<OverlapResult> ResolveOverlapRightAddress(", right_start)
+right_owner = astc[right_start:right_end]
+right_cpp = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <iterator>
+#include <limits>
+#include <optional>
+using u64=std::uint64_t;
+using u32=std::uint32_t;
+using s32=std::int32_t;
+using GPUVAddr=u64;
+constexpr unsigned MAX_MIP_LEVELS=14;
+struct SubresourceExtent { s32 levels,layers; };
+struct SubresourceBase { s32 level,layer; };
+struct ImageInfo {
+    SubresourceExtent resources{2,1};
+    u32 layer_stride=0;
+    u32 payload=160;
+    std::array<u32,MAX_MIP_LEVELS> offsets{0,128};
+    int block=1;
+};
+struct ImageBase { ImageInfo info; GPUVAddr gpu_addr; };
+u32 CalculateGuestSizeInBytes(const ImageInfo& info) { return info.payload; }
+auto CalculateMipLevelOffsets(const ImageInfo& info) { return info.offsets; }
+bool IsBlockLinearSizeCompatible(const ImageInfo&,const ImageInfo&,s32,s32,bool) { return true; }
+int MipBlockSize(const ImageInfo& info,s32) { return info.block; }
+__OWNER__
+int main() {
+    constexpr u64 origin=0x100000000ull;
+    ImageInfo image;
+    ImageBase right{ImageInfo{},origin+128};
+    auto result=ResolveOverlapRightAddress2D(image,origin,right,true);
+    assert(result && result->levels==3 && result->layers==1);
+    right.gpu_addr=origin+160;
+    assert(!ResolveOverlapRightAddress2D(image,origin,right,true));
+    right.gpu_addr=origin+127;
+    assert(!ResolveOverlapRightAddress2D(image,origin,right,true));
+    image.resources.layers=2;
+    assert(!ResolveOverlapRightAddress2D(image,origin,right,true));
+    image.layer_stride=256;
+    right.gpu_addr=origin+256;
+    right.info.resources.layers=3;
+    result=ResolveOverlapRightAddress2D(image,origin,right,true);
+    assert(result && result->layers==4 && result->levels==2);
+    right.gpu_addr=origin+512;
+    assert(!ResolveOverlapRightAddress2D(image,origin,right,true));
+    right.gpu_addr=origin+256;
+    right.info.resources.layers=std::numeric_limits<s32>::max();
+    assert(!ResolveOverlapRightAddress2D(image,origin,right,true));
+    right.info.resources.layers=1;
+    image.layer_stride=0x80000000u;
+    image.resources.layers=4;
+    right.gpu_addr=origin+(u64{1}<<32)+128;
+    result=ResolveOverlapRightAddress2D(image,origin,right,true);
+    assert(result && result->layers==4 && result->levels==3);
+    image.resources.levels=15;
+    assert(!ResolveOverlapRightAddress2D(image,origin,right,true));
+    image.resources.levels=2;
+    right.info.resources.levels=14;
+    assert(!ResolveOverlapRightAddress2D(image,origin,right,true));
+    right.info.resources.levels=2;
+    right.gpu_addr=origin-1;
+    assert(!ResolveOverlapRightAddress2D(image,origin,right,true));
+}
+"""
+with tempfile.TemporaryDirectory(prefix="eden-r428-right-overlap-") as directory:
+    src = Path(directory) / "overlap.cpp"
+    binary = Path(directory) / "overlap"
+    src.write_text(right_cpp.replace("__OWNER__", right_owner))
+    subprocess.run([cxx, "-std=c++20", "-O2", "-fsanitize=undefined",
+                    "-fno-sanitize-recover=all", str(src), "-o", str(binary)],
+                   check=True, timeout=90)
+    subprocess.run([str(binary)], check=True, timeout=90)
+print("R428 PASS: actual right overlap resolver; format and mip geometry substituted")

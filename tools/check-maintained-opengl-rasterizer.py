@@ -78,3 +78,20 @@ assert 'target_include_directories(video_core PRIVATE "${EDEN_PORT_DIR}")' in cm
 assert 'write_derived("${PORT_BUILD_DIR}/gl_rasterizer.cpp"' not in cmake
 assert 'file(READ "${PROJECT_SOURCE_DIR}/src/video_core/renderer_opengl/gl_rasterizer.cpp"' not in cmake
 print("MAINTAINED_OPENGL_RASTERIZER_PARITY_PASS native_selected=normal dev_source=reviewed no_second_profile=1")
+
+# GLASM emission and actual binding must agree on the final merged reflection.
+shader_cache = (maintained / "gl_shader_cache.cpp").read_text()
+compute = (maintained / "gl_compute_pipeline.cpp").read_text()
+graphics = (maintained / "gl_graphics_pipeline.cpp").read_text()
+merge = shader_cache.index("programs[index] = MergeDualVertexPrograms(")
+budget = shader_cache.index("u32 total_storage_buffers{};", merge)
+emission = shader_cache.index("const auto runtime_info = MakeRuntimeInfo(", budget)
+assert merge < budget < emission
+assert "total_storage_buffers += Shader::NumDescriptors(program_vb" not in shader_cache
+assert "const size_t first_index = uses_vertex_a && uses_vertex_b ? 1 : 0;" in shader_cache
+assert shader_cache[budget:emission].count("if (key.unique_hashes[index] == 0 && !is_emulated_stage)") == 2
+assert "total_storage_buffers <= glasm_storage_buffer_limit" in shader_cache
+assert "num_storage_buffers <= device.GetMaxGLASMStorageBufferBlocks()" in shader_cache
+assert "!is_glasm || num_storage_buffers <= device.GetMaxGLASMStorageBufferBlocks()" in compute
+assert "!assembly_shaders || num_storage_buffers <= device.GetMaxGLASMStorageBufferBlocks()" in graphics
+print("MAINTAINED_OPENGL_STORAGE_REFLECTION_SOURCE_PASS")

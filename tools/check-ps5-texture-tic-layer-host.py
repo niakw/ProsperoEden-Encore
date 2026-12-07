@@ -224,6 +224,13 @@ int main() {
     image.info.resources.layers=0;
     assert(!image.TryFindBase(base));
     image.info.resources.layers=3;
+    for (s32 invalid : {s32{-1}, s32{0}, static_cast<s32>(image.mip_level_offsets.size()+1)}) {
+        image.info.resources.levels=invalid;
+        assert(!image.TryFindBase(base));
+    }
+    image.info.resources.levels=static_cast<s32>(image.mip_level_offsets.size());
+    assert(image.TryFindBase(base));
+    image.info.resources.levels=2;
     image.info.layer_stride=0x40000000;
     image.guest_size_bytes=0xc0000000;
     auto wide=image.TryFindBase(base+0x80000800ULL);
@@ -242,6 +249,14 @@ int main() {
     assert(slice && slice->level==1 && slice->layer==2);
     assert(!image.TryFindBase(base+0x2000));
     assert(!image.TryFindBase(base+(1ULL<<32)+0x1000));
+    image.slice_subresources.resize(1);
+    assert(!image.TryFindBase(base+0x1000));
+    image.slice_subresources.push_back({2,0});
+    assert(!image.TryFindBase(base+0x1000));
+    image.slice_subresources[1]={1,-1};
+    assert(!image.TryFindBase(base+0x1000));
+    image.slice_subresources[1]={1,2};
+    assert(image.TryFindBase(base+0x1000));
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-subresource-host-") as tmp:
@@ -259,3 +274,50 @@ with tempfile.TemporaryDirectory(prefix="encore-subresource-host-") as tmp:
             ran=subprocess.run([str(exe)],capture_output=True,text=True,timeout=15)
             assert ran.returncode==0,(compiler,opt,ran.stderr[-5000:])
             print("ENCORE_F04_REAL_SUBRESOURCE_RANGE_PASS",Path(compiler).name,opt)
+
+# Verify the actual early blit admission fragment, with only image/address
+# lookup substituted. The real Fermi2D caller owns the software fallback.
+cache_source = (root / "vendor/encore-active/eden/src/video_core/texture_cache/texture_cache.h").read_text()
+blit_start = cache_source.index("bool TextureCache<P>::BlitImage(")
+gate_start = cache_source.index("    const auto src_base = slot_images[src_id].TryFindBase(src.Address());", blit_start)
+gate_end = cache_source.index("    PrepareImage(src_id, false, false);", gate_start)
+gate = cache_source[gate_start:gate_end]
+blit_fixture = r"""
+#include <cassert>
+#include <optional>
+struct Surface { int addr; int Address() const { return addr; } };
+struct Image { bool valid; int address; std::optional<int> TryFindBase(int a) const {
+    if (!valid || a != address) return std::nullopt;
+    return a;
+} };
+bool Admit(Image (&slot_images)[2], Surface src, Surface dst, int& prepared) {
+    constexpr int src_id=0, dst_id=1;
+""" + gate + r"""
+    ++prepared;
+    return true;
+}
+int main() {
+    Image images[2]={{true,1},{true,2}};
+    int prepared=0;
+    assert(Admit(images,{1},{2},prepared) && prepared==1);
+    images[0].valid=false;
+    assert(!Admit(images,{1},{2},prepared) && prepared==1);
+    images[0].valid=true;
+    images[1].valid=false;
+    assert(!Admit(images,{1},{2},prepared) && prepared==1);
+    images[1].valid=true;
+    assert(!Admit(images,{1},{3},prepared) && prepared==1);
+    assert(Admit(images,{1},{2},prepared) && prepared==2);
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-blit-admission-host-") as tmp:
+    cpp=Path(tmp)/"blit.cpp"
+    cpp.write_text(blit_fixture)
+    for compiler in compilers:
+        for opt in ("-O0","-O2"):
+            exe=Path(tmp)/(Path(compiler).name+opt)
+            subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                            "-fsanitize=undefined","-fno-sanitize-recover=all",
+                            str(cpp),"-o",str(exe)],check=True,timeout=50)
+            subprocess.run([str(exe)],check=True,timeout=15)
+            print("ENCORE_F04_BLIT_ADMISSION_PASS",Path(compiler).name,opt)

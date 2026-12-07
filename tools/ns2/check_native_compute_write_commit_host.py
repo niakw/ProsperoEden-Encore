@@ -25,7 +25,7 @@ LAYOUT_START='        if (!pipeline || !pipeline_layout ||'
 assert configure.count(LAYOUT_START) == 1
 layout_guard = LAYOUT_START + configure.split(LAYOUT_START,1)[1].split(
     '            return false;',1)[0] + '            return false;'
-assert configure.index(layout_guard) < configure.index('struct BoundBuffer')
+assert configure.index(layout_guard) < configure.index('using BoundBuffer = NativeComputeBufferBinding;')
 # Execute actual ConfigureNative image/texel descriptor admission, rather
 # than asserting that the producer happens to contain source fragments.
 IMG_BEGIN='    for (size_t i = 0; i < images.size(); ++i) {'
@@ -36,14 +36,16 @@ assert configure.count(IMG_BEGIN)==configure.count(IMG_END)==1
 assert configure.count(TEX_BEGIN)==configure.count(TEX_END)==1
 image_guard=IMG_BEGIN+configure.split(IMG_BEGIN,1)[1].split(IMG_END,1)[0]
 texel_guard=TEX_BEGIN+configure.split(TEX_BEGIN,1)[1].split(TEX_END,1)[0]
-assert configure.index(image_guard)<configure.index(texel_guard)<configure.index('struct BoundBuffer')
-OWNER_BEGIN='    struct BoundBuffer {'
+assert configure.index(image_guard)<configure.index(texel_guard)<configure.index('using BoundBuffer = NativeComputeBufferBinding;')
+OWNER_BEGIN='    using BoundBuffer = NativeComputeBufferBinding;'
 OWNER_END='    VkDeviceSize descriptor_buffer_offset{};'
 assert configure.count(OWNER_BEGIN)==configure.count(OWNER_END)==1
 owner_stage=OWNER_BEGIN+configure.split(OWNER_BEGIN,1)[1].split(OWNER_END,1)[0]
 assert 'buffer_cache.BufferOperations(' in owner_stage
 assert 'buffer_cache.LookupCPUBuffer(' in owner_stage
 assert 'ObtainBuffer(' not in configure.split(OWNER_END,1)[1]
+HEADER=(VENDOR/'src/video_core/renderer_vulkan/vk_compute_pipeline.h').read_text()
+receipt=HEADER[HEADER.index('struct NativeComputeBufferBinding {'):HEADER.index('struct NativeComputeTexelBinding {')]
 ANCHOR='        // Deferred GPU write tracking is a commit, not descriptor staging.\n'
 END='        const auto dim = launch.grid;'
 blocks=[]
@@ -53,10 +55,12 @@ for path in RENDERERS:
     assert code.count(ANCHOR)==1 and code.count(END)==1
     native=code.split('bool RasterizerVulkan::DispatchNativeCompute(',1)[1].split('\n#endif',1)[0]
     check=native.index('staged_image_tables->MatchesSnapshot(')
-    commit=native.index('ObtainBufferOperation::MarkAsWritten')
+    verify=native.index('buffer_cache.LookupCPUBuffer(binding.physical, binding.bytes)')
+    commit=native.index('buffer_cache.CommitRegisteredBufferWrite(binding.physical, binding.bytes)')
     dispatch=native.index('cmdbuf.Dispatch(dim[0], dim[1], dim[2]);')
-    assert native.index('resources->SameBufferBindings(*after_binding)')<check<commit<dispatch
-    assert native.index('if (!current_after_staging ||',check)<commit
+    assert native.index('resources->SameBufferBindings(*after_binding)')<check<verify<dispatch<commit
+    assert native.index('if (!current_after_staging ||',check)<verify
+    assert 'ObtainBuffer(' not in native[native.index(ANCHOR):]
     chunk=code.split(ANCHOR,1)[1].split(END,1)[0]
     blocks.append(ANCHOR+chunk)
     publish=native.index('        // Publish only after the actual dispatch closure was accepted.')
@@ -117,20 +121,28 @@ struct MockGpuMemory {
 };
 struct MockBuffer {
     u64 handle{11};
+    bool fallback{};
     u64 Handle() const {return handle;}
+    u64 DeviceAddress() const {return handle*0x100000;}
+    bool IsFallback() const {return fallback;}
+    void MarkUsage(u64,u32) {}
 };
 struct MockBufferCache {
     std::mutex mutex;
     MockBuffer buffer;
-    MockBuffer invalid{0};
+    MockBuffer invalid{33,true};
     u64 reject_address{};
+    u64 wrong_offset_address{};
+    bool enqueue_accepted{};
     std::vector<std::pair<u64,u32>> writes;
-    auto ObtainBuffer(u64 address,u32 bytes,VideoCommon::ObtainBufferSynchronize sync,
-                      VideoCommon::ObtainBufferOperation operation) {
-        assert(sync==VideoCommon::ObtainBufferSynchronize::NoSynchronize);
-        if(operation==VideoCommon::ObtainBufferOperation::MarkAsWritten)
-            writes.emplace_back(address,bytes);
-        return std::make_pair(address==reject_address ? &invalid : &buffer,u32{0});
+    auto LookupCPUBuffer(u64 address,u32) {
+        const auto gpu=address-0x4000000;
+        return std::make_pair(gpu==reject_address ? &invalid : &buffer,
+                              gpu+(gpu==wrong_offset_address ? 4 : 0));
+    }
+    void CommitRegisteredBufferWrite(u64 address,u32 bytes) {
+        assert(enqueue_accepted);
+        writes.emplace_back(address,bytes);
     }
 };
 struct MockTexel {
@@ -149,6 +161,7 @@ __REAL_TEXEL_GUARD__
 using VkBuffer=u64;
 using VkDeviceAddress=u64;
 using VkDeviceSize=u64;
+__RECEIPT__
 struct Buffer {
     u64 handle{};
     bool fallback{};
@@ -194,8 +207,8 @@ bool StageOwners(const Shader::Ampere::NativeQmdResourcePlan& resources,
             [&](u64 addr){ return gpu_memory.GpuToCpuAddress(addr); });
     };
 __OWNER_STAGE__
-    for(const auto& item:staged) handles.push_back(item.handle);
-    for(const auto& item:staged_texels) handles.push_back(item.handle);
+    for(const auto& item:accepted) handles.push_back(item.handle);
+    assert(accepted.size()==staged.size()+staged_texels.size());
     return true;
 }
 struct MockPinnedImage {
@@ -208,6 +221,28 @@ struct MockPinnedImage {
     u32 guest_bytes=4096;
 };
 struct MockPinnedLifetime { std::vector<MockPinnedImage> images; };
+struct MockPackedBacking {
+    u64 gpu_addr{},cpu_addr{};
+    u32 guest_size_bytes{};
+    u64 Handle() const {return 1;}
+};
+struct MockPackedView {
+    MockPackedBacking backing{};
+    struct {u32 width{},height{};} size;
+    const MockPackedBacking* NativeBackingImage() const {return &backing;}
+};
+const MockPackedBacking* NativePackedR16Backing(const MockPackedView& view,int) {
+    return view.NativeBackingImage();
+}
+struct MockPackedR16 {
+    VideoCommon::ImageViewId cache_view{};
+    u64 original{},guest_cpu_address{};
+    u32 guest_bytes{};
+    struct {u32 width{},height{};} extent;
+    bool Overlaps(u64 address,u32 bytes) const {
+        return address<guest_cpu_address+guest_bytes && guest_cpu_address<address+bytes;
+    }
+};
 struct MockTextureCache {
     std::mutex mutex;
     bool valid_channel=true;
@@ -219,12 +254,14 @@ struct MockTextureCache {
         if(id.Value()!=1 || !image_pin || !view_pin) return {};
         return VideoCommon::ImageId{7};
     }
+    MockPackedView GetImageView(VideoCommon::ImageViewId) const {return {};}
     void MarkModification(VideoCommon::ImageId id) {writes.push_back(id);}
 };
 struct MockRasterizer {
     MockTextureCache texture_cache;
     std::shared_ptr<MockPinnedLifetime> pinned_lifetime;
-    int engine{};
+    int engine{},device{};
+    std::shared_ptr<MockPackedR16> packed_r16;
     int* kepler_compute=&engine;
     std::unique_ptr<MockGpuMemory> gpu_memory=std::make_unique<MockGpuMemory>();
     MockBufferCache buffer_cache;
@@ -239,14 +276,32 @@ struct MockRasterizer {
                     return gpu_memory->GpuToCpuAddress(address);
                 }))
             return false;
+        // Descriptor receipts deliberately retain the original handle and
+        // offset even if a later lookup returns another owner.
+        std::vector<NativeComputeBufferBinding> staged_native_buffers;
+        auto stage=[&](u64 gpu,u32 bytes,bool written) {
+            const auto physical=gpu_memory->GpuToCpuAddress(gpu);
+            if(!physical) return false;
+            staged_native_buffers.push_back({11,11*0x100000,gpu,bytes,gpu,*physical,written});
+            return true;
+        };
+        for(const auto& u:resources->uniform_buffers)
+            if(!stage(u.gpu_address,u.bytes,false))return false;
+        for(const auto& s:resources->storage_buffers)
+            if(!stage(s.gpu_address,s.bytes,s.is_written))return false;
+        for(const auto& t:texels)
+            if(!stage(t.guest_gpu_address,t.guest_bytes,t.is_written))return false;
+        buffer_cache.enqueue_accepted=false;
         // Simulate a guest remapping otherwise fully contiguous VA pages
         // after ConfigureNative staged buffers but before write-commit.
         if (remap_after_staging) gpu_memory->moved=true;
 __COMMIT__
         if(!enqueue_success) return false;
+        buffer_cache.enqueue_accepted=true;
+        assert(buffer_commit_lock.owns_lock());
         assert(!pinned_lifetime || texture_commit_lock.owns_lock());
 __PUBLISH__
-        assert(!texture_commit_lock.owns_lock());
+        assert(!texture_commit_lock.owns_lock() && !buffer_commit_lock.owns_lock());
         return true;
     }
 };
@@ -309,7 +364,7 @@ int main() {
     assert(handles.empty());
     assert(renderer.Commit());
     assert(renderer.buffer_cache.writes.size()==1);
-    assert(renderer.buffer_cache.writes[0].first==0x20000);
+    assert(renderer.buffer_cache.writes[0].first==0x4020000);
     renderer.buffer_cache.writes.clear();
     assert(!renderer.Commit(true));
     assert(renderer.buffer_cache.writes.empty());
@@ -345,6 +400,13 @@ int main() {
     assert(!renderer.Commit());
     assert(renderer.buffer_cache.writes.empty());
     renderer.buffer_cache.buffer.handle=11;
+    renderer.buffer_cache.reject_address=0x10000; // read-only descriptor
+    assert(!renderer.Commit() && renderer.buffer_cache.writes.empty());
+    renderer.buffer_cache.reject_address=0;
+    renderer.buffer_cache.wrong_offset_address=0x10000;
+    assert(!renderer.Commit() && renderer.buffer_cache.writes.empty());
+    renderer.buffer_cache.wrong_offset_address=0;
+    assert(!renderer.Commit(false,false) && renderer.buffer_cache.writes.empty());
     // All write targets must be validated before the first dirty mark.
     plan.storage_buffers.push_back(NativeQmdStorageBinding{0x30000,16,true,true});
     renderer.buffer_cache.reject_address=0x30000;
@@ -353,8 +415,8 @@ int main() {
     renderer.buffer_cache.reject_address=0;
     assert(renderer.Commit());
     assert(renderer.buffer_cache.writes.size()==2);
-    assert(renderer.buffer_cache.writes[0].first==0x20000);
-    assert(renderer.buffer_cache.writes[1].first==0x30000);
+    assert(renderer.buffer_cache.writes[0].first==0x4020000);
+    assert(renderer.buffer_cache.writes[1].first==0x4030000);
     // The newer P2.2 texel path must share the SAME preflight-before-dirty
     // transaction, not be omitted by an obsolete storage-only fixture.
     renderer.buffer_cache.writes.clear();
@@ -365,7 +427,7 @@ int main() {
     renderer.buffer_cache.reject_address=0;
     assert(renderer.Commit());
     assert(renderer.buffer_cache.writes.size()==3);
-    assert(renderer.buffer_cache.writes[2].first==0x40000);
+    assert(renderer.buffer_cache.writes[2].first==0x4040000);
     renderer.buffer_cache.writes.clear();
     renderer.texels[0].is_written=false;
     assert(renderer.Commit());
@@ -391,14 +453,16 @@ int main() {
     assert(!renderer.Commit());
     assert(renderer.texture_cache.writes.empty());
     renderer.buffer_cache.reject_address=0;
+    renderer.buffer_cache.writes.clear();
     assert(!renderer.Commit(false,false));
+    assert(renderer.buffer_cache.writes.empty());
     assert(renderer.texture_cache.writes.empty());
     bindings[0].is_written=bindings[1].is_written=false;
     assert(renderer.Commit());
     assert(renderer.texture_cache.writes.empty());
 }
 '''.replace('__PUBLISH__',publication[0]).replace('__COMMIT__',blocks[0]).replace('__LAYOUT_GUARD__',layout_guard).replace(
-    '__REAL_IMAGE_GUARD__',image_guard).replace('__REAL_TEXEL_GUARD__',texel_guard).replace('__OWNER_STAGE__',owner_stage)
+    '__REAL_IMAGE_GUARD__',image_guard).replace('__REAL_TEXEL_GUARD__',texel_guard).replace('__OWNER_STAGE__',owner_stage).replace('__RECEIPT__',receipt)
 boost_caches=sorted((Path.home()/'.cache').glob(
     'ps5-eden-*/source/.cache/cpm/boost/boost-*/libs'))
 includes=[ROOT/'vendor/sources/fmt/include',
@@ -431,4 +495,4 @@ with tempfile.TemporaryDirectory(prefix='encore-write-commit-') as temp:
                   f'O{opt}', 'mappings=full', 'physical_remap=refused', 'interior_page=refused',
                   'missing_layout=refused', 'missing_image_pin=refused',
                   'wrong_image_kind=refused', 'invalid_texel_format=refused',
-                  'writes=known', 'owners=1', 'merged_stage=restarted', 'stale_owner=refused',flush=True)
+                  'writes=known', 'owners=1', 'merged_stage=restarted', 'stale_owner=refused', 'read_only_owner=checked', 'enqueue_failure_clean=1',flush=True)

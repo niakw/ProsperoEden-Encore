@@ -62,7 +62,7 @@ cpp = r'''
 #include <vector>
 using u32 = std::uint32_t; using u64 = std::uint64_t; using DAddr = u64;
 using VkBuffer = u64; using VkDeviceSize = u64;
-constexpr VkBuffer VK_NULL_HANDLE=0;
+[[maybe_unused]] constexpr VkBuffer VK_NULL_HANDLE=0;
 struct VkBufferCopy { u64 srcOffset, dstOffset, size; };
 __NORMALIZER__
 using Vulkan::NonOverlappingQueryCopies;

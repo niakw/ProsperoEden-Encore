@@ -105,13 +105,25 @@ struct CachePhaseTimer { explicit CachePhaseTimer(CachePhase) {} };
 }
 struct BufferCache {
     std::array<unsigned,5> calls{};
-    void BindHostStageBuffers(std::size_t stage) { ++calls[stage]; }
+    bool admission_failed{};
+    bool reject_stage_one{};
+    [[nodiscard]] bool HasBufferAdmissionFailure() const noexcept {
+        return admission_failed;
+    }
+    void BindHostStageBuffers(std::size_t stage) {
+        ++calls[stage];
+        if (reject_stage_one && stage == 1) admission_failed = true;
+    }
 };
 struct Pipeline {
     std::array<bool,5> stage_has_host_buffer_bindings{};
     BufferCache buffer_cache;
+    unsigned descriptor_publications{};
     void Run(std::size_t stage) {
 '''+host_gate+r'''
+        // An unsuccessful host buffer admission must not publish the later
+        // stage's descriptor queue (or the next draw's resource ownership).
+        ++descriptor_publications;
     }
 };
 int main() {
@@ -128,6 +140,23 @@ int main() {
     p.stage_has_host_buffer_bindings={false,false,false,false,false};
     for(std::size_t i=0;i<5;++i) p.Run(i);
     assert(p.buffer_cache.calls[0]==1);
+    // Production ConfigureImpl checks this failure before and after the
+    // selected host binding gate. Keep the final barrier in this source
+    // fixture: a failed stage must not publish downstream descriptors.
+    Pipeline rejected;
+    rejected.stage_has_host_buffer_bindings={true,true,true,false,false};
+    rejected.buffer_cache.reject_stage_one=true;
+    rejected.Run(0);
+    rejected.Run(1);
+    assert(rejected.buffer_cache.calls[0]==1);
+    assert(rejected.buffer_cache.calls[1]==1);
+    assert(rejected.descriptor_publications==1);
+    rejected.Run(2);
+    assert(rejected.descriptor_publications==1);
+    // No false failure is inherited by a new pipeline with empty stages.
+    Pipeline empty;
+    empty.Run(4);
+    assert(empty.descriptor_publications==1);
 }
 '''
 with tempfile.TemporaryDirectory(prefix="encore-f07-stage-buffers-") as tmp:

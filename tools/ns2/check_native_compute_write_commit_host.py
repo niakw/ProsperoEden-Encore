@@ -37,6 +37,13 @@ assert configure.count(TEX_BEGIN)==configure.count(TEX_END)==1
 image_guard=IMG_BEGIN+configure.split(IMG_BEGIN,1)[1].split(IMG_END,1)[0]
 texel_guard=TEX_BEGIN+configure.split(TEX_BEGIN,1)[1].split(TEX_END,1)[0]
 assert configure.index(image_guard)<configure.index(texel_guard)<configure.index('struct BoundBuffer')
+OWNER_BEGIN='    struct BoundBuffer {'
+OWNER_END='    VkDeviceSize descriptor_buffer_offset{};'
+assert configure.count(OWNER_BEGIN)==configure.count(OWNER_END)==1
+owner_stage=OWNER_BEGIN+configure.split(OWNER_BEGIN,1)[1].split(OWNER_END,1)[0]
+assert 'buffer_cache.BufferOperations(' in owner_stage
+assert 'buffer_cache.LookupCPUBuffer(' in owner_stage
+assert 'ObtainBuffer(' not in configure.split(OWNER_END,1)[1]
 ANCHOR='        // Deferred GPU write tracking is a commit, not descriptor staging.\n'
 END='        const auto dim = launch.grid;'
 blocks=[]
@@ -75,7 +82,7 @@ CPP=r'''
 #define VK_NULL_HANDLE 0
 #endif
 namespace VideoCommon {
-enum class ObtainBufferSynchronize { NoSynchronize };
+enum class ObtainBufferSynchronize { NoSynchronize, FullSynchronize };
 enum class ObtainBufferOperation { DoNothing, MarkAsWritten };
 }
 bool NativeLayoutsReady(bool pipeline, bool pipeline_layout,
@@ -132,10 +139,63 @@ struct MockTexel {
     bool is_written;
     VideoCore::Surface::PixelFormat format{VideoCore::Surface::PixelFormat::A8B8G8R8_UNORM};
     bool storage{};
+    u64 guest_cpu_address{};
 };
 bool NativeTexelBindingsReady(const std::vector<MockTexel>& texels,
                               std::size_t sampled_texel) {
 __REAL_TEXEL_GUARD__
+    return true;
+}
+using VkBuffer=u64;
+using VkDeviceAddress=u64;
+using VkDeviceSize=u64;
+struct Buffer {
+    u64 handle{};
+    bool fallback{};
+    u64 Handle() const { return handle; }
+    u64 DeviceAddress() const { return handle*0x100000; }
+    u64 CpuAddr() const { return 0x4000000; }
+    bool IsFallback() const { return fallback; }
+    bool IsInBounds(u64 a,u32 n) const {
+        return a>=CpuAddr() && a-CpuAddr()+n<=0x100000;
+    }
+    void MarkUsage(u64,u32) {}
+};
+struct StageCache {
+    Buffer initial{11}, merged{22}, invalid{33,true};
+    bool changed{}, deleted{}, reject{}, wrong_lookup{};
+    unsigned attempts{};
+    template<class F> void BufferOperations(F&& f) {
+        do { deleted=false; ++attempts; f(); } while(deleted);
+    }
+    auto ObtainBuffer(u64 a,u32,VideoCommon::ObtainBufferSynchronize sync,
+                      VideoCommon::ObtainBufferOperation op) {
+        assert(sync==VideoCommon::ObtainBufferSynchronize::FullSynchronize);
+        assert(op==VideoCommon::ObtainBufferOperation::DoNothing);
+        if(a==0x40000 && reject) return std::pair{&invalid,a};
+        if(a==0x40000 && !changed) { changed=true; deleted=true; }
+        return std::pair{changed ? &merged : &initial,a};
+    }
+    auto LookupCPUBuffer(u64 a,u32) {
+        return std::pair{wrong_lookup ? &initial : (changed ? &merged : &initial),
+                         a-0x4000000};
+    }
+};
+bool StageOwners(const Shader::Ampere::NativeQmdResourcePlan& resources,
+                 MockGpuMemory& gpu_memory, StageCache& buffer_cache,
+                 const std::vector<MockTexel>& texels,std::vector<u64>& handles) {
+    std::vector<MockImage> images;
+    const bool with_images=!texels.empty();
+    const bool uses_descriptor_buffer=true;
+    const size_t num_descriptor_entries=resources.uniform_buffers.size()+
+        resources.storage_buffers.size()+texels.size();
+    const auto mapped=[&](u64 a,u32 n){
+        return Shader::Ampere::NativeQmdContiguousGpuSpan(a,n,
+            [&](u64 addr){ return gpu_memory.GpuToCpuAddress(addr); });
+    };
+__OWNER_STAGE__
+    for(const auto& item:staged) handles.push_back(item.handle);
+    for(const auto& item:staged_texels) handles.push_back(item.handle);
     return true;
 }
 struct MockPinnedImage {
@@ -232,6 +292,21 @@ int main() {
     using Shader::Ampere::NativeQmdStorageBinding;
     plan.storage_buffers.push_back(NativeQmdStorageBinding{0x10000,16,false,true});
     plan.storage_buffers.push_back(NativeQmdStorageBinding{0x20000,0x3000,true,true});
+    std::vector<MockTexel> stage_texels{{0x40000,4096,true}};
+    stage_texels[0].guest_cpu_address=0x4040000;
+    StageCache stage_cache;
+    std::vector<u64> handles;
+    assert(StageOwners(plan,*renderer.gpu_memory,stage_cache,stage_texels,handles));
+    assert(stage_cache.attempts==2 && handles.size()==3);
+    assert(std::all_of(handles.begin(),handles.end(),[](u64 h){return h==22;}));
+    handles.clear();
+    StageCache rejected_stage;
+    rejected_stage.reject=true;
+    assert(!StageOwners(plan,*renderer.gpu_memory,rejected_stage,stage_texels,handles));
+    assert(handles.empty());
+    stage_cache.wrong_lookup=true;
+    assert(!StageOwners(plan,*renderer.gpu_memory,stage_cache,stage_texels,handles));
+    assert(handles.empty());
     assert(renderer.Commit());
     assert(renderer.buffer_cache.writes.size()==1);
     assert(renderer.buffer_cache.writes[0].first==0x20000);
@@ -323,7 +398,7 @@ int main() {
     assert(renderer.texture_cache.writes.empty());
 }
 '''.replace('__PUBLISH__',publication[0]).replace('__COMMIT__',blocks[0]).replace('__LAYOUT_GUARD__',layout_guard).replace(
-    '__REAL_IMAGE_GUARD__',image_guard).replace('__REAL_TEXEL_GUARD__',texel_guard)
+    '__REAL_IMAGE_GUARD__',image_guard).replace('__REAL_TEXEL_GUARD__',texel_guard).replace('__OWNER_STAGE__',owner_stage)
 boost_caches=sorted((Path.home()/'.cache').glob(
     'ps5-eden-*/source/.cache/cpm/boost/boost-*/libs'))
 includes=[ROOT/'vendor/sources/fmt/include',
@@ -356,4 +431,4 @@ with tempfile.TemporaryDirectory(prefix='encore-write-commit-') as temp:
                   f'O{opt}', 'mappings=full', 'physical_remap=refused', 'interior_page=refused',
                   'missing_layout=refused', 'missing_image_pin=refused',
                   'wrong_image_kind=refused', 'invalid_texel_format=refused',
-                  'writes=known', 'owners=1',flush=True)
+                  'writes=known', 'owners=1', 'merged_stage=restarted', 'stale_owner=refused',flush=True)

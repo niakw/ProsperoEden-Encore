@@ -15,7 +15,7 @@ native=(root/"headless/vulkan_present_layer_r24.cpp").read_text()
 cmake=(root/"headless/vulkan.cmake").read_text()
 assert '"${EDEN_PORT_DIR}/vulkan_present_layer_r24.cpp"' in cmake
 generator=(root/"tools/prepare-vulkan-port.py").read_text()
-start="    // ReleaseRawImages waited for every old timeline use."
+start="    if (raw_images.empty()) {\n#ifdef PS5_NATIVE"
 end="    raw_images.resize(image_count);"
 assert native.count(start)==1 and native.count(end)==1
 snippet=native[native.index(start):native.index(end)+len(end)]
@@ -48,13 +48,13 @@ int main() {
     layer.CreateRawImages();
     assert(layer.resource_ticks.size()==4);
     for(auto tick:layer.resource_ticks) assert(tick==0);
+    // Accelerated -> raw on existing slots must NOT reset pending GPU ticks.
     layer.resource_ticks={13,4,25,8};
     layer.CreateRawImages();
-#ifdef PS5_NATIVE
-    for(auto tick:layer.resource_ticks) assert(tick==0);
-#else
     assert(layer.resource_ticks==std::vector<u64>({13,4,25,8}));
-#endif
+
+    // A genuinely retired slot array is the only reset boundary.
+    layer.raw_images.clear();
     layer.image_count=6;
     layer.resource_ticks[0]=31;
     layer.CreateRawImages();
@@ -65,6 +65,7 @@ int main() {
     assert(layer.resource_ticks[0]==31);
 #endif
     layer.resource_ticks={0,1,2,3,4,5};
+    layer.raw_images.clear();
     layer.image_count=2;
     layer.CreateRawImages();
     assert(layer.resource_ticks.size()==2);

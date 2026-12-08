@@ -153,11 +153,37 @@ int main(){
 }
 '''
 
-def run(label, function, expected_success):
+def run(label, function, expected_success, native_owner=False):
     with tempfile.TemporaryDirectory(prefix='eden-r329-stride-') as work:
         source = Path(work)/'test.cpp'
         exe = Path(work)/'test'
-        source.write_text(prefix+function+suffix)
+        owner_prefix = prefix
+        owner_suffix = suffix
+        if native_owner:
+            # The selected PS5 owner now initializes empty slots for
+            # accelerated scanout and admits raw views only on fallback.
+            # Preserve the old owner's source-extracted stride assertions.
+            owner_prefix = owner_prefix.replace(
+                'void CreateRawImages(const Device&,const Tegra::FramebufferConfig&) {raw_images.push_back(1);}',
+                'void CreateRawImages(const Device&,const Tegra::FramebufferConfig&, bool raw) {'
+                'if (raw_images.empty()) raw_images.push_back(raw ? 1 : 0);'
+                'else if (raw) raw_images[0]=1;}')
+            owner_prefix = owner_prefix.replace(
+                'void RefreshResources(const Device&, const Tegra::FramebufferConfig&);',
+                'void RefreshResources(const Device&, const Tegra::FramebufferConfig&, bool);')
+            owner_suffix = owner_suffix.replace(
+                'layer.RefreshResources(device,fb);',
+                'layer.RefreshResources(device,fb,true);')
+            # Exercise the actual delayed-raw transition on unchanged geometry.
+            owner_suffix = owner_suffix.replace(
+                '    std::puts("PASS R330 exact pinned Layer refresh:',
+                '    Layer accelerated;\n'
+                '    accelerated.RefreshResources(device,fb,false);\n'
+                '    assert(accelerated.raw_images.size()==1 && accelerated.raw_images[0]==0);\n'
+                '    accelerated.RefreshResources(device,fb,true);\n'
+                '    assert(accelerated.raw_images[0]==1);\n'
+                '    std::puts("PASS R330 exact pinned Layer refresh:')
+        source.write_text(owner_prefix+function+owner_suffix)
         env=os.environ.copy()
         if sys.platform=='darwin' and not env.get('SDKROOT'):
             sdk=Path('/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk')
@@ -171,6 +197,6 @@ def run(label, function, expected_success):
         else:
             assert result.returncode!=0, (label,'original unexpectedly passed')
             print(label+': EXPECTED FAILURE, reused undersized stale buffer on stride increase')
-run('R330 maintained native source',native_refresh,True)
+run('R330 maintained native source',native_refresh,True,native_owner=True)
 run('R330 reconstructed legacy adapter',refresh(updated),True)
 run('Pinned original',refresh(original),False)

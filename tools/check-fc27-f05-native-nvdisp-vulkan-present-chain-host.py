@@ -80,6 +80,7 @@ nvmethods="\n".join(native(NV,signature) for signature in (
 gpumethods="\n".join(native(GPU,signature) for signature in (
     "    void CompositeOnOwner(",
     "    void RequestComposite(",
+    "    bool TryWaitForComposite() {",
     "    void WaitForComposite(",
 ))
 assert "due->pending.splice(" in SYNC

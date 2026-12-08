@@ -122,6 +122,9 @@ struct Ranges {
 };
 struct Buffer {
  DAddr base{}; u64 size{64}; unsigned usages{};
+ bool fallback{}, live{true};
+ u64 Handle() const { return live ? 17 : 0; }
+ bool IsFallback() const { return fallback; }
  DAddr CpuAddr() const { return base; }
  u64 Offset64(DAddr addr) const { return addr-base; }
  u64 SizeBytes() const { return size; }
@@ -199,6 +202,17 @@ int main() {
    c.runtime.accept=true;
    assert(c.BindMultiRangeStorage(b,true,pool,true));
    assert(c.marks==2 && c.sync_marks==2);
+   // A synthetic buffer may have a nonzero Vulkan handle, but no real
+   // guest backing. Reject the entire pair BEFORE Touch/MarkUsage/Bind.
+   c.slot_buffers[1].fallback=true;
+   const auto before=c.runtime.binds;
+   assert(!c.BindMultiRangeStorage(b,false,pool));
+   assert(c.runtime.binds==before && c.marks==2);
+   c.slot_buffers[1].fallback=false;
+   c.slot_buffers[2].live=false;
+   assert(!c.BindMultiRangeStorage(b,true,pool,true));
+   assert(c.runtime.binds==before && c.marks==2);
+   c.slot_buffers[2].live=true;
    pool[1].buffer_id=0;
    assert(!c.BindMultiRangeStorage(b,true,pool,true) && c.marks==2);
    pool[1].buffer_id=2; pool[1].size=65;

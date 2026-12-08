@@ -303,8 +303,20 @@ assert "if constexpr (requires { runtime.BarrierBeforeIndirectRead(); })" in gua
 assert guard.index("GetDrawIndirectGpuBuffer().first") < guard.index("runtime.BarrierBeforeIndirectRead();")
 assert guard.index("if constexpr (requires { runtime.BarrierBeforeIndirectRead(); })") < guard.rindex("runtime.BarrierBeforeIndirectRead();")
 runtime_h = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_buffer_cache.h").read_text()
-assert "VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT" in runtime_h
-assert "VK_ACCESS_INDIRECT_COMMAND_READ_BIT" in runtime_h
+assert "void BarrierBeforeIndirectRead();" in runtime_h
+# The previous inline method forced vk_scheduler.h into vk_query_cache.h
+# before QueryCacheParams was defined and broke the full Linux runtime build.
+assert '#include "video_core/renderer_vulkan/vk_scheduler.h"' not in runtime_h
+for cpp_owner in ("vk_buffer_cache.cpp", "vk_buffer_cache_cost.cpp"):
+    owner = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan" / cpp_owner).read_text()
+    begin = "void BufferCacheRuntime::BarrierBeforeIndirectRead() {"
+    end = "\nvoid BufferCacheRuntime::ClearBuffer("
+    assert owner.count(begin) == 1, cpp_owner
+    barrier = owner[owner.index(begin):owner.index(end, owner.index(begin))]
+    assert "VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT" in barrier, cpp_owner
+    assert "VK_ACCESS_INDIRECT_COMMAND_READ_BIT" in barrier, cpp_owner
+    assert barrier.index("scheduler.RequestOutsideRenderPassOperationContext();") < barrier.index("scheduler.Record(")
+    assert "command.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER," in barrier
 gather_code = r"""
 #include <cassert>
 #include <cstdint>

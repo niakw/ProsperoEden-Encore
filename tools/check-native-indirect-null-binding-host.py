@@ -104,12 +104,16 @@ code = r"""
 #include <cstddef>
 #include <cstdint>
 #include <utility>
+#include <vector>
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using DAddr = std::uint64_t;
 using BufferId = u32;
 constexpr BufferId NULL_BUFFER_ID = 0;
-struct Binding { DAddr device_addr{}; u32 size{}; BufferId buffer_id{}; };
+struct Binding {
+    DAddr device_addr{}; u32 size{}; BufferId buffer_id{};
+    u32 segment_first{}, segment_count{};
+};
 struct State { Binding count_buffer_binding{}; Binding indirect_buffer_binding{}; bool has_deleted_buffers{}; };
 namespace Dirty { enum : unsigned { IndexBuffer, VertexBuffers, VertexBuffer0 }; }
 constexpr u32 NUM_VERTEX_BUFFERS=4;
@@ -138,7 +142,10 @@ template <class P> struct BufferCache {
     Indirect* current_draw_indirect{};
     Maxwell engine{};
     Maxwell* maxwell3d=&engine;
-    bool span_admission_failed{}, index_valid{true}, retry_once{};
+    bool span_admission_failed{}, prepared_indirect_gpu_valid{}, index_valid{true}, retry_once{};
+    // UpdateGraphicsBuffers validates a fragmented indirect range against
+    // the actual graphics segment pool before allowing the draw.
+    std::vector<unsigned> graphics_segments{};
     unsigned updates{}, touches{}, syncs{};
     void DoUpdateGraphicsBuffers(bool) { ++updates; if (retry_once) { retry_once=false; channel_state->has_deleted_buffers=true; } }
     bool ValidateIndexBinding() const { return index_valid; }
@@ -246,6 +253,22 @@ int main() {
     assert(cache.updates==previous_updates+2 && !cache.span_admission_failed);
     // Non-count draws ignore an absent count owner, and direct draws ignore both.
     params.include_count=false; state.count_buffer_binding={};
+    assert(cache.UpdateGraphicsBuffers(false));
+    // A real fragmented indirect command is admitted only if its complete
+    // segment list is still present. No direct buffer handle is borrowed.
+    state.indirect_buffer_binding={};
+    state.indirect_buffer_binding.size=64;
+    state.indirect_buffer_binding.segment_first=0;
+    state.indirect_buffer_binding.segment_count=2;
+    cache.graphics_segments={1,2};
+    assert(cache.UpdateGraphicsBuffers(false));
+    state.indirect_buffer_binding.segment_first=2;
+    assert(!cache.UpdateGraphicsBuffers(false));
+    assert(cache.span_admission_failed);
+    state.indirect_buffer_binding.segment_first=0;
+    state.indirect_buffer_binding.segment_count=3;
+    assert(!cache.UpdateGraphicsBuffers(false));
+    state.indirect_buffer_binding.segment_count=2;
     assert(cache.UpdateGraphicsBuffers(false));
     cache.current_draw_indirect=nullptr; state.indirect_buffer_binding={};
     assert(cache.UpdateGraphicsBuffers(false));

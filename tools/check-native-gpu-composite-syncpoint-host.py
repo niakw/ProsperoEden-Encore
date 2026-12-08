@@ -18,6 +18,7 @@ NV = (ROOT/"vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/nvdisp_
 GPU = (ROOT/"vendor/encore-active/eden/src/video_core/gpu_vulkan.cpp").read_text()
 SYNC = (ROOT/"vendor/encore-active/eden/src/video_core/host1x/syncpoint_manager.cpp").read_text()
 SYNC_HDR = (ROOT/"vendor/encore-active/eden/src/video_core/host1x/syncpoint_manager.h").read_text()
+DUE = (ROOT/"vendor/encore-active/eden/src/video_core/due_composites.h").read_text()
 FAST = (ROOT/".github/workflows/encore-core-fast-gate.yml").read_text()
 FULL = (ROOT/".github/workflows/encore-core-preflight.yml").read_text()
 NAME = "python3 -B tools/check-native-gpu-composite-syncpoint-host.py"
@@ -42,6 +43,7 @@ nv_methods = "\n".join(extract(NV, marker) for marker in (
     "void nvdisp_disp0::WaitForComposite(",
 ))
 gpu_methods = "\n".join(extract(GPU, marker) for marker in (
+    "    void CompositeOnOwner(",
     "    void RequestComposite(",
     "    void WaitForComposite(",
 ))
@@ -63,7 +65,10 @@ sync_methods = "\n".join(extract(SYNC, marker) for marker in (
 assert "system.GPU().RequestComposite(std::move(output_layers), std::move(output_fences));" in nv_methods
 assert "pending_composite_fence = RequestSyncOperation(" in gpu_methods
 assert "syncpoint_manager.RegisterGuestAction(" in gpu_methods
-assert "renderer->Composite(composite_layers);" in gpu_methods
+assert "due_composites.Reached(" in gpu_methods
+assert "renderer->Composite(ready);" in gpu_methods
+assert "VideoCommon::GPUThread::IsWorkerThread()" in gpu_methods
+assert "gpu_thread.TickGPU(true);" in gpu_methods
 assert "WaitForSyncOperation(fence);" in gpu_methods
 assert "action();" in sync_methods and "due->pending.splice(" in sync_methods
 
@@ -204,6 +209,8 @@ struct Host1x {
 struct Renderer {
     std::vector<std::vector<u64>> deliveries;
     void Composite(std::span<const FramebufferConfig> layers) {
+        // Only the GPU owner may render. Syncpoint publishers never own it.
+        assert(VideoCommon::GPUThread::IsWorkerThread());
         std::vector<u64> ids;
         for (const auto& layer:layers) {
             assert(layer.native_tiling);
@@ -256,9 +263,11 @@ public:
         std::deque<size_t> free_swap_counters;
         std::deque<size_t> request_swap_counters;
         std::mutex request_swap_mutex;
+        VideoCommon::DueComposites due_composites;
         struct Scheduler {
             Impl* impl{};
-            void TickGPU(bool){++impl->tick_calls;impl->Drain();}
+            // Ticking queues work, but does not execute it on the signaler.
+            void TickGPU(bool){++impl->tick_calls;}
         } gpu_thread{this};
         explicit Impl(Core::System& s,Renderer& r):system(s),renderer(&r){}
         template<class F> u64 RequestSyncOperation(F&& f) {
@@ -266,12 +275,15 @@ public:
             return ++last_sync_fence;
         }
         void Drain() {
+            assert(!VideoCommon::GPUThread::IsWorkerThread());
+            VideoCommon::GPUThread::owner_thread = true;
             while(!operations.empty()){
                 auto fn=std::move(operations.front());
                 operations.pop_front();
                 fn();
                 ++signaled_sync_fence;
             }
+            VideoCommon::GPUThread::owner_thread = false;
         }
         void WaitForSyncOperation(u64 fence){
             ++wait_calls;
@@ -361,6 +373,7 @@ int main() {
     const auto submit=[&](std::initializer_list<Service::Nvnflinger::HwcLayer> layers){
         std::vector<Service::Nvnflinger::HwcLayer> list(layers);
         display.Composite(list);
+        gpu.impl.Drain();
         display.WaitForComposite();
     };
     // No guest fence => renderer receives native nvdisp mapping immediately.
@@ -376,7 +389,11 @@ int main() {
     assert(gpu.impl.request_swap_counters.size()==1);
     sync.IncrementGuest(5);
     assert(renderer.deliveries.size()==1);
-    sync.IncrementGuest(4);
+    // The final guest fence arrives from a service thread without GPU context.
+    std::thread service_fence{[&]{sync.IncrementGuest(4);}};
+    service_fence.join();
+    assert(renderer.deliveries.size()==1);
+    gpu.impl.Drain();
     assert(renderer.deliveries.size()==2);
     assert((renderer.deliveries.back()==std::vector<u64>{0x100008ULL,0x100009ULL}));
     assert(gpu.impl.free_swap_counters.size()==1);
@@ -387,6 +404,8 @@ int main() {
     sync.IncrementGuest(6);
     assert(renderer.deliveries.size()==2);
     sync.IncrementGuest(6);
+    assert(renderer.deliveries.size()==2);
+    gpu.impl.Drain();
     assert(renderer.deliveries.size()==3 && renderer.deliveries.back()[0]==0x10000aULL);
     assert(gpu.impl.request_swap_counters.size()==1); // reuse released counter
 
@@ -405,6 +424,8 @@ int main() {
         sync.IncrementGuest(10);
         assert(renderer.deliveries.size()==prior);
         sync.IncrementGuest(9);
+        assert(renderer.deliveries.size()==prior);
+        gpu.impl.Drain();
         assert(renderer.deliveries.size()==prior+1);
         assert(gpu.impl.request_swap_counters.size()==1);
         assert(gpu.impl.free_swap_counters.size()==1);
@@ -413,12 +434,28 @@ int main() {
     assert(system.limiter.calls==260);
     assert(Common::ADPF::reports==260);
     assert(gpu.impl.wait_calls==260);
-    assert(gpu.impl.tick_calls==260);
+    // 260 registrations and 258 off-owner wakeups. Already-reached
+    // callbacks run on the owner and need no extra tick.
+    assert(gpu.impl.tick_calls==518);
     assert(renderer.deliveries.size()==260);
-    std::puts("F05_NV_DISP_GPU_SYNCPOINT_SOURCE_PASS requests=260 delayed_and_immediate_fences=verified");
+    std::puts("F05_NV_DISP_GPU_SYNCPOINT_SOURCE_PASS requests=260 delayed_and_immediate_fences=verified owner_thread_only=1 service_signal=1");
     std::puts("F05_PRESENT_ACK_NOT_PROVEN host_GPU_request_completion_precedes_guest_fence_callback");
 }
 """
+# Compile the actual maintained DueComposites class, not a local test copy.
+due_begin = DUE.index("class DueComposites {")
+due_end = DUE.index("} // namespace VideoCommon", due_begin)
+due_class = DUE[due_begin:due_end]
+cpp = cpp.replace("namespace Host1x {\nclass SyncpointManager {",
+                  "} // namespace Tegra\nnamespace VideoCommon {\n" + due_class +
+                  "\nnamespace GPUThread {\n"
+                  "inline thread_local bool owner_thread{};\n"
+                  "inline bool IsWorkerThread() noexcept { return owner_thread; }\n"
+                  "} // namespace GPUThread\n} // namespace VideoCommon\n"
+                  "namespace Tegra {\nnamespace Host1x {\nclass SyncpointManager {")
+assert "class DueComposites" in cpp
+assert "IsWorkerThread() noexcept" in cpp
+
 cpp=cpp.replace("__NV_METHODS__",nv_methods)
 cpp=cpp.replace("__GPU_METHODS__",gpu_methods)
 cpp=cpp.replace("__SYNC_METHODS__",sync_methods)

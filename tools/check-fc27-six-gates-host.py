@@ -604,11 +604,15 @@ def run() -> int:
                         r"F05_NV_DISP_GPU_SYNCPOINT_SOURCE_PASS requests=(\d+) "
                         r"delayed_and_immediate_fences=verified",
                         result.stdout)
-                    not_ack = re.findall(
-                        r"F05_PRESENT_ACK_NOT_PROVEN "
-                        r"host_GPU_request_completion_precedes_guest_fence_callback "
+                    completed = re.findall(
+                        r"F05_VSYNC_DEFERRED_SUBMISSION_SOURCE_PASS "
+                        r"blocked_before_guest_fence=1 completed_after_owner=1 "
                         r"-(?:O0|O2)", result.stdout)
-                    if records != ["260", "260"] or len(not_ack) != 2:
+                    no_scanout = re.findall(
+                        r"F05_DISPLAY_SCANOUT_NOT_PROVEN "
+                        r"host_gpu_submit_only -(?:O0|O2)", result.stdout)
+                    if (records != ["260", "260"] or
+                            len(completed) != 2 or len(no_scanout) != 2):
                         ok, reason = False, "f05_syncpoint_source_replay_evidence_missing"
                     else:
                         fixture_metrics["F05_native_syncpoint_host"] = {

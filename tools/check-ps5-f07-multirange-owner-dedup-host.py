@@ -16,7 +16,7 @@ pre=(root/".github/workflows/encore-core-preflight.yml").read_text()
 assert "F07 deduplicate adjacent native multi-range buffer owners" in gen
 assert "python3 -B tools/check-ps5-f07-multirange-owner-dedup-host.py" in fast and "python3 -B tools/check-ps5-f07-multirange-owner-dedup-host.py" in pre
 start="    entry.owners.reserve(sources.size());"
-stop="    if (CanBindSparse(sources)) {"
+stop="    if (!force_gather && CanBindSparse(sources)) {"
 begin=source.index("MultiRangeRef MultiRangeBufferCache::Get(")
 body=source[begin:source.index("\nvoid MultiRangeBufferCache::MarkGathered(",begin)]
 assert body.count(start)==body.count(stop)==1

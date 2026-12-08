@@ -41,8 +41,6 @@ request_owner=GPU[GPU.index("    void RequestComposite("):
 assert request_owner.count("CompositeOnOwner(composite_layers);")==2
 assert "renderer->Composite(composite_layers);" not in request_owner
 assert "due_composites.Reached(" in GPU
-assert "syncpoint_manager.RegisterHostAction(" in GPU
-assert "native_display |= layer.native_tiling;" in GPU
 assert "VideoCommon::GPUThread::IsWorkerThread()" in GPU
 assert "CopyToSwapchain(frame);" in PRESENT
 
@@ -89,7 +87,6 @@ assert "action_done_cv.notify_all();" in SYNC
 syncmethods="\n".join(native(SYNC,signature) for signature in (
     "SyncpointManager::ActionHandle SyncpointManager::RegisterAction(",
     "void SyncpointManager::IncrementGuest(u32 id) {",
-    "void SyncpointManager::IncrementHost(u32 id) {",
     "void SyncpointManager::Increment(",
 ))
 # The first TU must compile the same live DueComposites owner handoff

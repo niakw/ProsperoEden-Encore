@@ -18,6 +18,8 @@ body=method(native)
 legacy=method(backport)
 validate_start=native.index('bool BufferCache<P>::ValidateIndexBinding()')
 validate='template <class P>\n'+native[validate_start:native.index('\ntemplate <class P>',validate_start)]
+bind_start=native.index('void BufferCache<P>::BindHostIndexBuffer()')
+bind='template <class P>\n'+native[bind_start:native.index('\ntemplate <class P>',bind_start)]
 assert 'DeleteBuffer(inline_buffer_id);' in body
 assert 'slot_buffers.erase(inline_buffer_id)' not in body
 assert "u64 required_count = index.count;" in validate
@@ -40,6 +42,10 @@ cpp=r"""
 #include <optional>
 #include <vector>
 #include <unordered_map>
+#include <span>
+#include <limits>
+#include <type_traits>
+#include <cstring>
 using u32=std::uint32_t;
 using u64=std::uint64_t;
 using DAddr=u64;
@@ -54,8 +60,25 @@ template<class T> T AlignUp(T n,T block){return n%block ? n + block - (n%block) 
 }
 struct Binding {
     DAddr device_addr{};
+    GPUVAddr gpu_addr{};
     u32 size{};
     BufferId buffer_id{};
+    u32 segment_first{}, segment_count{};
+};
+struct MultiRangeSegment {
+    BufferId buffer_id{};
+    DAddr device_addr{};
+    u32 size{};
+};
+struct VirtualSegment {
+    GPUVAddr gpu_addr{};
+    DAddr device_addr{};
+    u32 size{};
+};
+using VirtualSegments=std::vector<VirtualSegment>;
+struct BufferCopy {
+    u64 src_offset{}, dst_offset{};
+    std::size_t size{};
 };
 constexpr Binding NULL_BINDING{};
 constexpr BufferId NULL_BUFFER_ID=0;
@@ -77,7 +100,8 @@ struct Graphics {
     struct {std::array<bool,1> flags{true};} dirty{};
 };
 struct Memory {
-    bool mapped{true}, contiguous{true};
+    bool mapped{true}, contiguous{true}, split_mapped{false};
+    u32 GetID()const{return 1;}
     bool IsGranularRange(GPUVAddr,u64)const{return false;}
     bool IsContinuousRange(GPUVAddr,u64)const{return contiguous;}
     // Indirect draws use the maintained mapping-revision-aware maximal span.
@@ -89,6 +113,17 @@ struct Memory {
         return addr+0x10000;
     }
 };
+struct VirtualRangeCache {
+    VirtualSegments parts{};
+    const VirtualSegments* Query(struct Memory& mem, GPUVAddr addr, u32 size) {
+        parts.clear();
+        if (!mem.mapped || !mem.split_mapped || size < 2) return nullptr;
+        const u32 first=std::min(size,u32{32});
+        parts.push_back(VirtualSegment{addr,addr+0x10000,first});
+        parts.push_back(VirtualSegment{addr+first,addr+first+0x20000,size-first});
+        return &parts;
+    }
+};
 struct TestBuffer {
     size_t sz{};
     DAddr base{};
@@ -98,6 +133,37 @@ struct TestBuffer {
     bool IsFallback()const{return fallback;}
     bool IsInBounds(DAddr a,u64 n)const{return a>=base && a-base<=sz && n<=sz-(a-base);}
     u64 Offset64(DAddr a)const{return a-base;}
+    void MarkUsage(u64,u32){}
+    void ImmediateUpload(u32,const std::vector<std::uint8_t>&){}
+};
+struct GlRuntime {};
+struct VkRuntime {
+    u32 gathers{}, barriers{}, binds{};
+    u64 last_bound{};
+    bool refuse_gather{};
+    std::vector<std::pair<u64,u32>> sources{};
+    bool PrefersSparseSources()const{return false;}
+    void ResetMultiRange(){sources.clear();}
+    void PushMultiRangeSource(const TestBuffer& buffer,u64 offset,u32 size){
+        assert(buffer.Handle()!=0);
+        sources.push_back({offset,size});
+    }
+    void InvalidateMultiRange(u64){}
+    u64 PrepareMultiRangeIndirectBuffer(u64){
+        ++gathers;
+        return refuse_gather ? 0 : 77;
+    }
+    void BarrierBeforeIndexRead(){++barriers;}
+    bool CanBindIndexBuffer(Maxwell::PrimitiveTopology,int,u64 offset,u32 size,
+                            u32,u32,u64 backing)const{
+        return offset<=backing && size<=backing-offset;
+    }
+    void BindIndexBuffer(Maxwell::PrimitiveTopology,int,u32,u32,u64 handle,u64,u32){
+        ++binds;last_bound=handle;
+    }
+    void BindIndexBuffer(Maxwell::PrimitiveTopology,int,u32,u32,TestBuffer& buffer,u64,u32){
+        ++binds;last_bound=buffer.Handle();
+    }
 };
 template<class P>struct BufferCache {
     static constexpr bool HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT = !std::is_void_v<P>;
@@ -107,12 +173,18 @@ template<class P>struct BufferCache {
     struct {Binding index_buffer{};}* channel_state;
     BufferId inline_buffer_id=NULL_BUFFER_ID;
     std::unordered_map<BufferId,TestBuffer> slot_buffers{};
+    std::vector<MultiRangeSegment> graphics_segments{};
+    VirtualRangeCache virtual_ranges{};
     BufferId next_id=20;
     unsigned finds{},retired{};
     bool span_admission_failed{};
     void* current_draw_indirect{};
-    struct Runtime{} runtime;
+    using Runtime=std::conditional_t<std::is_void_v<P>,VkRuntime,GlRuntime>;
+    Runtime runtime{};
     using Buffer=TestBuffer;
+    static constexpr bool USE_MEMORY_MAPS_FOR_UPLOADS=false;
+    void TouchBuffer(Buffer&,BufferId){}
+    void SynchronizeBuffer(Buffer&,DAddr,u32){}
     void CreateInlineBuffer(u64 size){
         assert(!inline_buffer_id);
         inline_buffer_id=++next_id;
@@ -126,13 +198,19 @@ template<class P>struct BufferCache {
     }
     BufferId FindBuffer(DAddr address,u32 size,bool){
         assert(size>0);++finds;
+        if (gpu_memory->split_mapped) {
+            const BufferId id=++next_id;
+            slot_buffers.insert_or_assign(id,TestBuffer{size,address,false});
+            return id;
+        }
         slot_buffers.insert_or_assign(17,TestBuffer{size,address,false});
         return 17;
     }
     bool ValidateIndexBinding();
     void UpdateIndexBuffer();
+    void BindHostIndexBuffer();
 };
-""" + body + validate + r"""
+""" + body + validate + bind + r"""
 int main(){
     Graphics g;
     Memory mem;
@@ -267,6 +345,39 @@ int main(){
     g.dirty.flags[Dirty::IndexBuffer]=true;
     gl.UpdateIndexBuffer();
     assert(gl_state.index_buffer.size==16 && !gl.ValidateIndexBinding());
+
+    // Vulkan must preserve guest index order across separate physical pages,
+    // copy from live GPU owners, and bind the gathered INDEX_BUFFER.
+    g.draw_manager.draw_state.topology=Maxwell::PrimitiveTopology::Triangles;
+    ref.start=0x2000;ref.end=ref.start+256;ref.first=0;ref.count=64;
+    mem.contiguous=false;mem.split_mapped=true;
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.segment_count==2 && cache.graphics_segments.size()==2);
+    assert(cache.ValidateIndexBinding());
+    cache.BindHostIndexBuffer();
+    assert(cache.runtime.sources.size()==2);
+    assert(cache.runtime.gathers==1 && cache.runtime.barriers==1);
+    assert(cache.runtime.binds==1 && cache.runtime.last_bound==77);
+    // Rebuild per-draw segments even when the guest registers remain unchanged.
+    cache.graphics_segments.clear();
+    g.dirty.flags[Dirty::IndexBuffer]=false;
+    cache.UpdateIndexBuffer();
+    assert(cache.graphics_segments.size()==2 && cache.ValidateIndexBinding());
+    // An absent or fallback owner cannot satisfy a Vulkan index fetch.
+    auto missing=cache.graphics_segments[1].buffer_id;
+    cache.slot_buffers[missing].fallback=true;
+    assert(!cache.ValidateIndexBinding());
+    cache.slot_buffers[missing].fallback=false;
+    cache.runtime.refuse_gather=true;
+    cache.span_admission_failed=false;
+    cache.BindHostIndexBuffer();
+    assert(cache.span_admission_failed && cache.runtime.binds==1);
+    // A hole in the logical index range stays fail-closed.
+    mem.split_mapped=false;
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==0 && !cache.ValidateIndexBinding());
 }
 """
 cpp=cpp.replace("#include <unordered_map>","#include <unordered_map>\n#include <type_traits>")

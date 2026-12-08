@@ -163,6 +163,15 @@ int main(){
     ref.start=0x100000000ull;ref.end=ref.start+0x100000000ull;
     cache.UpdateIndexBuffer();
     assert(state.index_buffer.size==64 && cache.finds==2);
+    // A live GPU indirect command carries its own index count/firstIndex.
+    // The full guest-declared extent cannot be truncated to FindBuffer(u32):
+    // the GPU might read beyond a seemingly valid 4-GiB prefix.
+    cache.current_draw_indirect=&cache;
+    g.dirty.flags[Dirty::IndexBuffer]=true;
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==0 && state.index_buffer.buffer_id==0);
+    assert(cache.finds==2);
+    cache.current_draw_indirect=nullptr;
     // Previously count+first overflowed to zero.
     // Every independent draw reasserts the IndexBuffer dirty register.
     g.dirty.flags[Dirty::IndexBuffer]=true;

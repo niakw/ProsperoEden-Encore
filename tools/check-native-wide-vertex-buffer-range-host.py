@@ -139,14 +139,14 @@ struct VkRuntime {
 struct GlRuntime {};
 template<class P>struct BufferCache {
     static constexpr bool IS_OPENGL = !std::is_void_v<P>;
+    GPUState* maxwell3d;
+    Memory* gpu_memory;
+    Channel* channel_state;
     using Runtime=std::conditional_t<IS_OPENGL,GlRuntime,VkRuntime>;
     Runtime runtime{};
     VirtualRangeCache virtual_ranges{};
     std::vector<MultiRangeSegment> graphics_segments{};
     bool span_admission_failed{};
-    GPUState* maxwell3d;
-    Memory* gpu_memory;
-    Channel* channel_state;
     u32 finds{},updates{};
     Binding last{};
     BufferId FindBuffer(DAddr,u32 bytes,bool) {

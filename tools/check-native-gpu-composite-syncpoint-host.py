@@ -60,11 +60,14 @@ assert SYNC.index("wait_cv.notify_all();") < SYNC.index("due->pending.splice(")
 sync_methods = "\n".join(extract(SYNC, marker) for marker in (
     "SyncpointManager::ActionHandle SyncpointManager::RegisterAction(",
     "void SyncpointManager::IncrementGuest(u32 id) {",
+    "void SyncpointManager::IncrementHost(u32 id) {",
     "void SyncpointManager::Increment(",
 ))
 assert "system.GPU().RequestComposite(std::move(output_layers), std::move(output_fences));" in nv_methods
 assert "pending_composite_fence = RequestSyncOperation(" in gpu_methods
 assert "syncpoint_manager.RegisterGuestAction(" in gpu_methods
+assert "syncpoint_manager.RegisterHostAction(" in gpu_methods
+assert "native_display |= layer.native_tiling;" in gpu_methods
 assert "due_composites.Reached(" in gpu_methods
 assert "renderer->Composite(ready);" in gpu_methods
 assert "VideoCommon::GPUThread::IsWorkerThread()" in gpu_methods
@@ -175,9 +178,16 @@ public:
         return RegisterAction(syncpoints_guest[id],guest_action_storage[id],
                               expected,std::move(action));
     }
+    template<typename Func>
+    ActionHandle RegisterHostAction(u32 id,u32 expected,Func&& action) {
+        if (id>=NUM_MAX_SYNCPOINTS) return {};
+        return RegisterAction(syncpoints_host[id],host_action_storage[id],
+                              expected,std::move(action));
+    }
     ActionHandle RegisterAction(std::atomic<u32>&,std::list<RegisteredAction>&,
                                 u32,std::function<void()>&&);
     void IncrementGuest(u32);
+    void IncrementHost(u32);
 private:
     void Increment(std::atomic<u32>&,std::condition_variable&,
                    std::list<RegisteredAction>&,std::optional<u32> = std::nullopt,
@@ -189,15 +199,18 @@ private:
         std::thread::id thread{std::this_thread::get_id()};
     };
     std::array<std::atomic<u32>,NUM_MAX_SYNCPOINTS> syncpoints_guest{};
+    std::array<std::atomic<u32>,NUM_MAX_SYNCPOINTS> syncpoints_host{};
     std::array<std::atomic<u64>,NUM_MAX_SYNCPOINTS> native_guest_counts{};
     std::array<std::list<RegisteredAction>,NUM_MAX_SYNCPOINTS> native_guest_actions;
     std::array<std::list<RegisteredAction>,NUM_MAX_SYNCPOINTS> wrapping_guest_actions;
     std::array<std::list<RegisteredAction>,NUM_MAX_SYNCPOINTS> guest_action_storage;
+    std::array<std::list<RegisteredAction>,NUM_MAX_SYNCPOINTS> host_action_storage;
     std::mutex guard;
     u64 last_action_id{};
     GuestMirror guest_mirror;
     Common::IntrusiveListBaseTraits<DueActions>::ListType due_actions;
     std::condition_variable wait_guest_cv;
+    std::condition_variable wait_host_cv;
     std::condition_variable action_done_cv;
 };
 __SYNC_METHODS__
@@ -392,6 +405,15 @@ int main() {
     // The final guest fence arrives from a service thread without GPU context.
     std::thread service_fence{[&]{sync.IncrementGuest(4);}};
     service_fence.join();
+    // Guest reservations can advance before Vulkan retires any work.
+    // Native VI2 must not composite until BOTH host fences complete.
+    gpu.impl.Drain();
+    assert(renderer.deliveries.size()==1);
+    sync.IncrementHost(5);
+    gpu.impl.Drain();
+    assert(renderer.deliveries.size()==1);
+    std::thread retired_fence{[&]{sync.IncrementHost(4);}};
+    retired_fence.join();
     assert(renderer.deliveries.size()==1);
     gpu.impl.Drain();
     assert(renderer.deliveries.size()==2);
@@ -405,6 +427,12 @@ int main() {
     assert(renderer.deliveries.size()==2);
     sync.IncrementGuest(6);
     assert(renderer.deliveries.size()==2);
+    gpu.impl.Drain();
+    assert(renderer.deliveries.size()==2);
+    sync.IncrementHost(6);
+    gpu.impl.Drain();
+    assert(renderer.deliveries.size()==2);
+    sync.IncrementHost(6);
     gpu.impl.Drain();
     assert(renderer.deliveries.size()==3 && renderer.deliveries.back()[0]==0x10000aULL);
     assert(gpu.impl.request_swap_counters.size()==1); // reuse released counter
@@ -426,6 +454,13 @@ int main() {
         sync.IncrementGuest(9);
         assert(renderer.deliveries.size()==prior);
         gpu.impl.Drain();
+        assert(renderer.deliveries.size()==prior);
+        sync.IncrementHost(10);
+        gpu.impl.Drain();
+        assert(renderer.deliveries.size()==prior);
+        sync.IncrementHost(9);
+        assert(renderer.deliveries.size()==prior);
+        gpu.impl.Drain();
         assert(renderer.deliveries.size()==prior+1);
         assert(gpu.impl.request_swap_counters.size()==1);
         assert(gpu.impl.free_swap_counters.size()==1);
@@ -438,7 +473,7 @@ int main() {
     // callbacks run on the owner and need no extra tick.
     assert(gpu.impl.tick_calls==518);
     assert(renderer.deliveries.size()==260);
-    std::puts("F05_NV_DISP_GPU_SYNCPOINT_SOURCE_PASS requests=260 delayed_and_immediate_fences=verified owner_thread_only=1 service_signal=1");
+    std::puts("F05_NV_DISP_GPU_SYNCPOINT_SOURCE_PASS requests=260 delayed_and_immediate_fences=verified owner_thread_only=1 service_signal=1 native_host_retirement=1 guest_early_not_composited=1");
     std::puts("F05_PRESENT_ACK_NOT_PROVEN host_GPU_request_completion_precedes_guest_fence_callback");
 }
 """

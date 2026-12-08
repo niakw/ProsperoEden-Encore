@@ -299,8 +299,8 @@ compositor=once(compositor,
         composed.push_back(std::move(ids));""",
     "composer forwarding")
 compositor=once(compositor,
-    "    int wait_count{};\n    std::vector<std::vector<int>> composed;",
-    "    int wait_count{};\n    bool pipe_enabled{};\n    std::vector<std::vector<int>> composed;",
+    "    int deferred_count{};\n    bool gpu_ready{true};\n    std::vector<std::vector<int>> composed;",
+    "    int deferred_count{};\n    bool gpu_ready{true};\n    bool pipe_enabled{};\n    std::vector<std::vector<int>> composed;",
     "composer enabled")
 compositor+=r"""
 struct F05QueuePipeline {

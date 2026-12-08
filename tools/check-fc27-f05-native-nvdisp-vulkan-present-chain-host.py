@@ -38,7 +38,9 @@ assert "vulkan_present_manager.cpp" in cmake and "vulkan_renderer.cpp" in cmake
 assert "class DueComposites {" in DUE
 request_owner=GPU[GPU.index("    void RequestComposite("):
                   GPU.index("    void WaitForComposite(")]
-assert request_owner.count("CompositeOnOwner(composite_layers);")==2
+assert request_owner.count("CompositeOnOwner(composite_layers, submitted);")==2
+assert "pending_composite_completion = submitted;" in request_owner
+assert "pending_composite_fence = registration_fence;" in request_owner
 assert "renderer->Composite(composite_layers);" not in request_owner
 assert "due_composites.Reached(" in GPU
 assert "VideoCommon::GPUThread::IsWorkerThread()" in GPU

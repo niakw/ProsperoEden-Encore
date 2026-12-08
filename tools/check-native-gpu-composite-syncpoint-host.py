@@ -63,7 +63,10 @@ sync_methods = "\n".join(extract(SYNC, marker) for marker in (
     "void SyncpointManager::Increment(",
 ))
 assert "system.GPU().RequestComposite(std::move(output_layers), std::move(output_fences));" in nv_methods
-assert "pending_composite_fence = RequestSyncOperation(" in gpu_methods
+assert "const u64 registration_fence = RequestSyncOperation(" in gpu_methods
+assert "pending_composite_completion = submitted;" in gpu_methods
+assert "pending_composite_fence = registration_fence;" in gpu_methods
+assert "submitted->store(true, std::memory_order_release);" in gpu_methods
 assert "syncpoint_manager.RegisterGuestAction(" in gpu_methods
 assert "due_composites.Reached(" in gpu_methods
 assert "renderer->Composite(ready);" in gpu_methods
@@ -256,6 +259,7 @@ public:
         bool is_async{true};
         std::atomic_bool shutting_down{};
         u64 pending_composite_fence{};
+        std::shared_ptr<std::atomic_bool> pending_composite_completion{};
         u64 last_sync_fence{};
         u64 signaled_sync_fence{};
         unsigned wait_calls{},tick_calls{};

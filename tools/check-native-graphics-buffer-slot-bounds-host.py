@@ -426,6 +426,8 @@ struct Binding {DAddr device_addr{};GPUVAddr gpu_addr{};u32 size{};BufferId buff
 constexpr Binding NULL_BINDING{};
 struct Memory {
     u64 gpu=0x10020,word=4096,layout=128_MiB;
+    u64 address_space_size=1ull<<40;  // Matches the active GMMU default.
+    bool IsWithinGPUAddressRange(GPUVAddr addr) const {return addr<address_space_size;}
     std::optional<DAddr> aligned=0x20000,actual=0x20020;
     template<class T>T Read(u64 a){return static_cast<T>(a==0x1000?gpu:word);}
     u64 GetMemoryLayoutSize(u64){return layout;}
@@ -436,13 +438,13 @@ struct Memory {
 struct Runtime {u32 GetStorageBufferAlignment()const{return 256;}};
 template<class P>struct BufferCache {
     Memory* gpu_memory;Runtime runtime;
-    Binding StorageBufferBinding(GPUVAddr,u32,bool)const;
+    Binding StorageBufferBinding(GPUVAddr,u32,bool,bool,bool)const;
 };
 template<class P>
 """ + grab(current, "Binding BufferCache<P>::StorageBufferBinding(") + r"""
 int main(){
     Memory m;BufferCache<void> b{&m,{}};
-    auto get=[&](bool w){return b.StorageBufferBinding(0x1000,0,w);};
+    auto get=[&](bool w){return b.StorageBufferBinding(0x1000,0,w,true,false);};
     assert(get(true).size==4128 && get(false).size==8192);
     m.layout=1ull<<32; m.word=64_MiB;
     assert(get(true).size==64_MiB+32);assert(get(false).size==64_MiB+4096);
@@ -461,14 +463,22 @@ int main(){
     m.aligned=0x20000;
     m.actual=0x20020;m.layout=0;assert(get(true).size==0&&get(false).size==0);
     m.layout=128_MiB;m.gpu=0;assert(get(true).size==0&&get(false).size==0);
-    // Exact writable upper edge is valid; adding one more byte would
-    // wrap the guest GPU VA and must never reach the binding/cache.
+    // The guest pointer is admitted against the actual 40-bit GMMU limit,
+    // before dereferencing translations or creating a buffer binding.
+    m.gpu=1ull<<40;
+    m.word=4096;
+    assert(get(true).size==0&&get(false).size==0);
     m.gpu=(~u64{0})-4095+32;
     m.word=4063;
-    assert(get(true).size==4095);
-    assert(get(false).size==0); // read-only requires page rounding
-    m.word=4064;
     assert(get(true).size==0&&get(false).size==0);
+    // The last mapped page is still usable: a writable 4095-byte range
+    // and its read-only rounded-page extent both remain representable.
+    m.gpu=(1ull<<40)-4096+32;
+    m.word=4063;
+    assert(get(true).size==4095);
+    assert(get(false).size==4096);
+    m.word=4064;
+    assert(get(true).size==4096&&get(false).size==4096);
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-ssbo-extent-") as directory:

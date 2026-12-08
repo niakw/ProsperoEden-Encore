@@ -32,7 +32,10 @@ assert source.count(begin)==1
 body = source[source.index(begin):source.index(end,source.index(begin))]
 assert "if (is_written && !multi_range_buffers.use_sparse)" in body
 assert "multi_range_sources, multi_range_total, is_written);" in body
-assert "VkDeviceSize total, bool require_sparse = false);" in header
+# The current multi-range ABI includes the explicit force-gather route for
+# indirect reads. The writable storage path must leave that flag disabled.
+assert "VkDeviceSize total, bool require_sparse = false," in header
+assert "bool force_gather = false);" in header
 for owner in (cost, portable):
     begin_get = owner.index("MultiRangeRef MultiRangeBufferCache::Get(")
     end_get = owner.index("void MultiRangeBufferCache::MarkGathered(", begin_get)

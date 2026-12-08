@@ -17,9 +17,12 @@ GEN=(ROOT/"tools/prepare-vulkan-port.py").read_text()
 FLOW=(ROOT/".github/workflows/encore-core-preflight.yml").read_text()
 assert "python3 -B tools/check-vulkan-multirange-owner-lifetime-host.py" in FLOW
 anchor="    entry.owners.reserve(sources.size());"
-sparse="    if (CanBindSparse(sources)) {"
+sparse="    if (!force_gather && CanBindSparse(sources)) {"
 assert SRC.count(anchor)==PIN.count(anchor)==1
 assert SRC.index(anchor) < SRC.index(sparse,SRC.index("MultiRangeRef MultiRangeBufferCache::Get("))
+assert SRC.count(sparse) == 1
+# A command gather must not accidentally create sparse memory ownership.
+assert "entry.indirect_usage = force_gather;" in SRC
 assert PIN.index(anchor) > PIN.index(sparse,PIN.index("MultiRangeRef MultiRangeBufferCache::Get("))
 assert "DropOwner cannot retire a gathered buffer" in SRC
 assert "DropOwner cannot retire a gathered buffer" in GEN

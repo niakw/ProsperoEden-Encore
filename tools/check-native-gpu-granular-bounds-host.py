@@ -41,15 +41,17 @@ constexpr std::size_t DEVICE_PAGEMASK = DEVICE_PAGESIZE - 1;
 }
 class MemoryManager {
 public:
-    enum class EntryType { Free, Mapped };
+    enum class EntryType { Free, Reserved, Mapped };
     GPUVAddr address_space_size = 1ULL << 20;
     std::size_t big_page_bits = 16;
     std::size_t big_page_size = 1ULL << 16;
     std::size_t big_page_mask = (1ULL << 16) - 1;
     mutable int entry_checks = 0;
     bool big_mapped = true, short_mapped = true, continuous = true;
+    bool big_reserved = false;
     EntryType GetEntry(GPUVAddr, bool is_big) const {
         ++entry_checks;
+        if (is_big && big_reserved) return EntryType::Reserved;
         return (is_big ? big_mapped : short_mapped) ? EntryType::Mapped : EntryType::Free;
     }
     bool IsBigPageContinuous(std::size_t) const { return continuous; }
@@ -82,6 +84,13 @@ int main() {
     assert(!m.IsGranularRange(0x10FF0, 32));
     m.short_mapped = false;
     assert(!m.IsGranularRange(0x10020, 32));
+#if EXPECT_FIXED
+    // A reserved big PTE masks stale 4-KiB mappings underneath it.
+    m.short_mapped = true;
+    m.big_reserved = true;
+    assert(!m.IsGranularRange(0x10020, 32));
+    m.big_reserved = false;
+#endif
     std::cout << (EXPECT_FIXED
         ? "PINNED_NATIVE_GPU_GRANULAR_SPAN_GUARD_PASS\n"
         : "PINNED_GPU_GRANULAR_BOUNDARY_FALSE_POSITIVE_WITNESS_PASS\n");

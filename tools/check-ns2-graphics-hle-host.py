@@ -208,12 +208,31 @@ def main()->int:
         'Signal(c->release_bit)',
         'client->output_levels=values;',
         'std::isfinite(v)',
-        'native->format=android::PixelFormat::Rgba8888;',
-        'pref[6]==1&&outw<=width&&outh<=height',
+        'const bool supported_present_format =',
+        'pref[6] == 1 || pref[6] == 4 || pref[6] == 5;',
+        'pref[4]==7&&supported_present_format&&',
+        'pref[5]*(pref[6] == 5 ? 8U : 16U));',
+        'native->format=pref[6] == 5',
+        '? android::PixelFormat::RgbaFp16',
+        '? android::PixelFormat::Rgba1010102',
+        ': android::PixelFormat::Rgba8888;',
+        'native->external_format=native->format;',
     ):
         assert evidence in text, "VI2 compositor must preserve real queue/fence owner: " + evidence
     vi2_present = text.split('void Present(HLERequestContext& ctx) {',1)[1].split(
         'void Cancel(HLERequestContext& ctx) {',1)[0]
+    # VI2's output is an actual GPU framebuffer, not an always-RGBA8
+    # stand-in. Enforce all three admitted GSV formats, their GOB pitch
+    # conversion to pixel stride, and the same format at QueueBuffer/Scanout.
+    assert 'pref[6]==1&&outw<=width&&outh<=height' not in vi2_present
+    assert 'native->format=android::PixelFormat::Rgba8888;' not in vi2_present
+    assert vi2_present.index('const bool supported_present_format =') < (
+        vi2_present.index('pref[4]==7&&supported_present_format&&'))
+    assert vi2_present.index('pref[5]*(pref[6] == 5 ? 8U : 16U));') < (
+        vi2_present.index('native->format=pref[6] == 5'))
+    assert vi2_present.index('native->format=pref[6] == 5') < (
+        vi2_present.index('native->external_format=native->format;')) < (
+        vi2_present.index('c->producer->AttachBuffer(&idx,buffer)'))
     # Preallocate both shared control blocks before GraphicBuffer's NVMap pin.
     # Preserve the aliasing lifetime through AttachBuffer and the queue owner.
     assert vi2_present.index('storage=std::make_shared<std::optional<android::GraphicBuffer>>();') < (

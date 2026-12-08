@@ -49,6 +49,18 @@ def query_blob(source: str) -> str:
 def strip_reviewed_samples_ranges(source: str) -> str:
     """Reverse only the exact multi-window successor for historical TFB oracles."""
     digest = query_blob(source)
+    if digest == "acce29e100e17cbfc54fd12ef8e5516af659196d":
+        # Exact reviewed QueryCache RangeSet template-instantiation include.
+        # Strip only this byte-identical addition before the historical
+        # whole-file oracle; any other runtime change still fails closed.
+        added = ('// Query SyncValues instantiates RangeSet::Subtract; '
+                 'range_sets.h only declares it.\n'
+                 '#include "common/range_sets.inc"\n')
+        assert source.count(added) == 1, "query RangeSet owner changed"
+        source = source.replace(added, "", 1)
+        assert query_blob(source) == "e315a4c95b3d2fa3b935eba623ca7ec9ec52f048", (
+            "query RangeSet predecessor drift", query_blob(source))
+        digest = query_blob(source)
     if digest == "e315a4c95b3d2fa3b935eba623ca7ec9ec52f048":
         # Exact acquired-owner successor; historical oracle only.
         start = 1460

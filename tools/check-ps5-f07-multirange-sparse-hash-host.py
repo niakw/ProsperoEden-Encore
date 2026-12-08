@@ -16,7 +16,7 @@ pre=(root/".github/workflows/encore-core-preflight.yml").read_text()
 assert "python3 -B tools/check-ps5-f07-multirange-sparse-hash-host.py" in fast and "python3 -B tools/check-ps5-f07-multirange-sparse-hash-host.py" in pre
 assert "F07 omit native sparse multi-range content hash on stable geometry hits" in gen
 start="#ifdef PS5_NATIVE\n    const auto it = entries.find(key);"
-stop="    if (it != entries.end() && it->second.geometry == geometry && it->second.size == total) {"
+stop="    if (it != entries.end() && it->second.geometry == geometry && it->second.size == total &&\n        it->second.indirect_usage == force_gather) {"
 begin=source.index("MultiRangeRef MultiRangeBufferCache::Get(")
 body=source[begin:source.index("\nvoid MultiRangeBufferCache::MarkGathered(",begin)]
 assert body.count(start)==body.count(stop)==1
@@ -51,6 +51,7 @@ struct MultiRangeRef {
 struct Entry {
     u64 geometry{},size{},address{};
     Buffer sparse_handle{};
+    bool indirect_usage{};
 };
 struct MultiRangeBufferCache {
     std::unordered_map<u64,Entry> entries{};
@@ -59,11 +60,11 @@ struct MultiRangeBufferCache {
     u64 HashContent(const std::vector<MultiRangeSource>& s) {
         ++content_calls;return s.front().write_tick;
     }
-    MultiRangeRef Probe(u64 key,const std::vector<MultiRangeSource>& sources,u64 total) {
+    MultiRangeRef Probe(u64 key,const std::vector<MultiRangeSource>& sources,u64 total,bool force_gather=false) {
 __SOURCE__
         (void)content;
         if (it != entries.end() && it->second.geometry == geometry &&
-            it->second.size == total) {
+            it->second.size == total && it->second.indirect_usage == force_gather) {
             if (it->second.sparse_handle) {
                 return MultiRangeRef{*it->second.sparse_handle,it->second.address,
                                      it->second.size,true,false};
@@ -97,6 +98,20 @@ int main() {
     auto b=gathered.Probe(42,s,8);
     assert(b.handle==5 && b.needs_gather);
     assert(gathered.content_calls==1);
+    // The same key cannot alias an indirect-command gather: force_gather
+    // must not reuse a sparse descriptor or its previous content hash.
+    auto indirect=sparse.Probe(42,s,8,true);
+    assert(indirect.handle==5 && indirect.needs_gather);
+#ifdef PS5_NATIVE
+    assert(sparse.content_calls==0);
+#else
+    assert(sparse.content_calls==3);
+#endif
+    MultiRangeBufferCache forced;
+    forced.entries.emplace(42, Entry{17,8,11,Buffer{0},true});
+    auto force_hit=forced.Probe(42,s,8,true);
+    assert(force_hit.handle==5 && force_hit.needs_gather);
+    assert(forced.content_calls==1);
     MultiRangeBufferCache changed;
     changed.entries.emplace(42, Entry{13,8,11,Buffer{88}});
     auto c=changed.Probe(42,s,8);

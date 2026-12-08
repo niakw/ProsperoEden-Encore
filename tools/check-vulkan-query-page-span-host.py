@@ -15,6 +15,10 @@ PIN=(ROOT/"vendor/sources/eden/src/video_core/renderer_vulkan/vk_query_cache.cpp
 GEN=(ROOT/"tools/prepare-vulkan-port.py").read_text()
 CI=(ROOT/".github/workflows/encore-core-preflight.yml").read_text()
 assert "python3 -B tools/check-vulkan-query-page-span-host.py" in CI
+# RangeSet is declared in .h but Subtract is defined only by the .inc owner.
+# Both selected query sync translation units must instantiate it for linking.
+assert '#include "common/range_sets.inc"' in SRC
+assert '#include "common/range_sets.inc"' in PORTABLE
 assert "Query sync value range overflow" in SRC and "Query sync buffer span exceeds u32" in SRC
 assert "Query sync value range overflow" in GEN and "Query sync buffer span exceeds u32" in GEN
 mark="void QueryCacheRuntime::SyncValues("

@@ -49,6 +49,8 @@ using u64=std::uint64_t;
 using GPUVAddr=u64;
 using DAddr=u64;
 using BufferId=u32;
+// Match the active BufferCache sentinel in the isolated source fixture.
+inline constexpr BufferId NULL_BUFFER_ID=0;
 ABI
 struct Binding {
     DAddr device_addr{}; GPUVAddr gpu_addr{}; u32 size{}; BufferId buffer_id{};

@@ -16,6 +16,12 @@ def extract(s):
     return s[i:s.index(end,i+len(start))]
 body=extract(native)
 old=extract(backport)
+bind_sig="template <class P>\nvoid BufferCache<P>::BindHostVertexBuffers() {"
+assert native.count(bind_sig)==1
+bi=native.index(bind_sig)
+bind_body=native[bi:native.index("\ntemplate <class P>",bi+len(bind_sig))]
+assert "runtime.BarrierBeforeVertexRead()" in bind_body
+assert "runtime.PrepareMultiRangeIndirectBuffer(key)" in bind_body
 assert "const u64 address_size" in body
 assert "maxwell3d->GetVertexStreamByteSize(index)" in body
 owner=(root/"vendor/encore-active/eden/src/video_core/engines/maxwell_3d.cpp").read_text()
@@ -42,11 +48,14 @@ assert "size <= (std::numeric_limits<GPUVAddr>::max)() - begin" in vertex_guard
 fixture=r"""
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <limits>
+#include <unordered_map>
 #include <type_traits>
 #include <vector>
 using u32=std::uint32_t;
@@ -55,7 +64,7 @@ using GPUVAddr=u64;
 using DAddr=u64;
 using BufferId=u32;
 constexpr u64 operator""_MiB(unsigned long long n) {return n*1024ull*1024ull;}
-namespace Dirty { constexpr u32 VertexBuffer0=0; }
+namespace Dirty { constexpr u32 VertexBuffer0=0, VertexBuffers=2; }
 struct Binding {
     DAddr device_addr{};
     GPUVAddr gpu_addr{};
@@ -79,6 +88,7 @@ constexpr Binding NULL_BINDING{};
 struct Stream {
     GPUVAddr address{};
     bool enable{true};
+    u32 stride{16};
     GPUVAddr Address() const {return address;}
 };
 struct GPURegs {
@@ -91,7 +101,7 @@ struct Maxwell3D {
     using Regs=GPURegs;
     GPURegs regs{};
     bool native{};
-    struct {std::array<bool,2> flags{true,true};} dirty{};
+    struct {std::array<bool,3> flags{true,true,true};} dirty{};
 """ + helpers + r"""
 };
 using GPUState=Maxwell3D;
@@ -110,6 +120,7 @@ struct Memory {
     bool granular{true},continuous{true};
     u64 max_bytes{2*1024*1024};
     u32 ranges{},lookups{};
+    u32 GetID()const{return 1;}
     bool IsGranularRange(GPUVAddr,u64) {return mapped && granular;}
     bool IsContinuousRange(GPUVAddr,u64) {return mapped && continuous;}
     std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr) {
@@ -132,13 +143,45 @@ struct VirtualRangeCache {
         return &parts;
     }
 };
-struct VkRuntime {
-    u64 PrepareMultiRangeIndirectBuffer(u64){return 1;}
-    bool PrefersSparseSources()const{return false;}
+struct TestBuffer {
+    DAddr base{};
+    u32 len{};
+    bool fallback{};
+    u64 Handle()const{return 17;}
+    bool IsFallback()const{return fallback;}
+    DAddr CpuAddr()const{return base;}
+    u64 Offset64(DAddr addr)const{return addr-base;}
+    u64 SizeBytes()const{return len;}
+    void MarkUsage(u64,u32){}
 };
-struct GlRuntime {};
+template<class B> struct HostBindings {
+    u32 min_index{(std::numeric_limits<u32>::max)()},max_index{};
+    std::vector<B*> buffers{};
+    std::vector<u64> offsets{};
+    std::vector<u32> sizes{},strides{};
+};
+struct VkRuntime {
+    u32 gathers{},barriers{},binds{},sources{},last_size{},last_stride{};
+    bool refuse_gather{};
+    u64 PrepareMultiRangeIndirectBuffer(u64){++gathers;return refuse_gather?0:77;}
+    bool PrefersSparseSources()const{return false;}
+    void ResetMultiRange(){sources=0;}
+    void PushMultiRangeSource(const TestBuffer&,u64,u32){++sources;}
+    void InvalidateMultiRange(u64){}
+    void BarrierBeforeVertexRead(){++barriers;}
+    void BindVertexBuffer(u32,u64 handle,u64,u32 size,u32 stride){
+        assert(handle==77);++binds;last_size=size;last_stride=stride;
+    }
+    void BindVertexBuffers(HostBindings<TestBuffer>&){}
+};
+struct GlRuntime {
+    void BindVertexBuffers(HostBindings<TestBuffer>&){}
+};
+struct VulkanFixture {using Buffer=TestBuffer;};
+constexpr u32 NUM_VERTEX_BUFFERS=2;
 template<class P>struct BufferCache {
-    static constexpr bool IS_OPENGL = !std::is_void_v<P>;
+    static constexpr bool IS_OPENGL = !std::is_void_v<P> && !std::is_same_v<P,VulkanFixture>;
+    using Buffer=TestBuffer;
     GPUState* maxwell3d;
     Memory* gpu_memory;
     Channel* channel_state;
@@ -147,18 +190,30 @@ template<class P>struct BufferCache {
     VirtualRangeCache virtual_ranges{};
     std::vector<MultiRangeSegment> graphics_segments{};
     bool span_admission_failed{};
-    u32 finds{},updates{};
+    u32 finds{},updates{},enabled_vertex_buffers_mask{};
     Binding last{};
-    BufferId FindBuffer(DAddr,u32 bytes,bool) {
+    std::array<Binding,NUM_VERTEX_BUFFERS> v_buffer{};
+    std::unordered_map<BufferId,TestBuffer> slot_buffers{};
+    BufferId FindBuffer(DAddr addr,u32 bytes,bool) {
         assert(bytes!=0);
-        ++finds;return 17;
+        ++finds;
+        const BufferId id=17+finds;
+        slot_buffers.insert_or_assign(id,TestBuffer{addr,bytes,false});
+        return id;
     }
-    void UpdateVertexBufferSlot(u32,Binding b) {
-        ++updates;last=b;
+    Binding& VertexBufferSlot(u32 index){return v_buffer[index];}
+    void UpdateVertexBufferSlot(u32 index,Binding b) {
+        ++updates;last=b;v_buffer[index]=b;
+        if ((b.buffer_id!=NULL_BUFFER_ID || b.segment_count>=2) && b.size!=0)
+            enabled_vertex_buffers_mask|=1u<<index;
+        else enabled_vertex_buffers_mask&=~(1u<<index);
     }
+    void TouchBuffer(Buffer&,BufferId){}
+    void SynchronizeBuffer(Buffer&,DAddr,u32){}
     void UpdateVertexBuffer(u32 index);
+    void BindHostVertexBuffers();
 };
-""" + body + r"""
+""" + body + bind_body + r"""
 template<class P> void CheckDisabledStream() {
     GPUState regs{};
     Channel channel{};
@@ -277,12 +332,35 @@ int main() {
     mem.mapped=false;
     cache.UpdateVertexBuffer(0);
     assert(channel.vertex_buffers[0].size==0);
+
+    // Compile the actual vertex binding consumer, not only GMMU admission.
+    // Two disjoint CPU owners must be gathered on the GPU and rebound as
+    // one virtual vertex stream with the original stride and byte count.
+    GPUState g2{};
+    Channel c2{};
+    Memory m2{};
+    BufferCache<VulkanFixture> v{&g2,&m2,&c2};
+    m2.granular=false; m2.continuous=false;
+    g2.regs.vertex_streams[0].address=0x2000;
+    g2.regs.vertex_stream_limits[0].address=0x2fff;
+    v.UpdateVertexBuffer(0);
+    assert(c2.vertex_buffers[0].segment_count==2);
+    v.BindHostVertexBuffers();
+    assert(v.runtime.sources==2 && v.runtime.gathers==1);
+    assert(v.runtime.barriers==1 && v.runtime.binds==1);
+    assert(v.runtime.last_size==4096 && v.runtime.last_stride==16);
+    assert(!v.span_admission_failed);
+    // A retired/fallback source must refuse before any further binding.
+    v.slot_buffers[v.graphics_segments[1].buffer_id].fallback=true;
+    v.BindHostVertexBuffers();
+    assert(v.span_admission_failed);
+    assert(v.runtime.binds==1 && v.runtime.gathers==1);
 }
 """
 # Replay the real overflow predicate in the same fixture as UpdateVertexBuffer.
 fixture=fixture.replace(
-    "namespace Dirty { constexpr u32 VertexBuffer0=0; }",
-    vertex_guard+"\nnamespace Dirty { constexpr u32 VertexBuffer0=0; }",1)
+    "namespace Dirty { constexpr u32 VertexBuffer0=0, VertexBuffers=2; }",
+    vertex_guard+"\nnamespace Dirty { constexpr u32 VertexBuffer0=0, VertexBuffers=2; }",1)
 assert fixture.count(guard_sig)==1
 compiler=shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
 assert compiler

@@ -129,6 +129,7 @@ struct TestBuffer {
     DAddr base{};
     bool fallback{};
     size_t SizeBytes() const{return sz;}
+    DAddr CpuAddr() const{return base;}
     u64 Handle()const{return 17;}
     bool IsFallback()const{return fallback;}
     bool IsInBounds(DAddr a,u64 n)const{return a>=base && a-base<=sz && n<=sz-(a-base);}

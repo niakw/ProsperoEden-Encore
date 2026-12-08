@@ -610,7 +610,7 @@ def run() -> int:
                     # callback registration alone never acknowledges scanout.
                     completed_modes = re.findall(
                         r"F05_VSYNC_DEFERRED_SUBMISSION_SOURCE_PASS "
-                        r"blocked_before_guest_fence=1 completed_after_owner=1\\s*\\n"
+                        r"blocked_before_guest_fence=1 completed_after_owner=1\s*\n"
                         r"F05_DISPLAY_SCANOUT_NOT_PROVEN "
                         r"host_gpu_submit_only -(O0|O2)", result.stdout)
                     if (records != ["260", "260"] or

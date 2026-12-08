@@ -45,6 +45,7 @@ nv_methods = "\n".join(extract(NV, marker) for marker in (
 gpu_methods = "\n".join(extract(GPU, marker) for marker in (
     "    void CompositeOnOwner(",
     "    void RequestComposite(",
+    "    bool TryWaitForComposite()",
     "    void WaitForComposite(",
 ))
 assert "using ActionHandle = u64;" in SYNC_HDR
@@ -289,6 +290,9 @@ public:
             }
             VideoCommon::GPUThread::owner_thread = false;
         }
+        u64 CurrentSyncRequestFence() const {
+            return signaled_sync_fence;
+        }
         void WaitForSyncOperation(u64 fence){
             ++wait_calls;
             assert(signaled_sync_fence>=fence);
@@ -374,11 +378,12 @@ int main() {
     Service::Nvidia::Devices::nvdisp_disp0 display(system);
     auto& sync=system.Host1x().GetSyncpointManager();
     using F=Service::Nvidia::NvFence;
-    const auto submit=[&](std::initializer_list<Service::Nvnflinger::HwcLayer> layers){
+    const auto submit=[&](std::initializer_list<Service::Nvnflinger::HwcLayer> layers,
+                          bool blocking_wait=true){
         std::vector<Service::Nvnflinger::HwcLayer> list(layers);
         display.Composite(list);
         gpu.impl.Drain();
-        display.WaitForComposite();
+        if (blocking_wait) display.WaitForComposite();
     };
     // No guest fence => renderer receives native nvdisp mapping immediately.
     submit({MakeLayer(7,{})});
@@ -386,10 +391,15 @@ int main() {
     assert((renderer.deliveries.back()==std::vector<u64>{0x100007ULL}));
     assert(gpu.impl.request_swap_counters.empty());
 
-    // Two distinct outstanding fences. RequestSyncOperation completes before
-    // the raster work: WaitForComposite must NOT be treated as a present ACK.
-    submit({MakeLayer(8,{F{4,1}}),MakeLayer(9,{F{5,1}})});
-    assert(renderer.deliveries.size()==1 && gpu.impl.wait_calls==2);
+    // Two distinct outstanding fences. Registration finishes before the
+    // renderer can submit: the native VSync admission must return false.
+    submit({MakeLayer(8,{F{4,1}}),MakeLayer(9,{F{5,1}})}, false);
+    assert(renderer.deliveries.size()==1 && gpu.impl.wait_calls==1);
+    assert(!gpu.impl.TryWaitForComposite());
+    assert(gpu.impl.pending_composite_fence!=0 &&
+           gpu.impl.pending_composite_completion &&
+           !gpu.impl.pending_composite_completion->load(std::memory_order_acquire));
+    assert(gpu.impl.wait_calls==2);
     assert(gpu.impl.request_swap_counters.size()==1);
     sync.IncrementGuest(5);
     assert(renderer.deliveries.size()==1);
@@ -399,6 +409,9 @@ int main() {
     assert(renderer.deliveries.size()==1);
     gpu.impl.Drain();
     assert(renderer.deliveries.size()==2);
+    assert(gpu.impl.TryWaitForComposite());
+    assert(gpu.impl.pending_composite_fence==0 &&
+           !gpu.impl.pending_composite_completion);
     assert((renderer.deliveries.back()==std::vector<u64>{0x100008ULL,0x100009ULL}));
     assert(gpu.impl.free_swap_counters.size()==1);
 
@@ -437,13 +450,16 @@ int main() {
     assert(system.perf.ended==260 && system.perf.begun==260);
     assert(system.limiter.calls==260);
     assert(Common::ADPF::reports==260);
-    assert(gpu.impl.wait_calls==260);
+    // One ordinary Wait was replaced by TWO nonblocking admissions:
+    // first denied while waiting for Host1x, then accepted after submission.
+    assert(gpu.impl.wait_calls==261);
     // 260 registrations and 258 off-owner wakeups. Already-reached
     // callbacks run on the owner and need no extra tick.
     assert(gpu.impl.tick_calls==518);
     assert(renderer.deliveries.size()==260);
     std::puts("F05_NV_DISP_GPU_SYNCPOINT_SOURCE_PASS requests=260 delayed_and_immediate_fences=verified owner_thread_only=1 service_signal=1");
-    std::puts("F05_PRESENT_ACK_NOT_PROVEN host_GPU_request_completion_precedes_guest_fence_callback");
+    std::puts("F05_VSYNC_DEFERRED_SUBMISSION_SOURCE_PASS blocked_before_guest_fence=1 completed_after_owner=1");
+    std::puts("F05_DISPLAY_SCANOUT_NOT_PROVEN host_gpu_submit_only");
 }
 """
 # Compile the actual maintained DueComposites class, not a local test copy.

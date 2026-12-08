@@ -32,8 +32,12 @@ method = raster[begin:stop]
 old = "params.num_vertices = (params.num_vertices - 2) / 2 * 6;"
 new = "params.num_vertices = params.num_vertices >= 2 ? (params.num_vertices - 2) / 2 * 6 : 0;"
 assert old not in method
-assert method.count(new) == 1
-assert "params.num_vertices = (params.num_vertices / 4) * 6;" in method
+assert new not in method
+assert method.count("QuadTriangleIndexCount(params.num_vertices,") == 1
+assert "const bool array_overflow = !is_indexed &&" in method
+assert "params.num_vertices = expanded <= ~u32{0} && !array_overflow ?" in method
+assert method.count("params.first_index = 0;") == 1
+assert "if (!is_indexed) params.base_vertex = 0;" in method
 assert old in upstream
 
 tree = ast.parse(generator)
@@ -84,7 +88,9 @@ assert "python3 -B tools/check-ps5-quad-strip-draw-count-host.py" in workflow
 cpp = r"""
 #include <cassert>
 #include <cstdint>
+#include <limits>
 using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 namespace Maxwell {
 enum class PrimitiveTopology { Quads, QuadStrip, Triangles };
 }
@@ -110,6 +116,7 @@ struct DrawParams {
     u32 first_index{};
     bool is_indexed{};
 };
+__QUAD_HELPER__
 __FUNCTION__
 int main() {
     using State = Tegra::Engines::Maxwell3D::DrawManager::State;
@@ -119,13 +126,13 @@ int main() {
         s.vertex_buffer={5, vertices};
         s.index_buffer={3, vertices};
         s.base_index=12;
-        const u32 expected = vertices < 2 ? 0u : ((vertices - 2u) / 2u) * 6u;
+        const u32 expected = vertices < 4 ? 0u : ((vertices - 2u) / 2u) * 6u;
         const DrawParams direct = MakeDrawParams(s, 1, false);
         const DrawParams indexed = MakeDrawParams(s, 2, true);
         assert(direct.num_vertices==expected && indexed.num_vertices==expected);
         assert(direct.is_indexed && indexed.is_indexed);
-        assert(direct.base_vertex==0 && indexed.base_vertex==0);
-        assert(indexed.first_index==3 && direct.first_index==0);
+        assert(direct.base_vertex==0 && indexed.base_vertex==12);
+        assert(indexed.first_index==0 && direct.first_index==0);
         s.topology=Maxwell::PrimitiveTopology::Quads;
         const DrawParams quads=MakeDrawParams(s, 1, false);
         assert(quads.num_vertices==(vertices/4u)*6u);
@@ -133,8 +140,16 @@ int main() {
         const DrawParams triangles=MakeDrawParams(s, 1, false);
         assert(triangles.num_vertices==vertices && !triangles.is_indexed);
     }
+    State s{};
+    s.topology=Maxwell::PrimitiveTopology::QuadStrip;
+    s.vertex_buffer={std::numeric_limits<u32>::max()-2, 8};
+    assert(MakeDrawParams(s,1,false).num_vertices==0);
+    s.vertex_buffer={0,8};
+    s.index_buffer={0,8};
+    assert(MakeDrawParams(s,1,false).num_vertices==18);
+    assert(MakeDrawParams(s,1,true).num_vertices==18);
 }
-""".replace("__FUNCTION__", method)
+""".replace("__QUAD_HELPER__", "[[nodiscard]] inline u64 QuadTriangleIndexCount(u32 count, bool strip) {\n    if (count < 4) return 0;\n    return (strip ? (u64{count} - 2) / 2 : u64{count} / 4) * 6;\n}").replace("__FUNCTION__", method)
 clang = shutil.which("clang++-18") or shutil.which("clang++")
 assert clang, "Clang with sanitizers required"
 with tempfile.TemporaryDirectory(prefix="encore-quadstrip-") as tmp:

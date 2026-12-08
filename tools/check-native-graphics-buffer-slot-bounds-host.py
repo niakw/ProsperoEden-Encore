@@ -52,6 +52,13 @@ sections.extend(grab(current, signature) for signature in (
     "void BufferCache<P>::UnbindGraphicsStorageBuffers(size_t",
     "void BufferCache<P>::UnbindComputeStorageBuffers()",
 ))
+# Compile the real validated GPU descriptor address helper used before any
+# memory-manager lookup; don't replace its 8/16-byte overflow contract.
+address_sig = "constexpr bool IsValidSsboDescriptorAddress("
+address_begin = current.index(address_sig)
+address_end = current.index("\n\nstatic_assert(IsValidSsboDescriptorAddress(", address_begin)
+address_helper = current[address_begin:address_end]
+assert "base + offset <= max_addr - (descriptor_bytes - 1)" in address_helper
 
 program = f"#define ACTIVE_STORAGE_SLOTS {capacity}\n" + r"""
 #include <array>
@@ -61,6 +68,7 @@ program = f"#define ACTIVE_STORAGE_SLOTS {capacity}\n" + r"""
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
+#include <limits>
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using GPUVAddr = std::uint64_t;
@@ -81,16 +89,20 @@ constexpr StorageBinding NULL_BINDING{};
 struct TextureBinding {
     u32 buffer_id{};
 };
-struct ConstBuffer { GPUVAddr address{100}; bool enabled{true}; };
+struct ConstBuffer { GPUVAddr address{100}; u32 size{4096}; bool enabled{true}; };
 struct ShaderStage { std::array<ConstBuffer, 18> const_buffers{}; };
 struct StageState { std::array<ShaderStage, NUM_STAGES> shader_stages{}; };
 struct Maxwell { StageState state; };
-struct ComputeConfig { GPUVAddr Address() const { return 100; } };
+struct ComputeConfig { u32 size{4096}; GPUVAddr Address() const { return 100; } };
 struct LaunchDescription {
     u32 const_buffer_enable_mask{0xff};
     std::array<ComputeConfig,8> const_buffer_config{};
 };
 struct Kepler { LaunchDescription launch_description{}; };
+struct Memory {
+    bool mapped{true};
+    bool IsFullyMappedRange(GPUVAddr,u32) const { return mapped; }
+};
 #define ASSERT(cond) assert(cond)
 struct State {
     std::array<u64, NUM_STAGES> enabled_storage_buffers{};
@@ -119,18 +131,22 @@ template <class P> struct BufferCache {
     State* channel_state{};
     Maxwell* maxwell3d{};
     Kepler* kepler_compute{};
+    Memory memory{};
+    Memory* gpu_memory{&memory};
     Runtime runtime{};
     unsigned storage_reads{};
     bool missing_storage{};
-    StorageBinding StorageBufferBinding(GPUVAddr address, u32 bank, bool writable) {
+    StorageBinding StorageBufferBinding(GPUVAddr address, u32 bank, bool writable,
+                                         bool has_size_word, bool nvn_sized=false) {
+        assert(has_size_word && !nvn_sized);
         ++storage_reads;
         if (missing_storage) return NULL_BINDING;
         return {1, address, bank, writable, 64};
     }
     TextureBinding GetTextureBufferBinding(GPUVAddr, u32, PixelFormat) { return {1}; }
-""" + iterator + r"""
+""" + address_helper + "\n" + iterator + r"""
     bool BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, u32 cbuf_index,
-                                   u32 cbuf_offset, bool is_written);
+                                   u32 cbuf_offset, bool is_written, bool nvn_sized=false);
     void BindGraphicsTextureBuffer(size_t stage, size_t tbo_index, GPUVAddr gpu_addr,
                                    u32 size, PixelFormat format, bool is_written, bool is_image);
     void BindComputeStorageBuffer(size_t ssbo_index, u32 cbuf_index,
@@ -222,6 +238,16 @@ int main() {
             assert((null_state.written_compute_storage_buffers & mask) != 0);
         }
     }
+    // Invalid mapped backing and a short CBUF must not create storage reads.
+    const auto probe_reads = cache.storage_reads;
+    cache.memory.mapped = false;
+    assert(!cache.BindGraphicsStorageBuffer(4, 15, 0, 2, true));
+    assert(cache.storage_reads == probe_reads);
+    cache.memory.mapped = true;
+    maxwell.state.shader_stages[4].const_buffers[0].size = 2;
+    assert(!cache.BindGraphicsStorageBuffer(4, 15, 0, 2, true));
+    assert(cache.storage_reads == probe_reads);
+    maxwell.state.shader_stages[4].const_buffers[0].size = 4096;
     // Valid endpoints must keep their masks and exact descriptor slots.
     assert(cache.BindGraphicsStorageBuffer(4, 15, 0, 2, true));
     assert(state.enabled_storage_buffers[4] == (u32{1} << 15));

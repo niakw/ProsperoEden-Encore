@@ -604,15 +604,17 @@ def run() -> int:
                         r"F05_NV_DISP_GPU_SYNCPOINT_SOURCE_PASS requests=(\d+) "
                         r"delayed_and_immediate_fences=verified",
                         result.stdout)
-                    completed = re.findall(
+                    # The source-extracted test prints its optimization
+                    # suffix at the END of each three-line result. Require
+                    # both real source boundaries, in order, for each mode:
+                    # callback registration alone never acknowledges scanout.
+                    completed_modes = re.findall(
                         r"F05_VSYNC_DEFERRED_SUBMISSION_SOURCE_PASS "
-                        r"blocked_before_guest_fence=1 completed_after_owner=1 "
-                        r"-(?:O0|O2)", result.stdout)
-                    no_scanout = re.findall(
+                        r"blocked_before_guest_fence=1 completed_after_owner=1\\s*\\n"
                         r"F05_DISPLAY_SCANOUT_NOT_PROVEN "
-                        r"host_gpu_submit_only -(?:O0|O2)", result.stdout)
+                        r"host_gpu_submit_only -(O0|O2)", result.stdout)
                     if (records != ["260", "260"] or
-                            len(completed) != 2 or len(no_scanout) != 2):
+                            completed_modes != ["O0", "O2"]):
                         ok, reason = False, "f05_syncpoint_source_replay_evidence_missing"
                     else:
                         fixture_metrics["F05_native_syncpoint_host"] = {

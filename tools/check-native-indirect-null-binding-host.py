@@ -298,8 +298,10 @@ assert base.count(begin) == 1
 at = base.index(begin)
 guard = base[at:base.index(end, at)]
 assert guard.count("GetDrawIndirectGpuBuffer().first") == 1
-assert guard.count("runtime.BarrierBeforeIndirectRead();") == 1
+assert guard.count("runtime.BarrierBeforeIndirectRead();") == 2  # requires + guarded call
+assert "if constexpr (requires { runtime.BarrierBeforeIndirectRead(); })" in guard
 assert guard.index("GetDrawIndirectGpuBuffer().first") < guard.index("runtime.BarrierBeforeIndirectRead();")
+assert guard.index("if constexpr (requires { runtime.BarrierBeforeIndirectRead(); })") < guard.rindex("runtime.BarrierBeforeIndirectRead();")
 runtime_h = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_buffer_cache.h").read_text()
 assert "VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT" in runtime_h
 assert "VK_ACCESS_INDIRECT_COMMAND_READ_BIT" in runtime_h

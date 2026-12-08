@@ -395,6 +395,91 @@ with tempfile.TemporaryDirectory(prefix="encore-wide-index-") as d:
         print("NATIVE_WIDE_INDEX_RANGE_PASS",opt)
 
 
+
+# Compile the actual geometry admission consumer. Once a gather has
+# failed, no remaining vertex, transform feedback or indirect bind may run.
+geo_start=native.index('void BufferCache<P>::BindHostGeometryBuffers(bool is_indexed)')
+geometry='template <class P>\n'+native[geo_start:native.index('\ntemplate <class P>',geo_start)]
+geometry_cpp=r"""
+#include <cassert>
+#include <cstdint>
+#include <type_traits>
+using u32=std::uint32_t;
+namespace Maxwell { enum class PrimitiveTopology { Triangles, Quads, QuadStrip }; }
+struct DrawState {
+    Maxwell::PrimitiveTopology topology{Maxwell::PrimitiveTopology::Triangles};
+    struct {u32 first{},count{};} vertex_buffer{};
+};
+struct DummyGraphics {
+    struct {DrawState draw_state{};} draw_manager{};
+};
+struct DummyRuntime {
+    u32 quad{};
+    void BindQuadIndexBuffer(Maxwell::PrimitiveTopology,u32,u32){++quad;}
+};
+template<class P>struct BufferCache {
+    static constexpr bool HAS_FULL_INDEX_AND_PRIMITIVE_SUPPORT=!std::is_void_v<P>;
+    DummyGraphics* maxwell3d{};
+    DummyRuntime runtime{};
+    bool span_admission_failed{};
+    void* current_draw_indirect{};
+    u32 index{},vertex{},feedback{},indirect{};
+    bool fail_index{},fail_vertex{},fail_feedback{};
+    void BindHostIndexBuffer(){++index;if(fail_index)span_admission_failed=true;}
+    void BindHostVertexBuffers(){++vertex;if(fail_vertex)span_admission_failed=true;}
+    void BindHostTransformFeedbackBuffers(){++feedback;if(fail_feedback)span_admission_failed=true;}
+    void BindHostDrawIndirectBuffers(){++indirect;}
+    void BindHostGeometryBuffers(bool is_indexed);
+};
+""" + geometry + r"""
+int main() {
+    DummyGraphics graphics{};
+    int indirect_command{};
+    BufferCache<void> index_failure{};index_failure.maxwell3d=&graphics;
+    index_failure.current_draw_indirect=&indirect_command;
+    index_failure.fail_index=true;
+    index_failure.BindHostGeometryBuffers(true);
+    assert(index_failure.index==1 && index_failure.vertex==0 &&
+           index_failure.feedback==0 && index_failure.indirect==0);
+    BufferCache<void> vertex_failure{};vertex_failure.maxwell3d=&graphics;
+    vertex_failure.current_draw_indirect=&indirect_command;
+    vertex_failure.fail_vertex=true;
+    vertex_failure.BindHostGeometryBuffers(true);
+    assert(vertex_failure.index==1 && vertex_failure.vertex==1 &&
+           vertex_failure.feedback==0 && vertex_failure.indirect==0);
+    BufferCache<void> feedback_failure{};feedback_failure.maxwell3d=&graphics;
+    feedback_failure.current_draw_indirect=&indirect_command;
+    feedback_failure.fail_feedback=true;
+    feedback_failure.BindHostGeometryBuffers(true);
+    assert(feedback_failure.index==1 && feedback_failure.vertex==1 &&
+           feedback_failure.feedback==1 && feedback_failure.indirect==0);
+    BufferCache<void> success{};success.maxwell3d=&graphics;
+    success.current_draw_indirect=&indirect_command;
+    success.BindHostGeometryBuffers(true);
+    assert(success.index==1 && success.vertex==1 &&
+           success.feedback==1 && success.indirect==1 &&
+           !success.span_admission_failed);
+    graphics.draw_manager.draw_state.topology=Maxwell::PrimitiveTopology::Quads;
+    BufferCache<void> nonindexed{};nonindexed.maxwell3d=&graphics;
+    nonindexed.BindHostGeometryBuffers(false);
+    assert(nonindexed.runtime.quad==1 && nonindexed.index==0 &&
+           nonindexed.vertex==1 && nonindexed.feedback==1);
+    BufferCache<int> desktop{};desktop.maxwell3d=&graphics;
+    desktop.BindHostGeometryBuffers(false);
+    assert(desktop.runtime.quad==0 && desktop.index==0 &&
+           desktop.vertex==1 && desktop.feedback==1);
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-geometry-admission-") as d:
+    src=Path(d)/"geometry.cpp";src.write_text(geometry_cpp)
+    for opt in ("-O0","-O2"):
+        exe=Path(d)/("geometry"+opt)
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined",str(src),"-o",str(exe)],
+                       check=True,timeout=45)
+        subprocess.run([str(exe)],check=True,timeout=20)
+        print("NATIVE_GEOMETRY_FAIL_CLOSED_PASS",opt)
+
 # Compile the actual shared UINT8 plan (also used by the PS5 overlay).
 # The old shader still widens bytes starting at descriptor offset zero;
 # only the output binding skips the converted alignment prefix.

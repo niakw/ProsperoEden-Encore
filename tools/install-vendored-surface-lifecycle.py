@@ -113,7 +113,7 @@ def check_composer() -> tuple[bytes, bytes]:
         COMPOSER_RELEASED_NEW,
         COMPOSER_SPEED_NEW,
         "const auto result = reuse_held",
-        "nvdisp.WaitForComposite();",
+        "if (!nvdisp.TryWaitForComposite()) {",
         "nvdisp.Composite(composition_stack);",
     ):
         if marker not in active_text:
@@ -122,6 +122,16 @@ def check_composer() -> tuple[bytes, bytes]:
         raise RuntimeError("Canonical HardwareComposer restored unsafe upstream behavior")
     compose = active_text.split("u32 HardwareComposer::ComposeLocked(", 1)[1]
     compose = compose.split("\nvoid HardwareComposer::ReleaseFramebuffersLocked(", 1)[0]
+    # Only the VSync-owned composition may use the nonblocking readiness
+    # check; teardown still calls the full GPU wait in SurfaceFlinger.
+    readiness = "if (!nvdisp.TryWaitForComposite()) {\n        return 1;\n    }"
+    if compose.count(readiness) != 1 or "nvdisp.WaitForComposite();" in compose:
+        raise RuntimeError("Canonical HardwareComposer restored blocking VSync")
+    if not (compose.index(readiness) <
+            compose.index("this->ReleaseFramebuffersLocked(display);") <
+            compose.index("this->CacheFramebufferLocked(*layer, consumer_id);") <
+            compose.index("nvdisp.Composite(composition_stack);")):
+        raise RuntimeError("Canonical HardwareComposer lost GPU retirement order")
     if compose.count("m_framebuffers.find(consumer_id)") != 1:
         raise RuntimeError("Canonical HardwareComposer framebuffer lookup drift")
     if "m_framebuffers[consumer_id].is_acquired" in compose:

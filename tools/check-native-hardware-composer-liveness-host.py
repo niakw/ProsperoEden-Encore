@@ -58,7 +58,12 @@ assert compose.count("m_framebuffers.find(consumer_id)") == 1
 assert compose.index("if (!layer->is_overlay) {") < compose.index("m_framebuffers.find(consumer_id)")
 assert "const auto result = reuse_held" in compose
 assert "m_framebuffers[consumer_id].is_acquired" not in compose
-assert "nvdisp.WaitForComposite();" in methods
+assert "nvdisp.WaitForComposite();" not in compose
+assert "if (!nvdisp.TryWaitForComposite()) {\n        return 1;\n    }" in compose
+assert (compose.index("if (!nvdisp.TryWaitForComposite()) {") <
+        compose.index("this->ReleaseFramebuffersLocked(display);") <
+        compose.index("this->CacheFramebufferLocked(*layer, consumer_id);") <
+        compose.index("nvdisp.Composite(composition_stack);"))
 assert "nvdisp.Composite(composition_stack);" in methods
 assert "if (result == CacheStatus::NoBufferAvailable)" in methods
 assert "return CacheStatus::NoBufferAvailable;" in methods
@@ -330,8 +335,15 @@ struct HwcLayer {
 namespace Nvidia::Devices {
 struct nvdisp_disp0 {
     int wait_count{};
+    int deferred_count{};
+    bool gpu_ready{true};
     std::vector<std::vector<int>> composed;
     std::vector<std::vector<int>> fences;
+    bool TryWaitForComposite() {
+        if (!gpu_ready) { ++deferred_count; return false; }
+        ++wait_count;
+        return true;
+    }
     void WaitForComposite() { ++wait_count; }
     template<class T> void Composite(const T& stack) {
         std::vector<int> ids;
@@ -408,6 +420,29 @@ int main() {
     assert(speed == 1.0f);
     assert(composer.m_framebuffers[7].is_acquired);
     assert(composer.m_framebuffers[8].is_acquired);
+
+    // An unfinished native GPU composite is never followed by premature
+    // producer release, consumption of pending guest images or a second
+    // composite. Returning 1 preserves VSync liveness, not GPU completion.
+    const auto old_frame = composer.m_frame_number;
+    const auto old_waits = display_gpu.wait_count;
+    const auto old_game_releases = game_consumer->releases;
+    const auto old_hud_releases = hud_consumer->releases;
+    const auto old_game_acquires = game_consumer->acquires;
+    const auto old_hud_acquires = hud_consumer->acquires;
+    const auto old_composites = display_gpu.composed.size();
+    display_gpu.gpu_ready = false;
+    assert(composer.ComposeLocked(&speed, display, display_gpu) == 1);
+    assert(composer.m_frame_number == old_frame);
+    assert(display_gpu.deferred_count == 1 && display_gpu.wait_count == old_waits);
+    assert(display_gpu.composed.size() == old_composites);
+    assert(game_consumer->releases == old_game_releases &&
+           hud_consumer->releases == old_hud_releases);
+    assert(game_consumer->acquires == old_game_acquires &&
+           hud_consumer->acquires == old_hud_acquires);
+    assert(composer.m_framebuffers.at(7).is_acquired &&
+           composer.m_framebuffers.at(8).is_acquired);
+    display_gpu.gpu_ready = true;
 
     // No fresh game/HUD frame: game remains acquired at 2-vsync interval,
     // overlay is released and must never force stale composition.

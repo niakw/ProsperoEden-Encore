@@ -28,11 +28,20 @@ assert cmd in fast and cmd in pre
 NV=(ROOT/"vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/nvdisp_disp0.cpp").read_text()
 GPU=(ROOT/"vendor/encore-active/eden/src/video_core/gpu_vulkan.cpp").read_text()
 SYNC=(ROOT/"vendor/encore-active/eden/src/video_core/host1x/syncpoint_manager.cpp").read_text()
+DUE=(ROOT/"vendor/encore-active/eden/src/video_core/due_composites.h").read_text()
 RENDER=(ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vulkan_renderer.cpp").read_text()
 PRESENT=(ROOT/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vulkan_present_manager.cpp").read_text()
 cmake=(ROOT/"headless/vulkan.cmake").read_text()
 assert "vulkan_present_manager.cpp" in cmake and "vulkan_renderer.cpp" in cmake
-assert "renderer->Composite(composite_layers);" in GPU
+# The previous callback invoked Vulkan directly on the thread reaching the
+# Host1x syncpoint. A service thread must enqueue an owner-thread composite.
+assert "class DueComposites {" in DUE
+request_owner=GPU[GPU.index("    void RequestComposite("):
+                  GPU.index("    void WaitForComposite(")]
+assert request_owner.count("CompositeOnOwner(composite_layers);")==2
+assert "renderer->Composite(composite_layers);" not in request_owner
+assert "due_composites.Reached(" in GPU
+assert "VideoCommon::GPUThread::IsWorkerThread()" in GPU
 assert "CopyToSwapchain(frame);" in PRESENT
 
 def native(text,signature):
@@ -67,6 +76,7 @@ nvmethods="\n".join(native(NV,signature) for signature in (
     "void nvdisp_disp0::WaitForComposite(",
 ))
 gpumethods="\n".join(native(GPU,signature) for signature in (
+    "    void CompositeOnOwner(",
     "    void RequestComposite(",
     "    void WaitForComposite(",
 ))
@@ -79,6 +89,20 @@ syncmethods="\n".join(native(SYNC,signature) for signature in (
     "void SyncpointManager::IncrementGuest(u32 id) {",
     "void SyncpointManager::Increment(",
 ))
+# The first TU must compile the same live DueComposites owner handoff
+# as the standalone F05 regression, not an independent copied mock.
+due_start=DUE.index("class DueComposites {")
+due_end=DUE.index("} // namespace VideoCommon",due_start)
+due_class=DUE[due_start:due_end]
+host=once(host,"namespace Host1x {\nclass SyncpointManager {",
+          "} // namespace Tegra\nnamespace VideoCommon {\n"+due_class+
+          "\nnamespace GPUThread {\n"
+          "inline thread_local bool owner_thread{};\n"
+          "inline bool IsWorkerThread() noexcept { return owner_thread; }\n"
+          "} // namespace GPUThread\n} // namespace VideoCommon\n"
+          "namespace Tegra {\nnamespace Host1x {\nclass SyncpointManager {",
+          "GPU-owner composite type and TLS")
+assert "class DueComposites" in host and "IsWorkerThread() noexcept" in host
 host=once(host,"__NV_METHODS__",nvmethods,"nvdisp")
 host=once(host,"__GPU_METHODS__",gpumethods,"GPU")
 host=once(host,"__SYNC_METHODS__",syncmethods,"Host1x")

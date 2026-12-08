@@ -307,8 +307,12 @@ assert "void BarrierBeforeIndirectRead();" in runtime_h
 # The previous inline method forced vk_scheduler.h into vk_query_cache.h
 # before QueryCacheParams was defined and broke the full Linux runtime build.
 assert '#include "video_core/renderer_vulkan/vk_scheduler.h"' not in runtime_h
-for cpp_owner in ("vk_buffer_cache.cpp", "vk_buffer_cache_cost.cpp"):
-    owner = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan" / cpp_owner).read_text()
+for cpp_owner in (
+    "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_buffer_cache.cpp",
+    "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_buffer_cache_cost.cpp",
+    "headless/vk_buffer_cache_shutdown_ps5.cpp",
+):
+    owner = (root / cpp_owner).read_text()
     begin = "void BufferCacheRuntime::BarrierBeforeIndirectRead() {"
     end = "\nvoid BufferCacheRuntime::ClearBuffer("
     assert owner.count(begin) == 1, cpp_owner
@@ -317,6 +321,8 @@ for cpp_owner in ("vk_buffer_cache.cpp", "vk_buffer_cache_cost.cpp"):
     assert "VK_ACCESS_INDIRECT_COMMAND_READ_BIT" in barrier, cpp_owner
     assert barrier.index("scheduler.RequestOutsideRenderPassOperationContext();") < barrier.index("scheduler.Record(")
     assert "command.PipelineBarrier(vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER," in barrier
+native_cmake = (root / "headless/vulkan.cmake").read_text()
+assert 'configure_file("${EDEN_PORT_DIR}/vk_buffer_cache_shutdown_ps5.cpp"' in native_cmake
 gather_code = r"""
 #include <cassert>
 #include <cstdint>

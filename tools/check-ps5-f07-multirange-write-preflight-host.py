@@ -40,10 +40,11 @@ for owner in (cost, portable):
     begin_get = owner.index("MultiRangeRef MultiRangeBufferCache::Get(")
     end_get = owner.index("void MultiRangeBufferCache::MarkGathered(", begin_get)
     get = owner[begin_get:end_get]
-    assert "VkDeviceSize total, bool require_sparse)" in get
-    assert "if (require_sparse && !CanBindSparse(sources))" in get
+    assert "VkDeviceSize total, bool require_sparse, bool force_gather)" in get
+    assert "if ((require_sparse && force_gather) ||" in get
+    assert "(require_sparse && !CanBindSparse(sources)))" in get
     assert get.count("if (require_sparse && !entry.sparse_handle)") == 2
-    assert get.index("if (require_sparse && !CanBindSparse(sources))") < get.index("const u64 content")
+    assert get.index("if ((require_sparse && force_gather) ||") < get.index("const u64 content")
     assert get.rindex("if (require_sparse && !entry.sparse_handle)") < get.index(
         "entry.gathered = memory_allocator.CreateBuffer(")
 assert "P0 native multirange pass actual SSBO write intent to sparse owner" in generator

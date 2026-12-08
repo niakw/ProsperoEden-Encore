@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reject zero or truncated indirect-draw byte spans in the selected native GPU cache."""
+"""Execute the current GPU indirect command ABI, direct and fragmented bindings."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -19,8 +19,23 @@ legacy = method(backport)
 assert "if (size == 0 || size > static_cast<size_t>(~u32{0}))" in native
 assert "if (size == 0 || size > static_cast<size_t>(~u32{0}))" not in legacy
 assert native.index("if (size == 0") < native.index("GpuToCpuAddress(gpu_addr)")
-assert native.count("binding = NULL_BINDING;") == 3
+assert native.count("binding = NULL_BINDING;") == 9
 assert native.index("IsContinuousRange(gpu_addr, size)") < native.index("GpuToCpuAddress(gpu_addr)")
+assert native.count("virtual_ranges.Query(") == 1
+assert native.count("const VirtualSegments segments = *found;") == 1
+assert native.count("graphics_segments.resize(first);") == 1
+assert native.index("graphics_segments.resize(first);") < native.index("binding = Binding{")
+assert "params.is_byte_count ? sizeof(u32)" in native
+assert "IsValidIndirectDrawCommandSpan(params.buffer_size" in native
+
+# The exact selected ABI rejects malformed command/count/stride spans before
+# the first GMMU walk. Keep this helper source-owned and execute it too.
+helper_begin = "[[nodiscard]] constexpr bool IsValidIndirectDrawCommandSpan("
+helper_end = "\nstatic_assert(IsValidIndirectDrawCommandSpan("
+assert active.count(helper_begin) == 1
+at = active.index(helper_begin)
+abi = active[at:active.index(helper_end, at)]
+assert "draw_count - 1 <= (size - command_bytes) / stride" in abi
 
 cpp = r"""
 #include <cassert>
@@ -28,111 +43,147 @@ cpp = r"""
 #include <cstdint>
 #include <limits>
 #include <optional>
-using u32 = std::uint32_t;
-using u64 = std::uint64_t;
-using GPUVAddr = u64;
-using DAddr = u64;
-using BufferId = u32;
-struct Binding { DAddr device_addr{}; u32 size{}; BufferId buffer_id{}; };
+#include <vector>
+using u32=std::uint32_t;
+using u64=std::uint64_t;
+using GPUVAddr=u64;
+using DAddr=u64;
+using BufferId=u32;
+ABI
+struct Binding {
+    DAddr device_addr{}; GPUVAddr gpu_addr{}; u32 size{}; BufferId buffer_id{};
+    u32 segment_first{}, segment_count{};
+};
 inline constexpr Binding NULL_BINDING{};
 struct DrawIndirect {
-    bool include_count{};
-    GPUVAddr count_start_address{0x1000};
-    GPUVAddr indirect_start_address{0x2000};
+    bool include_count{},is_indexed{},is_byte_count{};
+    size_t max_draw_counts{4},stride{16};
+    GPUVAddr count_start_address{0x1000},indirect_start_address{0x2000};
     size_t buffer_size{64};
 };
 struct Memory {
-    bool mapped{true}, contiguous{true}, granular{false};
-    bool IsGranularRange(GPUVAddr,size_t) const {return granular;}
-    bool IsContinuousRange(GPUVAddr,size_t) const {return contiguous;}
+    bool mapped{true},contiguous{true},granular{};
+    bool IsGranularRange(GPUVAddr,size_t) const{return mapped&&granular;}
+    bool IsContinuousRange(GPUVAddr,size_t) const{return mapped&&contiguous;}
     unsigned translations{};
     std::optional<DAddr> GpuToCpuAddress(GPUVAddr addr) {
         ++translations;
-        return mapped ? std::optional<DAddr>(addr + 0x10000) : std::nullopt;
+        return mapped ? std::optional<DAddr>(addr+0x10000) : std::nullopt;
     }
 };
-struct State {
-    Binding count_buffer_binding{};
-    Binding indirect_buffer_binding{};
+struct State {Binding count_buffer_binding{},indirect_buffer_binding{};};
+struct VirtualSegment {DAddr device_addr{};u32 size{};};
+using VirtualSegments=std::vector<VirtualSegment>;
+struct MultiRangeSegment {BufferId buffer_id{};DAddr device_addr{};u32 size{};};
+struct Ranges {
+    VirtualSegments segments{};
+    const VirtualSegments* Query(Memory&,GPUVAddr,u32) {
+        return segments.empty() ? nullptr : &segments;
+    }
+};
+struct Runtime {
+    bool PrefersSparseSources() const{return false;}
+    u64 PrepareMultiRangeIndirectBuffer(u64){return 1;}
 };
 template<class P> struct BufferCache {
     DrawIndirect* current_draw_indirect{};
     Memory* gpu_memory{};
     State* channel_state{};
     unsigned finds{};
-    BufferId FindBuffer(DAddr, u32 size, bool) {
-        assert(size != 0);
+    Runtime runtime{};
+    Ranges virtual_ranges{};
+    std::vector<MultiRangeSegment> graphics_segments{};
+    DAddr failed_address{};
+    BufferId FindBuffer(DAddr address,u32 size,bool) {
+        assert(size!=0);
         ++finds;
-        return 17;
+        return address==failed_address ? 0u : 17u;
     }
     void UpdateDrawIndirect();
 };
-""" + native + r"""
+METHOD
 int main() {
-    static_assert(sizeof(size_t) >= 8);
+    static_assert(sizeof(size_t)>=8);
+    assert(IsValidIndirectDrawCommandSpan(64,4,16,false,false,false));
+    assert(!IsValidIndirectDrawCommandSpan(63,4,16,false,false,false));
+    assert(!IsValidIndirectDrawCommandSpan(64,4,0,false,false,false));
+    assert(!IsValidIndirectDrawCommandSpan(16,2,16,false,false,false));
+    assert(IsValidIndirectDrawCommandSpan(20,1,0,true,false,false));
+    assert(IsValidIndirectDrawCommandSpan(4,1,12,false,true,false));
+    assert(!IsValidIndirectDrawCommandSpan(4,1,12,false,true,true));
     DrawIndirect d{};
     Memory m{};
-    State s{};
-    BufferCache<void> c{&d,&m,&s};
-    d.include_count = true;
-    c.UpdateDrawIndirect();
-    assert(c.finds == 2 && m.translations == 2);
-    assert(s.count_buffer_binding.size == 4 && s.indirect_buffer_binding.size == 64);
-    // A zero-byte subsequent command cannot retain the old indirect buffer.
-    d.include_count = false;
-    d.buffer_size = 0;
-    c.UpdateDrawIndirect();
-    assert(c.finds == 2 && m.translations == 2);
-    assert(s.indirect_buffer_binding.size == 0);
-    // A 4 GiB range used to wrap to zero at the u32 FindBuffer boundary.
-    d.buffer_size = static_cast<size_t>(std::numeric_limits<u32>::max()) + 1;
-    s.indirect_buffer_binding = Binding{.device_addr=1,.size=42,.buffer_id=17};
-    c.UpdateDrawIndirect();
-    assert(c.finds == 2 && m.translations == 2);
-    assert(s.indirect_buffer_binding.size == 0 && s.indirect_buffer_binding.buffer_id == 0);
-    // The largest representable nonzero range must retain the existing path.
-    d.buffer_size = std::numeric_limits<u32>::max();
-    c.UpdateDrawIndirect();
-    assert(c.finds == 3 && s.indirect_buffer_binding.size == d.buffer_size);
-    // Unmapped GPU memory still clears a previously live binding.
-    m.mapped = false;
-    d.buffer_size = 64;
-    c.UpdateDrawIndirect();
-    assert(c.finds == 3 && s.indirect_buffer_binding.size == 0);
-    // Also reject size_t's maximum before GPU address translation.
-    unsigned previous_translations = m.translations;
-    d.buffer_size = std::numeric_limits<size_t>::max();
-    c.UpdateDrawIndirect();
-    assert(m.translations == previous_translations && c.finds == 3);
-    m.mapped=true;
+    State state{};
+    BufferCache<void> cache{&d,&m,&state};
+    d.include_count=true;
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==2 && m.translations==2);
+    assert(state.count_buffer_binding.size==4 && state.indirect_buffer_binding.size==64);
+    d.include_count=false;
+    d.buffer_size=0;
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==2 && m.translations==2);
+    assert(!state.indirect_buffer_binding.size && !state.count_buffer_binding.size);
+    d.buffer_size=static_cast<size_t>(std::numeric_limits<u32>::max())+1;
+    state.indirect_buffer_binding=Binding{.device_addr=1,.size=42,.buffer_id=17};
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==2 && !state.indirect_buffer_binding.size);
+    d.buffer_size=std::numeric_limits<u32>::max();
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==3 && state.indirect_buffer_binding.size==64);
+    m.mapped=false;
     d.buffer_size=64;
-    m.contiguous=false;
-    c.UpdateDrawIndirect();
-    assert(c.finds==3 && s.indirect_buffer_binding.size==0);
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==3 && !state.indirect_buffer_binding.size);
+    const auto previously_translated=m.translations;
+    d.buffer_size=std::numeric_limits<size_t>::max();
+    cache.UpdateDrawIndirect();
+    assert(m.translations==previously_translated && cache.finds==3);
+    m.mapped=true;d.buffer_size=64;m.contiguous=false;
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==3 && !state.indirect_buffer_binding.size);
     m.granular=true;
-    c.UpdateDrawIndirect();
-    assert(c.finds==4 && s.indirect_buffer_binding.size==64);
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==4 && state.indirect_buffer_binding.size==64);
     d.indirect_start_address=0x2001;
-    c.UpdateDrawIndirect();
-    assert(c.finds==4 && s.indirect_buffer_binding.size==0);
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==4 && !state.indirect_buffer_binding.size);
     d.indirect_start_address=std::numeric_limits<u64>::max()-3;
-    c.UpdateDrawIndirect();
-    assert(c.finds==4 && s.indirect_buffer_binding.size==0);
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==4 && !state.indirect_buffer_binding.size);
+    // GPU-produced command words on physically disjoint pages must preserve
+    // both exact segments; a failed second owner rolls back the pool.
+    d.indirect_start_address=0x2000;
+    m.granular=false;
+    cache.virtual_ranges.segments={{0x12000,32},{0x22000,32}};
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==6 && state.indirect_buffer_binding.segment_count==2);
+    assert(state.indirect_buffer_binding.size==64 && cache.graphics_segments.size()==2);
+    cache.failed_address=0x22000;
+    cache.UpdateDrawIndirect();
+    assert(cache.finds==8 && !state.indirect_buffer_binding.size);
+    assert(cache.graphics_segments.size()==2);
+    cache.failed_address=0;
+    // The guest count-buffer word is a separate, direct binding. It must not
+    // accidentally adopt the command stream's two-segment list.
+    m.contiguous=true;
+    d.include_count=true;
+    cache.UpdateDrawIndirect();
+    assert(state.count_buffer_binding.segment_count==0 && state.count_buffer_binding.size==4);
 }
-"""
+""".replace("ABI",abi).replace("METHOD",native)
 compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
-assert compiler, "C++ compiler required"
+assert compiler, "C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="encore-indirect-range-") as tmp:
-    source = Path(tmp) / "indirect.cpp"
+    source=Path(tmp)/"indirect.cpp"
     source.write_text(cpp)
-    for opt in ("-O0", "-O2"):
-        binary = Path(tmp) / ("indirect" + opt)
-        subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra",
-                        "-Werror", "-fsanitize=undefined",
-                        "-fno-sanitize-recover=all", str(source), "-o",
-                        str(binary)], check=True, timeout=45)
-        subprocess.run([str(binary)], check=True, timeout=20)
-        print("NATIVE_INDIRECT_DRAW_RANGE_PASS", opt)
+    for opt in ("-O0","-O2"):
+        binary=Path(tmp)/("indirect"+opt)
+        subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                        "-fsanitize=undefined","-fno-sanitize-recover=all",
+                        str(source),"-o",str(binary)],check=True,timeout=45)
+        subprocess.run([str(binary)],check=True,timeout=20)
+        print("NATIVE_INDIRECT_DRAW_RANGE_PASS",opt)
 
 
 # Exercise the exact MME admission arithmetic in the active shared macro owner.

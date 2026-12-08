@@ -120,7 +120,7 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     const u32 scaled_height = texture_info ? texture_info->scaled_height : texture_height;
     const bool use_accelerated = texture_info.has_value();
 
-    RefreshResources(device, framebuffer);
+    RefreshResources(device, framebuffer, !use_accelerated);
     // AA must render at the dimensions of the actual sampled source.
     // Raw readback may be 720p while scaling is 2x; accelerated images
     // may change effective dimensions independently.
@@ -417,50 +417,67 @@ void Layer::CreateStagingBuffer(const Device& device, const Tegra::FramebufferCo
     buffer = memory_allocator.CreateBuffer(ci, MemoryUsage::Upload);
 }
 
-void Layer::CreateRawImages(const Device& device, const Tegra::FramebufferConfig& framebuffer) {
-    const auto format = GetFormat(framebuffer);
-    // ReleaseRawImages waited for every old timeline use. Reusing its tick
-    // values after rebuilding the layer would cause redundant Wait calls on
-    // newly allocated images, although those old fences have retired.
+void Layer::CreateRawImages(const Device& device,
+                            const Tegra::FramebufferConfig& framebuffer, bool create_views) {
+    // Match the live host present owner and Lichii's lazy fallback. On an
+    // accelerated scanout, do not allocate raw VkImageViews which are never
+    // sampled. The fallback can acquire them on its first actual use.
+    //
+    // Only a freshly retired slot array may reset the GPU ticks. Switching
+    // accelerated -> raw on unchanged dimensions must preserve the existing
+    // presentation timeline and any live neural image/session owners.
+    if (raw_images.empty()) {
 #ifdef PS5_NATIVE
-    resource_ticks.assign(image_count, 0);
+        resource_ticks.assign(image_count, 0);
 #else
-    resource_ticks.resize(image_count);
+        resource_ticks.resize(image_count);
 #endif
+    }
     raw_images.resize(image_count);
     raw_image_views.resize(image_count);
     neural_sessions.resize(image_count);
     neural_images.resize(image_count);
     neural_views.resize(image_count);
-
+    if (!create_views) {
+        return;
+    }
+    const auto format = GetFormat(framebuffer);
     for (size_t i = 0; i < image_count; ++i) {
-        raw_images[i] =
-            CreateWrappedImage(memory_allocator, {framebuffer.width, framebuffer.height}, format);
-        raw_image_views[i] = CreateWrappedImageView(device, raw_images[i], format);
+        if (!raw_images[i]) {
+            raw_images[i] = CreateWrappedImage(
+                memory_allocator, {framebuffer.width, framebuffer.height}, format);
+        }
+        if (!raw_image_views[i]) {
+            raw_image_views[i] = CreateWrappedImageView(device, raw_images[i], format);
+        }
     }
 }
 
-void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfig& framebuffer) {
-    if (framebuffer.width == raw_width && framebuffer.height == raw_height &&
-        framebuffer.pixel_format == pixel_format && !raw_images.empty() &&
+void Layer::RefreshResources(const Device& device,
+                             const Tegra::FramebufferConfig& framebuffer, bool need_raw) {
+    const bool same_geometry = framebuffer.width == raw_width &&
+        framebuffer.height == raw_height && framebuffer.pixel_format == pixel_format &&
+        !raw_images.empty();
+
+    if (same_geometry &&
         buffer.Mapped().size() == CalculateBufferSize(framebuffer)) {
+        if (need_raw && !raw_images.front()) {
+            CreateRawImages(device, framebuffer, true);
+        }
         return;
     }
 #ifdef PS5_NATIVE
-    // Same dimensions and format, but the guest row pitch changed. Recycle
-    // only the upload buffer after its last referenced GPU tick; AA images,
-    // descriptors, renderpasses and pipelines remain valid. Do NOT trigger
-    // a full-device WaitIdle or recreate the FXAA/SMAA pass on pitch changes.
-    if (framebuffer.width == raw_width && framebuffer.height == raw_height &&
-        framebuffer.pixel_format == pixel_format && !raw_images.empty()) {
-        // All layer ticks share one monotonically increasing Vulkan GPU
-        // timeline. Waiting for the maximum retires every earlier user of
-        // the old upload staging buffer with one semaphore wait.
+    // Only the guest pitch changed: retire old staging readers, not the
+    // renderer's AA passes, neural sessions, or entire Vulkan device.
+    if (same_geometry) {
         const auto last_tick = std::max_element(resource_ticks.begin(), resource_ticks.end());
         if (last_tick != resource_ticks.end() && *last_tick != 0) {
             scheduler.Wait(*last_tick);
         }
         CreateStagingBuffer(device, framebuffer);
+        if (need_raw && !raw_images.front()) {
+            CreateRawImages(device, framebuffer, true);
+        }
         return;
     }
 #endif
@@ -470,8 +487,6 @@ void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfi
     pixel_format = framebuffer.pixel_format;
 #ifdef PS5_NATIVE
     if (!std::holds_alternative<std::monostate>(anti_alias)) {
-        // Existing FXAA/SMAA images and descriptors may still be referenced
-        // by command buffers submitted for prior presentation frames.
         scheduler.Finish();
         device.GetLogical().WaitIdle();
     }
@@ -480,7 +495,7 @@ void Layer::RefreshResources(const Device& device, const Tegra::FramebufferConfi
 
     ReleaseRawImages();
     CreateStagingBuffer(device, framebuffer);
-    CreateRawImages(device, framebuffer);
+    CreateRawImages(device, framebuffer, need_raw);
 }
 
 void Layer::SetAntiAliasPass(const Device& device, VkExtent2D source_extent) {

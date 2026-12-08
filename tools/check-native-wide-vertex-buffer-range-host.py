@@ -48,6 +48,7 @@ fixture=r"""
 #include <optional>
 #include <limits>
 #include <type_traits>
+#include <vector>
 using u32=std::uint32_t;
 using u64=std::uint64_t;
 using GPUVAddr=u64;
@@ -57,8 +58,22 @@ constexpr u64 operator""_MiB(unsigned long long n) {return n*1024ull*1024ull;}
 namespace Dirty { constexpr u32 VertexBuffer0=0; }
 struct Binding {
     DAddr device_addr{};
+    GPUVAddr gpu_addr{};
     u32 size{};
     BufferId buffer_id{};
+    u32 segment_first{}, segment_count{};
+};
+constexpr BufferId NULL_BUFFER_ID=0;
+struct VirtualSegment {
+    GPUVAddr gpu_addr{};
+    DAddr device_addr{};
+    u32 size{};
+};
+using VirtualSegments=std::vector<VirtualSegment>;
+struct MultiRangeSegment {
+    BufferId buffer_id{};
+    DAddr device_addr{};
+    u32 size{};
 };
 constexpr Binding NULL_BINDING{};
 struct Stream {
@@ -106,8 +121,29 @@ struct Memory {
         return (std::min)(static_cast<u64>(size),max_bytes);
     }
 };
+struct VirtualRangeCache {
+    VirtualSegments parts{};
+    const VirtualSegments* Query(Memory&,GPUVAddr addr,u32 size) {
+        parts.clear();
+        if (size<2) return nullptr;
+        const u32 first=size/2;
+        parts.push_back({addr,addr+0x10000,first});
+        parts.push_back({addr+first,addr+first+0x30000,size-first});
+        return &parts;
+    }
+};
+struct VkRuntime {
+    u64 PrepareMultiRangeIndirectBuffer(u64){return 1;}
+    bool PrefersSparseSources()const{return false;}
+};
+struct GlRuntime {};
 template<class P>struct BufferCache {
     static constexpr bool IS_OPENGL = !std::is_void_v<P>;
+    using Runtime=std::conditional_t<IS_OPENGL,GlRuntime,VkRuntime>;
+    Runtime runtime{};
+    VirtualRangeCache virtual_ranges{};
+    std::vector<MultiRangeSegment> graphics_segments{};
+    bool span_admission_failed{};
     GPUState* maxwell3d;
     Memory* gpu_memory;
     Channel* channel_state;
@@ -219,16 +255,26 @@ int main() {
     regs.dirty.flags[0]=false;
     cache.UpdateVertexBuffer(0);
     assert(cache.finds==5);
-    // Mapped but discontinuous vertex spans must be clipped to the
-    // contiguous prefix before a host binding is published.
+    // Vulkan must preserve both guest pages; OpenGL has no GPU gather
+    // owner yet and retains its previous physically contiguous prefix.
     regs.native=false;
     regs.dirty.flags[0]=true;
     mem.granular=false; mem.continuous=false;
     mem.max_bytes=1024;
     set(0x2000,4096);
     cache.UpdateVertexBuffer(0);
-    assert(channel.vertex_buffers[0].size==1024);
-    mem.max_bytes=0;
+    assert(channel.vertex_buffers[0].size==4096);
+    assert(channel.vertex_buffers[0].segment_count==2);
+    assert(channel.vertex_buffers[0].buffer_id==NULL_BUFFER_ID);
+    assert(cache.graphics_segments.size()==2);
+    const auto before=cache.finds;
+    // Segment pool offsets are per draw, even when vertex registers stay clean.
+    regs.dirty.flags[0]=false;
+    cache.graphics_segments.clear();
+    cache.UpdateVertexBuffer(0);
+    assert(channel.vertex_buffers[0].segment_count==2);
+    assert(cache.graphics_segments.size()==2 && cache.finds==before+2);
+    mem.mapped=false;
     cache.UpdateVertexBuffer(0);
     assert(channel.vertex_buffers[0].size==0);
 }

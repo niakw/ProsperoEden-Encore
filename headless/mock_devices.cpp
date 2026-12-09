@@ -152,29 +152,29 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
     // universal Plus/A/A attempt to distinguish a menu awaiting input from
     // a guest stuck before it polls HID. No title ID, no PS5 branch, no
     // bypass of the actual PadEngine -> guest NPad publication path.
-    static const bool input_probe = [] {
+    static const std::string_view input_probe_mode = [] {
         const char* setting = std::getenv("EDEN_HOST_PAD_STIMULUS");
-        return setting && std::string_view{setting} == "confirm";
+        return setting ? std::string_view{setting} : std::string_view{};
     }();
-    if (input_probe && capacity > 0) {
+    if ((input_probe_mode == "confirm" || input_probe_mode == "confirm-late") &&
+        capacity > 0) {
         static const auto first_read = std::chrono::steady_clock::now();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - first_read).count();
         auto sample = ps5::pad::neutral_data();
         sample.connected = 1;
         unsigned step = 0;
-        // The guest can initialize HID well after its process begins.
-        // SRB2-Ounce's original 8/9/11 s probe ran while NPad still had
-        // wrote=false, so the mock receipts could never test guest buttons.
-        // A later bounded probe tests the active guest writer instead; it
-        // does not change the ordinary/PS5 controller path.
-        if (elapsed >= 14000 && elapsed < 14250) {
+        // A bounded post-title observation can request the same normal Pad
+        // path later without altering the proven earlier HID edge witness.
+        // This is a Linux-only fixture, not a title-specific PS5 input mode.
+        const auto begin = input_probe_mode == "confirm-late" ? 26000LL : 14000LL;
+        if (elapsed >= begin && elapsed < begin + 250) {
             sample.buttons = ps5::pad::kButtonOptions;
             step = 1;
-        } else if (elapsed >= 16000 && elapsed < 16250) {
+        } else if (elapsed >= begin + 2000 && elapsed < begin + 2250) {
             sample.buttons = ps5::pad::kButtonCross;
             step = 2;
-        } else if (elapsed >= 18000 && elapsed < 18250) {
+        } else if (elapsed >= begin + 4000 && elapsed < begin + 4250) {
             sample.buttons = ps5::pad::kButtonCross;
             step = 3;
         }

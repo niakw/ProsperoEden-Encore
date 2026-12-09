@@ -2616,17 +2616,23 @@ int main(int argc, char** argv) {
                         // Only the compositor observer certifies that a
                         // presentation happened. The startup request below
                         // deliberately cannot qualify a native NS2 frame.
+                        const auto composite_age = completion->first_composite ==
+                            std::chrono::steady_clock::time_point{}
+                            ? std::chrono::milliseconds{0}
+                            : std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  now - completion->first_composite);
+                        const unsigned frame_count = completion->composed_frames;
                         const bool mature_ns2_frame =
-                            !ns2_guest || (completion->composed_frames >= 30 &&
-                                completion->first_composite != std::chrono::steady_clock::time_point{} &&
-                                now - completion->first_composite >= std::chrono::seconds(10));
+                            !ns2_guest || (frame_count >= 30 &&
+                                composite_age >= std::chrono::seconds(10));
                         ++completion->capture_attempts;
                         completion->capture_in_flight = true;
                         completion->next_capture = now + std::chrono::seconds(1);
                         std::fputs("EDEN_HOST_FRAME stage=capture_request\n", stderr);
                         renderer->RequestScreenshot(host_pixels->data(),
                             [completion, host_pixels, host_layout, ns2_guest,
-                             mature_ns2_frame, max_capture_attempts](bool invert_y) {
+                             mature_ns2_frame, frame_count, composite_age,
+                             max_capture_attempts](bool invert_y) {
                                 // The renderer has completed its GPU copy.
                                 // Ignore alpha, matching the RGB PPM validator.
                                 bool varied = false;
@@ -2686,6 +2692,15 @@ int main(int argc, char** argv) {
                                     // establish gameplay or image fidelity.
                                     // Even the final uniform capture is written
                                     // unchanged; TestBench still rejects it.
+                                    if (ns2_guest) {
+                                        // Single bounded qualification receipt; a
+                                        // nonuniform image is not gameplay proof.
+                                        std::fprintf(stderr,
+                                            "EDEN_HOST_FRAME stage=ns2_steady_frame frames=%u age_ms=%lld nonuniform=%u\n",
+                                            frame_count,
+                                            static_cast<long long>(composite_age.count()),
+                                            unsigned(varied));
+                                    }
                                     completion->capture_inverted = invert_y;
                                     completion->captured = true;
                                     completion->wake.notify_one();

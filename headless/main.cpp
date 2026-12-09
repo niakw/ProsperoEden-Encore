@@ -2600,14 +2600,30 @@ int main(int argc, char** argv) {
                     const auto* guest_process = system.ApplicationProcess();
                     const bool ns2_guest = guest_process && guest_process->IsSwitch2();
                     const unsigned max_capture_attempts = ns2_guest ? 24U : 8U;
+                    // Linux-only: paired input comparison must capture AFTER
+                    // the last actual host PadRead stimulus, never on a timer.
+                    const bool capture_after_host_pad = [] {
+#ifdef PS5_NATIVE
+                        return false;
+#else
+                        const char* setting = std::getenv("EDEN_HOST_CAPTURE_AFTER_PAD_STIMULUS");
+                        return setting && std::string_view{setting} == "confirm";
+#endif
+                    }();
                     auto* renderer = &system.GPU().Renderer();
                     auto request = [completion, host_pixels, host_layout, renderer,
-                                    ns2_guest, max_capture_attempts](bool composited) {
+                                    ns2_guest, max_capture_attempts,
+                                    capture_after_host_pad](bool composited) {
                         std::lock_guard lock(completion->mutex);
                         const auto now = std::chrono::steady_clock::now();
                         if (composited) {
                             if (++completion->composed_frames == 1)
                                 completion->first_composite = now;
+                        }
+                        if (capture_after_host_pad) {
+#ifndef PS5_NATIVE
+                            if (!Eden::Mock::HostPadStimulusCompleted()) return;
+#endif
                         }
                         if (completion->captured || completion->exited ||
                             completion->failure || completion->return_to_menu ||

@@ -51,6 +51,15 @@ void BeginGuestCycle() {
     state.audio_opens = state.audio_closes = state.audio_drains = 0;
     state.guest_input = true;
     state.guest_start = std::chrono::steady_clock::now();
+    state.host_pad_stimulus_complete = false;
+    state.host_pad_stimulus_completed_at = {};
+}
+bool HostPadStimulusCompleted() {
+    std::scoped_lock lock(state.mutex);
+    // Let the PadEngine/NPad shared-memory writer consume the final sample.
+    return state.host_pad_stimulus_complete &&
+        std::chrono::steady_clock::now() - state.host_pad_stimulus_completed_at >=
+            std::chrono::milliseconds{300};
 }
 void CheckGuestCycle() {
     std::scoped_lock lock(state.mutex);
@@ -164,6 +173,11 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
                          step, step == 1 ? "plus" : "a");
         }
         data[0] = sample;
+        if (step == 3 && (reported_steps & 0x0eU) == 0x0eU &&
+            !state.host_pad_stimulus_complete) {
+            state.host_pad_stimulus_complete = true;
+            state.host_pad_stimulus_completed_at = std::chrono::steady_clock::now();
+        }
         return 1;
     }
     const auto count = std::min<std::size_t>(capacity, state.pad_samples.size());

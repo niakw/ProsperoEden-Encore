@@ -163,13 +163,18 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
         auto sample = ps5::pad::neutral_data();
         sample.connected = 1;
         unsigned step = 0;
-        if (elapsed >= 8000 && elapsed < 8250) {
+        // The guest can initialize HID well after its process begins.
+        // SRB2-Ounce's original 8/9/11 s probe ran while NPad still had
+        // wrote=false, so the mock receipts could never test guest buttons.
+        // A later bounded probe tests the active guest writer instead; it
+        // does not change the ordinary/PS5 controller path.
+        if (elapsed >= 14000 && elapsed < 14250) {
             sample.buttons = ps5::pad::kButtonOptions;
             step = 1;
-        } else if (elapsed >= 9000 && elapsed < 9250) {
+        } else if (elapsed >= 16000 && elapsed < 16250) {
             sample.buttons = ps5::pad::kButtonCross;
             step = 2;
-        } else if (elapsed >= 11000 && elapsed < 11250) {
+        } else if (elapsed >= 18000 && elapsed < 18250) {
             sample.buttons = ps5::pad::kButtonCross;
             step = 3;
         }

@@ -5610,6 +5610,9 @@ if(EDEN_HOST_VULKAN AND NOT PS5_NATIVE)
     eden_host_frame_trace_owner(video_core "gpu_vulkan[.]cpp")
     eden_host_frame_trace_owner(video_core "renderer_vulkan/renderer_vulkan[.]cpp")
     eden_host_frame_trace_owner(video_core "renderer_vulkan/vk_rasterizer[.]cpp")
+    # Report the resolved native TIC image, not just its shader declaration.
+    # This real active translation unit is host-only, leaving PS5 untouched.
+    eden_host_frame_trace_owner(video_core "renderer_vulkan/vk_graphics_pipeline[.]cpp")
     # The native Ampere pipeline-cache owner is an absolute maintained source,
     # not a sibling of the portable relative VK units. Trace its real compiled
     # translation unit to diagnose absent shader stages; never select PS5.

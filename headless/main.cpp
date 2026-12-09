@@ -2657,11 +2657,36 @@ int main(int argc, char** argv) {
                              max_capture_attempts](bool invert_y) {
                                 // The renderer has completed its GPU copy.
                                 // Ignore alpha, matching the RGB PPM validator.
+                                // A one-pixel difference is NOT game output:
+                                // identical near-white clears were mistakenly
+                                // certified across unrelated NS1 NROs. Mirror
+                                // TestBench's independent 8-bit RGB quantiles:
+                                // discard 64 outlier pixels at each end and
+                                // require one channel to span at least 16 levels.
+                                // Monochrome pixel art remains valid. This is
+                                // a Linux host capture rule, not a guest GPU
+                                // texture, syncpoint, or production renderer fix.
+                                std::array<std::array<u32, 256>, 3> histogram{};
+                                for (std::size_t p = 0; p + 3 < host_pixels->size(); p += 4) {
+                                    ++histogram[0][(*host_pixels)[p]];
+                                    ++histogram[1][(*host_pixels)[p + 1]];
+                                    ++histogram[2][(*host_pixels)[p + 2]];
+                                }
                                 bool varied = false;
-                                for (std::size_t p = 4; p < host_pixels->size(); p += 4) {
-                                    if ((*host_pixels)[p] != (*host_pixels)[0] ||
-                                        (*host_pixels)[p + 1] != (*host_pixels)[1] ||
-                                        (*host_pixels)[p + 2] != (*host_pixels)[2]) {
+                                for (const auto& channel : histogram) {
+                                    u32 count = 0;
+                                    int low = 0;
+                                    for (; low < 256; ++low) {
+                                        count += channel[low];
+                                        if (count >= 64) break;
+                                    }
+                                    count = 0;
+                                    int high = 255;
+                                    for (; high >= 0; --high) {
+                                        count += channel[high];
+                                        if (count >= 64) break;
+                                    }
+                                    if (high - low >= 16) {
                                         varied = true;
                                         break;
                                     }

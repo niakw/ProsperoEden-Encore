@@ -144,6 +144,8 @@ extern "C" int sceNetInit();
 #if defined(EDEN_HOST_VULKAN) && !defined(PS5_NATIVE)
 #include <array>
 #include "core/hle/kernel/k_scheduler.h"
+#include "video_core/host1x/host1x.h"
+#include "video_core/host1x/syncpoint_manager.h"
 #endif
 #pragma clang diagnostic pop
 #if EDEN_SHARED_JIT_AVAILABLE
@@ -3251,6 +3253,27 @@ int main(int argc, char** argv) {
                                         thread.GetActiveCore(), thread.GetPriority()};
                                 }
                             }
+                            // One bounded Host1x snapshot beside the parked guest PCs.
+                            // Compare the producer count with real Vulkan retirement,
+                            // rather than inferring a stalled fence from an earlier
+                            // GSV QUERY or a compositor's empty-layer counter.
+                            auto& syncpoints = system.Host1x().GetSyncpointManager();
+                            unsigned pending_syncpoints = 0;
+                            for (u32 id = 0; id < Tegra::Host1x::SyncpointManager::NUM_MAX_SYNCPOINTS; ++id) {
+                                const u32 guest_value = syncpoints.GetGuestSyncpointValue(id);
+                                const u32 host_value = syncpoints.GetHostSyncpointValue(id);
+                                if (guest_value == host_value)
+                                    continue;
+                                ++pending_syncpoints;
+                                if (pending_syncpoints <= 8)
+                                    std::fprintf(stderr,
+                                        "EDEN_HOST_GUEST_WAIT_SYNCPT id=%u guest=%u retired=%u native_retired=%llu outstanding=%u\n",
+                                        id, guest_value, host_value,
+                                        static_cast<unsigned long long>(syncpoints.GetNativeGuestSyncpointValue(id)),
+                                        static_cast<unsigned>(syncpoints.HasPendingGpuRetirement(id)));
+                            }
+                            std::fprintf(stderr, "EDEN_HOST_GUEST_WAIT_SYNCPT pending_ids=%u captured=%u\n",
+                                         pending_syncpoints, std::min(pending_syncpoints, 8u));
                             std::fprintf(stderr,
                                 "EDEN_HOST_GUEST_WAIT total=%zu captured=%zu reason_enum=0:none,1:sleep,2:ipc,3:sync,4:condvar,5:arbitration,6:suspended\n",
                                 total, count);

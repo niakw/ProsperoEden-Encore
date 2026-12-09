@@ -3,6 +3,7 @@
 #include "dev_replay_policy.h"
 #include "dev_launch_policy.h"
 #endif
+#include <array>
 #include <utility>
 #include <vector>
 // SPDX-License-Identifier: GPL-3.0-or-later

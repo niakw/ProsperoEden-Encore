@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <thread>
 #include <stdexcept>
+#include <string_view>
 #include "native_audio.hpp"
 #include "audio_core/renderer/command/resample/resample.h"
 #include "audio_core/renderer/command/mix/mix_ramp.h"
@@ -122,6 +123,30 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
             sample.triggers.l2 = 255;
             sample.left_stick.x = 255;
             sample.right_stick.y = 0;
+        }
+        data[0] = sample;
+        return 1;
+    }
+    // Host-only, test-directed real controller event. The normal graphical
+    // witness remains neutral; the TestBench can explicitly request ONE
+    // universal Plus/A/A attempt to distinguish a menu awaiting input from
+    // a guest stuck before it polls HID. No title ID, no PS5 branch, no
+    // bypass of the actual PadEngine -> guest NPad publication path.
+    static const bool input_probe = [] {
+        const char* setting = std::getenv("EDEN_HOST_PAD_STIMULUS");
+        return setting && std::string_view{setting} == "confirm";
+    }();
+    if (input_probe && capacity > 0) {
+        static const auto first_read = std::chrono::steady_clock::now();
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - first_read).count();
+        auto sample = ps5::pad::neutral_data();
+        sample.connected = 1;
+        if (elapsed >= 8000 && elapsed < 8250) {
+            sample.buttons = ps5::pad::kButtonOptions;
+        } else if ((elapsed >= 9000 && elapsed < 9250) ||
+                   (elapsed >= 11000 && elapsed < 11250)) {
+            sample.buttons = ps5::pad::kButtonCross;
         }
         data[0] = sample;
         return 1;

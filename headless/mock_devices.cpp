@@ -160,7 +160,7 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
         if (step && (reported_steps & (1U << step)) == 0) {
             reported_steps |= 1U << step;
             std::fprintf(stderr,
-                         "EDEN_HOST_PAD_STIMULUS stage=mock_read step=%u button=%s\\n",
+                         "EDEN_HOST_PAD_STIMULUS stage=mock_read step=%u button=%s\n",
                          step, step == 1 ? "plus" : "a");
         }
         data[0] = sample;

@@ -64,12 +64,24 @@ assert guard in raster
 # not just the native callbacks covered by the executable fixture below.
 portable_raster=(root/'vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer.cpp').read_text()
 portable_pipeline=(root/'vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp').read_text()
-assert portable_raster.count("if (!pipeline->CanExecuteRecordedDraw()) return;")==4
+# The direct draw publishes the same recorded guard via a local bool so
+# EDEN_HOST_FRAME_TRACE can report its value. The three indirect paths use
+# the inline guard. Check each concrete callback before its FIRST draw:
+# accepting only a source-wide token would miss a dropped guard.
+assert portable_raster.count("if (!pipeline->CanExecuteRecordedDraw()) return;")==3
+assert portable_raster.count("const bool can_execute = pipeline->CanExecuteRecordedDraw();")==1
+assert portable_raster.count("if (!can_execute) return;")==1
 for name in ("Draw(", "DrawIndirectByteCountEXT(", "DrawIndexedIndirectCount(", "DrawIndexedIndirect("):
     index=portable_raster.index("cmdbuf."+name)
     relevant=portable_raster[portable_raster[:index].rfind("scheduler.Record(["):index]
     assert "pipeline" in relevant
-    assert "if (!pipeline->CanExecuteRecordedDraw()) return;" in relevant, name
+    if name == "Draw(":
+        assert "const bool can_execute = pipeline->CanExecuteRecordedDraw();" in relevant
+        assert "if (!can_execute) return;" in relevant
+        assert (relevant.index("const bool can_execute = pipeline->CanExecuteRecordedDraw();") <
+                relevant.index("if (!can_execute) return;")), name
+    else:
+        assert "if (!pipeline->CanExecuteRecordedDraw()) return;" in relevant, name
 assert "if (IsBuilt() && !CanExecuteDraw())" in portable_pipeline
 portable_record=portable_pipeline.split("render_area_data = render_area.words](vk::CommandBuffer cmdbuf) {",1)[1]
 assert portable_record.index("cmdbuf.BindDescriptorBuffersEXT") < portable_record.index("if (!CanExecuteDraw())") < portable_record.index("cmdbuf.BindPipeline")

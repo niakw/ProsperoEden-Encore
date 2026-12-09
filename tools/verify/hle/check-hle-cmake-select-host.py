@@ -116,6 +116,17 @@ foreach(file IN ITEMS k_thread.cpp k_server_session.cpp k_scheduler.cpp k_condit
         set(rel "hle/kernel/svc/${file}")
         set(relative "core/hle/kernel/svc/${file}")
         set(native_file ON)
+    elseif(file STREQUAL "svc_thread.cpp")
+        set(rel "hle/kernel/svc/${file}")
+        set(relative "core/hle/kernel/svc/${file}")
+        # The worker-thread TLS+0x110 alias must have the guarded owner
+        # on both runnable graphs, including the Linux TestBench witness.
+        # Keep the older blocking-OFF Linux source unchanged.
+        if(PS5_NATIVE OR EDEN_BLOCKING_GUEST_CONTEXT_LOCKS)
+            set(native_file ON)
+        else()
+            set(native_file OFF)
+        endif()
     elseif(file MATCHES "^svc_")
         set(rel "hle/kernel/svc/${file}")
         set(relative "core/hle/kernel/svc/${file}")

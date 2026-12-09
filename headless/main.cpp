@@ -2337,6 +2337,8 @@ int main(int argc, char** argv) {
                     bool capture_inverted = false;
                     bool capture_in_flight = false;
                     unsigned capture_attempts = 0;
+                    unsigned composed_frames = 0;
+                    std::chrono::steady_clock::time_point first_composite{};
                     std::chrono::steady_clock::time_point next_capture{};
 #endif
                     bool return_to_menu = false;
@@ -2589,11 +2591,21 @@ int main(int argc, char** argv) {
                     // Keep the first-frame witness, but a loading clear is
                     // not a useful image. Retry on later compositor callbacks,
                     // never from the detached screenshot completion thread.
-                    constexpr unsigned max_capture_attempts = 8;
+                    // A non-uniform first boot frame is not proof of an NS2
+                    // guest rendering after startup. NS1's fast first-frame
+                    // witness retains its existing scheduling and threshold.
+                    const auto* guest_process = system.ApplicationProcess();
+                    const bool ns2_guest = guest_process && guest_process->IsSwitch2();
+                    const unsigned max_capture_attempts = ns2_guest ? 24U : 8U;
                     auto* renderer = &system.GPU().Renderer();
-                    auto request = [completion, host_pixels, host_layout, renderer] {
+                    auto request = [completion, host_pixels, host_layout, renderer,
+                                    ns2_guest, max_capture_attempts](bool composited) {
                         std::lock_guard lock(completion->mutex);
                         const auto now = std::chrono::steady_clock::now();
+                        if (composited) {
+                            if (++completion->composed_frames == 1)
+                                completion->first_composite = now;
+                        }
                         if (completion->captured || completion->exited ||
                             completion->failure || completion->return_to_menu ||
                             !completion->guest_fault.empty() ||
@@ -2601,12 +2613,20 @@ int main(int argc, char** argv) {
                             completion->capture_attempts >= max_capture_attempts ||
                             now < completion->next_capture || renderer->IsScreenshotPending())
                             return;
+                        // Only the compositor observer certifies that a
+                        // presentation happened. The startup request below
+                        // deliberately cannot qualify a native NS2 frame.
+                        const bool mature_ns2_frame =
+                            !ns2_guest || (completion->composed_frames >= 30 &&
+                                completion->first_composite != std::chrono::steady_clock::time_point{} &&
+                                now - completion->first_composite >= std::chrono::seconds(10));
                         ++completion->capture_attempts;
                         completion->capture_in_flight = true;
                         completion->next_capture = now + std::chrono::seconds(1);
                         std::fputs("EDEN_HOST_FRAME stage=capture_request\n", stderr);
                         renderer->RequestScreenshot(host_pixels->data(),
-                            [completion, host_pixels, host_layout](bool invert_y) {
+                            [completion, host_pixels, host_layout, ns2_guest,
+                             mature_ns2_frame, max_capture_attempts](bool invert_y) {
                                 // The renderer has completed its GPU copy.
                                 // Ignore alpha, matching the RGB PPM validator.
                                 bool varied = false;
@@ -2625,7 +2645,7 @@ int main(int argc, char** argv) {
                                 // witness times out. This does not mark the frame as
                                 // captured and never satisfies its PASS/exit oracle.
 #if !defined(PS5_NATIVE)
-                                if (!varied && completion->capture_attempts == 1) {
+                                if (ns2_guest && completion->capture_attempts == 1) {
                                     constexpr const char* partial = "host-frame.ppm.unverified.partial";
                                     constexpr const char* output = "host-frame.ppm";
                                     bool written = false;
@@ -2658,7 +2678,12 @@ int main(int argc, char** argv) {
 #endif
                                 completion->capture_in_flight = false;
                                 std::fprintf(stderr, "EDEN_HOST_FRAME stage=capture_callback varied=%u\n", static_cast<unsigned>(varied));
-                                if (varied || completion->capture_attempts >= max_capture_attempts) {
+                                if (mature_ns2_frame &&
+                                    (varied || completion->capture_attempts >= max_capture_attempts)) {
+                                    // Only a sustained native presentation can
+                                    // satisfy the NS2 first-image oracle. A
+                                    // late nonuniform picture still does not
+                                    // establish gameplay or image fidelity.
                                     // Even the final uniform capture is written
                                     // unchanged; TestBench still rejects it.
                                     completion->capture_inverted = invert_y;
@@ -2667,8 +2692,10 @@ int main(int argc, char** argv) {
                                 }
                             }, host_layout);
                     };
-                    request(); // Before GPU start, as in the original witness.
-                    window.SetFrameObserver(std::move(request));
+                    request(false); // Preserve the initial unverified diagnostic.
+                    window.SetFrameObserver([request = std::move(request)] {
+                        request(true); // Only actual compositor callbacks age NS2 captures.
+                    });
                 }
 #endif
 #ifdef EDEN_PS5_OPENGL

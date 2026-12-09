@@ -146,6 +146,7 @@ extern "C" int sceNetInit();
 #include "core/hle/kernel/k_scheduler.h"
 #include "video_core/host1x/host1x.h"
 #include "video_core/host1x/syncpoint_manager.h"
+#include "core/memory.h"
 #endif
 #pragma clang diagnostic pop
 #if EDEN_SHARED_JIT_AVAILABLE
@@ -3220,6 +3221,7 @@ int main(int argc, char** argv) {
                                 u64 pc{};
                                 u64 lr{};
                                 u64 sp{};
+                                u64 fp{};
                                 unsigned state{};
                                 unsigned reason{};
                                 int core{};
@@ -3247,7 +3249,7 @@ int main(int argc, char** argv) {
                                     const auto& context = thread.GetContext();
                                     snapshot[count++] = {
                                         thread.GetThreadId(), key, context.pc,
-                                        context.lr, context.sp,
+                                        context.lr, context.sp, context.fp,
                                         static_cast<unsigned>(thread.GetRawState()),
                                         static_cast<unsigned>(reason),
                                         thread.GetActiveCore(), thread.GetPriority()};
@@ -3287,6 +3289,37 @@ int main(int argc, char** argv) {
                                     static_cast<unsigned long long>(thread.pc),
                                     static_cast<unsigned long long>(thread.lr),
                                     static_cast<unsigned long long>(thread.sp));
+                            }
+                            // The saved SVC PC is shared by every sleeping
+                            // libounce thread. To identify the guest caller
+                            // that actually stopped producing frames, unwind
+                            // ONLY the primary-priority and synchronization
+                            // waiters, on the host after releasing scheduler
+                            // locks. Frame records are validated individually;
+                            // no stack mutation, unbounded walk or kernel wait.
+                            if (auto* process = system.ApplicationProcess()) {
+                                auto& memory = process->GetMemory();
+                                for (std::size_t i = 0; i < count; ++i) {
+                                    const auto& thread = snapshot[i];
+                                    if (thread.priority > 44 && thread.reason != 3)
+                                        continue;
+                                    u64 fp = thread.fp;
+                                    for (unsigned depth = 0; depth < 8; ++depth) {
+                                        if (fp == 0 || (fp & 7) != 0 ||
+                                            !memory.IsValidVirtualAddressRange(fp, 16))
+                                            break;
+                                        const u64 next = memory.Read64(fp);
+                                        const u64 return_address = memory.Read64(fp + 8);
+                                        std::fprintf(stderr,
+                                            "EDEN_HOST_GUEST_UNWIND tid=%llu depth=%u fp=%#llx ra=%#llx\n",
+                                            static_cast<unsigned long long>(thread.id), depth,
+                                            static_cast<unsigned long long>(fp),
+                                            static_cast<unsigned long long>(return_address));
+                                        if (next <= fp || next - fp > 0x100000)
+                                            break;
+                                        fp = next;
+                                    }
+                                }
                             }
                             lock.lock();
                         }

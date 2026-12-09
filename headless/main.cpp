@@ -2337,6 +2337,9 @@ int main(int argc, char** argv) {
                     bool capture_inverted = false;
                     bool capture_in_flight = false;
                     unsigned capture_attempts = 0;
+#if !defined(PS5_NATIVE)
+                    bool unverified_frame_has_rgb = false;
+#endif
                     unsigned composed_frames = 0;
                     std::chrono::steady_clock::time_point first_composite{};
                     std::chrono::steady_clock::time_point next_capture{};
@@ -2645,13 +2648,18 @@ int main(int argc, char** argv) {
                                     }
                                 }
                                 std::lock_guard lock(completion->mutex);
-                                // A guest can stop presenting after fewer than eight
-                                // uniform screenshots. Preserve the first *completed*
-                                // readback as diagnostic evidence before the external
-                                // witness times out. This does not mark the frame as
-                                // captured and never satisfies its PASS/exit oracle.
+                                // Preserve the first completed NS2 readback, but do not
+                                // freeze the artifact on an initial black/blank frame:
+                                // when a later real guest screenshot gains RGB content,
+                                // replace the earlier diagnostic image atomically.
+                                // A mature changed frame may supersede a loading image.
+                                // None of these diagnostic writes satisfy PASS/exit.
 #if !defined(PS5_NATIVE)
-                                if (ns2_guest && completion->capture_attempts == 1) {
+                                const bool save_unverified = ns2_guest &&
+                                    (completion->capture_attempts == 1 ||
+                                     (varied && (!completion->unverified_frame_has_rgb ||
+                                                 mature_ns2_frame)));
+                                if (save_unverified) {
                                     constexpr const char* partial = "host-frame.ppm.unverified.partial";
                                     constexpr const char* output = "host-frame.ppm";
                                     bool written = false;
@@ -2676,6 +2684,7 @@ int main(int argc, char** argv) {
                                         written = std::fclose(frame) == 0 && written;
                                     }
                                     if (written) written = std::rename(partial, output) == 0;
+                                    if (written) completion->unverified_frame_has_rgb = varied;
                                     if (!written) std::remove(partial);
                                     std::fprintf(stderr,
                                                  "EDEN_HOST_FRAME stage=unverified_frame_saved success=%u\n",

@@ -55,7 +55,12 @@ def once(old: str, new: str) -> None:
     assert cpp.count(old) == 1, ("fixture source drift", old[:90], cpp.count(old))
     cpp = cpp.replace(old, new, 1)
 
-once('#include <memory>', '#include <memory>\n#include <utility>')
+once('#include <memory>', '#include <memory>\n#include <utility>\n'
+     '#include <atomic>\n#include <cstring>\n#include <cstdlib>')
+# OnUpdate now contains bounded Linux-only edge tracking from the active owner.
+# Keep the REAL extracted statements and their type dependencies; do not mock
+# away the publication path merely to make a host fixture pass.
+once('using u64=std::uint64_t;', 'using u64=std::uint64_t;\nusing u32=std::uint32_t;')
 once('namespace Kernel { struct KernelCore{}; }',
      'namespace Kernel { struct KernelCore{}; }\n'
      'namespace Core::Timing {struct CoreTiming{};}\n'

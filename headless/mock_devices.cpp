@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <thread>
 #include <stdexcept>
 #include <string_view>
@@ -142,11 +143,25 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
             std::chrono::steady_clock::now() - first_read).count();
         auto sample = ps5::pad::neutral_data();
         sample.connected = 1;
+        unsigned step = 0;
         if (elapsed >= 8000 && elapsed < 8250) {
             sample.buttons = ps5::pad::kButtonOptions;
-        } else if ((elapsed >= 9000 && elapsed < 9250) ||
-                   (elapsed >= 11000 && elapsed < 11250)) {
+            step = 1;
+        } else if (elapsed >= 9000 && elapsed < 9250) {
             sample.buttons = ps5::pad::kButtonCross;
+            step = 2;
+        } else if (elapsed >= 11000 && elapsed < 11250) {
+            sample.buttons = ps5::pad::kButtonCross;
+            step = 3;
+        }
+        // Three single-line receipts from the original mock PadRead only.
+        // This confirms attempted delivery, not actual guest NPad consumption.
+        static unsigned reported_steps = 0;
+        if (step && (reported_steps & (1U << step)) == 0) {
+            reported_steps |= 1U << step;
+            std::fprintf(stderr,
+                         "EDEN_HOST_PAD_STIMULUS stage=mock_read step=%u button=%s\\n",
+                         step, step == 1 ? "plus" : "a");
         }
         data[0] = sample;
         return 1;

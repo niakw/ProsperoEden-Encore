@@ -2606,7 +2606,7 @@ int main(int argc, char** argv) {
                         completion->next_capture = now + std::chrono::seconds(1);
                         std::fputs("EDEN_HOST_FRAME stage=capture_request\n", stderr);
                         renderer->RequestScreenshot(host_pixels->data(),
-                            [completion, host_pixels](bool invert_y) {
+                            [completion, host_pixels, host_layout](bool invert_y) {
                                 // The renderer has completed its GPU copy.
                                 // Ignore alpha, matching the RGB PPM validator.
                                 bool varied = false;
@@ -2619,6 +2619,43 @@ int main(int argc, char** argv) {
                                     }
                                 }
                                 std::lock_guard lock(completion->mutex);
+                                // A guest can stop presenting after fewer than eight
+                                // uniform screenshots. Preserve the first *completed*
+                                // readback as diagnostic evidence before the external
+                                // witness times out. This does not mark the frame as
+                                // captured and never satisfies its PASS/exit oracle.
+#if !defined(PS5_NATIVE)
+                                if (!varied && completion->capture_attempts == 1) {
+                                    constexpr const char* partial = "host-frame.ppm.unverified.partial";
+                                    constexpr const char* output = "host-frame.ppm";
+                                    bool written = false;
+                                    if (std::FILE* frame = std::fopen(partial, "wb")) {
+                                        written = std::fprintf(frame, "P6\n%u %u\n255\n",
+                                                               host_layout.width, host_layout.height) > 0;
+                                        std::vector<unsigned char> row(
+                                            static_cast<std::size_t>(host_layout.width) * 3);
+                                        for (u32 y = 0; written && y < host_layout.height; ++y) {
+                                            const u32 src_y = invert_y
+                                                ? host_layout.height - 1 - y : y;
+                                            for (u32 x = 0; x < host_layout.width; ++x) {
+                                                const auto p = (static_cast<std::size_t>(src_y) *
+                                                                host_layout.width + x) * 4;
+                                                row[x * 3] = (*host_pixels)[p + 2];
+                                                row[x * 3 + 1] = (*host_pixels)[p + 1];
+                                                row[x * 3 + 2] = (*host_pixels)[p];
+                                            }
+                                            written = std::fwrite(row.data(), 1, row.size(), frame) ==
+                                                      row.size();
+                                        }
+                                        written = std::fclose(frame) == 0 && written;
+                                    }
+                                    if (written) written = std::rename(partial, output) == 0;
+                                    if (!written) std::remove(partial);
+                                    std::fprintf(stderr,
+                                                 "EDEN_HOST_FRAME stage=unverified_frame_saved success=%u\n",
+                                                 unsigned(written));
+                                }
+#endif
                                 completion->capture_in_flight = false;
                                 std::fprintf(stderr, "EDEN_HOST_FRAME stage=capture_callback varied=%u\n", static_cast<unsigned>(varied));
                                 if (varied || completion->capture_attempts >= max_capture_attempts) {

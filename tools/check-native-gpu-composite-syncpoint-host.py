@@ -212,6 +212,10 @@ struct Host1x {
 } // namespace Host1x
 struct Renderer {
     std::vector<std::vector<u64>> deliveries;
+    std::atomic_bool gpu_retired{true};
+    bool IsCompositeGpuComplete() const {
+        return gpu_retired.load(std::memory_order_acquire);
+    }
     void Composite(std::span<const FramebufferConfig> layers) {
         // Only the GPU owner may render. Syncpoint publishers never own it.
         assert(VideoCommon::GPUThread::IsWorkerThread());
@@ -409,6 +413,13 @@ int main() {
     assert(renderer.deliveries.size()==1);
     gpu.impl.Drain();
     assert(renderer.deliveries.size()==2);
+    // The Host1x callback ran, but Vulkan can still read this guest image.
+    // A nonblocking VSync must keep ownership until real GPU retirement.
+    renderer.gpu_retired.store(false,std::memory_order_release);
+    assert(!gpu.impl.TryWaitForComposite());
+    assert(gpu.impl.pending_composite_fence!=0 &&
+           gpu.impl.pending_composite_completion);
+    renderer.gpu_retired.store(true,std::memory_order_release);
     assert(gpu.impl.TryWaitForComposite());
     assert(gpu.impl.pending_composite_fence==0 &&
            !gpu.impl.pending_composite_completion);
@@ -452,7 +463,7 @@ int main() {
     assert(Common::ADPF::reports==260);
     // One ordinary Wait was replaced by TWO nonblocking admissions:
     // first denied while waiting for Host1x, then accepted after submission.
-    assert(gpu.impl.wait_calls==261);
+    assert(gpu.impl.wait_calls==262);
     // 260 registrations and 258 off-owner wakeups. Already-reached
     // callbacks run on the owner and need no extra tick.
     assert(gpu.impl.tick_calls==518);

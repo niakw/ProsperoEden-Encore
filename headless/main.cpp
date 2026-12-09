@@ -2687,9 +2687,76 @@ int main(int argc, char** argv) {
                                         count += channel[high];
                                         if (count >= 64) break;
                                     }
-                                    if (high - low >= 16) {
+                                    if (high - low >= 16 && high >= 32) {
                                         varied = true;
                                         break;
+                                    }
+                                }
+                                if (varied) {
+                                    // The PPM oracle rejects a narrow edge-only strip (DDLC
+                                    // displayed a 256x10 loading band). Do not end the real
+                                    // guest process before a recognizable screen is available.
+                                    // Sample a sparse interior grid for the modal background,
+                                    // then apply the same generic footprint limits as the
+                                    // independent TestBench frame_evidence.py consumer.
+                                    constexpr u32 probes_x = 16;
+                                    constexpr u32 probes_y = 9;
+                                    std::array<u32, probes_x * probes_y> probes{};
+                                    const auto pixel_color = [&](u32 x, u32 y) {
+                                        const auto p = (static_cast<std::size_t>(y) *
+                                                        host_layout.width + x) * 4;
+                                        return u32{(*host_pixels)[p]} |
+                                               (u32{(*host_pixels)[p + 1]} << 8) |
+                                               (u32{(*host_pixels)[p + 2]} << 16);
+                                    };
+                                    for (u32 y = 0; y < probes_y; ++y) {
+                                        for (u32 x = 0; x < probes_x; ++x) {
+                                            probes[y * probes_x + x] = pixel_color(
+                                                (2 * x + 1) * host_layout.width / (2 * probes_x),
+                                                (2 * y + 1) * host_layout.height / (2 * probes_y));
+                                        }
+                                    }
+                                    u32 background = probes.front();
+                                    std::size_t best_frequency = 0;
+                                    for (const u32 color : probes) {
+                                        const auto frequency = static_cast<std::size_t>(
+                                            std::count(probes.begin(), probes.end(), color));
+                                        if (frequency > best_frequency) {
+                                            background = color;
+                                            best_frequency = frequency;
+                                        }
+                                    }
+                                    u32 min_x = host_layout.width;
+                                    u32 min_y = host_layout.height;
+                                    u32 max_x = 0;
+                                    u32 max_y = 0;
+                                    std::size_t foreground = 0;
+                                    for (u32 y = 0; y < host_layout.height; ++y) {
+                                        for (u32 x = 0; x < host_layout.width; ++x) {
+                                            const u32 color = pixel_color(x, y);
+                                            if (std::abs(int(color & 0xFF) -
+                                                         int(background & 0xFF)) < 16 &&
+                                                std::abs(int((color >> 8) & 0xFF) -
+                                                         int((background >> 8) & 0xFF)) < 16 &&
+                                                std::abs(int((color >> 16) & 0xFF) -
+                                                         int((background >> 16) & 0xFF)) < 16)
+                                                continue;
+                                            ++foreground;
+                                            min_x = std::min(min_x, x);
+                                            min_y = std::min(min_y, y);
+                                            max_x = std::max(max_x, x);
+                                            max_y = std::max(max_y, y);
+                                        }
+                                    }
+                                    const u32 span_x = foreground ? max_x - min_x + 1 : 0;
+                                    const u32 span_y = foreground ? max_y - min_y + 1 : 0;
+                                    if (foreground < 256 ||
+                                        std::max(span_x, span_y) < 32 ||
+                                        (span_y <= 16 && (min_y <= 4 ||
+                                            max_y >= host_layout.height - 5)) ||
+                                        (span_x <= 16 && (min_x <= 4 ||
+                                            max_x >= host_layout.width - 5))) {
+                                        varied = false;
                                     }
                                 }
                                 std::lock_guard lock(completion->mutex);

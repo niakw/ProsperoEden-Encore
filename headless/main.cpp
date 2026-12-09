@@ -3212,6 +3212,12 @@ int main(int argc, char** argv) {
                             struct GuestWait {
                                 u64 id{};
                                 u64 key{};
+                                // ThreadContext is saved on scheduler unload.
+                                // For a waiting thread it identifies the guest
+                                // site that entered the wait, not a running JIT PC.
+                                u64 pc{};
+                                u64 lr{};
+                                u64 sp{};
                                 unsigned state{};
                                 unsigned reason{};
                                 int core{};
@@ -3236,8 +3242,10 @@ int main(int argc, char** argv) {
                                     const u64 key = reason == Reason::ConditionVar
                                         ? thread.GetConditionVariableKey()
                                         : reason == Reason::Arbitration ? thread.GetAddressArbiterKey() : 0;
+                                    const auto& context = thread.GetContext();
                                     snapshot[count++] = {
-                                        thread.GetThreadId(), key,
+                                        thread.GetThreadId(), key, context.pc,
+                                        context.lr, context.sp,
                                         static_cast<unsigned>(thread.GetRawState()),
                                         static_cast<unsigned>(reason),
                                         thread.GetActiveCore(), thread.GetPriority()};
@@ -3249,10 +3257,13 @@ int main(int argc, char** argv) {
                             for (std::size_t i = 0; i < count; ++i) {
                                 const auto& thread = snapshot[i];
                                 std::fprintf(stderr,
-                                    "EDEN_HOST_GUEST_WAIT tid=%llu state=%#x reason=%u core=%d priority=%d key=%#llx\n",
+                                    "EDEN_HOST_GUEST_WAIT tid=%llu state=%#x reason=%u core=%d priority=%d key=%#llx pc=%#llx lr=%#llx sp=%#llx\n",
                                     static_cast<unsigned long long>(thread.id), thread.state,
                                     thread.reason, thread.core, thread.priority,
-                                    static_cast<unsigned long long>(thread.key));
+                                    static_cast<unsigned long long>(thread.key),
+                                    static_cast<unsigned long long>(thread.pc),
+                                    static_cast<unsigned long long>(thread.lr),
+                                    static_cast<unsigned long long>(thread.sp));
                             }
                             lock.lock();
                         }

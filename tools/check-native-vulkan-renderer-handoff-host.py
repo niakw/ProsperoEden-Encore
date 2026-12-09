@@ -52,6 +52,8 @@ assert "present_manager.GetRenderFrame()" in composite
 assert "present_manager.Present(frame);" in composite
 assert "scheduler.DispatchWork();" in composite
 assert "if (::Eden::Display::SkipFrame())" in composite
+assert "last_composite_tick.store(scheduler.Flush(*frame->render_ready)" in composite
+assert "std::memory_order_release" in composite
 assert "present_in_flight = false;" in methods
 assert "CopyToSwapchain(frame);" in methods
 assert "free_queue.push_back(frame);" in methods
@@ -111,7 +113,7 @@ struct Scheduler {
     unsigned flushes{},dispatches{},request_context{};
     template<class F> void Record(F&& f){f(vk::CommandBuffer{});}
     void WaitWorker(){}
-    void Flush(int) {++flushes;}
+    std::uint64_t Flush(int) {return ++flushes;}
     void DispatchWork(){++dispatches;}
     void RequestOutsideRenderPassOperationContext(){++request_context;}
 };
@@ -202,6 +204,7 @@ public:
     PresentManager& present_manager;
     RenderWindow render_window;
     Scheduler scheduler;
+    std::atomic<std::uint64_t> last_composite_tick{};
     GPU gpu;
     Rasterizer rasterizer;
     Device device;
@@ -257,6 +260,11 @@ int main(){
     assert(renderer.gpu.notifications==ticks+1);
     assert(renderer.rasterizer.ticks==ticks+1);
     assert(renderer.scheduler.dispatches==ticks+1);
+    // The extracted Vulkan compositor must publish the exact submitted
+    // GPU tick. A CPU presentation callback alone cannot release VI2's
+    // guest GraphicBuffer before the corresponding queue retirement.
+    assert(renderer.scheduler.flushes==ticks+1);
+    assert(renderer.last_composite_tick.load(std::memory_order_acquire)==ticks+1);
     assert(renderer.blit_swapchain.draws==ticks+1);
     {
         std::lock_guard lock{present.queue_mutex};

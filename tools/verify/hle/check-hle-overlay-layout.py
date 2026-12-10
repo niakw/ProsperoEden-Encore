@@ -149,11 +149,80 @@ finalize_after = """    void KThread::Finalize(KernelCore& kernel) {
         m_pending_started_threads.clear();
 
         // If the thread has an owner process, unregister it."""
+# NS1 homebrew TLS ABI: older libnx NROs retain a pointer at TLS+0x108;
+# the maintained runtime suppresses the newer CPU-time write only for those
+# untitled NS1 application processes. Preserve the exact native guard and the
+# bounded Linux-only first-thread observation while retaining full file parity.
+tls_before = """    void KThread::UpdateTlsThreadCpuTime(KernelCore& kernel, s64 switch_tick) {
+        if (!this->IsUserThread()) {
+            return;
+        }
+        if (m_tls_address == 0) {
+            return;
+        }
+
+        const s64 value = this->GetCpuTime() - switch_tick;
+        auto& memory = this->GetOwnerProcess()->GetMemory();
+        memory.Write64(m_tls_address + offsetof(ThreadLocalRegion, thread_cpu_time), static_cast<u64>(value));
+    }
+
+"""
+tls_after = """    void KThread::UpdateTlsThreadCpuTime(KernelCore& kernel, s64 switch_tick) {
+        if (!this->IsUserThread()) {
+            return;
+        }
+        if (m_tls_address == 0) {
+            return;
+        }
+
+        // Older libnx NROs keep thread-local pointer slots beginning at
+        // TLS+0x108. Updating Horizon's newer thread_cpu_time field at
+        // exactly that address replaces slot zero with an elapsed-tick
+        // value, which the homebrew later dereferences as a guest pointer.
+        // Preserve the kernel field for NS2 and titled NS1 applications;
+        // NROs use the default metadata program ID 0 on the active loader.
+        // This is a process-ABI compatibility decision, not a game list.
+        auto* const owner = this->GetOwnerProcess();
+#ifndef PS5_NATIVE
+        // Discriminate a kernel TLS+0x108 write from a guest TLS write. Only
+        // the first scheduled user thread is sampled. No guest state change.
+        static std::atomic_flag first_tls_policy = ATOMIC_FLAG_INIT;
+        if (owner != nullptr &&
+            !first_tls_policy.test_and_set(std::memory_order_relaxed)) {
+            auto& guest_mem = owner->GetMemory();
+            const auto slot = m_tls_address + offsetof(ThreadLocalRegion, thread_cpu_time);
+            const bool mapped = guest_mem.IsValidVirtualAddressRange(slot, sizeof(u64));
+            const bool skip = !owner->IsSwitch2() && owner->IsApplication() &&
+                              owner->GetProgramId() == 0;
+            LOG_ERROR(Kernel,
+                      "EDEN_NS1_TLS_POLICY program={:#x} application={} switch2={} "
+                      "tls={:#x} slot108={:#x} mapped={} old_value={:#x} "
+                      "skip_kernel_write={} cpu_time={} switch_tick={}",
+                      owner->GetProgramId(), owner->IsApplication(),
+                      owner->IsSwitch2(), GetInteger(m_tls_address), GetInteger(slot),
+                      mapped, mapped ? guest_mem.Read64(slot) : 0,
+                      skip, this->GetCpuTime(), switch_tick);
+        }
+#endif
+        if (owner == nullptr ||
+            (!owner->IsSwitch2() && owner->IsApplication() && owner->GetProgramId() == 0)) {
+            return;
+        }
+
+        const s64 value = this->GetCpuTime() - switch_tick;
+        auto& memory = owner->GetMemory();
+        memory.Write64(m_tls_address + offsetof(ThreadLocalRegion, thread_cpu_time), static_cast<u64>(value));
+    }
+
+"""
+assert pinned.count(tls_before) == 1
+assert active.count(tls_after) == 1
 expected_thread = (pinned.replace(old, fixed).replace(wait_before, wait_after)
                    .replace(notify_before, notify_after)
                    .replace(cancel_before, cancel_after)
                    .replace(state_before, state_after)
-                   .replace(update_before, update_after))
+                   .replace(update_before, update_after)
+                    .replace(tls_before, tls_after))
 assert expected_thread.count(finalize_before) == 1
 expected_thread = expected_thread.replace(finalize_before, finalize_after, 1)
 assert active == expected_thread, "Unexpected maintained KThread drift"

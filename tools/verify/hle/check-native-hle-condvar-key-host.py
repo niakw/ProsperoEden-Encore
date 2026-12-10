@@ -70,6 +70,22 @@ new_publication = '        // Publish the waiter flag before relinquishing mutex
 assert expected_wait.count(old_publication) == 1
 expected_wait = expected_wait.replace(old_publication, "")
 expected_wait = expected_wait.replace(anchor, new_publication + anchor)
+# Keep the exact bounded Linux-only Wait observation in the equality
+# contract. It does not change the guest CV state or PS5 behavior.
+wait_observation = """#ifndef PS5_NATIVE
+        static std::atomic_uint32_t wait_samples{};
+        if (wait_samples.fetch_add(1, std::memory_order_relaxed) < 80) {
+            LOG_INFO(Kernel,
+                     "EDEN_CV_BOUNDARY_WAIT key={:#x} mutex={:#x} tag={:#x} timeout={}",
+                     key, GetInteger(addr), value, timeout);
+        }
+#endif
+"""
+wait_observation_anchor = "        wait_queue.SetHardwareTimer(timer);"
+assert expected_wait.count(wait_observation_anchor) == 1
+expected_wait = expected_wait.replace(wait_observation_anchor,
+                                      wait_observation + wait_observation_anchor)
+assert active.count(wait_observation) == 1
 assert wait(active) == expected_wait
 
 prelude = r"""
@@ -79,6 +95,7 @@ prelude = r"""
 #include <cstddef>
 #include <memory>
 #include <iostream>
+#define LOG_INFO(...) ((void)0)
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using s32 = std::int32_t;

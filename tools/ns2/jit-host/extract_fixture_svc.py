@@ -54,7 +54,31 @@ types = (owner.parent / "svc_types.h").read_text()
 leaves = [function("enum class YieldType : s64", types) + ";"]
 for path, signatures in leaf_signatures.items():
     leaf = (owner.parent / "svc" / path).read_text()
-    leaves.extend(function(sig, leaf) for sig in signatures)
+    for sig in signatures:
+        body = function(sig, leaf)
+        if path == "svc_process.cpp" and sig == "void ExitProcess(Core::System& system)":
+            # The host JIT fixture checks the real ExitProcess state/teardown ordering.
+            # The NS1-only register/backtrace diagnostic needs a complete live
+            # KProcess, ARM interface and physical core, which the fixture does
+            # not model. Omit only this diagnostics block from the generated
+            # fixture; the native and Linux runtime vendor sources stay intact.
+            begin_marker = "#ifndef PS5_NATIVE\\n"
+            end_marker = "#endif\\n"
+            if body.count(begin_marker) != 1:
+                raise ValueError("ExitProcess NS1 diagnostic guard drift")
+            begin = body.index(begin_marker)
+            end = body.find(end_marker, begin)
+            if end < 0:
+                raise ValueError("ExitProcess NS1 diagnostic end drift")
+            diagnostic = body[begin:end + len(end_marker)]
+            if ("GetBacktraceFromContext" not in diagnostic or
+                    "GetArmInterface" not in diagnostic):
+                raise ValueError("ExitProcess NS1 diagnostic owner drift")
+            body = body[:begin] + body[end + len(end_marker):]
+            if ("ASSERT_MSG(current_process->GetState()" not in body or
+                    "system.Exit();" not in body or "ExitThread(system);" not in body):
+                raise ValueError("ExitProcess core termination contract drift")
+        leaves.append(body)
 
 parts = [
     "// Generated active ABI and selected SVC implementations; kernel dependencies are host adapters.",

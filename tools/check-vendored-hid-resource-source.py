@@ -12,6 +12,32 @@ old_period="// Correct npad_update_ns is 4ms this is overclocked to lower input 
 new_period="// Use the baseline 4 ms HID period rather than 1 ms overclocking.\n// Fewer input polling wakeups limit pressure on the guest event scheduler.\nconstexpr auto npad_update_ns = std::chrono::nanoseconds{4 * 1000 * 1000}; // 250 Hz"
 assert original.count(old_period)==1
 expected=original.replace(old,new).replace(old_period,new_period)
+# The maintained active owner also carries the tested per-ARUID NPad memory
+# activation. The pinned upstream mirror intentionally does not; compare
+# precisely against this second reviewed runtime delta rather than rejecting
+# a fix merely because the source now differs from the original baseline.
+old_activation = """    // Homebrew doesn't try to activate some controllers, so we activate them by default
+    npad->Activate();
+    six_axis->Activate();
+    touch_screen->Activate();
+    gesture->Activate();
+"""
+new_activation = """    // Homebrew may configure joy assignment modes before calling ActivateNpad.
+    // Bind this applet's NPad controllers to its already-created shared memory now;
+    // the global Activate() above does not populate controller_data[aruid].
+    npad->Activate();
+    const auto npad_result = npad->Activate(aruid);
+    if (npad_result.IsError()) {
+        return npad_result;
+    }
+    six_axis->Activate();
+    touch_screen->Activate();
+    gesture->Activate();
+"""
+assert expected.count(old_activation) == 1
+expected=expected.replace(old_activation,new_activation)
+assert maintained.count("const auto npad_result = npad->Activate(aruid);") == 1
+assert maintained.count("return npad_result;") == 1
 # The selected Eden six-axis resource APIs expose neither StopSampling on
 # ConsoleSixAxis nor FinalizeTransferMemory on SevenSixAxis. The canonical
 # active service graph therefore must not carry dormant calls to APIs that

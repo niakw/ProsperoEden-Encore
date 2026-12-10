@@ -169,6 +169,14 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
         const char* setting = std::getenv("EDEN_HOST_PAD_STIMULUS");
         return setting ? std::string_view{setting} : std::string_view{};
     }();
+    // Some authentic NS1 homebrew (including 2048) exits on Plus. Only the
+    // opt-in after-splash game-control witness replaces Plus with A/Up/Right;
+    // all earlier first-frame and NS2 menu probes keep their exact schedule.
+    static const bool gameplay_probe = [] {
+        const char* const value = std::getenv("EDEN_HOST_PAD_GAMEPLAY");
+        return input_probe_mode == "confirm" && value &&
+               std::string_view{value} == "1";
+    }();
     const bool fire_step = input_probe_mode == "confirm-four-move-fire";
     const bool move_step = fire_step || input_probe_mode == "confirm-four-move";
     const bool four_step = move_step || input_probe_mode == "confirm-four";
@@ -184,13 +192,26 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
         // path later without altering the proven earlier HID edge witness.
         // This is a Linux-only fixture, not a title-specific PS5 input mode.
         const auto begin = input_probe_mode == "confirm-late" ? 26000LL : 14000LL;
-        if (elapsed >= begin && elapsed < begin + 250) {
+        if (gameplay_probe && elapsed >= begin && elapsed < begin + 250) {
+            sample.buttons = ps5::pad::kButtonCross;
+            step = 1;
+        } else if (gameplay_probe && elapsed >= begin + 2000 &&
+                   elapsed < begin + 2250) {
+            sample.buttons = ps5::pad::kButtonUp;
+            step = 2;
+        } else if (gameplay_probe && elapsed >= begin + 4000 &&
+                   elapsed < begin + 4250) {
+            sample.buttons = ps5::pad::kButtonRight;
+            step = 3;
+        } else if (!gameplay_probe && elapsed >= begin && elapsed < begin + 250) {
             sample.buttons = ps5::pad::kButtonOptions;
             step = 1;
-        } else if (elapsed >= begin + 2000 && elapsed < begin + 2250) {
+        } else if (!gameplay_probe && elapsed >= begin + 2000 &&
+                   elapsed < begin + 2250) {
             sample.buttons = ps5::pad::kButtonCross;
             step = 2;
-        } else if (elapsed >= begin + 4000 && elapsed < begin + 4250) {
+        } else if (!gameplay_probe && elapsed >= begin + 4000 &&
+                   elapsed < begin + 4250) {
             sample.buttons = ps5::pad::kButtonCross;
             step = 3;
         } else if (four_step && elapsed >= begin + 6000 &&
@@ -221,8 +242,10 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
             reported_steps |= 1U << step;
             std::fprintf(stderr,
                          "EDEN_HOST_PAD_STIMULUS stage=mock_read step=%u button=%s\n",
-                         step, step == 1 ? "plus" : step == 5 ? "up" :
-                               step == 6 ? "zr" : "a");
+                         step, gameplay_probe
+                                   ? step == 1 ? "a" : step == 2 ? "up" : "right"
+                                   : step == 1 ? "plus" : step == 5 ? "up" :
+                                     step == 6 ? "zr" : "a");
         }
         data[0] = sample;
         const unsigned terminal = fire_step ? 6u : move_step ? 5u : four_step ? 4u : 3u;

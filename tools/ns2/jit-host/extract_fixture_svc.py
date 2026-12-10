@@ -62,8 +62,8 @@ for path, signatures in leaf_signatures.items():
             # KProcess, ARM interface and physical core, which the fixture does
             # not model. Omit only this diagnostics block from the generated
             # fixture; the native and Linux runtime vendor sources stay intact.
-            begin_marker = "#ifndef PS5_NATIVE\\n"
-            end_marker = "#endif\\n"
+            begin_marker = "#ifndef PS5_NATIVE\n"
+            end_marker = "#endif\n"
             if body.count(begin_marker) != 1:
                 raise ValueError("ExitProcess NS1 diagnostic guard drift")
             begin = body.index(begin_marker)

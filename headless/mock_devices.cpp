@@ -60,8 +60,13 @@ bool HostPadStimulusCompleted() {
     // The fourth-menu-confirm probe needs time to leave the menu and draw the
     // newly entered game scene. The original three-step fixture is unchanged.
     const char* mode = std::getenv("EDEN_HOST_PAD_STIMULUS");
-    const auto settle = mode && std::string_view{mode} == "confirm-four"
-        ? std::chrono::milliseconds{1200} : std::chrono::milliseconds{300};
+    // The forward-input witness has to finish its bounded D-pad hold before
+    // requesting a new screenshot; a PadRead receipt is not a guest response.
+    const std::string_view stimulus = mode ? std::string_view{mode} : std::string_view{};
+    const auto settle = stimulus == "confirm-four-move"
+        ? std::chrono::milliseconds{1800}
+        : stimulus == "confirm-four" ? std::chrono::milliseconds{1200}
+        : std::chrono::milliseconds{300};
     return state.host_pad_stimulus_complete &&
         std::chrono::steady_clock::now() - state.host_pad_stimulus_completed_at >= settle;
 }
@@ -160,7 +165,8 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
         const char* setting = std::getenv("EDEN_HOST_PAD_STIMULUS");
         return setting ? std::string_view{setting} : std::string_view{};
     }();
-    const bool four_step = input_probe_mode == "confirm-four";
+    const bool move_step = input_probe_mode == "confirm-four-move";
+    const bool four_step = move_step || input_probe_mode == "confirm-four";
     if ((input_probe_mode == "confirm" || input_probe_mode == "confirm-late" ||
          four_step) && capacity > 0) {
         static const auto first_read = std::chrono::steady_clock::now();
@@ -188,6 +194,12 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
             // milestone; the actual game still owns the input consumption.
             sample.buttons = ps5::pad::kButtonCross;
             step = 4;
+        } else if (move_step && elapsed >= begin + 7000 &&
+                   elapsed < begin + 8200) {
+            // Game-neutral D-pad up after the menu. The real PadEngine/NPad
+            // publishes this held state; no guest position is fabricated.
+            sample.buttons = ps5::pad::kButtonUp;
+            step = 5;
         }
         // Bounded single-line receipts from the original mock PadRead only.
         // This confirms attempted delivery, not actual guest NPad consumption.
@@ -196,11 +208,11 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
             reported_steps |= 1U << step;
             std::fprintf(stderr,
                          "EDEN_HOST_PAD_STIMULUS stage=mock_read step=%u button=%s\n",
-                         step, step == 1 ? "plus" : "a");
+                         step, step == 1 ? "plus" : step == 5 ? "up" : "a");
         }
         data[0] = sample;
-        const unsigned terminal = four_step ? 4u : 3u;
-        const unsigned required = four_step ? 0x1eU : 0x0eU;
+        const unsigned terminal = move_step ? 5u : four_step ? 4u : 3u;
+        const unsigned required = move_step ? 0x3eU : four_step ? 0x1eU : 0x0eU;
         if (step == terminal && (reported_steps & required) == required &&
             !state.host_pad_stimulus_complete) {
             state.host_pad_stimulus_complete = true;

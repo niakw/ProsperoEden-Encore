@@ -29,7 +29,7 @@ struct State {
 extern State state;
 void BeginGuestCycle();
 void CheckGuestCycle();
-// Completed three host PadRead stimuli; guest consumption remains unverified.
+// Completed bounded host PadRead stimuli; guest consumption remains unverified.
 bool HostPadStimulusCompleted();
 std::array<std::int16_t, 960> HighRendererReference();
 bool RendererPcmMatches(std::span<const std::int16_t> pcm, bool high = false);

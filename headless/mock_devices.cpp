@@ -57,9 +57,13 @@ void BeginGuestCycle() {
 bool HostPadStimulusCompleted() {
     std::scoped_lock lock(state.mutex);
     // Let the PadEngine/NPad shared-memory writer consume the final sample.
+    // The fourth-menu-confirm probe needs time to leave the menu and draw the
+    // newly entered game scene. The original three-step fixture is unchanged.
+    const char* mode = std::getenv("EDEN_HOST_PAD_STIMULUS");
+    const auto settle = mode && std::string_view{mode} == "confirm-four"
+        ? std::chrono::milliseconds{1200} : std::chrono::milliseconds{300};
     return state.host_pad_stimulus_complete &&
-        std::chrono::steady_clock::now() - state.host_pad_stimulus_completed_at >=
-            std::chrono::milliseconds{300};
+        std::chrono::steady_clock::now() - state.host_pad_stimulus_completed_at >= settle;
 }
 void CheckGuestCycle() {
     std::scoped_lock lock(state.mutex);
@@ -156,8 +160,9 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
         const char* setting = std::getenv("EDEN_HOST_PAD_STIMULUS");
         return setting ? std::string_view{setting} : std::string_view{};
     }();
-    if ((input_probe_mode == "confirm" || input_probe_mode == "confirm-late") &&
-        capacity > 0) {
+    const bool four_step = input_probe_mode == "confirm-four";
+    if ((input_probe_mode == "confirm" || input_probe_mode == "confirm-late" ||
+         four_step) && capacity > 0) {
         static const auto first_read = std::chrono::steady_clock::now();
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now() - first_read).count();
@@ -177,8 +182,14 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
         } else if (elapsed >= begin + 4000 && elapsed < begin + 4250) {
             sample.buttons = ps5::pad::kButtonCross;
             step = 3;
+        } else if (four_step && elapsed >= begin + 6000 &&
+                   elapsed < begin + 6250) {
+            // One generic additional A tests the first missing post-menu
+            // milestone; the actual game still owns the input consumption.
+            sample.buttons = ps5::pad::kButtonCross;
+            step = 4;
         }
-        // Three single-line receipts from the original mock PadRead only.
+        // Bounded single-line receipts from the original mock PadRead only.
         // This confirms attempted delivery, not actual guest NPad consumption.
         static unsigned reported_steps = 0;
         if (step && (reported_steps & (1U << step)) == 0) {
@@ -188,7 +199,9 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
                          step, step == 1 ? "plus" : "a");
         }
         data[0] = sample;
-        if (step == 3 && (reported_steps & 0x0eU) == 0x0eU &&
+        const unsigned terminal = four_step ? 4u : 3u;
+        const unsigned required = four_step ? 0x1eU : 0x0eU;
+        if (step == terminal && (reported_steps & required) == required &&
             !state.host_pad_stimulus_complete) {
             state.host_pad_stimulus_complete = true;
             state.host_pad_stimulus_completed_at = std::chrono::steady_clock::now();

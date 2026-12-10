@@ -159,6 +159,38 @@ new_publication = '        // Publish the waiter flag before relinquishing mutex
 assert expected.count(old_publication) == 1
 expected = expected.replace(old_publication, "")
 expected = expected.replace(wait_anchor, new_publication + wait_anchor)
+# Retain the exact two Linux-only, bounded runtime observation blocks. These
+# alter neither PS5-native CV behavior nor guest mutex ownership. Preserve the
+# full source equality gate: any further maintained-source drift still fails.
+signal_anchor = "}\n\nResult KConditionVariable::Wait(KProcessAddress addr, u64 key, u32 value, s64 timeout) {"
+signal_observation = """#ifndef PS5_NATIVE
+    // A single, bounded Linux observation distinguishes missing producer
+    // signals from signals on another key or signals that woke nobody. This
+    // is an observational P0 diagnostic; no guest CV state is modified.
+    static std::atomic_uint32_t signal_samples{};
+    if (signal_samples.fetch_add(1, std::memory_order_relaxed) < 80) {
+        LOG_INFO(Kernel,
+                 "EDEN_CV_BOUNDARY_SIGNAL key={:#x} count={} woken={}",
+                 cv_key, count, num_waiters);
+    }
+#endif
+"""
+assert expected.count(signal_anchor) == 1, "CV signal observation placement drift"
+expected = expected.replace(signal_anchor, signal_observation + signal_anchor)
+wait_observation = """#ifndef PS5_NATIVE
+        static std::atomic_uint32_t wait_samples{};
+        if (wait_samples.fetch_add(1, std::memory_order_relaxed) < 80) {
+            LOG_INFO(Kernel,
+                     "EDEN_CV_BOUNDARY_WAIT key={:#x} mutex={:#x} tag={:#x} timeout={}",
+                     key, GetInteger(addr), value, timeout);
+        }
+#endif
+"""
+wait_observation_anchor = "        wait_queue.SetHardwareTimer(timer);"
+assert expected.count(wait_observation_anchor) == 1, "CV wait observation placement drift"
+expected = expected.replace(wait_observation_anchor, wait_observation + wait_observation_anchor)
+assert corrected.count(signal_observation) == 1
+assert corrected.count(wait_observation) == 1
 assert corrected == expected, "maintained native HLE source differs from pinned + named fixes"
 assert "        can_access = UpdateLockAtomic(kernel," in corrected
 with tempfile.TemporaryDirectory(prefix="encore-condvar-access-") as td:

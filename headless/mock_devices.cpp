@@ -174,7 +174,8 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
     // all earlier first-frame and NS2 menu probes keep their exact schedule.
     static const bool gameplay_probe = [] {
         const char* const value = std::getenv("EDEN_HOST_PAD_GAMEPLAY");
-        return input_probe_mode == "confirm" && value &&
+        return (input_probe_mode == "confirm" ||
+                input_probe_mode == "confirm-late") && value &&
                std::string_view{value} == "1";
     }();
     const bool fire_step = input_probe_mode == "confirm-four-move-fire";

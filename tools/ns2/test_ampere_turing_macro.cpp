@@ -148,7 +148,13 @@ int main(){
     assert(emitted.size()==1 && emitted.front().first==0x270 &&
            emitted.front().second==23);
     assert(!state.Execute(0xe01,std::span<const W>{fifo},read,emit).success);
-    assert(!state.Execute(0xe02,std::span<const W>{fifo},read,emit).success);
+    // TU104 resets the position table to PC 0. An unbound EVEN method
+    // executes already-uploaded code at PC 0; validate the real output,
+    // not the old artificial "unbound entry" rejection. Unwritten
+    // high-bank holes and incomplete instructions are rejected below.
+    result=state.Execute(0xe02,std::span<const W>{fifo},read,emit);
+    assert(result.success && result.consumed==1 && emitted.size()==2);
+    assert((emitted.back()==std::pair<W,W>(0x270,23)));
     Tegra::NativeAmpereMacroState high_bank;
     assert(high_bank.SetCodePointer(0x1010));
     for (auto w : code) assert(high_bank.PushCode(w));

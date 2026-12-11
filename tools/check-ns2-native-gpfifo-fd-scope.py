@@ -74,9 +74,9 @@ required_puller = (
     "fifo.insert(fifo.end(), data.begin(), data.begin() + words)",
     "native_macro_method=method",
     "engine.draw_manager.DrawDeferred(engine)",
-    // One bank for every authenticated process generation, shared among
-    // its channels. These are the ACTUAL 3D/Compute Puller constructors;
-    // a local unshared macro instance would regress native TSG semantics.
+    # One bank for every authenticated process generation, shared among
+    # its channels. These are the ACTUAL 3D/Compute Puller constructors;
+    # a local unshared macro instance would regress native TSG semantics.
     "AcquireNativeMacroBanks(&dma_pusher.channel_state)",
     "native_3d = std::make_unique<Tegra::NativeAmpereMacroState>(",
     "&native_mme_dram, banks->graphics);",

@@ -232,6 +232,14 @@ assert "if (Settings::values.dump_guest_shaders)" in catch_fragment
 assert "Failed shader diagnostic dump:" in catch_fragment
 assert catch_fragment.rstrip().endswith("}")
 assert catch_fragment.count("env.Dump(hash, key.unique_hashes[index]);") == 1
+assert 'ReportNativeShaderException("graphics", key.Hash(), exception)' in catch_fragment
+assert "detailed_gpu_profile.load(std::memory_order_relaxed)" in catch_fragment
+# Compile the actual reviewed diagnostic helper, not a hollow declaration.
+report_start = pipeline.index("void ReportNativeShaderException(")
+report_end = pipeline.index("\n}\n#endif\n#ifdef PS5_NATIVE", report_start) + len("\n}")
+report_fragment = pipeline[report_start:report_end]
+assert 'EDEN_VULKAN_SHADER_REJECT kind=%s' in report_fragment
+assert report_fragment.count("reported.fetch_add(1, std::memory_order_relaxed)") == 1
 assert "F07 PS5 skip duplicate CFG and dumps after shader exception unless opted in" in gen
 
 shader_exception_fixture = r"""
@@ -240,6 +248,7 @@ shader_exception_fixture = r"""
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <span>
@@ -285,6 +294,19 @@ inline std::optional<Timer> VulkanTimer(unsigned) {
     return std::optional<Timer>{std::in_place};
 }
 }
+#ifdef PS5_NATIVE
+namespace Service::Nvidia::Devices {
+struct NativeGpuChannelRegistry {
+    static NativeGpuChannelRegistry& Instance() {
+        static NativeGpuChannelRegistry singleton;
+        return singleton;
+    }
+    bool CaptureGraphicsTicket(const void*) const { return false; }
+};
+}
+void* maxwell3d{};
+__REAL_SHADER_REJECT_HELPER__
+#endif
 #define LOG_ERROR(...) do { ++errors; } while(false)
 #define LOG_WARNING(...) do { ++warnings; } while(false)
 struct GraphicsPipeline {};
@@ -329,9 +351,19 @@ int main() {
     fail_dump = true;
     assert(!Probe(pools, key, stages));
     assert(errors == 1 && warnings == 1 && built_cfgs == 1 && dumps == 1);
+    // Detailed mode must emit exactly one bounded native reason, while quiet
+    // mode above must avoid even hashing a failed first-use shader.
+    reset();
+    Settings::values.dump_guest_shaders = false;
+    Eden::Performance::detailed_gpu_profile.store(true);
+    assert(!Probe(pools, key, stages));
+    assert(errors == 1 && built_cfgs == 0 && dumps == 0 && hashes == 1);
+    Eden::Performance::detailed_gpu_profile.store(false);
 #endif
 }
 """
+shader_exception_fixture = shader_exception_fixture.replace(
+    "__REAL_SHADER_REJECT_HELPER__", report_fragment)
 with tempfile.TemporaryDirectory(prefix="eden-f07-shader-failure-dump-") as directory:
     source_file = Path(directory) / "shader_failure.cpp"
     source_file.write_text(shader_exception_fixture)

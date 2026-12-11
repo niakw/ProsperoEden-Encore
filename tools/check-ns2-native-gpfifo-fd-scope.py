@@ -198,9 +198,17 @@ checks = [
     (all(s in native_mme_state for s in (
         "ExecuteStagedWithEffects(",
         "ExecuteWithMutableFifo(",
-        "return effect(address, value, fifo, *active_dram, stage_read);",
+        "const Word applied = project(",
+        "shadow[address] = applied;",
+        "return effect(address, applied, fifo, *active_dram, stage_read);",
+        "pending.emplace_back(address, value);",
         "fifo.reserve(MaxFifo);",
-    )), "native MME staging exposes only rollback-safe FIFO/DRAM effects"),
+    )) and all(s in native_puller for s in (
+        "project_shadow_value",
+        "ShadowMode::Replay",
+        "engine.shadow_state.reg_array[address]",
+        "project_shadow_value);",
+    )), "native MME stages applied Replay registers before rollback-safe FIFO/DRAM effects"),
     (binding_write not in bind_source.split(
         "if (engine_id == static_cast<EngineID>(0xc797)) {", 1)[0],
      "native classes do not commit binding before authentication"),

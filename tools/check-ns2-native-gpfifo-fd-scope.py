@@ -47,6 +47,16 @@ ampere_dma_bind = bind_source.split(
     "if (engine_id == static_cast<EngineID>(0xc7b5)) {", 1)[1].split(
     "\n        return;\n    }\n", 1)[0]
 binding_write = "bound_engines[method_call.subchannel] = engine_id;"
+# Reject local copies even if one of the shared-bank owner names survives
+# elsewhere in this large source unit.
+assert "AcquireNativeMacroBanks(&dma_pusher.channel_state)" in ampere_3d_bind
+assert ampere_3d_bind.index("AcquireNativeMacroBanks(&dma_pusher.channel_state)") < (
+    ampere_3d_bind.index("BindGraphicsEngine("))
+compute_owner = native_puller.split("void Puller::CallNativeCompute(", 1)[1].split(
+    "\nvoid Puller::ProcessNativeComputeInlineQmd(", 1)[0]
+assert compute_owner.count("AcquireNativeMacroBanks(&pusher.channel_state)") == 2
+assert "banks->compute" in compute_owner and "banks->graphics" in compute_owner
+assert compute_owner.index("banks->compute") < compute_owner.index("banks->graphics")
 
 required_puller = (
     "engine_id == static_cast<EngineID>(0xc797)",
@@ -64,9 +74,16 @@ required_puller = (
     "fifo.insert(fifo.end(), data.begin(), data.begin() + words)",
     "native_macro_method=method",
     "engine.draw_manager.DrawDeferred(engine)",
-    "native_3d = std::make_unique<Tegra::NativeAmpereMacroState>(&native_mme_dram)",
+    // One bank for every authenticated process generation, shared among
+    // its channels. These are the ACTUAL 3D/Compute Puller constructors;
+    // a local unshared macro instance would regress native TSG semantics.
+    "AcquireNativeMacroBanks(&dma_pusher.channel_state)",
+    "native_3d = std::make_unique<Tegra::NativeAmpereMacroState>(",
+    "&native_mme_dram, banks->graphics);",
     "if (native_3d_failed || native_macro_method)",
-    "native_compute = std::make_unique<Tegra::NativeAmpereMacroState>(&native_mme_dram)",
+    "AcquireNativeMacroBanks(&pusher.channel_state)",
+    "native_compute = std::make_unique<Tegra::NativeAmpereMacroState>(",
+    "&native_mme_dram, banks->compute);",
 )
 
 required_cpp = (

@@ -1384,6 +1384,8 @@ int main(int argc, char** argv) {
         bool game = false;
         bool cpu_pressure = false;
         bool shutdown_sweep = false;
+        // Explicit bounded Null-renderer observation for Linux TestBench only.
+        unsigned host_null_observation_ms = 0;
         [[maybe_unused]] bool host_vulkan = false;
         std::string_view guest_args;
         bool guest_args_seen = false;
@@ -1401,12 +1403,23 @@ int main(int argc, char** argv) {
                 // Bound the startup argument block passed to the existing loader.
                 if (guest_args.empty() || guest_args.size() > 1024) return 2;
             }
+            else if (std::string_view{argv[i]} == "--null-observe-ms" &&
+                     host_null_observation_ms == 0 && i + 1 < argc) {
+                char* end = nullptr;
+                const char* number = argv[++i];
+                const unsigned long millis = std::strtoul(number, &end, 10);
+                if (end == number || *end != '\0' || millis < 2'000 || millis > 30'000)
+                    return 2;
+                host_null_observation_ms = static_cast<unsigned>(millis);
+            }
             else if (std::string_view{argv[i]} == "--cpu-pressure" && !cpu_pressure) cpu_pressure = true;
             else if (std::string_view{argv[i]} == "--shutdown-sweep" && !shutdown_sweep) shutdown_sweep = true;
             else return 2;
         }
         if (host_vulkan && (!game || cycles != 1 || shutdown_sweep)) return 2;
         if (guest_args_seen && (!game || cycles != 1 || shutdown_sweep)) return 2;
+        // No second native backend, and no effect on a real PS5 session.
+        if (host_null_observation_ms && (!game || host_vulkan || cycles != 1 || shutdown_sweep)) return 2;
         Settings::values.program_args.SetValue(std::string{guest_args});
         // Device mock assertions describe the homebrew fixture, not arbitrary games.
         if (game && devices) return 2;
@@ -3207,6 +3220,11 @@ int main(int argc, char** argv) {
                     const auto wait_ms = shutdown_sweep ? stop_delays_ms[cycle] :
                         1000u * (cpu_pressure ? 180u : game ? 600u : devices ? 20u : 5u);
                     if (shutdown_sweep) LOG_INFO(Frontend, "EDEN_SHUTDOWN_DELAY_MS {}", wait_ms);
+#ifndef PS5_NATIVE
+                    const unsigned observation_ms = host_null_observation_ms ? host_null_observation_ms : wait_ms;
+#else
+                    const unsigned observation_ms = wait_ms;
+#endif
                     const auto completed = [&] {
                         return completion->failure || completion->exited || completion->captured ||
                             completion->return_to_menu || !completion->guest_fault.empty();
@@ -3301,9 +3319,9 @@ int main(int argc, char** argv) {
                     // host backtrace cannot identify a parked guest thread.
                     // Take one bounded scheduler snapshot before that deadline;
                     // retain the original observation deadline and exit oracle.
-                    if (host_vulkan && game && wait_ms > 15'000) {
+                    if (host_vulkan && game && observation_ms > 15'000) {
                         const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(wait_ms);
+                            std::chrono::milliseconds(observation_ms);
                         if (!completion->wake.wait_for(lock, std::chrono::seconds(15), completed)) {
                             struct GuestWait {
                                 u64 id{};
@@ -3419,7 +3437,7 @@ int main(int argc, char** argv) {
                         completion->wake.wait_until(lock, deadline, completed);
                     } else
 #endif
-                    completion->wake.wait_for(lock, std::chrono::milliseconds(wait_ms), completed);
+                    completion->wake.wait_for(lock, std::chrono::milliseconds(observation_ms), completed);
                     const bool guest_exited = completion->exited;
                     return_to_menu = completion->return_to_menu;
                     session_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - session_start).count();

@@ -50,6 +50,36 @@ static void Require(bool pass, const char* why) {
     }
 }
 int main() {
+    // Lichii NX2_NOTES row 93: an unconditional R2UR publishes the
+    // broadcast lane's value rather than choosing an old uniform handle
+    // by P6. Run the real reviewed Ampere translator and renderer bridge.
+    for (const u32 pred : {7U, 1U}) {
+        const Instruction r2ur{{(pred << 12) | 0x3c2U | (5U << 16) | (21U << 24),
+                                 0U, 0x000e0000U, 0x000fe200U}};
+        Require(Reviewed(r2ur), "R2UR reviewed ISA encoding");
+        const auto lowered = Lower(r2ur);
+        Require(bool(lowered), lowered.error.data());
+        const auto bridged = Bridge(r2ur);
+        Require(bridged.Ready(), bridged.reason.data());
+        constexpr u32 target=221; // guest UR5 in protected Maxwell R221
+        const u64 direct = 0x5c98000000070000ULL | target |
+                           (15ULL << 39) | (251ULL << 20);
+        const u64 fallback = 0x5ca0000000070000ULL | target | (251ULL << 8) |
+                             (u64{target} << 20) | (6ULL << 39);
+        bool has_direct{},has_fallback{};
+        for(const u64 word:lowered.instructions) {
+            has_direct |= word==direct;
+            has_fallback |= word==fallback;
+        }
+        Require(pred==7 ? has_direct && !has_fallback
+                        : has_fallback && !has_direct,
+                "R2UR unpredicated direct value vs predicated old-value fallback");
+        Require(bridged.maxwell_instructions == lowered.instructions,
+                "R2UR renderer bridge must retain the exact reviewed lowering");
+    }
+    const Instruction invalid_r2ur{{(7U << 12) | 0x3c2U | (63U << 16),
+                                    0U, 0x000e0000U, 0x000fe200U}};
+    Require(!Lower(invalid_r2ur), "R2UR must reject an invalid URZ destination");
     for (const auto& [bank, offset] : std::array<std::pair<u32,u32>, 3>{
             {{0,4},{7,508},{17,65532}}}) {
         const auto inst=Frnd(0xb07,5,offset,bank);

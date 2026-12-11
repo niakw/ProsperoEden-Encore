@@ -26,15 +26,15 @@ def git_blob_sha(text):
 # reverse that exact addition *before* replaying the seven historical R23
 # savedata mutations. All other source changes still fail the original oracle.
 reviewed_save_space_delta = (
-    "    // ProperSystem and SafeMode are on system NAND but separate logical save\\n"
-    "    // spaces. Never alias them to User or legacy System, and never materialize\\n"
-    "    // an absent root merely because an info-reader queried its space.\\n"
-    "    case SaveDataSpaceId::ProperSystem:\\n"
-    "        return \"/proper_system/\";\\n"
-    "    case SaveDataSpaceId::SafeMode:\\n"
-    "        return \"/safe_mode/\";\\n"
-    "    case SaveDataSpaceId::SdSystem:\\n"
-    "        return \"/sd_system/\";\\n"
+    "    // ProperSystem and SafeMode are on system NAND but separate logical save\n"
+    "    // spaces. Never alias them to User or legacy System, and never materialize\n"
+    "    // an absent root merely because an info-reader queried its space.\n"
+    "    case SaveDataSpaceId::ProperSystem:\n"
+    "        return \"/proper_system/\";\n"
+    "    case SaveDataSpaceId::SafeMode:\n"
+    "        return \"/safe_mode/\";\n"
+    "    case SaveDataSpaceId::SdSystem:\n"
+    "        return \"/sd_system/\";\n"
 )
 assert git_blob_sha(active) == "8112aaa91058d8a561fb577c01f732c53b050b45", \
     "Unreviewed maintained savedata source"

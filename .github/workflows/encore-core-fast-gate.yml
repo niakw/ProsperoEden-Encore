@@ -328,6 +328,14 @@ jobs:
           persist-credentials: false
       - name: Install host-only C++ fixture headers
         run: |
+          # Hosted Ubuntu can ship an optional Microsoft apt source returning
+          # HTTP 403. These C++ fixtures use only Ubuntu packages; keep apt
+          # strict and disable only the unrelated Microsoft source entries.
+          for source in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+            if [ -f "$source" ] && grep -Fq 'packages.microsoft.com/ubuntu/' "$source"; then
+              sudo mv -- "$source" "$source.disabled"
+            fi
+          done
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libboost-container-dev nlohmann-json3-dev libx11-dev libwayland-dev
       - name: C++ compiler version

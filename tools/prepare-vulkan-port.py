@@ -5711,6 +5711,38 @@ struct ColdShaderMissTrace {
 #ifdef PS5_NATIVE
 // Keep the OPTIONAL graphics optimizer''',
     "F07 per-key detailed-only cold shader CPU timer")
+
+# Keep the regenerated PS5 Vulkan owner in sync with the shipping bounded
+# first-failure shader rejection diagnostics. Quiet frames do not hash keys.
+apply_reviewed_delta(
+    "vk_pipeline_cache_cost.cpp",
+    r'''    }
+};
+#endif
+#ifdef PS5_NATIVE
+// Keep the OPTIONAL graphics optimizer''',
+    r'''    }
+};
+void ReportNativeShaderException(const char* kind, u64 key,
+                                 const std::exception& exception) noexcept {
+    if (!::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed))
+        return;
+    static std::atomic<unsigned> reported{0};
+    if (reported.fetch_add(1, std::memory_order_relaxed) >= 24) return;
+    char reason[161]{};
+    const char* message = exception.what();
+    for (std::size_t i = 0; i < sizeof(reason) - 1 && message && message[i]; ++i) {
+        const char c = message[i];
+        reason[i] = c == '\n' || c == '\r' ? ' ' : c;
+    }
+    std::printf("EDEN_VULKAN_SHADER_REJECT kind=%s key=%016llx what=%s\n",
+                kind, static_cast<unsigned long long>(key), reason);
+}
+#endif
+#ifdef PS5_NATIVE
+// Keep the OPTIONAL graphics optimizer''',
+    "F07 first-use shader failure reason diagnostic owner")
+
 apply_reviewed_delta(
     "vk_pipeline_cache_cost.cpp",
     r'''        pipeline = CreateComputePipeline(key, shader);
@@ -5760,6 +5792,40 @@ apply_reviewed_delta(
             // The null graphics_cache entry itself guarantees at most one''',
     "F07 record exact graphics bounded retry CPU cost")
 
+
+
+# Native fatal shader keys are reported only on detailed captures. Preserve
+# the NS1/NS2 ticket boundary and avoid hashing on routine quiet failures.
+apply_reviewed_delta(
+    "vk_pipeline_cache_cost.cpp",
+    r'''} catch (const Shader::Exception& exception) {
+#ifdef PS5_NATIVE
+    // Failed first-use shaders can be retried.''',
+    r'''} catch (const Shader::Exception& exception) {
+#ifdef PS5_NATIVE
+    // Retain NS1 guest translation failures; native Ampere has its own
+    // authenticated diagnostics. Never spend the cap on unrelated NS2 titles.
+    if (::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed) &&
+        !Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()
+             .CaptureGraphicsTicket(maxwell3d))
+        ReportNativeShaderException("graphics", key.Hash(), exception);
+    // Failed first-use shaders can be retried.''',
+    "F07 authenticated NS1 shader failure reason capture")
+apply_reviewed_delta(
+    "vk_pipeline_cache_cost.cpp",
+    r'''} catch (const Shader::Exception& exception) {
+    LOG_ERROR(Render_Vulkan, "{}", exception.what());
+    return nullptr;
+}''',
+    r'''} catch (const Shader::Exception& exception) {
+#ifdef PS5_NATIVE
+    if (::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed))
+        ReportNativeShaderException("compute", key.Hash(), exception);
+#endif
+    LOG_ERROR(Render_Vulkan, "{}", exception.what());
+    return nullptr;
+}''',
+    "F07 detailed-only Compute shader failure reason capture")
 
 # F07 V01: measure only genuinely blocked FIFO pipeline callbacks, after
 # acquiring build completion. Never log/clock a hot draw or move a Vulkan wait.

@@ -31,6 +31,21 @@ for mode in ("standard", "dev"):
     assert "Kernel::KMemoryInfo lr_info{};" in prefetch
     assert "Kernel::Svc::PageInfo lr_page{};" in prefetch
     assert "EDEN_GUEST_FAULT_LR_MAP lr=0x%llx query=%s" in prefetch
+    # MKW PC=4: bounded one-shot A64 callsite instruction on the fatal path.
+    # Preserve the old PC/LR/SP and recovery assertions above, fail if the
+    # guest instruction read becomes unbounded or moves to a hot path.
+    assert '#include "core/hle/kernel/guest_a64_callsite.h"' in source
+    assert 'fault_context.pc < 0x1000' in prefetch
+    assert 'process->IsSwitch2()' in prefetch
+    assert 'fault_context.lr - sizeof(u32)' in prefetch
+    assert 'const bool same_mapping =' in prefetch
+    assert 'lr_query && candidate >= lr_info.m_address' in prefetch
+    assert 'process->GetMemory().ReadBlock(' in prefetch
+    assert 'candidate, &opcode, sizeof(opcode)' in prefetch
+    assert '::Eden::GuestA64::Decode(opcode)' in prefetch
+    assert 'EDEN_GUEST_FAULT_CALLSITE addr=0x%llx kind=' in prefetch
+    assert prefetch.index('EDEN_GUEST_FAULT_LR_MAP') < prefetch.index('EDEN_GUEST_FAULT_CALLSITE')
+
     for reg in ("pc", "lr", "sp", "fp"):
         assert f"{reg}=0x%llx" in prefetch
     assert prefetch.index("interface->GetContext(thread->GetContext());") < prefetch.index("const auto& fault_context")

@@ -21,7 +21,8 @@ stage_end = perf.index("inline thread_local ShaderMissStageCosts* shader_miss_st
 stage_end += len("inline thread_local ShaderMissStageCosts* shader_miss_stage_active{};")
 stage_declarations = perf[stage_begin:stage_end]
 trace_begin = src.index("struct ColdShaderMissTrace {")
-trace_end = src.index("\n};\n#endif", trace_begin) + len("\n};")
+# Extract only the struct, not later PS5-only diagnostics placed before #endif.
+trace_end = src.index("\n};", trace_begin) + len("\n};")
 cold_trace = src[trace_begin:trace_end]
 assert cold_trace in gen
 start = "GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {"

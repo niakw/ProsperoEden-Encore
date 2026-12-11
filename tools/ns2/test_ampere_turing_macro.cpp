@@ -132,7 +132,10 @@ int main(){
     // The actual guest upload protocol writes 3 consecutive 32-bit words
     // for each native 96-bit instruction. Each channel owns its macro DRAM.
     Tegra::NativeAmpereMacroState state;
-    assert(!state.SetCodePointer(0x1000));
+    // Turing code RAM now supports entry points beyond 0x1000. Keep
+    // the upper-bound rejection, and actually execute a high-bank upload.
+    assert(state.SetCodePointer(0x1010));
+    assert(!state.SetCodePointer(Tegra::NativeAmpereMacroState::MaxCodeWords / 3));
     assert(state.SetCodePointer(0));
     for (auto w : code) assert(state.PushCode(w));
     assert(!state.SetPositionPointer(0x80));
@@ -145,6 +148,15 @@ int main(){
            emitted.front().second==23);
     assert(!state.Execute(0xe01,std::span<const W>{fifo},read,emit).success);
     assert(!state.Execute(0xe02,std::span<const W>{fifo},read,emit).success);
+    Tegra::NativeAmpereMacroState high_bank;
+    assert(high_bank.SetCodePointer(0x1010));
+    for (auto w : code) assert(high_bank.PushCode(w));
+    assert(high_bank.SetPositionPointer(0) && high_bank.BindPosition(0x1010));
+    emitted.clear(); fifo = {37};
+    result = high_bank.Execute(0xe00, std::span<const W>{fifo}, read, emit);
+    assert(result.success && result.consumed == 1 && emitted.size() == 1);
+    assert((emitted.front() == std::pair<W,W>(0x270,37)));
+    assert(!high_bank.BindPosition(Tegra::NativeAmpereMacroState::MaxCodeWords / 3));
 
     // P2.4: macro writes must be atomic at the GPU-method boundary.
     // A later invalid output cannot dispatch an earlier valid PCAS/draw.

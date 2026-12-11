@@ -1529,6 +1529,12 @@ PULLER_SHARED_COMBINED_REVERSE = [
 ]
 
 def reverse_shipping_puller(source):
+    if git_blob(source) == "c020ed48229f2b2e4bfdd20e477cc894ebac48e6":
+        # Reroute only the reviewed full 25-bit native MME DMA address
+        # through GMMU admission; reconstruct the exact old owner so
+        # every existing G20 historical reverse and invariant remains live.
+        source = once(source, "                // TU104 MME_MEM_ADDRESS_A encodes the high GPU VA bits\n                // through bit 24 (Lichii/Mesa). Do not truncate to the\n                // 49-bit GMMU width HERE: a noncanonical guest address must\n                // fail the fully-mapped-range check below, never alias into\n                // a valid low GPU page and read unrelated guest memory.\n                // ReadBlock flushes GPU-dirty buffers before CPU access.\n                if (count > Tegra::NativeAmpereMacroState::MaxFifo)\n                    return false;\n                const GPUVAddr source =\n                    (GPUVAddr{staged_read(MemAddressA) & 0x1ffffffU} << 32) |\n                    staged_read(MemAddressB);", "                // C7xx Ampere MME uses a 17-bit upper address field. Bound the\n                // transfer to the interpreter's FIFO limit and reject holes;\n                // ReadBlock performs the required cache flush before CPU reads.\n                if (count > Tegra::NativeAmpereMacroState::MaxFifo)\n                    return false;\n                const GPUVAddr source =\n                    (GPUVAddr{staged_read(MemAddressA) & 0x1ffffU} << 32) |\n                    staged_read(MemAddressB);")
+        assert git_blob(source) == "5802ddfb5f7915f29963b9b2536011c14e298ccf"
     if git_blob(source) == "5802ddfb5f7915f29963b9b2536011c14e298ccf":
         for marker in ("native MME interpreter or register access failure: ",
                        "NativeComputeRegisterEnd",
@@ -1979,6 +1985,7 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             actual_owner = replay_exact_hunks(actual_owner, DMA_SNAPSHOT_SUCCESSOR_REVERSE)
             assert git_blob(actual_owner) == "76eb30a7e58f17852069a05e2c12cd3c6521967f"
         if path == "engines/puller.cpp" and git_blob(actual_owner) in {
+            "c020ed48229f2b2e4bfdd20e477cc894ebac48e6",
             "5802ddfb5f7915f29963b9b2536011c14e298ccf",
             "e800fa9038c285c8bd5f925322b15cf5a51eda86",
             "dbea902ae6a97875c4114d60492f71e93031857b", "4698b1e657ee6a31ab889d1104282f4598bc91ff", "60bf69e1c81a5dc1464bc7413dce02b4e4d0b51f",

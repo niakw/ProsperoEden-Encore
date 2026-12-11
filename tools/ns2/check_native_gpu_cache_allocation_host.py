@@ -30,10 +30,13 @@ def owner(source:Path,methods:tuple[str,...])->str:
     assert '#include <new>' in full
     return prefix+'\n'+block+'\n'+suffix+'\n'
 
-source=owner(PULLER,('NativeGpuChannelRegistry::AcquireNativeQmdSession',))
+source=owner(PULLER,('NativeGpuChannelRegistry::AcquireNativeQmdSession',
+                      'NativeGpuChannelRegistry::AcquireNativeMacroBanks'))
 source+=owner(SHADER,('NativeGpuChannelRegistry::AcquireGraphicsTranslationCache',
                       'NativeGpuChannelRegistry::AcquireComputeTranslationCache'))
 assert 'qmd_sessions[ticket.process] = {ticket.generation, session};' in source
+assert 'macro_banks[ticket.process] = {ticket.generation, banks};' in source
+assert source.count('std::make_shared<Tegra::NativeAmpereMacroBanks>')==1
 assert source.count('std::make_shared<Shader::Ampere::NativeTranslationCache>')==2
 assert 'last_channel_generation + 1' in REGISTRY.read_text()
 
@@ -58,6 +61,7 @@ public:
     }
 };
 }
+#include "video_core/native_ampere_macro_state.h"
 #include "core/hle/service/nvdrv/devices/native_gpu_channel_registry.h"
 namespace {
 std::atomic<int> fail_at{0};
@@ -99,6 +103,32 @@ int main() {
     assert(qmd && qmd->proof==42);
     assert(channels.AcquireNativeQmdSession(&c)==qmd);
     assert(channels.IsCurrent(&c,*ticket));
+    // The real process-scoped MME bank is three allocations (bundle +
+    // two 0x8000-word program banks), then one map-node publication.
+    // Every OOM must leave the registry without a half-published bank.
+    for (int fail=1;fail<=4;++fail) {
+        FailAt(fail);
+        assert(!channels.AcquireNativeMacroBanks(&c));
+        ConfirmUsed(fail);
+    }
+    const auto macro=channels.AcquireNativeMacroBanks(&c);
+    assert(macro && macro->graphics && macro->compute);
+    assert(macro->graphics!=macro->compute);
+    assert(channels.AcquireNativeMacroBanks(&c)==macro);
+    // Two distinct GPU channels under the same process-generation share
+    // their 3D/Compute code, NOT each other's 0xc00-word MME DRAM.
+    Tegra::Control::ChannelState c2{};
+    assert(channels.Bind(&c2,&p));
+    assert(channels.AcquireNativeMacroBanks(&c2)==macro);
+    Tegra::NativeAmpereMacroState::DataRam a_ram{},b_ram{};
+    Tegra::NativeAmpereMacroState a{&a_ram,macro->graphics};
+    Tegra::NativeAmpereMacroState b{&b_ram,macro->graphics};
+    assert(a.SetCodePointer(0) && a.PushCode(0x00000000));
+    assert(b.UploadedWords()==1 && a_ram==b_ram);
+    a_ram[0x27]=0x1234;
+    assert(b_ram[0x27]==0);
+    channels.Unbind(&c2);
+    assert(channels.AcquireNativeMacroBanks(&c)==macro);
     // Both shader domains refuse allocation without corrupting their
     // existing bind epochs, then retain separate per-engine caches.
     FailAt(1);
@@ -114,6 +144,7 @@ int main() {
            channels.AcquireComputeTranslationCache(&compute,*ticket)==ccache);
     channels.Unbind(&c);
     assert(!channels.AcquireNativeQmdSession(&c));
+    assert(!channels.AcquireNativeMacroBanks(&c));
     assert(!channels.AcquireGraphicsTranslationCache(&graphics,*ticket));
     assert(!channels.AcquireComputeTranslationCache(&compute,*ticket));
     assert(channels.Bind(&c,&p));
@@ -123,9 +154,13 @@ int main() {
     assert(!channels.AcquireComputeTranslationCache(&compute,*ticket));
     const auto new_qmd=channels.AcquireNativeQmdSession(&c);
     assert(new_qmd && new_qmd!=qmd);
+    const auto new_macro=channels.AcquireNativeMacroBanks(&c);
+    assert(new_macro && new_macro!=macro &&
+           new_macro->graphics!=macro->graphics &&
+           new_macro->compute!=macro->compute);
     channels.Unbind(&c);
     processes.Unregister(&p);
-    std::puts("P0_2_GPU_REAL_QMD_AND_SHADER_CACHE_OWNER_OOM_PASS");
+    std::puts("P0_2_GPU_REAL_QMD_SHADER_AND_MME_BANK_OWNER_OOM_PASS");
 }
 '''
 
@@ -148,5 +183,5 @@ with tempfile.TemporaryDirectory(prefix='encore-gpu-cache-alloc-') as temp:
         assert build.returncode==0,build.stderr[-5300:]
         run=subprocess.run([str(exe)],capture_output=True,text=True,env=env,timeout=20)
         assert run.returncode==0,run.stderr[-5300:]
-        assert 'P0_2_GPU_REAL_QMD_AND_SHADER_CACHE_OWNER_OOM_PASS' in run.stdout
+        assert 'P0_2_GPU_REAL_QMD_SHADER_AND_MME_BANK_OWNER_OOM_PASS' in run.stdout
         print('P0_2_NATIVE_GPU_CACHE_ALLOC_HOST_PASS',Path(compiler).name,f'O{opt}',flush=True)

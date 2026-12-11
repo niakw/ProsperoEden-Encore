@@ -39,8 +39,12 @@ assert "ProcessNativeSemaphoreExecute" in semaphores
 assert "pending_native_acquire.reset();" in semaphores
 
 helper=owner("using NativeProcessTicket =", "\n} // Anonymous namespace")
+# Extract only the real QMD session owner. The next function owns the
+# independent process-scoped TU104 MME code banks, not QMD state.
 session=owner("std::shared_ptr<Tegra::NativeQmdSession>\nNativeGpuChannelRegistry::AcquireNativeQmdSession(",
-              "\n} // namespace Service::Nvidia::Devices")
+              "\nstd::shared_ptr<Tegra::NativeAmpereMacroBanks>")
+assert "qmd_sessions[ticket.process] = {ticket.generation, session};" in session
+assert "AcquireNativeMacroBanks(" not in session
 assert "SignalNativeFence(std::move(completion))" in semaphores
 cpp=r"""
 #include <algorithm>

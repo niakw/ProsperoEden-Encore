@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -319,6 +320,33 @@ int main(){
     assert(result.success && committed.size()==1 &&
            (committed[0]==std::pair<W,W>(0x230,0x3579)));
     committed.clear();
+
+    // Upstream Lichii NativeMacroContext: code/positions belong to the
+    // process generation, while each GPU channel retains its own 0xc00-word
+    // DRAM. Exercise the active bank object through the real interpreter,
+    // not a copied C++ model. Compute has a distinct code bank.
+    auto process_banks=std::make_shared<Tegra::NativeAmpereMacroBanks>();
+    auto new_process_banks=std::make_shared<Tegra::NativeAmpereMacroBanks>();
+    Tegra::NativeAmpereMacroState::DataRam dram_a{},dram_b{},dram_compute{};
+    Tegra::NativeAmpereMacroState a_channel{&dram_a,process_banks->graphics};
+    Tegra::NativeAmpereMacroState b_channel{&dram_b,process_banks->graphics};
+    Tegra::NativeAmpereMacroState compute_bank{&dram_compute,process_banks->compute};
+    Tegra::NativeAmpereMacroState unrelated_process{&dram_compute,new_process_banks->graphics};
+    load_single(a_channel,DataRamInsn(31,0x27,0x3579,true,false));
+    assert(!compute_bank.Execute(0xe00,std::span<const W>{},read,emit).success);
+    assert(!unrelated_process.Execute(0xe00,std::span<const W>{},read,emit).success);
+    result=a_channel.ExecuteStaged(0xe00,std::span<const W>{},read,allow_all,
+                                  [](W,W){},valid);
+    assert(result.success && dram_a[0x27]==0x3579 && dram_b[0x27]==0);
+    // The second channel did not upload a single code word or position.
+    result=b_channel.ExecuteStaged(0xe00,std::span<const W>{},read,allow_all,
+                                  [](W,W){},valid);
+    assert(result.success && dram_b[0x27]==0x3579 && dram_compute[0x27]==0);
+    // A code/entry upload on channel A remains visible to B, never to a
+    // different process generation or the independent compute code bank.
+    assert(a_channel.UploadedWords()==b_channel.UploadedWords());
+    assert(compute_bank.UploadedWords()==0);
+    assert(unrelated_process.UploadedWords()==0);
 
     // Lichii row 58 / TU104 DMA_READ_FIFOED: a staged MME method may
     // append GPU-read words to the current load FIFO before the following

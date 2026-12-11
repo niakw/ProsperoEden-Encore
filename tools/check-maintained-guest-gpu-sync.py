@@ -1529,6 +1529,11 @@ PULLER_SHARED_COMBINED_REVERSE = [
 ]
 
 def reverse_shipping_puller(source):
+    if git_blob(source) == "b4c20081a88742737dff2fc823c5ad45537e2dee":
+        # Reroute the reviewed native TU104 3D low-register emission
+        # through the exact previous owner; historical parity remains strict.
+        source = once(source, "        const auto allowed = [](u32 addr, u32) {\n            // TU104 MME outputs target the bound 3D engine, NOT GPFIFO\n            // puller methods. The engine's 0x00..0x3f registers are part\n            // of that address space (Lichii native MacroEngine::Execute).\n            // Preserve the hard stop before recursive 0xe00+ macro calls.\n            return addr < Tegra::Engines::Maxwell3D::Regs::NUM_REGS;\n        };", "        const auto allowed = [](u32 addr, u32) {\n            return addr >= 0x40 && addr < Tegra::Engines::Maxwell3D::Regs::NUM_REGS;\n        };")
+        assert git_blob(source) == "c020ed48229f2b2e4bfdd20e477cc894ebac48e6"
     if git_blob(source) == "c020ed48229f2b2e4bfdd20e477cc894ebac48e6":
         # Reroute only the reviewed full 25-bit native MME DMA address
         # through GMMU admission; reconstruct the exact old owner so
@@ -1985,6 +1990,7 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             actual_owner = replay_exact_hunks(actual_owner, DMA_SNAPSHOT_SUCCESSOR_REVERSE)
             assert git_blob(actual_owner) == "76eb30a7e58f17852069a05e2c12cd3c6521967f"
         if path == "engines/puller.cpp" and git_blob(actual_owner) in {
+            "b4c20081a88742737dff2fc823c5ad45537e2dee",
             "c020ed48229f2b2e4bfdd20e477cc894ebac48e6",
             "5802ddfb5f7915f29963b9b2536011c14e298ccf",
             "e800fa9038c285c8bd5f925322b15cf5a51eda86",

@@ -23,6 +23,8 @@ method=START+source.split(START,1)[1].split(END,1)[0]
 assert method.count('dma_pusher.BindSubchannel(nullptr, method_call.subchannel,')==2
 assert method.count('retire_native_3d();')==3
 assert method.count('retire_native_compute();')==3
+assert 'AcquireNativeMacroBanks(&dma_pusher.channel_state)' in method
+assert 'Native MME process code bank unavailable' in method
 # The shipping Puller now calls the DmaPusher fatal helper to report the
 # authenticated native fault before throwing. A direct throw bypasses the
 # channel registry's fault publication; do not require that old behavior.
@@ -60,7 +62,14 @@ struct Engine {};
 namespace Tegra {
 struct NativeAmpereMacroState {
     struct DataRam {};
-    explicit NativeAmpereMacroState(DataRam*) {}
+    struct CodeBank {};
+    std::shared_ptr<CodeBank> bank;
+    explicit NativeAmpereMacroState(DataRam*, std::shared_ptr<CodeBank> shared_code)
+        : bank(std::move(shared_code)) { assert(bank); }
+};
+struct NativeAmpereMacroBanks {
+    std::shared_ptr<NativeAmpereMacroState::CodeBank> graphics =
+        std::make_shared<NativeAmpereMacroState::CodeBank>();
 };
 enum class EngineID : u32 {
     NV01_TIMER=0x0004, FERMI_TWOD_A=0x902d, MAXWELL_B=0xb197,
@@ -100,13 +109,21 @@ struct DmaPusher {
 }
 namespace Service::Nvidia::Devices {
 struct NativeGpuChannelRegistry {
-    bool native=true, allow_graphics=true, allow_compute=true;
+    bool native=true, allow_graphics=true, allow_compute=true, allow_banks=true;
     unsigned retired_graphics=0, retired_compute=0, bound_graphics=0, bound_compute=0;
+    unsigned macro_banks_acquired{};
+    std::shared_ptr<Tegra::NativeAmpereMacroBanks> banks =
+        std::make_shared<Tegra::NativeAmpereMacroBanks>();
     static NativeGpuChannelRegistry& Instance() {
         static NativeGpuChannelRegistry r;
         return r;
     }
     bool IsNative(const Tegra::Control::ChannelState*) const { return native; }
+    std::shared_ptr<Tegra::NativeAmpereMacroBanks> AcquireNativeMacroBanks(
+        const Tegra::Control::ChannelState* channel) {
+        ++macro_banks_acquired;
+        return native && allow_banks && channel ? banks : nullptr;
+    }
     bool BindGraphicsEngine(const Tegra::Control::ChannelState*, Engine*, u32) {
         if (!allow_graphics || !native) return false;
         ++bound_graphics;
@@ -167,6 +184,8 @@ int main() {
     assert(dma.subchannels[2] == &dma.channel_state.payload->kepler_compute);
     bind(0xc797);
     assert(dma.subchannels[2] == &dma.channel_state.payload->maxwell_3d);
+    assert(puller.native_3d && puller.native_3d->bank == registry.banks->graphics);
+    assert(registry.macro_banks_acquired==1);
     assert(registry.bound_graphics==1);
     bind(0x5678);
     assert(dma.subchannels[2] == nullptr && registry.retired_graphics==1);
@@ -223,6 +242,21 @@ int main() {
     registry.allow_graphics=false;
     bind(0xc797);
     assert(dma.subchannels[2] == &dma.channel_state.payload->maxwell_3d);
+    // The active Puller must reject unavailable process-shared MME banks
+    // before installing the native engine, not silently use local code RAM.
+    registry.allow_graphics=true;
+    registry.allow_banks=false;
+    Engines::Puller fresh_puller;
+    DmaPusher fresh_dma;
+    bool bank_rejected=false;
+    try {
+        fresh_puller.ProcessBindMethod(fresh_dma, {0,0xc797,2,0});
+    } catch (const std::runtime_error&) {
+        bank_rejected=true;
+    }
+    assert(bank_rejected && fresh_dma.reported_native_faults==1);
+    assert(fresh_dma.subchannels[2]==nullptr && !fresh_puller.native_3d);
+    assert(registry.macro_banks_acquired==2);
     std::puts("P2_7_NATIVE_GPU_INVALID_CLASS_FAIL_CLOSED_PASS");
 }
 '''

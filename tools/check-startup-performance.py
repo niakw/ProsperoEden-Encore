@@ -17,9 +17,18 @@ assert include_line.startswith('#include "') and include_line.endswith('"')
 # Cached CI/native derivatives can remember the checkout path they were generated from.
 # The contract is the injected performance header, not that stale absolute checkout prefix.
 assert Path(include_line[len('#include "'):-1]).name == 'performance.h'
+# Worker telemetry belongs to the native runtime only. The maintained
+# derived owner is byte-for-byte identical to its pinned source except for
+# this one guarded registration at the thread-name entry point.
+native_registration = (
+    'void SetCurrentThreadName(const char* name) {\n'
+    '#ifdef PS5_NATIVE\n'
+    '    ::Eden::Performance::RegisterWorker(name);\n'
+    '#endif'
+)
+assert original.count('void SetCurrentThreadName(const char* name) {') == 1
 assert derived_body == original.replace(
-    'void SetCurrentThreadName(const char* name) {',
-    'void SetCurrentThreadName(const char* name) {\n    ::Eden::Performance::RegisterWorker(name);')
+    'void SetCurrentThreadName(const char* name) {', native_registration)
 main = (root / 'headless/main.cpp').read_text()
 assert main.index('Performance::PlatformChecks()') < main.index('Common::Log::Initialize()')
 # Development profiling owns periodic snapshots. Shipping blocks on the ordinary completion

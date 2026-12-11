@@ -24,7 +24,9 @@
 #include "video_core/renderer_vulkan/vk_descriptor_buffer.h"
 #include "video_core/renderer_vulkan/vk_descriptor_pool.h"
 #include "video_core/renderer_vulkan/vk_fence_manager.h"
+#ifdef PS5_NATIVE
 #include "video_core/renderer_vulkan/msaa_color_shadow_pass.h"
+#endif
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_query_cache.h"
 #include "video_core/renderer_vulkan/vk_render_pass_cache.h"
@@ -175,7 +177,7 @@ private:
     static constexpr VkDeviceSize DEFAULT_BUFFER_SIZE = 4 * sizeof(float);
 
     template <typename Func>
-    void PrepareDraw(bool is_indexed, Func&&);
+    void PrepareDraw(bool is_indexed, std::optional<u32> mesh_group_count, Func&&);
 
     struct AttributeHandleRun {
         u32 first{};
@@ -192,7 +194,7 @@ private:
 
     void FlushWork();
 
-    void UpdateDynamicStates();
+    void UpdateDynamicStates(const GraphicsPipeline* prepared_pipeline = nullptr);
 
     void HandleTransformFeedback();
 
@@ -218,8 +220,10 @@ private:
     void UpdateDepthBiasEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateLogicOpEnable(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs);
-    void UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs);
+    void UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                 const GraphicsPipeline* pipeline);
+    void UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                 const GraphicsPipeline* pipeline);
     void UpdateFrontFace(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateStencilOp(Tegra::Engines::Maxwell3D::Regs& regs);
     void UpdateStencilTestEnable(Tegra::Engines::Maxwell3D::Regs& regs);
@@ -246,6 +250,7 @@ private:
     BlitImageHelper blit_image;
     RenderPassCache render_pass_cache;
 
+#ifdef PS5_NATIVE
     // Native-only verified full-target guest clear. The shadow pass is
     // optional; no renderer should fabricate a guest render-target clear
     // when this owner has not been armed by a real 1x colour attachment.
@@ -260,6 +265,7 @@ private:
     };
     std::optional<NativeMsaaClear> native_msaa_clear{};
     std::unique_ptr<MsaaColorClearShadowPass> native_msaa_shadow{};
+#endif
 
     TextureCacheRuntime texture_cache_runtime;
     TextureCache texture_cache;
@@ -283,6 +289,10 @@ private:
 
     u32 draw_counter = 0;
     u32 last_color_output_mask{};
+    // Integer RTs cannot blend. Rebind the effective enables when the
+    // render-target format class changes without a new blend register write.
+    u64 last_target_formats{~u64{0}};
+    u32 last_integer_targets{};
     bool mesh_draw{}; ///< the draw being prepared uses a task/mesh pipeline
 };
 

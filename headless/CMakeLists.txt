@@ -2452,6 +2452,30 @@ if(PS5_NATIVE)
     list(APPEND video_sources "${EDEN_NATIVE_GPU_MEMORY_MANAGER}")
 endif()
 
+# The maintained NS1/NS2 surface formatter adds non-fallback format
+# decoding and guest RGBA1010102/FP16 mappings. Select its C++ owner in the
+# one PS5 video_core graph, with the corresponding active surface.h ABI.
+# An unselected source file is not a real native syntax or runtime witness.
+if(PS5_NATIVE)
+    set(EDEN_NATIVE_SURFACE_SOURCE
+        "${PORT_ROOT}/vendor/encore-active/eden/src/video_core/surface.cpp")
+    set(EDEN_NATIVE_SURFACE_HEADER
+        "${PORT_ROOT}/vendor/encore-active/eden/src/video_core/surface.h")
+    if(NOT EXISTS "${EDEN_NATIVE_SURFACE_SOURCE}" OR
+       NOT EXISTS "${EDEN_NATIVE_SURFACE_HEADER}")
+        message(FATAL_ERROR "Missing canonical NS1/NS2 surface-format owner")
+    endif()
+    list(FIND video_sources "surface.cpp" eden_original_surface_index)
+    if(eden_original_surface_index LESS 0)
+        message(FATAL_ERROR "Native video_core surface.cpp source admission drift")
+    endif()
+    list(REMOVE_ITEM video_sources "surface.cpp")
+    list(APPEND video_sources "${EDEN_NATIVE_SURFACE_SOURCE}")
+    # Public-format ABI is consumed by both native Vulkan and OpenGL.
+    target_include_directories(video_core BEFORE PRIVATE
+        "${PORT_ROOT}/vendor/encore-active/eden/src")
+endif()
+
 # N51: the same PS5 GPU MemoryManager accumulates adjacent changed PTE
 # cache invalidations for both guests. A physically remapped but still-Mapped
 # PTE triggers the same notification (P1.2); unchanged pages never do.

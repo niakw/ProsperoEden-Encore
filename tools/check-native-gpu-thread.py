@@ -38,18 +38,29 @@ native_pending_wait = """            if (scheduler.HasPendingNativeChannels()) {
                 // submission; retry without blocking the command queue.
                 scheduler.ResumePendingNative(system.GPU());
                 if (!state.queue.TryPop(next)) {
+                    renderer.ReadRasterizer()->CommitSyncOperations();
+#ifdef PS5_NATIVE
                     Eden::LoadingTick(renderer, true);
+#endif
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     continue;
                 }
+#ifdef PS5_NATIVE
             } else if (Eden::LoadingTick(renderer, false)) {
                 if (!state.queue.TryPop(next)) {
+                    renderer.ReadRasterizer()->CommitSyncOperations();
                     Eden::LoadingTick(renderer, true);
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     continue;
                 }
+#endif
             } else {
-                state.queue.PopWait(next, stop_token);
+                if (!state.queue.TryPop(next)) {
+                    // No later command can retire unfenced SyncOperation
+                    // releases while the whole GPU queue is asleep.
+                    renderer.ReadRasterizer()->CommitSyncOperations();
+                    state.queue.PopWait(next, stop_token);
+                }
             }"""
 # The native build requires both renderers; the common GPU owner is selected by the GL branch.
 cmake = (root / "headless/CMakeLists.txt").read_text()

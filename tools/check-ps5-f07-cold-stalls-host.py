@@ -130,8 +130,13 @@ for phase, call in (
     ("TextureUploadContents", "UploadImageContents(image, staging);"),
     ("TextureUploadBarrier", "runtime.InsertUploadMemoryBarrier();"),
 ):
-    assert prev < refresh.index(phase) < refresh.index(call), phase
-    prev = refresh.index(call)
+    phase_at = refresh.index(phase)
+    # The ASTC early-return path has an earlier independent barrier.
+    # Require the ordinary-upload barrier AFTER its timed phase, not that
+    # unrelated valid barrier, retaining both real Vulkan writes.
+    call_at = refresh.index(call, phase_at)
+    assert prev < phase_at < call_at, phase
+    prev = call_at
 for token in ("staging_phase.Stop();", "contents_phase.Stop();", "barrier_phase.Stop();"):
     assert refresh.count(token) == 1
 assert refresh.count("UploadImageContents(image, staging);") == 1

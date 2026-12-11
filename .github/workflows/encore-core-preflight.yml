@@ -117,6 +117,8 @@ jobs:
           # Recheck the fully reconstructed five-source receipt on source edits.
           python3 -B tools/check-ps5-g21-gpu-shutdown-receipt-host.py
           python3 -B tools/check-native-gpu-thread.py --source-only
+          # Catch the native integer-clear source contract before the costly SDK build.
+          python3 -B tools/check-integer-buffer-clear.py --source-only
 
       - name: Install host-only JSON, Boost.Container and clang sanitizer fixtures
         run: |

@@ -158,6 +158,52 @@ int main(){
     assert(result.success && result.consumed == 1 && emitted.size() == 1);
     assert((emitted.front() == std::pair<W,W>(0x270,37)));
     assert(!high_bank.BindPosition(Tegra::NativeAmpereMacroState::MaxCodeWords / 3));
+    // Hardware resets MME position RAM to zero. Lichii's real native
+    // Maxwell3D::CallMacroMethod executes that default PC, not an
+    // artificial "unbound entry" error. First prove an incomplete
+    // 96-bit instruction still fails before any method can be committed.
+    std::vector<W> default_program;
+    Append(default_program,Insn(0x230,0x1357,false,true));
+    Append(default_program,Insn(0,0,false,false,false));
+    Tegra::NativeAmpereMacroState reset_entry;
+    assert(reset_entry.SetCodePointer(0));
+    assert(reset_entry.PushCode(default_program[0]));
+    assert(reset_entry.PushCode(default_program[1]));
+    emitted.clear();fifo.clear();
+    result=reset_entry.Execute(0xe00,std::span<const W>{},read,emit);
+    assert(!result.success && result.error=="unbound macro entry" &&
+           emitted.empty());
+    for (std::size_t k=2;k<default_program.size();++k)
+        assert(reset_entry.PushCode(default_program[k]));
+    result=reset_entry.Execute(0xe00,std::span<const W>{},read,emit);
+    assert(result.success && emitted.size()==1 &&
+           (emitted.front()==std::pair<W,W>(0x230,0x1357)));
+    // A high-bank write (PC 0x1010) raises the uploaded-word watermark,
+    // but never initializes the implicit PC=0 entry. Reject unwritten
+    // code rather than interpreting the zero-filled hole.
+    Tegra::NativeAmpereMacroState hole;
+    assert(hole.SetCodePointer(0x1010));
+    for (W word:default_program)assert(hole.PushCode(word));
+    emitted.clear();
+    result=hole.Execute(0xe00,std::span<const W>{},read,emit);
+    assert(!result.success && result.error=="unbound macro entry" &&
+           emitted.empty());
+    assert(hole.SetPositionPointer(0) && hole.BindPosition(0x1010));
+    result=hole.Execute(0xe00,std::span<const W>{},read,emit);
+    assert(result.success && emitted.size()==1 &&
+           (emitted.front()==std::pair<W,W>(0x230,0x1357)));
+    // A channel without any local upload executes the same process
+    // code bank's reset entry. The bank lock protects that upload,
+    // while the per-channel register callback and DRAM stay isolated.
+    auto shared_zero=std::make_shared<Tegra::NativeAmpereMacroState::CodeBank>();
+    Tegra::NativeAmpereMacroState writer_zero{nullptr,shared_zero};
+    Tegra::NativeAmpereMacroState reader_zero{nullptr,shared_zero};
+    assert(writer_zero.SetCodePointer(0));
+    for(W word:default_program)assert(writer_zero.PushCode(word));
+    emitted.clear();
+    result=reader_zero.Execute(0xe10,std::span<const W>{},read,emit);
+    assert(result.success && emitted.size()==1 &&
+           (emitted.front()==std::pair<W,W>(0x230,0x1357)));
 
     // P2.4: macro writes must be atomic at the GPU-method boundary.
     // A later invalid output cannot dispatch an earlier valid PCAS/draw.

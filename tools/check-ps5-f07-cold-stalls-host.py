@@ -120,8 +120,11 @@ refresh = tex[refresh_start:refresh_end]
 assert refresh.count("TextureCpuRefresh") == 1
 assert refresh.index("if (False(image.flags & ImageFlagBits::CpuModified))") < refresh.index(
     "TextureCpuRefresh")
-assert refresh.count("runtime.InsertUploadMemoryBarrier();") == 1
-prev = refresh.index("    auto staging = runtime.UploadStagingBuffer(MapSizeBytes(image));")
+# ASTC early upload and ordinary refreshed staging each need their OWN barrier.
+assert refresh.count("runtime.InsertUploadMemoryBarrier();") == 2
+assert refresh.index("if (Ns2UploadDirtyLayers(image))") < refresh.index("runtime.InsertUploadMemoryBarrier();")
+assert "        const size_t upload_size = MapSizeBytes(image);" in refresh
+prev = refresh.index("        auto staging = runtime.UploadStagingBuffer(upload_size);")
 assert refresh.index("TextureUploadStaging") < prev
 for phase, call in (
     ("TextureUploadContents", "UploadImageContents(image, staging);"),

@@ -22,8 +22,26 @@ assert proof["schema_version"] == 1 and len(proof["hunks"]) == 7
 def git_blob_sha(text):
     raw=text.encode("utf-8")
     return hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest()
-assert git_blob_sha(active) == proof["active_blob"], "Unreviewed R23 savedata source"
-earlier=active
+# The maintained vendor now adds three isolated save-space paths. Review and
+# reverse that exact addition *before* replaying the seven historical R23
+# savedata mutations. All other source changes still fail the original oracle.
+reviewed_save_space_delta = (
+    "    // ProperSystem and SafeMode are on system NAND but separate logical save\\n"
+    "    // spaces. Never alias them to User or legacy System, and never materialize\\n"
+    "    // an absent root merely because an info-reader queried its space.\\n"
+    "    case SaveDataSpaceId::ProperSystem:\\n"
+    "        return \"/proper_system/\";\\n"
+    "    case SaveDataSpaceId::SafeMode:\\n"
+    "        return \"/safe_mode/\";\\n"
+    "    case SaveDataSpaceId::SdSystem:\\n"
+    "        return \"/sd_system/\";\\n"
+)
+assert git_blob_sha(active) == "8112aaa91058d8a561fb577c01f732c53b050b45", \
+    "Unreviewed maintained savedata source"
+assert active.count(reviewed_save_space_delta) == 1, "Save-space ABI owner moved"
+earlier = active.replace(reviewed_save_space_delta, "", 1)
+assert git_blob_sha(earlier) == proof["active_blob"], "R23 savedata regression"
+
 for hunk in reversed(proof["hunks"]):
     assert earlier.count(hunk["after"]) == 1, "Savedata R23 inverse hunk moved"
     earlier=earlier.replace(hunk["after"],hunk["before"],1)

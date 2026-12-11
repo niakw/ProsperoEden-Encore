@@ -1012,6 +1012,229 @@ assert git_blob(DMA) == "2c0ba007ef1fa45d5ffa3ced0a3e881c4ad433d1"
 
 # Restore the reviewed shared host/native Puller and combined draw successor
 # only on the historical audit copy. Both complete blobs remain sealed.
+# Authenticated complete Puller successor: split GPFIFO FIFO, Turing failure
+# cause and 3D/Compute shared-bank/high-register routing. Reverse only this
+# exact current C++ blob before comparing the frozen historic G20 oracle.
+PULLER_20261211_MME_SUCCESSOR_REVERSE = [
+  {
+    "at": 22,
+    "removed": [
+      "#include <string_view>"
+    ],
+    "added": []
+  },
+  {
+    "at": 1034,
+    "removed": [
+      "        } else if (method != native_macro_method && method != native_macro_method + 1u) {",
+      "            // A non-incrementing GPFIFO packet can be split across DMA entries.",
+      "            // Its next chunk repeats the trigger method, not MME_DATA (+1).",
+      "            // Both are continuations of this already-started invocation.",
+      "            fail(\"macro FIFO continuation method mismatch\");"
+    ],
+    "added": [
+      "        } else if (method!=native_macro_method+1u) {",
+      "            fail(\"macro FIFO must continue on next method\");"
+    ]
+  },
+  {
+    "at": 1122,
+    "removed": [],
+    "added": [
+      "        native_macro_method=0;",
+      "        native_parameters.clear();"
+    ]
+  },
+  {
+    "at": 1123,
+    "removed": [
+      "            // The PS5 crash path must retain the FIRST interpreter rejection.",
+      "            // A generic error loses whether the failure was a FIFO underflow,",
+      "            // MME register read, invalid opcode, or unsupported method. This",
+      "            // message is bounded, emitted only on the already-fatal path and",
+      "            // contains no guest instructions, addresses or parameter values.",
+      "            const std::string_view cause =",
+      "                bad_read ? std::string_view{\"invalid guest MME register read\"}",
+      "                         : outcome.error.empty()",
+      "                               ? std::string_view{\"unspecified MME rejection\"}",
+      "                               : outcome.error;",
+      "            std::array<char, 256> detail{};",
+      "            std::snprintf(detail.data(), detail.size(),",
+      "                          \"native MME interpreter or register access failure: \"",
+      "                          \"cause=%.*s macro=0x%x pc=0x%x consumed=%zu/%zu\",",
+      "                          static_cast<int>((std::min)(cause.size(), std::size_t{96})),",
+      "                          cause.data(), native_macro_method, outcome.pc,",
+      "                          outcome.consumed, native_parameters.size());",
+      "            fail(detail.data());"
+    ],
+    "added": [
+      "            fail(\"native MME interpreter or register access failure\");"
+    ]
+  },
+  {
+    "at": 1143,
+    "removed": [
+      "        native_macro_method=0;",
+      "        native_parameters.clear();"
+    ],
+    "added": []
+  },
+  {
+    "at": 1169,
+    "removed": [
+      "    // NX2 uses the graphics MME code/position RAM for Compute until the",
+      "    // guest explicitly selects a Compute upload via 0x45/0x47. Do not",
+      "    // manufacture an empty Compute macro bank for a 3D-shared invocation.",
+      "    // The chosen bank remains channel-local and both share the same DRAM.",
+      "    if ((method == 0x45 || method == 0x47) && !native_compute)"
+    ],
+    "added": [
+      "    if (!native_compute)"
+    ]
+  },
+  {
+    "at": 1175,
+    "removed": [
+      "    if (!native_compute && !native_3d)",
+      "        native_3d = std::make_unique<Tegra::NativeAmpereMacroState>(&native_mme_dram);",
+      "    auto* const compute_macro = native_compute ? native_compute.get() : native_3d.get();"
+    ],
+    "added": []
+  },
+  {
+    "at": 1190,
+    "removed": [
+      "            if (values.size() != 1 || !compute_macro->SetCodePointer(values[0]))"
+    ],
+    "added": [
+      "            if (values.size() != 1 || !native_compute->SetCodePointer(values[0]))"
+    ]
+  },
+  {
+    "at": 1194,
+    "removed": [
+      "                if (!compute_macro->PushCode(value)) {"
+    ],
+    "added": [
+      "                if (!native_compute->PushCode(value)) {"
+    ]
+  },
+  {
+    "at": 1199,
+    "removed": [
+      "            if (values.size() != 1 || !compute_macro->SetPositionPointer(values[0]))"
+    ],
+    "added": [
+      "            if (values.size() != 1 || !native_compute->SetPositionPointer(values[0]))"
+    ]
+  },
+  {
+    "at": 1203,
+    "removed": [
+      "                if (!compute_macro->BindPosition(value)) {"
+    ],
+    "added": [
+      "                if (!native_compute->BindPosition(value)) {"
+    ]
+  },
+  {
+    "at": 1221,
+    "removed": [
+      "        } else if (method != native_compute_macro_method &&",
+      "                   method != native_compute_macro_method + 1u) {",
+      "            // Non-incrementing split GPFIFO payloads retain the same method;",
+      "            // incremental parameter packets use the following MME_DATA method.",
+      "            fail(\"compute MME FIFO continuation method mismatch\");"
+    ],
+    "added": [
+      "        } else if (method != native_compute_macro_method + 1u) {",
+      "            fail(\"compute MME FIFO did not continue on argument method\");"
+    ]
+  },
+  {
+    "at": 1241,
+    "removed": [
+      "        static_assert(Tegra::Engines::KeplerCompute::Regs::NUM_REGS ==",
+      "                          NativeComputeLegacyEnd,",
+      "                      \"Native Compute upper method window must not alter NS1 Kepler ABI\");"
+    ],
+    "added": []
+  },
+  {
+    "at": 1245,
+    "removed": [
+      "            if (index >= NativeComputeRegisterEnd) {"
+    ],
+    "added": [
+      "            if (index >= Tegra::Engines::KeplerCompute::Regs::NUM_REGS) {"
+    ]
+  },
+  {
+    "at": 1249,
+    "removed": [
+      "            if (index >= NativeComputeLegacyEnd)",
+      "                return native_compute_upper_registers[index - NativeComputeLegacyEnd];"
+    ],
+    "added": []
+  },
+  {
+    "at": 1254,
+    "removed": [
+      "            return !invalid_compute_register_read && reg < NativeComputeRegisterEnd;"
+    ],
+    "added": [
+      "            return !invalid_compute_register_read &&",
+      "                   reg < 0xe00 &&",
+      "                   reg < Tegra::Engines::KeplerCompute::Regs::NUM_REGS;"
+    ]
+  },
+  {
+    "at": 1261,
+    "removed": [
+      "                if (reg >= NativeComputeLegacyEnd)",
+      "                    native_compute_upper_registers[reg - NativeComputeLegacyEnd] = value;",
+      "                else",
+      "                    engine.regs.reg_array[reg] = value;"
+    ],
+    "added": [
+      "                engine.regs.reg_array[reg] = value;"
+    ]
+  },
+  {
+    "at": 1275,
+    "removed": [
+      "            result = compute_macro->ExecuteStaged("
+    ],
+    "added": [
+      "            result = native_compute->ExecuteStaged("
+    ]
+  },
+  {
+    "at": 1295,
+    "removed": [
+      "    if (method >= NativeComputeRegisterEnd) {"
+    ],
+    "added": [
+      "    if (method >= Tegra::Engines::KeplerCompute::Regs::NUM_REGS) {"
+    ]
+  },
+  {
+    "at": 1304,
+    "removed": [
+      "        if (!values.empty()) {",
+      "            if (method >= NativeComputeLegacyEnd)",
+      "                native_compute_upper_registers[method - NativeComputeLegacyEnd] = values.back();",
+      "            else",
+      "                engine.regs.reg_array[method] = values.back();",
+      "        }"
+    ],
+    "added": [
+      "        if (!values.empty())",
+      "            engine.regs.reg_array[method] = values.back();"
+    ]
+  }
+]
+
 PULLER_SHARED_COMBINED_REVERSE = [
   {
     "at": 7,
@@ -1306,6 +1529,14 @@ PULLER_SHARED_COMBINED_REVERSE = [
 ]
 
 def reverse_shipping_puller(source):
+    if git_blob(source) == "5802ddfb5f7915f29963b9b2536011c14e298ccf":
+        for marker in ("native MME interpreter or register access failure: ",
+                       "NativeComputeRegisterEnd",
+                       "native_compute_upper_registers[index - NativeComputeLegacyEnd]",
+                       "method != native_macro_method && method != native_macro_method + 1u"):
+            assert marker in source, marker
+        source = replay_exact_hunks(source, PULLER_20261211_MME_SUCCESSOR_REVERSE)
+        assert git_blob(source) == "e800fa9038c285c8bd5f925322b15cf5a51eda86"
     if git_blob(source) == "e800fa9038c285c8bd5f925322b15cf5a51eda86":
         source = replay_exact_hunks(source, PULLER_SHARED_COMBINED_REVERSE)
         assert git_blob(source) == "dbea902ae6a97875c4114d60492f71e93031857b"
@@ -1748,6 +1979,7 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             actual_owner = replay_exact_hunks(actual_owner, DMA_SNAPSHOT_SUCCESSOR_REVERSE)
             assert git_blob(actual_owner) == "76eb30a7e58f17852069a05e2c12cd3c6521967f"
         if path == "engines/puller.cpp" and git_blob(actual_owner) in {
+            "5802ddfb5f7915f29963b9b2536011c14e298ccf",
             "e800fa9038c285c8bd5f925322b15cf5a51eda86",
             "dbea902ae6a97875c4114d60492f71e93031857b", "4698b1e657ee6a31ab889d1104282f4598bc91ff", "60bf69e1c81a5dc1464bc7413dce02b4e4d0b51f",
         }:

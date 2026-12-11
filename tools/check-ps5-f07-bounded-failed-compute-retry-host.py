@@ -14,7 +14,7 @@ stage_end = perf.index("inline thread_local ShaderMissStageCosts* shader_miss_st
 stage_end += len("inline thread_local ShaderMissStageCosts* shader_miss_stage_active{};")
 stage_declarations = perf[stage_begin:stage_end]
 trace_begin = src.index("struct ColdShaderMissTrace {")
-trace_end = src.index("\n};\n#endif", trace_begin) + len("\n};")
+trace_end = src.index("\n};", trace_begin) + len("\n};")
 cold_trace = src[trace_begin:trace_end]
 assert cold_trace in gen
 pinned = (root / "vendor/sources/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.h").read_text()

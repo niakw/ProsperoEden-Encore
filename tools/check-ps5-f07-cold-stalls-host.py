@@ -84,7 +84,7 @@ assert "explicit CachePhaseTimer(CachePhase phase, bool enabled = cache_draw_sam
 # Native cold-miss keyed trace is exactly the maintained C++ helper
 # replayed by the strict Vulkan generator. It must not run on hot draws.
 trace_start = pipeline.index("struct ColdShaderMissTrace {")
-trace_end = pipeline.index("\n};\n#endif", trace_start) + len("\n};")
+trace_end = pipeline.index("\n};", trace_start) + len("\n};")
 cold_trace = pipeline[trace_start:trace_end]
 assert cold_trace in gen
 assert pipeline.count("ColdShaderMissTrace cold_miss{") == 2

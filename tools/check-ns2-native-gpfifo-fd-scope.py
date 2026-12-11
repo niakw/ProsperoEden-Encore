@@ -3,6 +3,9 @@
 from pathlib import Path
 import re
 import sys
+import shutil
+import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = ROOT / "vendor/encore-active/eden/src/core/hle/service/nvdrv/devices"
@@ -209,5 +212,65 @@ errors = [message for passed, message in checks if not passed]
 if errors:
     print("NS2 NVDRV per-FD ABI isolation: FAILED: " + "; ".join(errors), file=sys.stderr)
     raise SystemExit(1)
-print("NS2 NVDRV per-FD ABI isolation source gate: PASS")
+# The same host gate also executes the actual shipping native MME header.
+# This is a bounded regression for valid >0x1000 code entries (Lichii NX2)
+# and rejects invalid/overflowed entry points without a PS5 build.
+compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+if compiler is None:
+    raise SystemExit("No C++20 compiler for native Turing MME RAM qualification")
+fixture = r"""
+#include <array>
+#include <cstdint>
+#include <span>
+#include <vector>
+#include "video_core/native_ampere_macro_state.h"
+using Word = std::uint32_t;
+std::array<Word, 3> EndInstruction() {
+    std::array<Word, 3> bits{};
+    auto field = [&](unsigned start, unsigned width, Word value) {
+        for (unsigned bit = 0; bit < width; ++bit) {
+            if ((value >> bit) & 1u) bits[(start + bit) / 32] |= Word{1} << ((start + bit) % 32);
+        }
+    };
+    field(0, 1, 1);
+    // Both Turing ALUs add hardwired zero registers, so no guest FIFO/read.
+    for (unsigned source : {20u, 25u, 56u, 61u}) field(source, 5, 24);
+    return {bits[2], bits[1], bits[0]}; // GPU upload order is reversed.
+}
+int main() {
+    Tegra::NativeAmpereMacroState mme;
+    constexpr Word entry = 0x1010;
+    if (!mme.SetCodePointer(entry) || !mme.SetPositionPointer(0)) return 1;
+    const auto instruction = EndInstruction();
+    for (unsigned count = 0; count < 2; ++count)
+        for (Word word : instruction)
+            if (!mme.PushCode(word)) return 2;
+    if (!mme.BindPosition(entry)) return 3;
+    const auto result = mme.Execute(
+        0xe00, std::span<const Word>{},
+        [](Word) -> Word { return 0; },
+        [](Word, Word) -> bool { return false; });
+    if (!result.success || result.pc != entry + 1 || result.consumed != 0) return 4;
+    if (mme.SetCodePointer(0x2aab) || mme.SetCodePointer(0xffffffffU)) return 5;
+    if (mme.BindPosition(0x2aab) || mme.SetPositionPointer(0x80)) return 6;
+    return 0;
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-native-mme-") as directory:
+    source_cpp = Path(directory) / "mme_ram.cpp"
+    binary = Path(directory) / "mme_ram"
+    source_cpp.write_text(fixture)
+    include_root = ROOT / "vendor/encore-active/eden/src"
+    compilation = subprocess.run(
+        [compiler, "-std=c++20", "-O0", "-I", str(include_root),
+         str(source_cpp), "-o", str(binary)],
+        capture_output=True, text=True, timeout=60, check=False)
+    if compilation.returncode:
+        raise SystemExit("Native MME C++ fixture compilation failed:\\n" + compilation.stderr)
+    execution = subprocess.run([str(binary)], capture_output=True, text=True,
+                               timeout=15, check=False)
+    if execution.returncode:
+        raise SystemExit(f"Native MME C++ fixture failed rc={execution.returncode}: "
+                         + execution.stderr)
+print("NS2 NVDRV per-FD ABI isolation source + native Turing MME C++: PASS")
 print("No NS2 GPU hardware or PS5 gameplay inference.")

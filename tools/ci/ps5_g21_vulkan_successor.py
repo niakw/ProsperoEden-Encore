@@ -47,3 +47,38 @@ def restore_vulkan_before_composite(source: str, git_blob) -> str:
         source = source.replace(newer, earlier, 1)
     assert git_blob(source) == PREDECESSOR, "Vulkan successor reconstruction changed other GPU bytes"
     return source
+
+# Earlier pinned successor: native/host channel retirement and the bounded
+# GPU mapping-retirement callback. Both remain active in the actual vendor.
+NATIVE_RETIRE_CURRENT = "5e3d9430532c4dcd26823437ba8cd0dcafd5253c"
+NATIVE_RETIRE_PREDECESSOR = "8d8df3b2603156793afc383fb8738b8aa9b343f8"
+NATIVE_RETIRE_HUNKS = [
+  [
+    "#include <memory>\n#include <utility>\n\n#include \"gpu_failure.h\"\n#include \"common/assert.h\"\n#include \"common/settings.h\"\n#include \"common/settings_enums.h\"",
+    "#include <memory>\n#include <utility>\n\n#include \"common/assert.h\"\n#include \"common/settings.h\"\n#include \"common/settings_enums.h\""
+  ],
+  [
+    "    }\n\n    void ReleaseChannel(Control::ChannelState& to_release) {\n        // The canonical host scheduler and worker also implement ordered retirement.\n        // TickWork also runs inside draws, under Scheduler::Push's shared\n        // epoch lease and GPU execution mutex. RetireChannel needs both\n        // locks exclusively. Queue a distinct, blocking FIFO worker command",
+    "    }\n\n    void ReleaseChannel(Control::ChannelState& to_release) {\n#if defined(PS5_NATIVE)\n        // TickWork also runs inside draws, under Scheduler::Push's shared\n        // epoch lease and GPU execution mutex. RetireChannel needs both\n        // locks exclusively. Queue a distinct, blocking FIFO worker command"
+  ],
+  [
+    "            if (it != channels.end() && it->second == owner)\n                channels.erase(it);\n        }, is_async);\n    }\n\n    /// Binds a renderer to the GPU.",
+    "            if (it != channels.end() && it->second == owner)\n                channels.erase(it);\n        }, is_async);\n#else\n        // Host/non-PS5 scheduler has no native epoch-retirement API.\n        // Preserve its original behavior; no platform-wide ABI change.\n        UNIMPLEMENTED();\n#endif\n    }\n\n    /// Binds a renderer to the GPU."
+  ],
+  [
+    "        WaitForSyncOperation(fence);\n    }\n\n#ifdef PS5_NATIVE\n    bool TryRetireNativeMappings() {\n        // This synchronous IPC path must not join its own GPU worker.\n        if (VideoCommon::GPUThread::IsWorkerThread() ||\n            shutting_down.load(std::memory_order_acquire)) {\n            return false;\n        }\n        // A stopped queue can abandon a command without executing it.\n        // Own the receipt independently of the caller; never infer success\n        // from the return of the blocking queue operation alone.\n        auto retired = std::make_shared<std::atomic_bool>(false);\n        gpu_thread.RetireChannelAtBoundary([this, retired] {\n            if (shutting_down.load(std::memory_order_acquire) ||\n                scheduler.HasPendingNativeChannels()) {\n                return;\n            }\n            // Native Vulkan's forced fence is non-stubbed and waits for\n            // actual backend retirement, independent of guest fence policy.\n            renderer->ReadRasterizer()->ReleaseFences(true);\n            retired->store(true, std::memory_order_release);\n        }, is_async);\n        return retired->load(std::memory_order_acquire) &&\n               !shutting_down.load(std::memory_order_acquire);\n    }\n#endif\n\n    /// Tick pending requests within the GPU.\n    void TickWork() {\n        // Lichii: draws tick even when no CPU sync operation is queued.",
+    "        WaitForSyncOperation(fence);\n    }\n\n    /// Tick pending requests within the GPU.\n    void TickWork() {\n        // Lichii: draws tick even when no CPU sync operation is queued."
+  ],
+  [
+    "    impl->WaitForIdle();\n}\n\n#ifdef PS5_NATIVE\nbool GPU::TryRetireNativeMappings() {\n    return impl->TryRetireNativeMappings();\n}\n#endif\n\nvoid GPU::ObtainContext() {\n    impl->ObtainContext();\n}",
+    "    impl->WaitForIdle();\n}\n\nvoid GPU::ObtainContext() {\n    impl->ObtainContext();\n}"
+  ]
+]
+
+def restore_vulkan_before_native_retirement(source: str, git_blob) -> str:
+    assert git_blob(source) == NATIVE_RETIRE_CURRENT, "Unreviewed native Vulkan retirement successor"
+    for newer, earlier in NATIVE_RETIRE_HUNKS:
+        assert source.count(newer) == 1, "Ambiguous reviewed native Vulkan retirement hunk"
+        source = source.replace(newer, earlier, 1)
+    assert git_blob(source) == NATIVE_RETIRE_PREDECESSOR, "Vulkan native retirement reconstruction changed other GPU bytes"
+    return source

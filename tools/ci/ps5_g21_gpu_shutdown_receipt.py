@@ -13,6 +13,7 @@ from pathlib import Path
 from .ps5_g21_vulkan_successor import (
     CURRENT as VULKAN_COMPOSITE_CURRENT,
     restore_vulkan_before_composite,
+    restore_vulkan_before_native_retirement,
 )
 
 OLD = {
@@ -134,6 +135,12 @@ def normalize_g21_shutdown_source(filename: str, source: str) -> tuple[str, bool
             assert source.count(newer) == 1, filename
             source = source.replace(newer, older, 1)
         assert git_blob(source) == portable_successors[filename][1], filename
+
+    # A separate, exact reviewed Vulkan successor broadened channel retirement
+    # to the portable worker and supplied the bounded native mapping callback.
+    # This is compared byte-for-byte before the older NS2 scheduler oracle.
+    if filename == "gpu_vulkan.cpp" and git_blob(source) == "5e3d9430532c4dcd26823437ba8cd0dcafd5253c":
+        source = restore_vulkan_before_native_retirement(source, git_blob)
     # 2b60011/b8cf8ef/413f9d2/bbbc9f3/b0275c1:
     # HasCpuBlockedNativeChannels is the same reviewed NS2 scheduler query
     # added to all five G21 owners after the shutdown fix. Reverse only this

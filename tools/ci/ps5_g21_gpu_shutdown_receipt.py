@@ -10,6 +10,11 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from .ps5_g21_vulkan_successor import (
+    CURRENT as VULKAN_COMPOSITE_CURRENT,
+    restore_vulkan_before_composite,
+)
+
 OLD = {
     "gpu_vulkan.cpp": "8d43de2a7176f90c294e91a9dfcd6c0647292211",
     "gpu_gl_native.cpp": "ccd81a7930d129b2f3b35fd0a21217e4fd9d78f9",
@@ -90,6 +95,12 @@ def normalize_g21_shutdown_source(filename: str, source: str) -> tuple[str, bool
     """Accept EXACT old or new Git blob and reconstruct prior byte-for-byte."""
     if filename not in OLD:
         raise AssertionError(("Unrecognized G21 source owner", filename))
+    # Reconstruct only the exact pinned Vulkan compositor/readback successor.
+    # Host1x-fence ordering and renderer retirement are real runtime changes,
+    # not changes to G21 shutdown. Reverse those hunks IN MEMORY after the
+    # full source blob and every hunk have been verified; never touch vendor.
+    if filename == "gpu_vulkan.cpp" and git_blob(source) == VULKAN_COMPOSITE_CURRENT:
+        source = restore_vulkan_before_composite(source, git_blob)
     # The portable Vulkan owner now shares the N76 clock domain. Normalize
     # exactly its two guard lines before applying the historical receipt,
     # and require the precise reviewed predecessor (not an arbitrary diff).

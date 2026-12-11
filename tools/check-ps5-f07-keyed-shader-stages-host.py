@@ -45,10 +45,27 @@ timer_start = perf.index("class CachePhaseTimer {")
 timer_end = perf.index("\n};", timer_start) + len("\n};")
 real_timer = perf[timer_start:timer_end]
 trace_start = pipeline.index("struct ColdShaderMissTrace {")
-trace_end = pipeline.index("\n};\n#endif", trace_start) + len("\n};")
+# The shipping owner now has an adjacent bounded exception reporter.
+# Extract the actual struct, not everything through the next preprocessor endif.
+trace_end = pipeline.index("\n};", trace_start) + len("\n};")
 real_trace = pipeline[trace_start:trace_end]
+reject_start = pipeline.index("void ReportNativeShaderException(")
+reject_end = pipeline.index("\n}\n#endif", reject_start) + len("\n}")
+real_reject = pipeline[reject_start:reject_end]
 
 assert real_trace in gen
+# Generated PS5 shader diagnostics must retain the exact shipping reason
+# reporter and its detailed-only callsites; a source-only PASS is insufficient
+# if the generator silently drops the callable.
+assert real_reject in gen
+assert "if (::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed) &&" in gen
+assert "CaptureGraphicsTicket(maxwell3d)" in gen
+assert 'ReportNativeShaderException("graphics", key.Hash(), exception);' in gen
+assert 'ReportNativeShaderException("compute", key.Hash(), exception);' in gen
+assert "if (::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed) &&" in pipeline
+assert "CaptureGraphicsTicket(maxwell3d)" in pipeline
+assert 'ReportNativeShaderException("graphics", key.Hash(), exception);' in pipeline
+assert 'ReportNativeShaderException("compute", key.Hash(), exception);' in pipeline
 assert "shader_miss_stage_active" in real_trace
 assert "if (!enabled) return;" in real_trace
 assert "std::chrono::steady_clock::now()" in real_trace

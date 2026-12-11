@@ -55,11 +55,11 @@ for method_name,support in (("UpdateAlphaToCoverageEnable","SupportsAlphaToCover
     start_method="void RasterizerVulkan::"+method_name+"("
     method=raster.split(start_method,1)[1].split("\nvoid RasterizerVulkan::",1)[0]
     assert method.count("pipeline_cache.CurrentGraphicsPipeline()")==1
-    assert "GraphicsPipeline* const pipeline = prepared_pipeline;" in method
-    assert method.index("#ifdef PS5_NATIVE") < method.index("GraphicsPipeline* const pipeline = prepared_pipeline;") < method.index("#else")
+    assert "const GraphicsPipeline* const pipeline = prepared_pipeline;" in method
+    assert method.index("#ifdef PS5_NATIVE") < method.index("const GraphicsPipeline* const pipeline = prepared_pipeline;") < method.index("#else")
     assert "pipeline->"+support+"()" in method
 
-dmethod=fragment(raster, "void RasterizerVulkan::UpdateDynamicStates() {",
+dmethod=fragment(raster, "void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* prepared_pipeline) {",
                  "\nvoid RasterizerVulkan::HandleTransformFeedback(")
 assert dmethod.count("if (device.IsExtVertexInputDynamicStateSupported()) {")==1
 dynamic_branch=dmethod[dmethod.index("    if (device.IsExtVertexInputDynamicStateSupported()) {"):dmethod.rfind("\n}")]
@@ -484,7 +484,7 @@ blend_method=fragment(raster,
     "void RasterizerVulkan::UpdateBlending(Tegra::Engines::Maxwell3D::Regs& regs,",
     "\nvoid RasterizerVulkan::UpdateColorWriteEnable(")
 assert "pipeline_cache.CurrentGraphicsPipeline()" not in blend_method
-dynamic_method=fragment(raster,"void RasterizerVulkan::UpdateDynamicStates() {",
+dynamic_method=fragment(raster,"void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* prepared_pipeline) {",
                         "\nvoid RasterizerVulkan::HandleTransformFeedback(")
 assert "UpdateBlending(regs, prepared_pipeline);" in dynamic_method
 

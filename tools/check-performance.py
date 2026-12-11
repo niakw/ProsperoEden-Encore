@@ -81,7 +81,18 @@ for bits in (32, 64):
                 assert cache_policy(wrapper) == expected_policy
                 assert f'A{bits}CacheBytes(m_core_index' not in wrapper
                 assert 'ConstructWithCapacityFallback(' not in wrapper
-                assert 'if (!CheckMemoryAccess(vaddr' not in wrapper
+                # The maintained host A64 *normal* callback now retains the
+                # five fail-closed read guards from native A64. Host A64 DEV
+                # and the A32 host callbacks keep their distinct source policy.
+                # Preserve actual checked-load admission without claiming every
+                # profile compiles identical C++.
+                assert wrapper.count('if (!CheckMemoryAccess(vaddr') == (5 if bits == 64 and profile == 'normal' else 0)
+                if bits == 64 and profile == 'normal':
+                    for access_bytes in (1, 2, 4, 8, 16):
+                        assert (f'if (!CheckMemoryAccess(vaddr, {access_bytes}, '
+                                'Kernel::DebugWatchpointType::Read)) {' in wrapper
+                    assert wrapper.count('return 0;') >= 4
+                    assert 'return {};' in wrapper
 
 jit = (generated / 'a64_interface.cpp').read_text()
 interface_root = root / 'vendor/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64'

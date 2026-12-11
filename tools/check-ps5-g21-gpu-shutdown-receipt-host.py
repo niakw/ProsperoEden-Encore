@@ -11,6 +11,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+from ci.ps5_g21_gpu_recent_successors import CURRENT as GL_RECENT_CURRENT
 from ci.ps5_g21_gpu_shutdown_receipt import (
     OLD, REVIEWED, POST_FC27_CPU_WRITE, POST_GPU_DIRTY_COMPLETE_TYPE,
     git_blob, normalize_g21_shutdown_source, VULKAN_COMPOSITE_CURRENT,
@@ -29,6 +30,8 @@ for filename in sorted(OLD):
         # its FC27 CPU-write successor. normalize_g21_shutdown_source() must
         # still reconstruct the same immutable OLD owner byte-for-byte.
         expected_live = {REVIEWED[filename]}
+        if filename in GL_RECENT_CURRENT:
+            expected_live.add(GL_RECENT_CURRENT[filename])
         if filename == "gpu_vulkan.cpp":
             # The exact pinned renderer/compositor successor is verified and
             # reverted in memory before the immutable historical G21 oracle.

@@ -10,6 +10,8 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
+from .ps5_g21_gpu_recent_successors import restore_reviewed_gl_successor
+
 from .ps5_g21_vulkan_successor import (
     CURRENT as VULKAN_COMPOSITE_CURRENT,
     restore_vulkan_before_composite,
@@ -96,6 +98,10 @@ def normalize_g21_shutdown_source(filename: str, source: str) -> tuple[str, bool
     """Accept EXACT old or new Git blob and reconstruct prior byte-for-byte."""
     if filename not in OLD:
         raise AssertionError(("Unrecognized G21 source owner", filename))
+    # Restore only a byte-for-byte reviewed successor of one GL owner.
+    # This leaves the active vendor and all original G21 shutdown assertions
+    # untouched. Unknown changes still fail at the immutable hash gate.
+    source = restore_reviewed_gl_successor(filename, source, git_blob)
     # Reconstruct only the exact pinned Vulkan compositor/readback successor.
     # Host1x-fence ordering and renderer retirement are real runtime changes,
     # not changes to G21 shutdown. Reverse those hunks IN MEMORY after the

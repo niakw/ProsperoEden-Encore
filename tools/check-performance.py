@@ -89,8 +89,11 @@ for bits in (32, 64):
                 assert wrapper.count('if (!CheckMemoryAccess(vaddr') == (5 if bits == 64 and profile == 'normal' else 0)
                 if bits == 64 and profile == 'normal':
                     for access_bytes in (1, 2, 4, 8, 16):
-                        assert (f'if (!CheckMemoryAccess(vaddr, {access_bytes}, '
-                                'Kernel::DebugWatchpointType::Read)) {' in wrapper
+                        expected_guard = (
+                            f'if (!CheckMemoryAccess(vaddr, {access_bytes}, '
+                            'Kernel::DebugWatchpointType::Read)) {'
+                        )
+                        assert expected_guard in wrapper
                     assert wrapper.count('return 0;') >= 4
                     assert 'return {};' in wrapper
 

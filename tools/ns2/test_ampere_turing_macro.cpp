@@ -136,7 +136,8 @@ int main(){
     // Turing code RAM supports entry points beyond 0x1000. An upload
     // pointer outside the 0x8000-word bank must saturate, ignore code
     // words and never overflow/wrap back into a valid entry (Lichii).
-    // Only the entry-position bind, which executes code, is rejected.
+    // Invalid position uploads are ignored when outside the table;
+    // only EXECUTING an invalid bound entry must fail closed.
     assert(state.SetCodePointer(0x1010));
     const auto uploaded_before_invalid = state.UploadedWords();
     // Exactly floor(0x8000/3) points at the final two writable code
@@ -159,7 +160,9 @@ int main(){
     assert(state.UploadedWords() == uploaded_before_invalid);
     assert(state.SetCodePointer(0));
     for (auto w : code) assert(state.PushCode(w));
-    assert(!state.SetPositionPointer(0x80));
+    // Out-of-table positions are legal upload traffic in native NVN.
+    assert(state.SetPositionPointer(0x80));
+    assert(state.BindPosition(0xffffffff));
     assert(state.SetPositionPointer(0));
     assert(state.BindPosition(0));
     emitted.clear();fifo={23};
@@ -183,7 +186,34 @@ int main(){
     result = high_bank.Execute(0xe00, std::span<const W>{fifo}, read, emit);
     assert(result.success && result.consumed == 1 && emitted.size() == 1);
     assert((emitted.front() == std::pair<W,W>(0x270,37)));
-    assert(!high_bank.BindPosition(Tegra::NativeAmpereMacroState::MaxCodeWords / 3));
+    // The guest may bind an unused out-of-RAM PC. The bind succeeds,
+    // but trying to execute that entry is still rejected.
+    assert(high_bank.BindPosition(Tegra::NativeAmpereMacroState::MaxCodeWords / 3));
+    emitted.clear();
+    result=high_bank.Execute(0xe02,std::span<const W>{fifo},read,emit);
+    assert(!result.success && result.error=="instruction outside uploaded RAM" &&
+           emitted.empty());
+    // Native 3D increments the u32 position pointer across an ignored
+    // out-of-table bind, including u32 wrap. Compute does not advance its
+    // private cursor when the target slot is outside the 0x80-word table.
+    auto position_bank=std::make_shared<Tegra::NativeAmpereMacroState::CodeBank>();
+    Tegra::NativeAmpereMacroState position_3d{nullptr,position_bank};
+    assert(position_3d.SetPositionPointer(0x7f));
+    assert(position_3d.BindPosition(0xffffffff));
+    assert(position_bank->positions[0x7f]==0xffffffff);
+    assert(position_3d.BindPosition(0xabcd1234));
+    assert(position_bank->positions[0]==0);
+    assert(position_3d.SetPositionPointer(0xffffffff));
+    assert(position_3d.BindPosition(0xfeedface));
+    assert(position_3d.BindPosition(0x1010));
+    assert(position_bank->positions[0]==0x1010);
+    auto compute_bank=std::make_shared<Tegra::NativeAmpereMacroState::CodeBank>();
+    Tegra::NativeAmpereMacroState position_compute{nullptr,compute_bank};
+    assert(position_compute.SetPositionPointer(0x7f));
+    assert(position_compute.BindPosition(0xffffffff,false));
+    assert(position_compute.BindPosition(0x1010,false));
+    assert(compute_bank->positions[0x7f]==0xffffffff &&
+           compute_bank->positions[0]==0);
     // Hardware resets MME position RAM to zero. Lichii's real native
     // Maxwell3D::CallMacroMethod executes that default PC, not an
     // artificial "unbound entry" error. First prove an incomplete

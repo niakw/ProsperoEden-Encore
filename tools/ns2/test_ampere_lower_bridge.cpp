@@ -51,6 +51,24 @@ int main() {
           mov.maxwell_instructions.front() != ok.maxwell_instructions.front(),
           "real native MOV lowered into a non-NOP Maxwell move");
 
+    // Lichii native FSEL.B 0xC08 (UR operand) must be recognized in
+    // the same real ISA ingress and lowerer as other 0x208/0x808/0xA08
+    // forms. Keep the existing Maxwell floating-select behavior.
+    const Instruction fsel_ur{{0x20207c08U,0x00000005U,0x08800000U,0x000fca00U}};
+    const Instruction shader_exit{{PredTrue|0x94dU,0U,ExitCondTrue,0U}};
+    const auto fsel_lowered = LowerToMaxwell(std::array{fsel_ur,shader_exit});
+    check(bool(fsel_lowered) && fsel_lowered.source_size == 2*sizeof(Instruction) &&
+              !fsel_lowered.instructions.empty(),
+          "active Ampere FSEL with uniform B lowers to a complete Maxwell shader");
+    code.clear();
+    Emit(code,fsel_ur.words[0],fsel_ur.words[1],fsel_ur.words[2],fsel_ur.words[3]);
+    Emit(code,shader_exit.words[0],shader_exit.words[1],
+              shader_exit.words[2],shader_exit.words[3]);
+    const auto fsel_reviewed=LowerReviewedToMaxwell(code);
+    check(fsel_reviewed.Ready() && fsel_reviewed.consumed_native_bytes==code.size(),
+          "real ISA preflight admits and validates native 0xC08 uniform FSEL");
+    std::puts("AMPERE_UNIFORM_FSEL_PASS reviewed=1 lowering=1");
+
     code.resize(1);
     check(LowerReviewedToMaxwell(code).status == LowerBridgeStatus::InvalidInput,
           "partial native instruction rejected before parsing");

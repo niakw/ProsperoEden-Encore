@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 
 root=Path(__file__).resolve().parents[1]
+# The extracted first-use owner calls this real policy. Qualify against the
+# same vendor header rather than duplicating a test-only declaration.
+policy_header=root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/guest_shader_retry_policy.h"
 src=(root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp").read_text()
 perf=(root/"headless/performance.h").read_text()
 report=(root/"headless/performance.cpp").read_text()
@@ -35,6 +38,7 @@ assert "CachePhase::ComputePipelineWait" not in function
 cpp=r"""
 #include <atomic>
 #include <cassert>
+#include "guest_shader_retry_policy.h"
 namespace Eden::Performance {
 enum class CachePhase { ComputePipelineCreate };
 inline std::atomic<bool> detailed_gpu_profile{false};
@@ -93,6 +97,9 @@ compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("
 assert compiler, "C++20 compiler needed"
 with tempfile.TemporaryDirectory(prefix="f07-compute-firstuse-") as td:
     source=Path(td)/"timing.cpp"
+    # Copy bytes of the actual selected policy; the fixture must not
+    # silently accept stale or missing retry declarations.
+    (Path(td)/"guest_shader_retry_policy.h").write_bytes(policy_header.read_bytes())
     source.write_text(cpp)
     for native in (True,False):
         for opt in ("-O0","-O2"):

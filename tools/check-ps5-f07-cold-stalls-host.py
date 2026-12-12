@@ -18,6 +18,13 @@ pipeline = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_
 tex = (root / "vendor/encore-active/eden/src/video_core/texture_cache/texture_cache.h").read_text()
 perf = (root / "headless/performance.h").read_text()
 report = (root / "headless/performance.cpp").read_text()
+retry_header_path = root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/guest_shader_retry_policy.h"
+retry_header = retry_header_path.read_text()
+active_header = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.h").read_text()
+for symbol in ("void BeginFirstUse()", "void ObserveFailure(", "bool MayRetry()"):
+    assert symbol in retry_header, ("retry policy contract drift", symbol)
+assert "std::atomic<unsigned> shader_error_receipts{};" in active_header
+selected_include = str(root / "vendor/encore-active/eden/src")
 
 names = (
     ("GraphicsPipelineCreate", "graphics_pipeline_create"),
@@ -153,6 +160,11 @@ cpp = r"""
 #include <cstdint>
 #include <cstdio>
 using u64 = std::uint64_t;
+#ifdef PS5_NATIVE
+#include "video_core/renderer_vulkan/guest_shader_retry_policy.h"
+// Production is within Vulkan; this isolated fixture is not.
+namespace GuestShaderRetryPolicy = ::Vulkan::GuestShaderRetryPolicy;
+#endif
 namespace Eden::Performance {
 enum class CachePhase { GraphicsPipelineCreate };
 struct ShaderMissStageCosts {
@@ -204,7 +216,7 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-cold-stalls-") as d:
     for defines in ([], ["-DPS5_NATIVE=1"]):
         subprocess.run(
             [compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
-             *defines, str(source), "-o", str(binary)], check=True, timeout=45
+             *defines, "-I"+selected_include, str(source), "-o", str(binary)], check=True, timeout=45
         )
         executed = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
         assert executed.returncode == 0, (defines, executed.stderr[-3000:])
@@ -232,7 +244,8 @@ assert "if (Settings::values.dump_guest_shaders)" in catch_fragment
 assert "Failed shader diagnostic dump:" in catch_fragment
 assert catch_fragment.rstrip().endswith("}")
 assert catch_fragment.count("env.Dump(hash, key.unique_hashes[index]);") == 1
-assert 'ReportNativeShaderException("graphics", key.Hash(), exception)' in catch_fragment
+assert 'ReportNativeShaderException(shader_error_receipts, "graphics", key.Hash(), exception)' in catch_fragment
+assert "GuestShaderRetryPolicy::ObserveFailure(exception.what());" in catch_fragment
 assert "detailed_gpu_profile.load(std::memory_order_relaxed)" in catch_fragment
 # Compile the actual reviewed diagnostic helper, not a hollow declaration.
 report_start = pipeline.index("void ReportNativeShaderException(")
@@ -240,6 +253,7 @@ report_end = pipeline.index("\n}\n#endif\n#ifdef PS5_NATIVE", report_start) + le
 report_fragment = pipeline[report_start:report_end]
 assert 'EDEN_VULKAN_SHADER_REJECT kind=%s' in report_fragment
 assert report_fragment.count("reported.fetch_add(1, std::memory_order_relaxed)") == 1
+assert "void ReportNativeShaderException(std::atomic<unsigned>& reported, const char* kind, u64 key," in report_fragment
 assert "F07 PS5 skip duplicate CFG and dumps after shader exception unless opted in" in gen
 
 shader_exception_fixture = r"""
@@ -295,6 +309,10 @@ inline std::optional<Timer> VulkanTimer(unsigned) {
 }
 }
 #ifdef PS5_NATIVE
+#include "video_core/renderer_vulkan/guest_shader_retry_policy.h"
+namespace GuestShaderRetryPolicy = ::Vulkan::GuestShaderRetryPolicy;
+// The actual PipelineCache owns this counter; isolated Probe owns one.
+std::atomic<unsigned> shader_error_receipts{};
 namespace Service::Nvidia::Devices {
 struct NativeGpuChannelRegistry {
     static NativeGpuChannelRegistry& Instance() {
@@ -372,7 +390,7 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-shader-failure-dump-") as dire
             binary = Path(directory) / ("failure" + opt[1:] +
                                         ("-native" if defines else "-desktop"))
             command = [compiler, "-std=c++20", opt, "-Wall", "-Wextra", "-Werror",
-                       *defines, str(source_file), "-o", str(binary)]
+                       *defines, "-I"+selected_include, str(source_file), "-o", str(binary)]
             built = subprocess.run(command, capture_output=True, text=True, timeout=40)
             assert built.returncode == 0, (command, built.stderr[-5000:])
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)

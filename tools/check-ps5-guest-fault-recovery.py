@@ -43,6 +43,11 @@ for mode in ("standard", "dev"):
     assert 'process->GetMemory().ReadBlock(' in prefetch
     assert 'candidate, &opcode, sizeof(opcode)' in prefetch
     assert '::Eden::GuestA64::Decode(opcode)' in prefetch
+    assert '::Eden::GuestA64::BranchKind::DirectCall' in prefetch
+    assert '::Eden::GuestA64::DirectCallTarget(opcode, candidate)' in prefetch
+    assert 'bl_target=0x%llx fault_pc=0x%llx' in prefetch
+    # Never silently relabel the observed PC as the immediate BL target.
+    assert 'rn=none target=0x%llx' not in prefetch
     assert 'EDEN_GUEST_FAULT_CALLSITE addr=0x%llx kind=' in prefetch
     assert prefetch.index('EDEN_GUEST_FAULT_LR_MAP') < prefetch.index('EDEN_GUEST_FAULT_CALLSITE')
 

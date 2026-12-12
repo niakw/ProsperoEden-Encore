@@ -463,7 +463,7 @@ int main(){
     assert(fifoed_state.SetPositionPointer(0) && fifoed_state.BindPosition(0));
     const auto fifoed_effect=[](W address,W count,std::vector<W>& load_fifo,
                                 Tegra::NativeAmpereMacroState::DataRam&,
-                                const auto&) {
+                                const auto&, const auto&) {
         if(address==0x158) {
             if(count!=1) return false;
             load_fifo.push_back(0xD00DFEED);
@@ -476,6 +476,70 @@ int main(){
     assert((committed[0]==std::pair<W,W>(0x158,1)));
     assert((committed[1]==std::pair<W,W>(0x270,0xD00DFEED)));
     committed.clear();
+
+    // The per-channel FIFO is reused, but must never retain words across
+    // calls, including a failed FIFO underflow.
+    emitted.clear();
+    const std::array<W,1> first_parameter{12};
+    result=state.Execute(0xe00,std::span<const W>{first_parameter},read,emit);
+    assert(result.success && result.consumed==1 && emitted.size()==1 &&
+           emitted.back().second==12);
+    emitted.clear();
+    const std::array<W,1> second_parameter{41};
+    result=state.Execute(0xe00,std::span<const W>{second_parameter},read,emit);
+    assert(result.success && result.consumed==1 && emitted.size()==1 &&
+           emitted.back().second==41);
+    emitted.clear();
+    result=state.Execute(0xe00,std::span<const W>{},read,emit);
+    assert(!result.success && result.error=="parameter FIFO underflow" && emitted.empty());
+
+    // Read-only MME programs do not request the 12 KiB backup. The
+    // callback is invoked before each valid DWRITE, not on DREAD.
+    Tegra::TuringMacroInterpreter callback_macro;
+    Tegra::TuringMacroInterpreter::DataRam callback_ram{};
+    callback_macro.active_dram = &callback_ram;
+    code.clear(); fifo.clear();
+    Append(code,DataRamInsn(30,0x27,0x230,true,true));
+    Append(code,Insn(0,0,false,false,false));
+    unsigned snapshots_requested = 0;
+    result=callback_macro.Execute(std::span<const W>{code},0,fifo,read,
+                                  [](W,W){return true;},
+                                  [&]{++snapshots_requested;});
+    assert(result.success && snapshots_requested==0);
+    code.clear();
+    Append(code,DataRamInsn(31,0x27,0x42,false,false));
+    Append(code,DataRamInsn(31,0x27,0x43,true,false));
+    Append(code,Insn(0,0,false,false,false));
+    result=callback_macro.Execute(std::span<const W>{code},0,fifo,read,
+                                  [](W,W){return true;},
+                                  [&]{++snapshots_requested;});
+    assert(result.success && snapshots_requested==2 && callback_ram[0x27]==0x43);
+
+    // A native DMA_READ mutates channel DRAM, so it must snapshot before
+    // a later unsupported method rejects the entire staged macro.
+    Tegra::NativeAmpereMacroState::DataRam dma_ram{};
+    Tegra::NativeAmpereMacroState dma_state{&dma_ram};
+    code.clear();
+    Append(code,Insn(0x157,1,false,false));
+    Append(code,Insn(0xe18,0,false,true));
+    Append(code,Insn(0,0,false,false,false));
+    assert(dma_state.SetCodePointer(0));
+    for(W w:code) assert(dma_state.PushCode(w));
+    assert(dma_state.SetPositionPointer(0) && dma_state.BindPosition(0));
+    const auto dma_effect=[](W address,W count,std::vector<W>&,
+                             Tegra::NativeAmpereMacroState::DataRam& ram,
+                             const auto&, const auto& before_write) {
+        if(address==0x157) {
+            assert(count==1);
+            before_write();
+            ram[0x27]=0x12345678;
+        }
+        return true;
+    };
+    committed.clear();
+    result=dma_state.ExecuteStagedWithEffects(
+        0xe00,std::span<const W>{},read,allow_all,dma_effect,commit,valid);
+    assert(!result.success && committed.empty() && dma_ram[0x27]==0);
 
     std::vector<W> oversized(Tegra::NativeAmpereMacroState::MaxFifo+1,3);
     auto too_many=state.Execute(0xe00,std::span<const W>{oversized},read,emit);

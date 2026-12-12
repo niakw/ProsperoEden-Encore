@@ -4297,6 +4297,14 @@ void VerifyNativeLocalLayout() {
         Maxwell::TranslatorVisitor translator{env,block};
         const u64 word=(6ULL<<48)|(255ULL<<8)|(store ? 255ULL : 4ULL);
         if (store) translator.STL(word); else translator.LDL(word);
+        // GetRegister(RZ) is an IR instruction before optimization, not an
+        // immediate zero. Execute the real production constant-folding pass
+        // before requiring that all four written words are literal zero.
+        IR::Program program{};
+        program.stage=Stage::Compute;
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        Optimization::ConstantPropagationPass(env,program);
         u32 count{};
         for (auto& inst : block.Instructions()) {
             if (inst.GetOpcode()!=(store ? IR::Opcode::WriteLocal : IR::Opcode::LoadLocal)) continue;

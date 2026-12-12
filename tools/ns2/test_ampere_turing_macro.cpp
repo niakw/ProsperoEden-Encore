@@ -261,6 +261,37 @@ int main(){
     assert(result.success && emitted.size()==1 &&
            (emitted.front()==std::pair<W,W>(0x230,0x1357)));
 
+    // Lichii NativeMacroContext::engine has one code upload cursor even when
+    // different GPU channels write the shared TU104 code bank. A per-channel
+    // cursor would overwrite instruction 0 with subsequent words.
+    auto shared_upload = std::make_shared<Tegra::NativeAmpereMacroState::CodeBank>();
+    Tegra::NativeAmpereMacroState upload_a{nullptr,shared_upload};
+    Tegra::NativeAmpereMacroState upload_b{nullptr,shared_upload};
+    assert(upload_a.SetCodePointer(0));
+    for(std::size_t k=0;k<default_program.size();++k) {
+        if((k & 1u)==0)
+            assert(upload_a.PushCode(default_program[k]));
+        else
+            assert(upload_b.PushCode(default_program[k]));
+    }
+    assert(upload_a.UploadedWords()==default_program.size());
+    assert(upload_b.UploadedWords()==default_program.size());
+    for(std::size_t k=0;k<default_program.size();++k)
+        assert(shared_upload->code[k]==default_program[k]);
+    emitted.clear();
+    // Position-bind cursors remain independent per-channel, although
+    // their position-table entries and code contents are shared.
+    assert(upload_b.SetPositionPointer(0) && upload_b.BindPosition(0));
+    result=upload_a.Execute(0xe00,std::span<const W>{},read,emit);
+    assert(result.success && emitted.size()==1 &&
+           (emitted.front()==std::pair<W,W>(0x230,0x1357)));
+    // A code-pointer update by B redirects subsequent code words from A.
+    // Code bank isolation between processes is covered by process_banks below.
+    assert(upload_b.SetCodePointer(2));
+    assert(upload_a.PushCode(0x125535ab));
+    assert(shared_upload->code[6]==0x125535ab);
+    assert(shared_upload->code[0]==default_program[0]);
+
     // P2.4: macro writes must be atomic at the GPU-method boundary.
     // A later invalid output cannot dispatch an earlier valid PCAS/draw.
     Tegra::NativeAmpereMacroState atomic;

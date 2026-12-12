@@ -39,6 +39,9 @@ cpp=r"""
 #include <atomic>
 #include <cassert>
 #include "guest_shader_retry_policy.h"
+// The production owner is in namespace Vulkan; this standalone Probe is
+// deliberately global, so preserve that exact lookup without a mock.
+namespace GuestShaderRetryPolicy = Vulkan::GuestShaderRetryPolicy;
 namespace Eden::Performance {
 enum class CachePhase { ComputePipelineCreate };
 inline std::atomic<bool> detailed_gpu_profile{false};

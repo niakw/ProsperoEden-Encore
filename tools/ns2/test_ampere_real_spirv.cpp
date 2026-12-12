@@ -3761,7 +3761,7 @@ static void VerifyBoundedHandleTracking() {
         host.max_per_stage_descriptor_samplers = 32;
         host.max_descriptor_set_samplers = 32;
         host.max_per_stage_resources = 32;
-        for (u32 mode : {0U,1U,2U}) {
+        for (u32 mode : {0U,1U,2U,3U,4U}) {
             ObjectPool<IR::Inst> pool{256};
             IR::Block entry{pool}, body{pool};
             IR::Program program{};
@@ -3773,14 +3773,25 @@ static void VerifyBoundedHandleTracking() {
             entry.AddBranch(&body);
             entry.AppendNewInst(Opcode::GetCbufU32, {Value{0U},Value{64U}});
             Value handle{&entry.back()};
-            if (mode == 0) {
+            if (mode == 0 || mode >= 3) {
                 body.AddBranch(&body);
                 body.AppendNewInst(Opcode::Phi,{});
                 auto& phi = body.back();
                 phi.SetFlags(IR::Type::U32);
                 phi.AddPhiOperand(&entry, handle);
-                body.AppendNewInst(Opcode::BitwiseOr32,{Value{&phi},Value{1U}});
-                handle = Value{&body.back()};
+                if (mode == 0) {
+                    // Value-changing loop: must still fail closed.
+                    body.AppendNewInst(Opcode::BitwiseOr32,{Value{&phi},Value{1U}});
+                    handle = Value{&body.back()};
+                } else if (mode == 4) {
+                    // Identity-only loop: the value is provably unchanged.
+                    body.AppendNewInst(Opcode::Identity,{Value{&phi}});
+                    body.back().SetFlags(IR::Type::U32);
+                    handle = Value{&body.back()};
+                } else {
+                    // Direct loop self-edge is also invariant.
+                    handle = Value{&phi};
+                }
                 phi.AddPhiOperand(&body,handle);
             } else {
                 const u32 depth = mode == 1 ? 140U : 12U;
@@ -3813,8 +3824,8 @@ static void VerifyBoundedHandleTracking() {
             } else {
                 Require(!rejected && program.info.texture_descriptors.size() == 1 &&
                         program.info.texture_descriptors[0].cbuf_offset == 64 &&
-                        program.info.texture_descriptors[0].literal_bits == 1U,
-                        "valid acyclic handle failed after rejection");
+                        program.info.texture_descriptors[0].literal_bits == (mode == 2 ? 1U : 0U),
+                        "valid acyclic or invariant-loop handle failed after rejection");
             }
         }
     }

@@ -59,6 +59,8 @@ cpp = r"""
 #include <cstdio>
 #include <map>
 #include <memory>
+#include "video_core/renderer_vulkan/guest_shader_retry_policy.h"
+namespace GuestShaderRetryPolicy = ::Vulkan::GuestShaderRetryPolicy;
 namespace Eden { namespace Performance {
 enum class CachePhase { GraphicsPipelineCreate };
 inline std::atomic_bool detailed_gpu_profile{false};
@@ -98,6 +100,13 @@ public:
     }
 };
 int main() {
+    GuestShaderRetryPolicy::BeginFirstUse();
+    assert(GuestShaderRetryPolicy::MayRetry());
+    GuestShaderRetryPolicy::ObserveFailure("Cyclic bindless handle expression is not implemented");
+    assert(!GuestShaderRetryPolicy::MayRetry());
+    GuestShaderRetryPolicy::BeginFirstUse();
+    GuestShaderRetryPolicy::ObserveFailure("Transient shader preparation failed");
+    assert(GuestShaderRetryPolicy::MayRetry());
     PipelineCache recovered;
     recovered.recover_on_second = true;
     recovered.Probe();
@@ -183,6 +192,7 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-failed-shader-") as folder:
     for mode in ("-O0", "-O2"):
         exe = Path(folder) / ("failed" + mode[1:])
         subprocess.run([compiler, "-std=c++20", mode, "-DPS5_NATIVE=1",
+                        "-I" + str(root / "vendor/encore-active/eden/src"),
                         "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         str(path), "-o", str(exe)], check=True, timeout=40)

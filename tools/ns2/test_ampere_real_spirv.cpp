@@ -3761,7 +3761,8 @@ static void VerifyBoundedHandleTracking() {
         host.max_per_stage_descriptor_samplers = 32;
         host.max_descriptor_set_samplers = 32;
         host.max_per_stage_resources = 32;
-        for (u32 mode : {0U,1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U,12U,13U,14U,15U}) {
+        for (u32 mode : {0U,1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U,12U,13U,14U,15U,
+                         16U,17U,18U,19U,20U,21U}) {
             ObjectPool<IR::Inst> pool{256};
             IR::Block entry{pool}, body{pool};
             IR::Program program{};
@@ -3806,7 +3807,7 @@ static void VerifyBoundedHandleTracking() {
                                                 {Value{&phi},Value{0U}}); break;
                     }
                     handle = Value{&body.back()};
-                } else if (mode >= 11) {
+                } else if (mode >= 11 && mode <= 15) {
                     // Near-identity but value-changing backedges must never
                     // silently inherit the initial CBUF descriptor.
                     switch (mode) {
@@ -3819,6 +3820,29 @@ static void VerifyBoundedHandleTracking() {
                     case 14: body.AppendNewInst(Opcode::BitwiseXor32,
                                                {Value{&phi},Value{1U}}); break;
                     default: body.AppendNewInst(Opcode::IAdd32,
+                                                {Value{&phi},Value{1U}}); break;
+                    }
+                    handle = Value{&body.back()};
+                } else if (mode >= 16 && mode <= 18) {
+                    // Exact one-sided subtraction and zero right-shifts
+                    // preserve every bit of the dynamically loaded handle.
+                    switch (mode) {
+                    case 16: body.AppendNewInst(Opcode::ISub32,
+                                               {Value{&phi},Value{0U}}); break;
+                    case 17: body.AppendNewInst(Opcode::ShiftRightLogical32,
+                                               {Value{&phi},Value{0U}}); break;
+                    default: body.AppendNewInst(Opcode::ShiftRightArithmetic32,
+                                                {Value{&phi},Value{0U}}); break;
+                    }
+                    handle = Value{&body.back()};
+                } else if (mode >= 19) {
+                    // The same instructions with rhs=1 are NOT identities.
+                    switch (mode) {
+                    case 19: body.AppendNewInst(Opcode::ISub32,
+                                               {Value{&phi},Value{1U}}); break;
+                    case 20: body.AppendNewInst(Opcode::ShiftRightLogical32,
+                                               {Value{&phi},Value{1U}}); break;
+                    default: body.AppendNewInst(Opcode::ShiftRightArithmetic32,
                                                 {Value{&phi},Value{1U}}); break;
                     }
                     handle = Value{&body.back()};
@@ -3852,7 +3876,7 @@ static void VerifyBoundedHandleTracking() {
             Require(env.track_depth == 0, "handle tracking scope leaked");
             for (const auto& entry : env.track_cache)
                 Require(entry.second.has_value(), "active tracking marker leaked");
-            if (mode < 2 || mode >= 11) {
+            if (mode < 2 || (mode >= 11 && mode <= 15) || mode >= 19) {
                 Require(rejected && program.info.texture_descriptors.empty(),
                         "value-changing recursive handle was not rejected before reflection");
             } else {

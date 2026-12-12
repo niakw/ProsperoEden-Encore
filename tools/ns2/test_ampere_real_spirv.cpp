@@ -2906,6 +2906,77 @@ static void VerifyAffineTextureHandles() {
     std::puts("REAL_AFFINE_TEXTURE_HANDLE_PASS NS1_NS2=1 families=4");
 }
 
+
+static void VerifyWideCbufTextureHandleLanes() {
+    // The production TexturePass, not a copied tracking helper, must reflect
+    // both halves of a native/legacy eight-byte CBUF load. The upper lane
+    // starts at base+4 but shares the lower lane's original eight-byte array
+    // extent. A second eight-byte size check at base+4 loses the last entry.
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false, true}) {
+        for (bool dynamic : {false, true}) {
+            ObjectPool<IR::Inst> pool{96};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage = Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment, native};
+            env.texture_type = TextureType::Color2D;
+            env.distinguish_texture_handles = true;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images = 16;
+            host.max_descriptor_set_sampled_images = 16;
+            host.max_per_stage_descriptor_samplers = 16;
+            host.max_descriptor_set_samplers = 16;
+            host.max_per_stage_resources = 16;
+            const auto emit = [&](Opcode op, std::initializer_list<Value> args) {
+                block.AppendNewInst(op, args);
+                return Value{&block.back()};
+            };
+            Value offset{240U};
+            if (dynamic) {
+                const auto index = emit(Opcode::GetCbufU32, {Value{0U}, Value{32U}});
+                const auto scaled = emit(Opcode::ShiftLeftLogical32,
+                                         {index, Value{3U}});
+                offset = emit(Opcode::IAdd32, {Value{240U}, scaled});
+            }
+            const auto pair = emit(Opcode::GetCbufU32x2, {Value{1U}, offset});
+            const auto low = emit(Opcode::CompositeExtractU32x2,
+                                  {pair, Value{0U}});
+            const auto high = emit(Opcode::CompositeExtractU32x2,
+                                   {pair, Value{1U}});
+            const auto coords = emit(Opcode::CompositeConstructF32x2,
+                                     {Value{0.5f}, Value{0.5f}});
+            const auto sample = [&](Value handle) {
+                block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                                    {handle, coords, Value{}, Value{}});
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(TextureType::Color2D);
+                block.back().SetFlags(flags);
+                return &block.back();
+            };
+            auto* a = sample(low);
+            auto* b = sample(high);
+            Optimization::TexturePass(env, program, host);
+            const auto check = [&](const IR::Inst* inst, u32 expected_offset) {
+                const auto idx = inst->Flags<IR::TextureInstInfo>().descriptor_index.Value();
+                if (idx >= program.info.texture_descriptors.size() ||
+                    !inst->Arg(0).IsEmpty()) return false;
+                const auto& d = program.info.texture_descriptors[idx];
+                return d.cbuf_index == 1 && d.cbuf_offset == expected_offset &&
+                       d.count == (dynamic ? 2U : 1U);
+            };
+            Require(program.info.texture_descriptors.size() == 2 &&
+                    check(a, 240U) && check(b, 244U),
+                    "wide CBUF high lane lost bank/word or clipped the final valid pair");
+        }
+    }
+    std::puts("REAL_WIDE_CBUF_TEXTURE_HANDLE_PASS NS1_NS2=1 static=2 dynamic=2 full_pair_extent=1");
+}
+
 // Reflect right shifts through the active TexturePass and all descriptor
 // families, not through a duplicate evaluator. Check irreversible bit loss.
 static void VerifyRightShiftTextureHandles() {
@@ -4467,6 +4538,7 @@ int main(int argc,char** argv) {
     VerifyHandleLoadBoundaries();
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();
+    VerifyWideCbufTextureHandleLanes();
     VerifyRepeatedTextureHandleWords();
     VerifyRightShiftTextureHandles();
     VerifyExactXorSelectTextureHandles();

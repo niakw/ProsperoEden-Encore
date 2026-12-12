@@ -3761,7 +3761,7 @@ static void VerifyBoundedHandleTracking() {
         host.max_per_stage_descriptor_samplers = 32;
         host.max_descriptor_set_samplers = 32;
         host.max_per_stage_resources = 32;
-        for (u32 mode : {0U,1U,2U,3U,4U}) {
+        for (u32 mode : {0U,1U,2U,3U,4U,5U,6U,7U,8U,9U,10U,11U,12U,13U,14U,15U}) {
             ObjectPool<IR::Inst> pool{256};
             IR::Block entry{pool}, body{pool};
             IR::Program program{};
@@ -3788,6 +3788,40 @@ static void VerifyBoundedHandleTracking() {
                     body.AppendNewInst(Opcode::Identity,{Value{&phi}});
                     body.back().SetFlags(IR::Type::U32);
                     handle = Value{&body.back()};
+                } else if (mode >= 5 && mode <= 10) {
+                    // Exact arithmetic/bitwise SSA identities: the same
+                    // handle reaches the loop header on every iteration.
+                    switch (mode) {
+                    case 5: body.AppendNewInst(Opcode::BitwiseOr32,
+                                              {Value{&phi},Value{0U}}); break;
+                    case 6: body.AppendNewInst(Opcode::BitwiseXor32,
+                                              {Value{0U},Value{&phi}}); break;
+                    case 7: body.AppendNewInst(Opcode::BitwiseAnd32,
+                                              {Value{&phi},Value{~u32{0}}}); break;
+                    case 8: body.AppendNewInst(Opcode::IAdd32,
+                                              {Value{0U},Value{&phi}}); break;
+                    case 9: body.AppendNewInst(Opcode::IMul32,
+                                              {Value{&phi},Value{1U}}); break;
+                    default: body.AppendNewInst(Opcode::ShiftLeftLogical32,
+                                                {Value{&phi},Value{0U}}); break;
+                    }
+                    handle = Value{&body.back()};
+                } else if (mode >= 11) {
+                    // Near-identity but value-changing backedges must never
+                    // silently inherit the initial CBUF descriptor.
+                    switch (mode) {
+                    case 11: body.AppendNewInst(Opcode::BitwiseAnd32,
+                                               {Value{&phi},Value{0xfffffffeU}}); break;
+                    case 12: body.AppendNewInst(Opcode::ShiftLeftLogical32,
+                                               {Value{&phi},Value{1U}}); break;
+                    case 13: body.AppendNewInst(Opcode::IMul32,
+                                               {Value{&phi},Value{2U}}); break;
+                    case 14: body.AppendNewInst(Opcode::BitwiseXor32,
+                                               {Value{&phi},Value{1U}}); break;
+                    default: body.AppendNewInst(Opcode::IAdd32,
+                                                {Value{&phi},Value{1U}}); break;
+                    }
+                    handle = Value{&body.back()};
                 } else {
                     // Direct loop self-edge is also invariant.
                     handle = Value{&phi};
@@ -3811,21 +3845,21 @@ static void VerifyBoundedHandleTracking() {
             try { Optimization::TexturePass(env,program,host); }
             catch (const std::exception& ex) {
                 const auto message = std::string(ex.what());
-                rejected = mode == 0
-                    ? message.find("Cyclic bindless handle expression") != std::string::npos
-                    : message.find("Bindless handle tracking depth") != std::string::npos;
+                rejected = mode == 1
+                    ? message.find("Bindless handle tracking depth") != std::string::npos
+                    : message.find("Cyclic bindless handle expression") != std::string::npos;
             }
             Require(env.track_depth == 0, "handle tracking scope leaked");
             for (const auto& entry : env.track_cache)
                 Require(entry.second.has_value(), "active tracking marker leaked");
-            if (mode < 2) {
+            if (mode < 2 || mode >= 11) {
                 Require(rejected && program.info.texture_descriptors.empty(),
-                        "unsupported recursive handle was not rejected before reflection");
+                        "value-changing recursive handle was not rejected before reflection");
             } else {
                 Require(!rejected && program.info.texture_descriptors.size() == 1 &&
                         program.info.texture_descriptors[0].cbuf_offset == 64 &&
                         program.info.texture_descriptors[0].literal_bits == (mode == 2 ? 1U : 0U),
-                        "valid acyclic or invariant-loop handle failed after rejection");
+                        "valid acyclic or neutral-loop handle failed after rejection");
             }
         }
     }

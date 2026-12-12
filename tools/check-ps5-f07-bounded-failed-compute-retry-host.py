@@ -43,6 +43,8 @@ cpp = r"""
 #include <cstdio>
 #include <map>
 #include <memory>
+#include "video_core/renderer_vulkan/guest_shader_retry_policy.h"
+namespace GuestShaderRetryPolicy = ::Vulkan::GuestShaderRetryPolicy;
 // Source-extracted compute retry probes use the production profiling guards.
 namespace Eden { namespace Performance {
 enum class CachePhase { ComputePipelineCreate };
@@ -84,6 +86,13 @@ public:
     }
 };
 int main() {
+    GuestShaderRetryPolicy::BeginFirstUse();
+    assert(GuestShaderRetryPolicy::MayRetry());
+    GuestShaderRetryPolicy::ObserveFailure("Cyclic bindless handle expression is not implemented");
+    assert(!GuestShaderRetryPolicy::MayRetry());
+    GuestShaderRetryPolicy::BeginFirstUse();
+    GuestShaderRetryPolicy::ObserveFailure("Transient shader preparation failed");
+    assert(GuestShaderRetryPolicy::MayRetry());
     PipelineCache recovered;
     recovered.recover_on_second = true;
     recovered.Probe();
@@ -161,6 +170,7 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-compute-retry-") as folder:
     for mode in ("-O0", "-O2"):
         exe = Path(folder) / ("compute" + mode[1:])
         subprocess.run([compiler, "-std=c++20", mode, "-DPS5_NATIVE=1",
+                        "-I" + str(root / "vendor/encore-active/eden/src"),
                         "-Wall", "-Wextra", "-Werror", "-fsanitize=undefined",
                         "-fno-sanitize-recover=all", str(path), "-o", str(exe)],
                        check=True, timeout=40)

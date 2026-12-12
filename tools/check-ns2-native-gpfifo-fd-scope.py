@@ -199,16 +199,36 @@ checks = [
         "ExecuteStagedWithEffects(",
         "ExecuteWithMutableFifo(",
         "const Word applied = project(",
-        "shadow[address] = applied;",
-        "return effect(address, applied, fifo, *active_dram, stage_read);",
         "pending.emplace_back(address, value);",
-        "fifo.reserve(MaxFifo);",
-    )) and all(s in native_puller for s in (
+        "shadow[address] = applied;",
+        "return effect(address, applied, fifo, *active_dram, stage_read,",
+        "before_dram_write);",
+        "if (!old_dram) old_dram.emplace(*active_dram);",
+        "if (old_dram) *active_dram = *old_dram;",
+        "if (!result.success || !validation_ok)",
+        "for (const auto& [address, value] : pending)",
+        "fifo.clear();",
+        "fifo.reserve(parameters.size());",
+        "if(parameters.size()>MaxFifo)",
+        "MaxDynamicFifo=16*MaxFifo;",
+    )) and
+     # Verify the exact selected effect contract: project Replay output,
+     # stage it for later MME register reads, then apply rollback-safe DMA
+     # effects using the snapshot hook. The old 4096-word reserve is NOT
+     # a required correctness property; the current FIFO is per-channel,
+     # reused and grows only for real guest arguments/DMA transfers.
+     native_mme_state.index("const Word applied = project(") <
+     native_mme_state.index("pending.emplace_back(address, value);") <
+     native_mme_state.index("shadow[address] = applied;") <
+     native_mme_state.index("return effect(address, applied, fifo, *active_dram, stage_read,") and
+     native_mme_state.index("if (!result.success || !validation_ok)") <
+     native_mme_state.index("for (const auto& [address, value] : pending)") and
+     all(s in native_puller for s in (
         "project_shadow_value",
         "ShadowMode::Replay",
         "engine.shadow_state.reg_array[address]",
         "project_shadow_value);",
-    )), "native MME stages applied Replay registers before rollback-safe FIFO/DRAM effects"),
+    )), "native MME stages Replay registers, snapshots DRAM and commits only after validation"),
     (binding_write not in bind_source.split(
         "if (engine_id == static_cast<EngineID>(0xc797)) {", 1)[0],
      "native classes do not commit binding before authentication"),

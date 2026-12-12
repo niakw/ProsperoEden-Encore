@@ -21,6 +21,10 @@ assert "HandleIndexed(*this, ast.index_reg, num_elements," in body
 assert "ir.SetAttributeIndexed(final_offset" in body
 assert "case 0x322: return &ReviewedPhysicalAst;" in PROBE
 assert "EDEN_NS2_AMPERE_ROOT" in CMAKE and "lower_to_maxwell.h" in CMAKE
+manifest=(ROOT/"vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text().splitlines()
+assert "shader_recompiler/frontend/maxwell/translate/impl/load_store_attribute.cpp" in manifest
+selected=(ACTIVE/"shader_recompiler/CMakeLists.txt").read_text()
+assert selected.count("frontend/maxwell/translate/impl/load_store_attribute.cpp")==1
 
 compilers=list(dict.fromkeys(x for x in (shutil.which("clang++"),shutil.which("g++")) if x))
 assert compilers, "C++ host compiler missing"

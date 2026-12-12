@@ -10,6 +10,36 @@ set(EDEN_ACTIVE_VULKAN_COMMON "${EDEN_ACTIVE_EDEN_SRC}/video_core/vulkan_common"
 if(NOT EXISTS "${EDEN_ACTIVE_VULKAN}/vulkan_renderer.cpp")
     message(FATAL_ERROR "Missing canonical Encore Vulkan renderer owner")
 endif()
+# Upstream Lichii's masked-clear correction changes the fragment output
+# interface (color[8]) together with BlitImageHelper's colour-slot pipeline.
+# The pinned host_shaders target still generates the original Eden shader,
+# so compile the canonical Encore fragment into a higher-priority include
+# directory for the PS5-selected BlitImageHelper instead. No second renderer
+# or alternate runtime path: exactly one matching shader is consumed.
+set(EDEN_MASKED_CLEAR_SOURCE
+    "${EDEN_ACTIVE_EDEN_SRC}/video_core/host_shaders/vulkan_color_clear.frag")
+set(EDEN_MASKED_CLEAR_HEADER
+    "${PORT_BUILD_DIR}/include/video_core/host_shaders/vulkan_color_clear_frag_spv.h")
+if(NOT EXISTS "${EDEN_MASKED_CLEAR_SOURCE}")
+    message(FATAL_ERROR "Missing native masked-clear shader matching BlitImageHelper")
+endif()
+find_program(EDEN_MASKED_CLEAR_GLSLANG NAMES glslangValidator REQUIRED)
+add_custom_command(
+    OUTPUT "${EDEN_MASKED_CLEAR_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory
+            "${PORT_BUILD_DIR}/include/video_core/host_shaders"
+    COMMAND "${EDEN_MASKED_CLEAR_GLSLANG}" -V --target-env spirv1.3
+            -DUseUniformBlock=1 --variable-name VULKAN_COLOR_CLEAR_FRAG_SPV
+            -o "${EDEN_MASKED_CLEAR_HEADER}" "${EDEN_MASKED_CLEAR_SOURCE}"
+    DEPENDS "${EDEN_MASKED_CLEAR_SOURCE}"
+    VERBATIM)
+add_custom_target(eden-native-masked-clear-spv DEPENDS "${EDEN_MASKED_CLEAR_HEADER}")
+add_dependencies(video_core eden-native-masked-clear-spv)
+set_property(SOURCE "${PORT_BUILD_DIR}/blit_image.cpp"
+    TARGET_DIRECTORY video_core APPEND PROPERTY OBJECT_DEPENDS
+    "${EDEN_MASKED_CLEAR_HEADER}")
+target_include_directories(video_core BEFORE PRIVATE "${PORT_BUILD_DIR}/include")
+
 # Stage canonical owners at the historical native build paths.  The build
 # directory is generated output; encore-active/eden remains the only source owner.
 file(COPY "${EDEN_ACTIVE_VULKAN}/" DESTINATION "${PORT_BUILD_DIR}")

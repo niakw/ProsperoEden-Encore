@@ -664,7 +664,7 @@ static void VerifyStorageAtomicExchange64Spirv(const std::string& prefix) {
             atomic+=op==spv::Op::OpAtomicExchange;
             stores+=op==spv::Op::OpStore;
             if (op==spv::Op::OpCapability && n==2)
-                int64_atomic_cap|=words[i+1]==static_cast<u32>(spv::Capability::Int64Atomics);
+                int64_atomic_cap|=words[i+1]==static_cast<u32>(spv::CapabilityInt64Atomics);
             i+=n;
         }
         Require(atomic==unsigned(c.int64 && c.atomics && c.alias) &&
@@ -832,13 +832,13 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
     };
     for (bool empty : {false, true}) for (const auto& test : std::array{
             MeshCase{Shader::Stage::Task, 4U, 0U, "-task.spv",
-                     spv::ExecutionMode::LocalSize, spv::BuiltIn::Position},
+                     spv::ExecutionModeLocalSize, spv::BuiltInPosition},
             MeshCase{Shader::Stage::Mesh, 4U, 3U, "-mesh.spv",
-                     spv::ExecutionMode::OutputTrianglesEXT, spv::BuiltIn::PrimitiveTriangleIndicesEXT},
+                     spv::ExecutionModeOutputTrianglesEXT, spv::BuiltInPrimitiveTriangleIndicesEXT},
             MeshCase{Shader::Stage::Mesh, 0U, 1U, "-mesh-points.spv",
-                     spv::ExecutionMode::OutputPoints, spv::BuiltIn::PrimitivePointIndicesEXT},
+                     spv::ExecutionModeOutputPoints, spv::BuiltInPrimitivePointIndicesEXT},
             MeshCase{Shader::Stage::Mesh, 1U, 2U, "-mesh-lines.spv",
-                     spv::ExecutionMode::OutputLinesEXT, spv::BuiltIn::PrimitiveLineIndicesEXT}}) {
+                     spv::ExecutionModeOutputLinesEXT, spv::BuiltInPrimitiveLineIndicesEXT}}) {
         const auto stage = test.stage;
         const bool is_task = stage == Shader::Stage::Task;
         Shader::ObjectPool<Shader::IR::Inst> pool{16};
@@ -946,7 +946,7 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                 const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
                 const u32 n = words[pos] >> 16;
                 if (op == spv::Op::OpVariable && n >= 4 &&
-                    words[pos + 3] == static_cast<u32>(spv::StorageClass::TaskPayloadWorkgroupEXT)) {
+                    words[pos + 3] == static_cast<u32>(spv::StorageClassTaskPayloadWorkgroupEXT)) {
                     payload = words[pos + 2];
                 }
                 if (before_barrier && payload && op == spv::Op::OpAccessChain && n == 5 &&
@@ -959,17 +959,17 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                 }
                 if (before_barrier && count_pointer && op == spv::Op::OpAtomicStore && n == 5 &&
                     words[pos + 1] == count_pointer &&
-                    constant_is(words[pos + 2], static_cast<u32>(spv::Scope::Workgroup)) &&
+                    constant_is(words[pos + 2], static_cast<u32>(spv::ScopeWorkgroup)) &&
                     constant_is(words[pos + 3], 0U) && constant_is(words[pos + 4], 0U)) {
                     Require(!cleared, "duplicate task counter initialization");
                     cleared = true;
                 }
                 if (before_barrier && op == spv::Op::OpControlBarrier) {
-                    const u32 semantics = static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease |
-                                                           spv::MemorySemanticsMask::WorkgroupMemory);
+                    const u32 semantics = static_cast<u32>(spv::MemorySemanticsAcquireReleaseMask |
+                                                           spv::MemorySemanticsWorkgroupMemoryMask);
                     Require(cleared && n == 4 &&
-                            constant_is(words[pos + 1], static_cast<u32>(spv::Scope::Workgroup)) &&
-                            constant_is(words[pos + 2], static_cast<u32>(spv::Scope::Workgroup)) &&
+                            constant_is(words[pos + 1], static_cast<u32>(spv::ScopeWorkgroup)) &&
+                            constant_is(words[pos + 2], static_cast<u32>(spv::ScopeWorkgroup)) &&
                             constant_is(words[pos + 3], semantics),
                             "task counter initialization lacks a workgroup barrier");
                     before_barrier = false;
@@ -1010,17 +1010,17 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                     Require(false, "mesh count has a racy non-atomic initialization");
                 if (op == spv::Op::OpAtomicStore && n == 5 &&
                     words[pos + 1] == count_variable &&
-                    constant_is(words[pos + 2], static_cast<u32>(spv::Scope::Workgroup)) &&
+                    constant_is(words[pos + 2], static_cast<u32>(spv::ScopeWorkgroup)) &&
                     constant_is(words[pos + 3], 0U) && constant_is(words[pos + 4], 0U)) {
                     Require(!cleared, "duplicate mesh counter initialization");
                     cleared = true;
                 }
                 if (op == spv::Op::OpControlBarrier) {
-                    const u32 semantics = static_cast<u32>(spv::MemorySemanticsMask::AcquireRelease |
-                                                           spv::MemorySemanticsMask::WorkgroupMemory);
+                    const u32 semantics = static_cast<u32>(spv::MemorySemanticsAcquireReleaseMask |
+                                                           spv::MemorySemanticsWorkgroupMemoryMask);
                     Require(cleared && n == 4 &&
-                            constant_is(words[pos + 1], static_cast<u32>(spv::Scope::Workgroup)) &&
-                            constant_is(words[pos + 2], static_cast<u32>(spv::Scope::Workgroup)) &&
+                            constant_is(words[pos + 1], static_cast<u32>(spv::ScopeWorkgroup)) &&
+                            constant_is(words[pos + 2], static_cast<u32>(spv::ScopeWorkgroup)) &&
                             constant_is(words[pos + 3], semantics),
                             "mesh counter initialization lacks a workgroup barrier");
                     barrier = true;
@@ -1039,11 +1039,11 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                 if (op == spv::Op::OpExecutionMode && n == 3 &&
                     words[pos + 2] == static_cast<u32>(test.mode)) execution_mode = true;
                 if (op == spv::Op::OpDecorate && n == 4 &&
-                    words[pos + 2] == static_cast<u32>(spv::Decoration::BuiltIn)) {
+                    words[pos + 2] == static_cast<u32>(spv::DecorationBuiltIn)) {
                     const auto builtin = static_cast<spv::BuiltIn>(words[pos + 3]);
-                    if (builtin == spv::BuiltIn::CullPrimitiveEXT) cull_output = words[pos + 1];
+                    if (builtin == spv::BuiltInCullPrimitiveEXT) cull_output = words[pos + 1];
                     if (builtin == test.index_builtin) index_output = words[pos + 1];
-                    if (builtin == spv::BuiltIn::PointSize) point_output = words[pos + 1];
+                    if (builtin == spv::BuiltInPointSize) point_output = words[pos + 1];
                 }
             }
             Require(index_guards == test.indices && cull_output && index_output && execution_mode,
@@ -1610,7 +1610,7 @@ static void VerifyNativeByteAddressedStore(const std::string& prefix) {
         const u32 op = compiled.words[at] & 0xffffU;
         writes += op == static_cast<u32>(spv::Op::OpImageWrite);
         coherent += op == static_cast<u32>(spv::Op::OpDecorate) && n >= 3 &&
-                    compiled.words[at + 2] == static_cast<u32>(spv::Decoration::Coherent);
+                    compiled.words[at + 2] == static_cast<u32>(spv::DecorationCoherent);
         at += n;
     }
     Require(writes == 1 && coherent >= 1, "B32 SUST lost coherent image write");
@@ -2117,14 +2117,14 @@ static void VerifyGatherPtp(const std::string& prefix) {
         if (op == spv::Op::OpImageGather || op == spv::Op::OpImageDrefGather) {
             const size_t kind = op == spv::Op::OpImageDrefGather ? 1 : 0;
             Require(n >= 8, "PTP gather lost its offsets");
-            dynamic_gathers[kind] += words[i+6] == static_cast<u32>(spv::ImageOperandsMask::Offset);
-            constant_gathers[kind] += words[i+6] == static_cast<u32>(spv::ImageOperandsMask::ConstOffsets);
+            dynamic_gathers[kind] += words[i+6] == static_cast<u32>(spv::ImageOperandsOffsetMask);
+            constant_gathers[kind] += words[i+6] == static_cast<u32>(spv::ImageOperandsConstOffsetsMask);
         }
         if (op == spv::Op::OpImageSparseGather || op == spv::Op::OpImageSparseDrefGather) {
             const size_t kind = op == spv::Op::OpImageSparseDrefGather ? 1 : 0;
             Require(n == 6 || n == 8, "sparse gather instruction length mismatch");
             if (n == 8) {
-                Require(words[i+6] == static_cast<u32>(spv::ImageOperandsMask::ConstOffset),
+                Require(words[i+6] == static_cast<u32>(spv::ImageOperandsConstOffsetMask),
                         "sparse gather offset mask mismatch");
                 Require(words[i+7] != 0, "sparse gather offset definition missing");
                 ++sparse_masked[kind];
@@ -4079,7 +4079,7 @@ static void VerifyGlobalPointerLoadBoundary() {
             const auto hi=ir.GetCbuf(ir.Imm32(0),ir.Imm32(0x104));
             const auto ptr=ir.PackUint2x32(ir.CompositeConstruct(lo,hi));
             const auto loaded=ir.LoadGlobal32(ptr,false);
-            const auto next_lo=addend ? ir.IAdd(loaded,ir.Imm32(4)) : loaded;
+            const IR::U32 next_lo=addend ? IR::U32{ir.IAdd(loaded,ir.Imm32(4))} : loaded;
             const auto next=ir.PackUint2x32(ir.CompositeConstruct(next_lo,ir.Imm32(0)));
             ir.WriteGlobal32(next,ir.Imm32(7));
             HostTranslateInfo host{};
@@ -4196,7 +4196,7 @@ static void VerifyNativeCoherentLoads() {
         const auto ptr = ir.PackUint2x32(ir.CompositeConstruct(lo,hi));
         const auto load = ir.LoadGlobal32(ptr,coherent);
         ir.Barrier();
-        ir.WriteGlobal32(ir.IAdd(ptr,ir.Imm64(4)),load);
+        ir.WriteGlobal32(ir.IAdd(ptr,ir.Imm64(u64{4})),load);
         HostTranslateInfo host{};
         host.min_ssbo_alignment = 64;
         Optimization::GlobalMemoryToStorageBufferPass(program,host);
@@ -4236,7 +4236,7 @@ static void VerifyNativeCoherentLoads() {
             Require(n && n<=words.size()-i,"malformed coherent LDG module");
             const auto op=static_cast<spv::Op>(words[i]&0xffffU);
             if (op==spv::Op::OpMemberDecorate && n>=4)
-                decorated |= words[i+3]==static_cast<u32>(spv::Decoration::Coherent);
+                decorated |= words[i+3]==static_cast<u32>(spv::DecorationCoherent);
             if (op==spv::Op::OpConstant && n==4)
                 constants.emplace_back(words[i+2],words[i+3]);
             if (op==spv::Op::OpControlBarrier && n==4)
@@ -4246,7 +4246,7 @@ static void VerifyNativeCoherentLoads() {
         const auto semantic=std::find_if(constants.begin(),constants.end(),
             [semantics_id](const auto& c){return c.first==semantics_id;});
         Require(semantics_id!=0 && semantic!=constants.end(),"control barrier semantics missing");
-        const auto uniform=static_cast<u32>(spv::MemorySemanticsMask::UniformMemory);
+        const auto uniform=static_cast<u32>(spv::MemorySemanticsUniformMemoryMask);
         Require(decorated==coherent && bool(semantic->second & uniform)==coherent,
                 "SPIR-V SSBO/barrier coherence differs from guest load");
     }
@@ -4257,7 +4257,7 @@ static void VerifyNativeCoherentLoads() {
     program.stage=Stage::Compute;
     program.post_order_blocks.push_back(&block);
     IR::IREmitter ir{block};
-    static_cast<void>(ir.LoadGlobal32(ir.Imm64(0x1000),true));
+    static_cast<void>(ir.LoadGlobal32(ir.Imm64(u64{0x1000}),true));
     SyntheticSource env{Stage::Compute};
     Optimization::CollectShaderInfoPass(env,program);
     Require(program.info.requires_coherent_global_memory && program.info.uses_global_memory,

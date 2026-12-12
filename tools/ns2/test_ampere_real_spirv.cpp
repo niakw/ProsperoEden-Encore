@@ -2963,15 +2963,33 @@ static void VerifyWideCbufTextureHandleLanes() {
             Optimization::TexturePass(env, program, host);
             const auto check = [&](const IR::Inst* inst, u32 expected_offset) {
                 const auto idx = inst->Flags<IR::TextureInstInfo>().descriptor_index.Value();
-                if (idx >= program.info.texture_descriptors.size() ||
-                    !inst->Arg(0).IsEmpty()) return false;
+                if (idx >= program.info.texture_descriptors.size()) return false;
                 const auto& d = program.info.texture_descriptors[idx];
-                return d.cbuf_index == 1 && d.cbuf_offset == expected_offset &&
+                // Dynamic arrays MUST keep the shader-side element selector.
+                // Only a single static descriptor discards Arg(0).
+                const bool keeps_index = !inst->Arg(0).IsEmpty();
+                return keeps_index == dynamic &&
+                       d.cbuf_index == 1 && d.cbuf_offset == expected_offset &&
                        d.count == (dynamic ? 2U : 1U);
             };
-            Require(program.info.texture_descriptors.size() == 2 &&
-                    check(a, 240U) && check(b, 244U),
-                    "wide CBUF high lane lost bank/word or clipped the final valid pair");
+            const bool valid = program.info.texture_descriptors.size() == 2 &&
+                               check(a, 240U) && check(b, 244U);
+            if (!valid) {
+                std::fprintf(stderr,
+                    "REAL_WIDE_CBUF_CASE native=%u dynamic=%u count=%zu aidx=%u bidx=%u a_arg0=%u b_arg0=%u\n",
+                    unsigned(native), unsigned(dynamic), program.info.texture_descriptors.size(),
+                    a->Flags<IR::TextureInstInfo>().descriptor_index.Value(),
+                    b->Flags<IR::TextureInstInfo>().descriptor_index.Value(),
+                    unsigned(!a->Arg(0).IsEmpty()), unsigned(!b->Arg(0).IsEmpty()));
+                for (const auto& descriptor : program.info.texture_descriptors) {
+                    std::fprintf(stderr,
+                        "REAL_WIDE_CBUF_DESC bank=%u offset=%u count=%u shift=%u\n",
+                        descriptor.cbuf_index, descriptor.cbuf_offset,
+                        descriptor.count, descriptor.size_shift);
+                }
+            }
+            Require(valid,
+                    "wide CBUF high lane lost bank/word, dynamic selector or final valid pair");
         }
     }
     std::puts("REAL_WIDE_CBUF_TEXTURE_HANDLE_PASS NS1_NS2=1 static=2 dynamic=2 full_pair_extent=1");

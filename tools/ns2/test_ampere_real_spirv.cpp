@@ -4129,6 +4129,90 @@ static void VerifyCyclicZeroMaskHandleRecovery() {
     std::puts("REAL_CYCLIC_ZERO_MASK_HANDLE_PASS NS1_NS2=1 zero_recovered=2 nonzero_refused=4");
 }
 
+// A syntactically constrained initial handle is a fixed point of a matching
+// AND/OR update across a Phi loop. Do not select the initial CBUF when a
+// backedge can change bits: that would silently misbind later iterations.
+static void VerifyIdempotentMaskedHandleLoops() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    struct Case { Opcode opcode; u32 seed_mask, back_mask; bool invariant; };
+    const std::array cases{
+        Case{Opcode::BitwiseAnd32, 0xf0U, 0xf0U, true},
+        Case{Opcode::BitwiseAnd32, 0x30U, 0xf0U, true},
+        Case{Opcode::BitwiseAnd32, 0xffU, 0xf0U, false},
+        Case{Opcode::BitwiseOr32,  0x10U, 0x10U, true},
+        Case{Opcode::BitwiseOr32,  0x30U, 0x10U, true},
+        Case{Opcode::BitwiseOr32,  0x08U, 0x10U, false},
+    };
+    for (bool native : {false,true}) {
+        for (const auto& test : cases) {
+            ObjectPool<IR::Inst> pool{96};
+            IR::Block entry{pool}, body{pool};
+            IR::Program program{};
+            program.stage=Stage::Fragment;
+            program.blocks.push_back(&entry);
+            program.blocks.push_back(&body);
+            program.post_order_blocks.push_back(&body);
+            program.post_order_blocks.push_back(&entry);
+            entry.AddBranch(&body);
+            entry.AppendNewInst(Opcode::GetCbufU32,{Value{0U},Value{64U}});
+            const Value raw{&entry.back()};
+            entry.AppendNewInst(test.opcode,{raw,Value{test.seed_mask}});
+            const Value seed{&entry.back()};
+            body.AddBranch(&body);
+            body.AppendNewInst(Opcode::Phi,{});
+            auto& phi=body.back();
+            phi.SetFlags(IR::Type::U32);
+            phi.AddPhiOperand(&entry,seed);
+            body.AppendNewInst(test.opcode,{Value{&phi},Value{test.back_mask}});
+            phi.AddPhiOperand(&body,Value{&body.back()});
+            body.AppendNewInst(Opcode::CompositeConstructF32x2,
+                               {Value{0.5f},Value{0.5f}});
+            const Value coords{&body.back()};
+            body.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                               {Value{&phi},coords,Value{},Value{}});
+            auto* sample=&body.back();
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(TextureType::Color2D);
+            sample->SetFlags(flags);
+            SyntheticSource env{Stage::Fragment,native};
+            env.texture_type=TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images=32;
+            host.max_descriptor_set_sampled_images=32;
+            host.max_per_stage_descriptor_samplers=32;
+            host.max_descriptor_set_samplers=32;
+            host.max_per_stage_resources=32;
+            bool rejected{};
+            try { Optimization::TexturePass(env,program,host); }
+            catch(const std::exception& e) {
+                rejected=std::string(e.what()).find(
+                    "Cyclic bindless handle expression")!=std::string::npos;
+            }
+            Require(env.track_depth==0,"idempotent Phi tracking scope leaked");
+            for (const auto& key : env.track_cache)
+                Require(key.second.has_value(),"idempotent Phi active marker leaked");
+            if(test.invariant) {
+                Require(!rejected && program.info.texture_descriptors.size()==1 &&
+                        sample->Arg(0).IsEmpty(),
+                        "provable masked Phi fixed point was not reflected");
+                const auto& d=program.info.texture_descriptors[0];
+                Require(d.cbuf_index==0 && d.cbuf_offset==64 && d.count==1 &&
+                        d.primary_mask == (test.opcode==Opcode::BitwiseAnd32
+                                           ? test.seed_mask : ~u32{0}) &&
+                        d.literal_bits == (test.opcode==Opcode::BitwiseOr32
+                                           ? test.seed_mask : 0U),
+                        "idempotent Phi lost initial CBUF mask or forced-one bits");
+            } else {
+                Require(rejected && program.info.texture_descriptors.empty(),
+                        "value-changing masked Phi incorrectly inherited the initial handle");
+            }
+        }
+    }
+    std::puts("REAL_IDEMPOTENT_MASKED_PHI_PASS NS1_NS2=1 invariant=8 reject=4");
+}
+
 static void VerifyVectorAndLiteralTextureHandles() {
     using namespace Shader;
     using IR::Opcode;
@@ -4642,6 +4726,7 @@ int main(int argc,char** argv) {
     VerifyVectorAndLiteralTextureHandles();
     VerifyBoundedHandleTracking();
     VerifyCyclicZeroMaskHandleRecovery();
+    VerifyIdempotentMaskedHandleLoops();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);

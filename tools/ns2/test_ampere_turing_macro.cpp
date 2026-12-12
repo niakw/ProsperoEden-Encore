@@ -133,10 +133,18 @@ int main(){
     // The actual guest upload protocol writes 3 consecutive 32-bit words
     // for each native 96-bit instruction. Each channel owns its macro DRAM.
     Tegra::NativeAmpereMacroState state;
-    // Turing code RAM now supports entry points beyond 0x1000. Keep
-    // the upper-bound rejection, and actually execute a high-bank upload.
+    // Turing code RAM supports entry points beyond 0x1000. An upload
+    // pointer outside the 0x8000-word bank must saturate, ignore code
+    // words and never overflow/wrap back into a valid entry (Lichii).
+    // Only the entry-position bind, which executes code, is rejected.
     assert(state.SetCodePointer(0x1010));
-    assert(!state.SetCodePointer(Tegra::NativeAmpereMacroState::MaxCodeWords / 3));
+    const auto uploaded_before_invalid = state.UploadedWords();
+    for (W pointer : {W(Tegra::NativeAmpereMacroState::MaxCodeWords / 3),
+                      W(0x2aab), W(0x55555556)}) {
+        assert(state.SetCodePointer(pointer));
+        assert(state.PushCode(0xdeadbeef));
+    }
+    assert(state.UploadedWords() == uploaded_before_invalid);
     assert(state.SetCodePointer(0));
     for (auto w : code) assert(state.PushCode(w));
     assert(!state.SetPositionPointer(0x80));

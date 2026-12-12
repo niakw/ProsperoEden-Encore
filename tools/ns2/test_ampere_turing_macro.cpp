@@ -139,7 +139,19 @@ int main(){
     // Only the entry-position bind, which executes code, is rejected.
     assert(state.SetCodePointer(0x1010));
     const auto uploaded_before_invalid = state.UploadedWords();
-    for (W pointer : {W(Tegra::NativeAmpereMacroState::MaxCodeWords / 3),
+    // Exactly floor(0x8000/3) points at the final two writable code
+    // words. The third write must be ignored, not wrap into RAM[0].
+    auto edge_bank = std::make_shared<Tegra::NativeAmpereMacroState::CodeBank>();
+    Tegra::NativeAmpereMacroState edge{nullptr, edge_bank};
+    assert(edge.SetCodePointer(Tegra::NativeAmpereMacroState::MaxCodeWords / 3));
+    assert(edge.PushCode(0x1234abcd));
+    assert(edge.PushCode(0x5678ef90));
+    assert(edge.PushCode(0xdeadbeef));
+    assert(edge.UploadedWords() == Tegra::NativeAmpereMacroState::MaxCodeWords);
+    assert(edge_bank->code[Tegra::NativeAmpereMacroState::MaxCodeWords - 2] == 0x1234abcd);
+    assert(edge_bank->code[Tegra::NativeAmpereMacroState::MaxCodeWords - 1] == 0x5678ef90);
+    assert(edge_bank->code[0] == 0);
+    for (W pointer : {W(Tegra::NativeAmpereMacroState::MaxCodeWords / 3 + 1),
                       W(0x2aab), W(0x55555556)}) {
         assert(state.SetCodePointer(pointer));
         assert(state.PushCode(0xdeadbeef));

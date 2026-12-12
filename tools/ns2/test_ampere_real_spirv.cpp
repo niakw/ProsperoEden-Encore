@@ -930,6 +930,33 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
             pos += count;
         }
         Require(found == 1, "native Task/Mesh terminal/output opcode missing");
+        // Restrict task-counter checks to the actual SPIR-V entry function.
+        // Earlier module helper functions may contain their own control
+        // barriers. A barrier there cannot order a guest Task/Mesh counter.
+        u32 entry_function{};
+        for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
+            if (static_cast<spv::Op>(words[pos] & 0xffffU) == spv::Op::OpEntryPoint) {
+                Require(!entry_function && (words[pos] >> 16) >= 4,
+                        "real Task/Mesh module contains multiple or malformed entry points");
+                entry_function = words[pos + 2];
+            }
+        }
+        Require(entry_function != 0, "real Task/Mesh module has no entry point");
+        std::vector<bool> entry_instruction(words.size(), false);
+        bool in_entry{}, found_entry{};
+        for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
+            const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
+            if (op == spv::Op::OpFunction) {
+                Require((words[pos] >> 16) == 5,
+                        "malformed SPIR-V OpFunction in Task/Mesh module");
+                in_entry = words[pos + 2] == entry_function;
+                found_entry |= in_entry;
+            }
+            entry_instruction[pos] = in_entry;
+            if (op == spv::Op::OpFunctionEnd) in_entry = false;
+        }
+        Require(found_entry, "Task/Mesh entry function not present in module");
+
         const auto constant_is = [&](u32 id, u32 value) {
             for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
                 if (static_cast<spv::Op>(words[pos] & 0xffffU) == spv::Op::OpConstant &&
@@ -950,6 +977,9 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                     words[pos + 3] == static_cast<u32>(spv::StorageClassTaskPayloadWorkgroupEXT)) {
                     payload = words[pos + 2];
                 }
+                // Validate only instructions on the authenticated entry
+                // function, never a barrier in another helper function.
+                if (!entry_instruction[pos]) continue;
                 if (before_barrier && payload && op == spv::Op::OpAccessChain && n == 5 &&
                     words[pos + 3] == payload && constant_is(words[pos + 4], 1U)) {
                     count_pointer = words[pos + 2];
@@ -1022,6 +1052,7 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
             for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
                 const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
                 const u32 n = words[pos] >> 16;
+                if (!entry_instruction[pos]) continue;
                 if (op == spv::Op::OpExtInst && n == 7 &&
                     words[pos + 2] == words[terminal + 2] &&
                     words[pos + 4] == GLSLstd450UMin) count_load = words[pos + 5];
@@ -1029,6 +1060,7 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
             for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
                 const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
                 const u32 n = words[pos] >> 16;
+                if (!entry_instruction[pos]) continue;
                 if (count_load && op == spv::Op::OpLoad && n >= 4 &&
                     words[pos + 2] == count_load) count_variable = words[pos + 3];
             }
@@ -1037,6 +1069,7 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
             for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
                 const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
                 const u32 n = words[pos] >> 16;
+                if (!entry_instruction[pos]) continue;
                 if (op == spv::Op::OpStore && n >= 3 && words[pos + 1] == count_variable)
                     Require(false, "mesh count has a racy non-atomic initialization");
                 if (op == spv::Op::OpAtomicStore && n == 5 &&

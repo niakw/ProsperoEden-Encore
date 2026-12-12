@@ -127,6 +127,14 @@ struct MemoryManager {
 struct ComputeEngine {
     struct Regs{std::array<u32,0x1000> reg_array{};}regs;
     u64 epoch{};
+    // Only the external Kepler upload metadata is modeled here. The real
+    // exec_upload and bounded history run in the separate C++ owner witness.
+    std::vector<u32> pending_upload_metadata{};
+    unsigned native_upload_retirements{};
+    void RetireNativeUploads() noexcept {
+        pending_upload_metadata.clear();
+        ++native_upload_retirements;
+    }
 };
 struct Payload{ComputeEngine kepler_compute;};
 namespace Tegra::Control {
@@ -446,6 +454,7 @@ int main(){
     producer.active_puller=&qmd_puller;
     consumer.active_puller=&wait_puller;
     producer.channel_state.payload->kepler_compute.regs.reg_array[0xad]=0x20;
+    producer.channel_state.payload->kepler_compute.pending_upload_metadata={1,2,3};
     wait_puller.regs.reg_array[0x17]=0x4000;
     wait_puller.regs.reg_array[0x18]=0;
     wait_puller.regs.reg_array[0x19]=17;
@@ -455,8 +464,13 @@ int main(){
     try{qmd_puller.ProcessNativeComputeQmd(producer,0xb0,3,0);}
     catch(const std::runtime_error&){rejected=true;}
     assert(rejected && gpu.dispatches==0 && memory.writes==0 && Eden::fatal && faults==1);
+    // The QMD3 owner must retire accumulated upload metadata even when
+    // later admission rejects an invalid release. Never fake a GPU fence.
+    assert(producer.channel_state.payload->kepler_compute.pending_upload_metadata.empty());
+    assert(producer.channel_state.payload->kepler_compute.native_upload_retirements==1);
     Eden::fatal={};
     memory.release_mapped=true;
+    producer.channel_state.payload->kepler_compute.pending_upload_metadata={4,5};
     // Real DmaPusher::DispatchCalls and Step own both GPFIFO prefetch
     // queues. Only the method-word decoder is a host adapter.
     CommandList launch;
@@ -466,6 +480,8 @@ int main(){
     assert(producer.dma_pushbuffer.empty() && producer.system.gpu.ends==1 &&
            gpu.dispatches==1 && gpu.fences==1 &&
            memory.guest==0 && memory.writes==0);
+    assert(producer.channel_state.payload->kepler_compute.pending_upload_metadata.empty());
+    assert(producer.channel_state.payload->kepler_compute.native_upload_retirements==2);
     CommandList acquire;
     acquire.prefetch_command_list.push_back({2,0});
     consumer.dma_pushbuffer.push(std::move(acquire));

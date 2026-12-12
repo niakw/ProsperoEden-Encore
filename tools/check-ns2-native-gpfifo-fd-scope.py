@@ -238,8 +238,9 @@ if errors:
     print("NS2 NVDRV per-FD ABI isolation: FAILED: " + "; ".join(errors), file=sys.stderr)
     raise SystemExit(1)
 # The same host gate also executes the actual shipping native MME header.
-# This is a bounded regression for valid >0x1000 code entries (Lichii NX2)
-# and rejects invalid/overflowed entry points without a PS5 build.
+# This is a bounded regression for valid >0x1000 code entries (Lichii NX2).
+# Saturated/overflowed upload pointers must be hardware no-ops; an out-of-RAM
+# entry PC is rejected only at execution, before emitting any guest methods.
 compiler = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
 if compiler is None:
     raise SystemExit("No C++20 compiler for native Turing MME RAM qualification")
@@ -276,8 +277,30 @@ int main() {
         [](Word) -> Word { return 0; },
         [](Word, Word) -> bool { return false; });
     if (!result.success || result.pc != entry + 1 || result.consumed != 0) return 4;
-    if (mme.SetCodePointer(0x2aab) || mme.SetCodePointer(0xffffffffU)) return 5;
-    if (mme.BindPosition(0x2aab) || mme.SetPositionPointer(0x80)) return 6;
+    const auto uploaded = mme.UploadedWords();
+    if (!mme.SetCodePointer(0x2aab) || !mme.PushCode(0xdeadbeef) ||
+        !mme.SetCodePointer(0xffffffffU) || !mme.PushCode(0xaabbccdd) ||
+        mme.UploadedWords() != uploaded) return 5;
+    // The guest may upload an unused invalid entry, but it may not run it.
+    if (!mme.SetPositionPointer(1) || !mme.BindPosition(0x2aab))
+        return 6;
+    const auto invalid = mme.Execute(
+        0xe02, std::span<const Word>{},
+        [](Word) -> Word { return 0; },
+        [](Word, Word) -> bool { return false; });
+    if (invalid.success || invalid.error != "instruction outside uploaded RAM")
+        return 7;
+    // An out-of-table bind must be ignored, not fatal, and the original
+    // valid entry and code remain executable after the invalid uploads.
+    if (!mme.SetPositionPointer(0x80) || !mme.BindPosition(0x12345678))
+        return 8;
+    const auto recovered = mme.Execute(
+        0xe00, std::span<const Word>{},
+        [](Word) -> Word { return 0; },
+        [](Word, Word) -> bool { return false; });
+    if (!recovered.success || recovered.pc != entry + 1 ||
+        recovered.consumed != 0 || mme.UploadedWords() != uploaded)
+        return 9;
     return 0;
 }
 """

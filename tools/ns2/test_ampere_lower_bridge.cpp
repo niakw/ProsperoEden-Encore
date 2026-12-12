@@ -69,6 +69,41 @@ int main() {
           "real ISA preflight admits and validates native 0xC08 uniform FSEL");
     std::puts("AMPERE_UNIFORM_FSEL_PASS reviewed=1 lowering=1");
 
+    // Lichii's F2I.U16.F16.TRUNC.NTZ (Metroid Prime 4 NS2)
+    // is distinct from the F32-to-U16 form. Exercise the real ISA
+    // ingress and the emitted Maxwell F16 extraction + U16 conversion.
+    for (const bool high : {false, true}) {
+        const Instruction f2i{{0x001f7305U, 0x00000017U | (u32{high} << 28),
+                               0x0010e800U, 0x000fe200U}};
+        const auto lowered=LowerToMaxwell(std::array{f2i,shader_exit});
+        check(bool(lowered) && lowered.source_size==2*sizeof(Instruction),
+              "F2I.U16.F16.TRUNC.NTZ lowers both H0 and H1 modes");
+        const auto extract=std::find_if(lowered.instructions.begin(),lowered.instructions.end(),
+            [](u64 word) { return (word>>48)==0x5ca8U; });
+        check(extract!=lowered.instructions.end() &&
+              (((*extract>>20)&255U)==23U) &&
+              (((*extract>>41)&1U)==static_cast<u64>(high)),
+              "F2I.F16 extracts the selected H0/H1 source, not a stale F32");
+        const auto conversion=std::find_if(lowered.instructions.begin(),lowered.instructions.end(),
+            [](u64 word) { return (word>>48)==0x5cb0U; });
+        check(conversion!=lowered.instructions.end() &&
+              (((*conversion>>8)&3U)==1U) &&
+              (((*conversion>>12)&1U)==0U),
+              "F2I.F16 emits an unsigned 16-bit Maxwell conversion");
+        code.clear();
+        Emit(code,f2i.words[0],f2i.words[1],f2i.words[2],f2i.words[3]);
+        Emit(code,shader_exit.words[0],shader_exit.words[1],
+             shader_exit.words[2],shader_exit.words[3]);
+        const auto reviewed=LowerReviewedToMaxwell(code);
+        check(reviewed.Ready() && reviewed.consumed_native_bytes==code.size(),
+              "F2I.U16.F16 passes actual reviewed ISA ingress");
+        Instruction invalid=f2i;
+        invalid.words[1]|=0x08000000U; // Not a legal H0/H1 selector.
+        check(!LowerToMaxwell(std::array{invalid,shader_exit}),
+              "F2I.F16 rejects unrelated source modifiers");
+    }
+    std::puts("AMPERE_F2I_F16_U16_PASS h0=1 h1=1 ingress=1 invalid=1");
+
     code.resize(1);
     check(LowerReviewedToMaxwell(code).status == LowerBridgeStatus::InvalidInput,
           "partial native instruction rejected before parsing");

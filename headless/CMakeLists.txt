@@ -2714,6 +2714,28 @@ if(EDEN_PS5_OPENGL)
     list(REMOVE_ITEM video_sources dma_pusher.cpp engines/puller.cpp)
     list(APPEND video_sources "${EDEN_MAINTAINED_GPU_DMA}" "${EDEN_MAINTAINED_GPU_PULLER}")
 endif()
+# Native/host KeplerCompute must use one maintained source and its matching
+# header. The pinned owner never retires upload bookkeeping on C7C0 QMD3;
+# linking only the maintained Puller would leave that history growing.
+set(EDEN_MAINTAINED_KEPLER_ROOT
+    "${PORT_ROOT}/vendor/encore-active/eden/src/video_core/engines")
+set(EDEN_MAINTAINED_KEPLER_CPP "${EDEN_MAINTAINED_KEPLER_ROOT}/kepler_compute.cpp")
+set(EDEN_MAINTAINED_KEPLER_HEADER "${EDEN_MAINTAINED_KEPLER_ROOT}/kepler_compute.h")
+if(NOT EXISTS "${EDEN_MAINTAINED_KEPLER_CPP}" OR
+   NOT EXISTS "${EDEN_MAINTAINED_KEPLER_HEADER}")
+    message(FATAL_ERROR "Missing maintained KeplerCompute source/header pair")
+endif()
+list(FIND video_sources "engines/kepler_compute.cpp" eden_original_kepler)
+if(eden_original_kepler EQUAL -1)
+    message(FATAL_ERROR "Pinned KeplerCompute source moved; requalify owner")
+endif()
+list(REMOVE_ITEM video_sources "engines/kepler_compute.cpp")
+list(APPEND video_sources "${EDEN_MAINTAINED_KEPLER_CPP}")
+set(EDEN_MAINTAINED_KEPLER_INCLUDE "${PORT_BUILD_DIR}/kepler-include")
+file(MAKE_DIRECTORY "${EDEN_MAINTAINED_KEPLER_INCLUDE}/video_core/engines")
+configure_file("${EDEN_MAINTAINED_KEPLER_HEADER}"
+    "${EDEN_MAINTAINED_KEPLER_INCLUDE}/video_core/engines/kepler_compute.h" COPYONLY)
+target_include_directories(video_core BEFORE PRIVATE "${EDEN_MAINTAINED_KEPLER_INCLUDE}")
 set(EDEN_G21_GPU_ROOT "${PORT_ROOT}/vendor/encore-active/eden/src/video_core")
 if(EDEN_PS5_OPENGL)
     if(PS5_NATIVE)

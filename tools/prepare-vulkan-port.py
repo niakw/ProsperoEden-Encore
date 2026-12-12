@@ -4029,7 +4029,7 @@ apply_reviewed_delta("vk_pipeline_cache_cost.cpp",
 # Modify only the generated PS5 header and maintained source, not the input pin.
 apply_reviewed_delta("include/video_core/renderer_vulkan/vk_pipeline_cache.h",
     "    ::Common::unordered_map<GraphicsPipelineCacheKey, GraphicsRetryState> failed_graphics_retries;\n#endif\n\n    ShaderPools main_pools;",
-    "    ::Common::unordered_map<GraphicsPipelineCacheKey, GraphicsRetryState> failed_graphics_retries;\n    // Independently bounded recovery for failed compute translations.\n    struct ComputeRetryState {\n        std::chrono::steady_clock::time_point eligible_at{};\n        bool attempted{};\n    };\n    ::Common::unordered_map<ComputePipelineCacheKey, ComputeRetryState> failed_compute_retries;\n#endif\n\n    ShaderPools main_pools;",
+    "    ::Common::unordered_map<GraphicsPipelineCacheKey, GraphicsRetryState> failed_graphics_retries;\n    // Independently bounded recovery for failed compute translations.\n    struct ComputeRetryState {\n        std::chrono::steady_clock::time_point eligible_at{};\n        bool attempted{};\n    };\n    ::Common::unordered_map<ComputePipelineCacheKey, ComputeRetryState> failed_compute_retries;\n    // Detailed-only failure receipt cap belongs to this game pipeline-cache\n    // generation. A process-global cap masked later FC27 failures and all\n    // subsequent titles. Graphics and Compute share this bounded budget.\n    std::atomic<unsigned> shader_error_receipts{};\n#endif\n\n    ShaderPools main_pools;",
     "F07 bounded failed compute shader retry state")
 apply_reviewed_delta("vk_pipeline_cache_cost.cpp",
     "    const auto [pair, is_new]{compute_cache.try_emplace(key)};\n    auto& pipeline{pair->second};\n    if (is_new) {\n        pipeline = CreateComputePipeline(key, shader);\n    }\n    if (::Eden::DevVulkan::trace_pipelines && pipeline) {",
@@ -5723,12 +5723,14 @@ apply_reviewed_delta(
 // Keep the OPTIONAL graphics optimizer''',
     r'''    }
 };
-void ReportNativeShaderException(const char* kind, u64 key,
+void ReportNativeShaderException(std::atomic<unsigned>& reported, const char* kind, u64 key,
                                  const std::exception& exception) noexcept {
     if (!::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed))
         return;
-    static std::atomic<unsigned> reported{0};
-    if (reported.fetch_add(1, std::memory_order_relaxed) >= 24) return;
+    // This cache lifetime owns its own bounded report budget. FC27 had 55
+    // distinct failed graphics first uses; 24 process-global receipts were
+    // insufficient even for one run and concealed the remaining causes.
+    if (reported.fetch_add(1, std::memory_order_relaxed) >= 128) return;
     char reason[161]{};
     const char* message = exception.what();
     for (std::size_t i = 0; i < sizeof(reason) - 1 && message && message[i]; ++i) {
@@ -5808,7 +5810,7 @@ apply_reviewed_delta(
     if (::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed) &&
         !Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()
              .CaptureGraphicsTicket(maxwell3d))
-        ReportNativeShaderException("graphics", key.Hash(), exception);
+        ReportNativeShaderException(shader_error_receipts, "graphics", key.Hash(), exception);
     // Failed first-use shaders can be retried.''',
     "F07 authenticated NS1 shader failure reason capture")
 apply_reviewed_delta(
@@ -5820,7 +5822,7 @@ apply_reviewed_delta(
     r'''} catch (const Shader::Exception& exception) {
 #ifdef PS5_NATIVE
     if (::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed))
-        ReportNativeShaderException("compute", key.Hash(), exception);
+        ReportNativeShaderException(shader_error_receipts, "compute", key.Hash(), exception);
 #endif
     LOG_ERROR(Render_Vulkan, "{}", exception.what());
     return nullptr;

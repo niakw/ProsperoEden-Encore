@@ -12,6 +12,7 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 perf = (root / "headless/performance.h").read_text()
 pipeline = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp").read_text()
+header = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.h").read_text()
 gen = (root / "tools/prepare-vulkan-port.py").read_text()
 analyzer = (root / "tools/analyze-ps5-cold-shader-misses.py").read_text()
 # GPU-23: a native Vulkan integer color attachment must receive a signed
@@ -58,14 +59,18 @@ assert real_trace in gen
 # reporter and its detailed-only callsites; a source-only PASS is insufficient
 # if the generator silently drops the callable.
 assert real_reject in gen
+assert 'std::atomic<unsigned> shader_error_receipts{};' in gen
+assert 'std::atomic<unsigned> shader_error_receipts{};' in header
+assert 'if (reported.fetch_add(1, std::memory_order_relaxed) >= 128) return;' in gen
+assert 'static std::atomic<unsigned> reported{0};' not in gen
 assert "if (::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed) &&" in gen
 assert "CaptureGraphicsTicket(maxwell3d)" in gen
-assert 'ReportNativeShaderException("graphics", key.Hash(), exception);' in gen
-assert 'ReportNativeShaderException("compute", key.Hash(), exception);' in gen
+assert 'ReportNativeShaderException(shader_error_receipts, "graphics", key.Hash(), exception);' in gen
+assert 'ReportNativeShaderException(shader_error_receipts, "compute", key.Hash(), exception);' in gen
 assert "if (::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed) &&" in pipeline
 assert "CaptureGraphicsTicket(maxwell3d)" in pipeline
-assert 'ReportNativeShaderException("graphics", key.Hash(), exception);' in pipeline
-assert 'ReportNativeShaderException("compute", key.Hash(), exception);' in pipeline
+assert 'ReportNativeShaderException(shader_error_receipts, "graphics", key.Hash(), exception);' in pipeline
+assert 'ReportNativeShaderException(shader_error_receipts, "compute", key.Hash(), exception);' in pipeline
 assert "shader_miss_stage_active" in real_trace
 assert "if (!enabled) return;" in real_trace
 assert "std::chrono::steady_clock::now()" in real_trace

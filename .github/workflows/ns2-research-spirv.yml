@@ -2,6 +2,15 @@ name: NS2 real SPIR-V emitter (research)
 
 on:
   workflow_dispatch:
+  # Exercise the maintained shader compiler when its real IR regression test
+  # or native vendor owner changes; this is a host-only gate, never a PS5 build.
+  push:
+    branches: [main]
+    paths:
+      - 'vendor'
+      - 'tools/ns2/test_ampere_real_spirv.cpp'
+      - 'tools/check-ns2-spirv-host.py'
+      - '.github/workflows/ns2-research-spirv.yml'
 permissions:
   contents: read
 

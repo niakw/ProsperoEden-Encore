@@ -4053,6 +4053,82 @@ static void VerifyBoundedHandleTracking() {
     std::puts("REAL_BOUNDED_HANDLE_TRACKING_PASS NS1_NS2=1");
 }
 
+// Source-backed regression for the cyclic-tracker exception contract.
+// A loop-carried handle may be impossible to reflect, yet (handle & 0)
+// is mathematically zero. Nonzero masks must continue to fail closed.
+static void VerifyCyclicZeroMaskHandleRecovery() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false, true}) {
+        for (u32 mask : {0U, 0xffU, ~u32{0}}) {
+            ObjectPool<IR::Inst> pool{96};
+            IR::Block entry{pool}, loop{pool};
+            IR::Program program{};
+            program.stage = Stage::Fragment;
+            program.blocks.push_back(&entry);
+            program.blocks.push_back(&loop);
+            program.post_order_blocks.push_back(&loop);
+            program.post_order_blocks.push_back(&entry);
+            entry.AddBranch(&loop);
+            entry.AppendNewInst(Opcode::GetCbufU32, {Value{0U}, Value{64U}});
+            const Value seed{&entry.back()};
+            loop.AddBranch(&loop);
+            loop.AppendNewInst(Opcode::Phi, {});
+            auto& phi = loop.back();
+            phi.SetFlags(IR::Type::U32);
+            phi.AddPhiOperand(&entry, seed);
+            loop.AppendNewInst(Opcode::BitwiseOr32, {Value{&phi}, Value{1U}});
+            const Value backedge{&loop.back()};
+            phi.AddPhiOperand(&loop, backedge);
+            loop.AppendNewInst(Opcode::BitwiseAnd32, {backedge, Value{mask}});
+            const Value handle{&loop.back()};
+            loop.AppendNewInst(Opcode::CompositeConstructF32x2,
+                               {Value{0.5f}, Value{0.5f}});
+            const Value coords{&loop.back()};
+            loop.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                               {handle, coords, Value{}, Value{}});
+            auto* sample = &loop.back();
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(TextureType::Color2D);
+            sample->SetFlags(flags);
+            SyntheticSource env{Stage::Fragment, native};
+            env.texture_type = TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images = 32;
+            host.max_descriptor_set_sampled_images = 32;
+            host.max_per_stage_descriptor_samplers = 32;
+            host.max_descriptor_set_samplers = 32;
+            host.max_per_stage_resources = 32;
+            bool rejected{};
+            try {
+                Optimization::TexturePass(env, program, host);
+            } catch (const std::exception& e) {
+                rejected = std::string(e.what()).find(
+                    "Cyclic bindless handle expression is not implemented") != std::string::npos;
+            }
+            Require(env.track_depth == 0, "cyclic AND tracking scope leaked");
+            for (const auto& entry : env.track_cache) {
+                Require(entry.second.has_value(),
+                        "cyclic AND tracking left an active cache marker");
+            }
+            if (mask == 0) {
+                Require(!rejected && program.info.texture_descriptors.size() == 1,
+                        "zero-masked cyclic handle was still rejected by TexturePass");
+                const auto& d = program.info.texture_descriptors[0];
+                Require(d.cbuf_index == IMMEDIATE_HANDLE_CBUF_INDEX &&
+                        d.cbuf_offset == 0 && d.count == 1 &&
+                        sample->Arg(0).IsEmpty(),
+                        "zero-masked cycle did not reflect the exact zero TIC");
+            } else {
+                Require(rejected && program.info.texture_descriptors.empty(),
+                        "nonzero-masked cyclic handle escaped fail-closed tracking");
+            }
+        }
+    }
+    std::puts("REAL_CYCLIC_ZERO_MASK_HANDLE_PASS NS1_NS2=1 zero_recovered=2 nonzero_refused=4");
+}
+
 static void VerifyVectorAndLiteralTextureHandles() {
     using namespace Shader;
     using IR::Opcode;
@@ -4565,6 +4641,7 @@ int main(int argc,char** argv) {
     VerifyHandleIntersectionAndPhi();
     VerifyVectorAndLiteralTextureHandles();
     VerifyBoundedHandleTracking();
+    VerifyCyclicZeroMaskHandleRecovery();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);

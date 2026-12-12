@@ -967,11 +967,27 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                 if (before_barrier && op == spv::Op::OpControlBarrier) {
                     const u32 semantics = static_cast<u32>(spv::MemorySemanticsAcquireReleaseMask |
                                                            spv::MemorySemanticsWorkgroupMemoryMask);
-                    Require(cleared && n == 4 &&
+                    const bool ordered = cleared && n == 4 &&
                             constant_is(words[pos + 1], static_cast<u32>(spv::ScopeWorkgroup)) &&
                             constant_is(words[pos + 2], static_cast<u32>(spv::ScopeWorkgroup)) &&
-                            constant_is(words[pos + 3], semantics),
-                            "task counter initialization lacks a workgroup barrier");
+                            constant_is(words[pos + 3], semantics);
+                    if (!ordered) {
+                        // Only on a FAILED host qualification: record enough
+                        // SPIR-V operands to separate a missing atomic store
+                        // from a misidentified pointer or barrier scope.
+                        std::fprintf(stderr,
+                            "P24_TASK_BARRIER_DIAG empty=%u cleared=%u n=%u "
+                            "payload=%u pointer=%u scope=%u mem_scope=%u semantics=%u "
+                            "w_scope=%u w_mem_scope=%u w_semantics=%u\n",
+                            unsigned(empty), unsigned(cleared), n, payload, count_pointer,
+                            n > 1 ? words[pos + 1] : 0U,
+                            n > 2 ? words[pos + 2] : 0U,
+                            n > 3 ? words[pos + 3] : 0U,
+                            n > 1 && constant_is(words[pos + 1], static_cast<u32>(spv::ScopeWorkgroup)),
+                            n > 2 && constant_is(words[pos + 2], static_cast<u32>(spv::ScopeWorkgroup)),
+                            n > 3 && constant_is(words[pos + 3], semantics));
+                    }
+                    Require(ordered, "task counter initialization lacks a workgroup barrier");
                     before_barrier = false;
                 }
                 if (op == spv::Op::OpExtInst && n == 7 &&

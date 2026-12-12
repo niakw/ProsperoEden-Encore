@@ -942,6 +942,7 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
             u32 payload{}, count_pointer{};
             bool before_barrier = true;
             bool cleared{}, bounded{};
+            u32 seen_atomic{}, last_atomic_ptr{}, last_atomic_scope{}, last_atomic_semantics{}, last_atomic_value{};
             for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
                 const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
                 const u32 n = words[pos] >> 16;
@@ -956,6 +957,13 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                 if (before_barrier && count_pointer && op == spv::Op::OpStore && n >= 3 &&
                     words[pos + 1] == count_pointer) {
                     Require(false, "task count has a racy non-atomic initialization");
+                }
+                if (before_barrier && op == spv::Op::OpAtomicStore && n == 5) {
+                    ++seen_atomic;
+                    last_atomic_ptr = words[pos + 1];
+                    last_atomic_scope = words[pos + 2];
+                    last_atomic_semantics = words[pos + 3];
+                    last_atomic_value = words[pos + 4];
                 }
                 if (before_barrier && count_pointer && op == spv::Op::OpAtomicStore && n == 5 &&
                     words[pos + 1] == count_pointer &&
@@ -978,14 +986,21 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                         std::fprintf(stderr,
                             "P24_TASK_BARRIER_DIAG empty=%u cleared=%u n=%u "
                             "payload=%u pointer=%u scope=%u mem_scope=%u semantics=%u "
-                            "w_scope=%u w_mem_scope=%u w_semantics=%u\n",
+                            "w_scope=%u w_mem_scope=%u w_semantics=%u "
+                            "atomics=%u atomic_ptr=%u atomic_scope=%u atomic_sem=%u atomic_value=%u "
+                            "atomic_scope_ok=%u atomic_sem_ok=%u atomic_value_ok=%u\n",
                             unsigned(empty), unsigned(cleared), n, payload, count_pointer,
                             n > 1 ? words[pos + 1] : 0U,
                             n > 2 ? words[pos + 2] : 0U,
                             n > 3 ? words[pos + 3] : 0U,
                             n > 1 && constant_is(words[pos + 1], static_cast<u32>(spv::ScopeWorkgroup)),
                             n > 2 && constant_is(words[pos + 2], static_cast<u32>(spv::ScopeWorkgroup)),
-                            n > 3 && constant_is(words[pos + 3], semantics));
+                            n > 3 && constant_is(words[pos + 3], semantics),
+                            seen_atomic, last_atomic_ptr, last_atomic_scope,
+                            last_atomic_semantics, last_atomic_value,
+                            constant_is(last_atomic_scope, static_cast<u32>(spv::ScopeWorkgroup)),
+                            constant_is(last_atomic_semantics, 0U),
+                            constant_is(last_atomic_value, 0U));
                     }
                     Require(ordered, "task counter initialization lacks a workgroup barrier");
                     before_barrier = false;

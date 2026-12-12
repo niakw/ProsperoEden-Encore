@@ -207,13 +207,13 @@ int main(){
     assert(position_3d.BindPosition(0xfeedface));
     assert(position_3d.BindPosition(0x1010));
     assert(position_bank->positions[0]==0x1010);
-    auto compute_bank=std::make_shared<Tegra::NativeAmpereMacroState::CodeBank>();
-    Tegra::NativeAmpereMacroState position_compute{nullptr,compute_bank};
+    auto position_compute_code_bank=std::make_shared<Tegra::NativeAmpereMacroState::CodeBank>();
+    Tegra::NativeAmpereMacroState position_compute{nullptr,position_compute_code_bank};
     assert(position_compute.SetPositionPointer(0x7f));
     assert(position_compute.BindPosition(0xffffffff,false));
     assert(position_compute.BindPosition(0x1010,false));
-    assert(compute_bank->positions[0x7f]==0xffffffff &&
-           compute_bank->positions[0]==0);
+    assert(position_compute_code_bank->positions[0x7f]==0xffffffff &&
+           position_compute_code_bank->positions[0]==0);
     // Hardware resets MME position RAM to zero. Lichii's real native
     // Maxwell3D::CallMacroMethod executes that default PC, not an
     // artificial "unbound entry" error. First prove an incomplete

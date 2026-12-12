@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libboost-dev spirv-tools libvulkan-dev mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends libboost-dev spirv-tools libvulkan-dev mesa-vulkan-drivers cmake ninja-build
           mkdir -p build-ns2-deps build-ns2-a64
           git clone --depth 1 --branch 12.1.0 https://github.com/fmtlib/fmt.git build-ns2-a64/fmt
           test "$(git -C build-ns2-a64/fmt rev-parse HEAD)" = "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f"
@@ -37,6 +37,24 @@ jobs:
           test "$(git -C build-ns2-deps/sirit rev-parse HEAD)" = "b870b062998244231a4f08004d3b25151732c5c5"
           git clone --depth 1 --branch vulkan-sdk-1.4.341.0 https://github.com/KhronosGroup/SPIRV-Headers.git build-ns2-deps/spirv-headers
           test "$(git -C build-ns2-deps/spirv-headers rev-parse HEAD)" = "04f10f650d514df88b76d25e83db360142c7b174"
+      - name: Build pinned corrected SPIRV-Tools validator (host only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Ubuntu Noble spirv-tools 2025.1-rc1 rejects valid CullPrimitiveEXT
+          # bool arrays as scalar; upstream fixed this in subsequent releases.
+          # Never skip Vulkan validation or change a valid Mesh output type
+          # to accommodate an obsolete validator.
+          git clone --depth 1 --branch v2026.1 https://github.com/KhronosGroup/SPIRV-Tools.git build-ns2-deps/spirv-tools
+          test "$(git -C build-ns2-deps/spirv-tools rev-parse HEAD)" = "fbe4f3ad913c44fe8700545f8ffe35d1382b7093"
+          cmake -S build-ns2-deps/spirv-tools -B build-ns2-deps/spirv-tools-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DSPIRV_SKIP_TESTS=ON \
+            -DSPIRV_SKIP_EXECUTABLES=OFF -DSPIRV_CHECK_CONTEXT=OFF \
+            -DSPIRV_WERROR=OFF -DSPIRV-Headers_SOURCE_DIR="$PWD/build-ns2-deps/spirv-headers"
+          cmake --build build-ns2-deps/spirv-tools-build --target spirv-val --parallel 3
+          test -x build-ns2-deps/spirv-tools-build/tools/spirv-val
+          build-ns2-deps/spirv-tools-build/tools/spirv-val --version
+          echo "$PWD/build-ns2-deps/spirv-tools-build/tools" >> "$GITHUB_PATH"
       - name: Compile real SPIR-V and validate graphics shader modules against Vulkan
         shell: bash
         run: |

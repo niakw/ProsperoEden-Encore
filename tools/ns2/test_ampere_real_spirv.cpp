@@ -988,17 +988,24 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                     words[pos + 1] == count_pointer) {
                     Require(false, "task count has a racy non-atomic initialization");
                 }
-                if (before_barrier && op == spv::Op::OpAtomicStore && n == 5) {
-                    ++seen_atomic;
-                    last_atomic_ptr = words[pos + 1];
-                    last_atomic_scope = words[pos + 2];
-                    last_atomic_semantics = words[pos + 3];
-                    last_atomic_value = words[pos + 4];
+                // Sirit 1.0.5 OpAtomicStore inserts an invalid result ID and
+                // drops its final operand. The selected native compiler
+                // initializes atomically with a correctly encoded exchange.
+                if (before_barrier && op == spv::Op::OpAtomicStore) {
+                    Require(false, "Task counter uses malformed Sirit atomic store");
                 }
-                if (before_barrier && count_pointer && op == spv::Op::OpAtomicStore && n == 5 &&
-                    words[pos + 1] == count_pointer &&
-                    constant_is(words[pos + 2], static_cast<u32>(spv::ScopeWorkgroup)) &&
-                    constant_is(words[pos + 3], 0U) && constant_is(words[pos + 4], 0U)) {
+                if (before_barrier && op == spv::Op::OpAtomicExchange) {
+                    Require(n == 7, "Task counter has an invalid atomic exchange");
+                    ++seen_atomic;
+                    last_atomic_ptr = words[pos + 3];
+                    last_atomic_scope = words[pos + 4];
+                    last_atomic_semantics = words[pos + 5];
+                    last_atomic_value = words[pos + 6];
+                }
+                if (before_barrier && count_pointer && op == spv::Op::OpAtomicExchange && n == 7 &&
+                    words[pos + 3] == count_pointer &&
+                    constant_is(words[pos + 4], static_cast<u32>(spv::ScopeWorkgroup)) &&
+                    constant_is(words[pos + 5], 0U) && constant_is(words[pos + 6], 0U)) {
                     Require(!cleared, "duplicate task counter initialization");
                     cleared = true;
                 }
@@ -1011,8 +1018,8 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                             constant_is(words[pos + 3], semantics);
                     if (!ordered) {
                         // Only on a FAILED host qualification: record enough
-                        // SPIR-V operands to separate a missing atomic store
-                        // from a misidentified pointer or barrier scope.
+                        // SPIR-V operands to separate a missing atomic
+                        // exchange from a misidentified pointer or barrier scope.
                         std::fprintf(stderr,
                             "P24_TASK_BARRIER_DIAG empty=%u cleared=%u n=%u "
                             "payload=%u pointer=%u scope=%u mem_scope=%u semantics=%u "
@@ -1046,8 +1053,8 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
             Require(bounded, "task mesh workgroup count not bounded before dispatch");
         } else {
             // Follow the output count back through UMin and OpLoad to the
-            // actual shared counter. A generic OpAtomicStore elsewhere does
-            // not prove that the initialized count reaches mesh outputs.
+            // actual shared counter. A generic atomic exchange elsewhere
+            // does not prove that the initialized count reaches mesh outputs.
             u32 count_load{}, count_variable{};
             for (std::size_t pos = 5; pos < words.size(); pos += words[pos] >> 16) {
                 const auto op = static_cast<spv::Op>(words[pos] & 0xffffU);
@@ -1072,10 +1079,13 @@ static void VerifyRealTaskMeshSpirv(const std::string& prefix) {
                 if (!entry_instruction[pos]) continue;
                 if (op == spv::Op::OpStore && n >= 3 && words[pos + 1] == count_variable)
                     Require(false, "mesh count has a racy non-atomic initialization");
-                if (op == spv::Op::OpAtomicStore && n == 5 &&
-                    words[pos + 1] == count_variable &&
-                    constant_is(words[pos + 2], static_cast<u32>(spv::ScopeWorkgroup)) &&
-                    constant_is(words[pos + 3], 0U) && constant_is(words[pos + 4], 0U)) {
+                if (op == spv::Op::OpAtomicStore) {
+                    Require(false, "Mesh counter uses malformed Sirit atomic store");
+                }
+                if (op == spv::Op::OpAtomicExchange && n == 7 &&
+                    words[pos + 3] == count_variable &&
+                    constant_is(words[pos + 4], static_cast<u32>(spv::ScopeWorkgroup)) &&
+                    constant_is(words[pos + 5], 0U) && constant_is(words[pos + 6], 0U)) {
                     Require(!cleared, "duplicate mesh counter initialization");
                     cleared = true;
                 }

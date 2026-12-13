@@ -24,8 +24,8 @@ handoff = ctor[i:j]
 assert "if (!build_handed_off && shader_notify)" in guard
 assert handoff.count("build_handed_off = true;") == 2
 assert handoff.index("build_task = std::move(func);") < handoff.index("if (thread_worker)")
-assert handoff.index("pending_first_use_compute_builds.fetch_add(1, std::memory_order_release);") < handoff.index("thread_worker->QueueWork([this]")
-assert handoff.index("thread_worker->QueueWork([this]") < handoff.index("build_handed_off = true;")
+assert handoff.index("pending_first_use_compute_builds.fetch_add(1, std::memory_order_release);") < handoff.index("thread_worker->QueueWork([this, lease = build_queue_lifetime]")
+assert handoff.index("thread_worker->QueueWork([this, lease = build_queue_lifetime]") < handoff.index("build_handed_off = true;")
 # A GPU FIFO callback may take RunBuild first. Count the actual builder, not
 # the queued ticket whose early return would admit speculative optimization.
 assert handoff.count("pending_first_use_compute_builds.fetch_sub(1, std::memory_order_release);") == 1

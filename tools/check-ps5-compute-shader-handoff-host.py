@@ -32,6 +32,8 @@ assert handoff.count("pending_first_use_compute_builds.fetch_sub(1, std::memory_
 assert "thread_worker->QueueWork([this, lease = build_queue_lifetime] {" in handoff
 assert "std::scoped_lock lock{lease->mutex};" in handoff
 assert "if (lease->destroyed) return;" in handoff
+assert handoff.index("std::scoped_lock lock{lease->mutex};") < handoff.index(
+    "if (lease->destroyed) return;") < handoff.index("RunBuild();")
 func = ctor[ctor.index("    auto func{["):i]
 builder_scope = func[func.index("        SCOPE_EXIT {"):func.index("        };", func.index("        SCOPE_EXIT {")) + len("        };")]
 assert builder_scope.count("pending_first_use_compute_builds.fetch_sub(1, std::memory_order_release);") == 1

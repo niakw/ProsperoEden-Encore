@@ -1528,7 +1528,667 @@ PULLER_SHARED_COMBINED_REVERSE = [
   }
 ]
 
+# The 12 Dec 2026 TU104/MME shipping successor is authenticated by its WHOLE
+# vendor blob before replaying these exact reverse hunks. The output must match
+# the reviewed 11 Dec precursor byte-for-byte, then pass every existing G20
+# historical reconstruction. Unknown successors fail closed.
+PULLER_20261212_SOURCE_REVERSE = [
+  {
+    "at": 32,
+    "removed": [
+      "#include <unordered_map>"
+    ],
+    "added": []
+  },
+  {
+    "at": 1026,
+    "removed": [
+      "    // One C797 code/position RAM owner for BOTH GPFIFO uploads and method",
+      "    // writes emitted by a guest MME macro. Upstream Maxwell3D::ProcessMethodCall",
+      "    // dispatches those writes through its native macro owner, not the NS1",
+      "    // Maxwell uploader. Keep shadow replay and visible cursor increments.",
+      "    const auto upload_native = [&](u32 address, u32 raw) {",
+      "        using Shadow = Tegra::Engines::Maxwell3D::Regs::ShadowRamControl;",
+      "        const auto mode = engine.shadow_state.shadow_ram_control;",
+      "        u32 value = raw;",
+      "        if (mode == Shadow::Track || mode == Shadow::TrackWithFilter)",
+      "            engine.shadow_state.reg_array[address] = raw;",
+      "        else if (mode == Shadow::Replay)",
+      "            value = engine.shadow_state.reg_array[address];",
+      "        engine.regs.reg_array[address] = value;",
+      "",
+      "        if (address == MAXWELL3D_REG_INDEX(load_mme.instruction_ptr)) {",
+      "            if (!native_3d->SetCodePointer(value))"
+    ],
+    "added": [
+      "    if (!native_macro_method) {",
+      "        if (method==MAXWELL3D_REG_INDEX(load_mme.instruction_ptr)) {",
+      "            if (values.size()!=1 || !native_3d->SetCodePointer(values[0]))"
+    ]
+  },
+  {
+    "at": 1043,
+    "removed": [
+      "        } else if (address == MAXWELL3D_REG_INDEX(load_mme.instruction)) {",
+      "            if (!native_3d->PushCode(value))",
+      "                fail(\"native MME upload outside code RAM\");",
+      "            // The TU104 uploader advances its private code-word cursor, not",
+      "            // LOAD_MME_INSTRUCTION_PTR. Lichii/Eglantine Maxwell3D::ProcessMethodCall",
+      "            // leaves the register at the last guest-supplied instruction index.",
+      "            // An MME_READ of this register must see that same indexed value.",
+      "        } else if (address == MAXWELL3D_REG_INDEX(load_mme.start_address_ptr)) {",
+      "            if (!native_3d->SetPositionPointer(value))"
+    ],
+    "added": [
+      "            return;",
+      "        }",
+      "        if (method==MAXWELL3D_REG_INDEX(load_mme.instruction)) {",
+      "            for (u32 value:values)",
+      "                if (!native_3d->PushCode(value)) {",
+      "                    fail(\"native MME upload outside code RAM\");",
+      "                    return;",
+      "                }",
+      "            return;",
+      "        }",
+      "        if (method==MAXWELL3D_REG_INDEX(load_mme.start_address_ptr)) {",
+      "            if (values.size()!=1 || !native_3d->SetPositionPointer(values[0]))"
+    ]
+  },
+  {
+    "at": 1053,
+    "removed": [
+      "        } else if (address == MAXWELL3D_REG_INDEX(load_mme.start_address)) {",
+      "            if (!native_3d->BindPosition(value))",
+      "                fail(\"invalid 96-bit macro entry\");",
+      "            ++engine.regs.reg_array[MAXWELL3D_REG_INDEX(load_mme.start_address_ptr)];"
+    ],
+    "added": [
+      "            return;",
+      "        }",
+      "        if (method==MAXWELL3D_REG_INDEX(load_mme.start_address)) {",
+      "            for (u32 value:values)",
+      "                if (!native_3d->BindPosition(value)) {",
+      "                    fail(\"invalid 96-bit macro entry\");",
+      "                    return;",
+      "                }",
+      "            return;"
+    ]
+  },
+  {
+    "at": 1058,
+    "removed": [
+      "    };",
+      "    if (!native_macro_method &&",
+      "        method >= MAXWELL3D_REG_INDEX(load_mme.instruction_ptr) &&",
+      "        method <= MAXWELL3D_REG_INDEX(load_mme.start_address)) {",
+      "        // GPFIFO non-incrementing packets may repeat a pointer register.",
+      "        // Lichii Maxwell3D::CallMultiMethod forwards every argument through",
+      "        // CallMethod, so each guest-selected upload cursor takes effect in",
+      "        // sequence; the final register readback is the last written value.",
+      "        for (u32 raw : values)",
+      "            upload_native(method, raw);",
+      "        return;"
+    ],
+    "added": []
+  },
+  {
+    "at": 1081,
+    "removed": [],
+    "added": [
+      "        } else if (method != native_macro_method && method != native_macro_method + 1u) {",
+      "            // A non-incrementing GPFIFO packet can be split across DMA entries.",
+      "            // Its next chunk repeats the trigger method, not MME_DATA (+1).",
+      "            // Both are continuations of this already-started invocation.",
+      "            fail(\"macro FIFO continuation method mismatch\");",
+      "            return;"
+    ]
+  },
+  {
+    "at": 1082,
+    "removed": [
+      "        // Maxwell3D::ProcessMacro upstream keeps the first trigger as the",
+      "        // active program while ALL later 0xe00..0xfff writes are its FIFO,",
+      "        // including packets addressed to another macro pair. The last-call",
+      "        // boundary, not the continuation method number, ends that invocation."
+    ],
+    "added": []
+  },
+  {
+    "at": 1096,
+    "removed": [
+      "            // Native C797 exposes 0xe00..0xfff as macro invocation",
+      "            // methods, not ordinary readable registers. As in Lichii",
+      "            // and Eglantine, MME_READ of that window yields zero rather",
+      "            // than aborting the current guest macro. Keep the explicit",
+      "            // out-of-range fault beyond the 0x1000 native method space.",
+      "            if (addr >= 0x1000) {"
+    ],
+    "added": [
+      "            if (addr>=Tegra::Engines::Maxwell3D::Regs::NUM_REGS) {"
+    ]
+  },
+  {
+    "at": 1105,
+    "removed": [
+      "            if (addr >= Tegra::Engines::Maxwell3D::Regs::NUM_REGS)",
+      "                return 0;"
+    ],
+    "added": []
+  },
+  {
+    "at": 1109,
+    "removed": [
+      "        u32 rejected_emitted_method = ~u32{0};",
+      "        const auto allowed = [&](u32 addr, u32) {"
+    ],
+    "added": [
+      "        const auto allowed = [](u32 addr, u32) {"
+    ]
+  },
+  {
+    "at": 1115,
+    "removed": [
+      "            const bool valid = addr < Tegra::Engines::Maxwell3D::Regs::NUM_REGS;",
+      "            if (!valid) rejected_emitted_method = addr;",
+      "            return valid;"
+    ],
+    "added": [
+      "            return addr < Tegra::Engines::Maxwell3D::Regs::NUM_REGS;"
+    ]
+  },
+  {
+    "at": 1120,
+    "removed": [
+      "            if (addr >= MAXWELL3D_REG_INDEX(load_mme.instruction_ptr) &&",
+      "                addr <= MAXWELL3D_REG_INDEX(load_mme.start_address)) {",
+      "                // Commit validated MME-generated uploads to the same TU104",
+      "                // code/position RAM as direct GPFIFO uploads. The legacy",
+      "                // Maxwell3D::CallMethod would update only NS1 macro state.",
+      "                upload_native(addr, value);",
+      "            } else {",
+      "                write_native_register(addr, value, true);",
+      "            }"
+    ],
+    "added": [
+      "            write_native_register(addr, value, true);"
+    ]
+  },
+  {
+    "at": 1130,
+    "removed": [
+      "        // The TU104 interpreter reports any failed emit callback as",
+      "        // \"unsupported emitted method\", whether the rejected operation",
+      "        // was a method address or a guest DMA transfer. Preserve its",
+      "        // already-fatal one-line receipt but identify the first DMA fault",
+      "        // without exposing guest addresses or dumping macro code.",
+      "        const char* native_dma_rejection = nullptr;"
+    ],
+    "added": []
+  },
+  {
+    "at": 1139,
+    "removed": [
+      "                const auto& staged_read, const auto& before_dram_write) -> bool {"
+    ],
+    "added": [
+      "                const auto& staged_read) -> bool {"
+    ]
+  },
+  {
+    "at": 1154,
+    "removed": [
+      "                // Lichii/Eglantine cap TU104 MME_DMA_READ transfer size",
+      "                // at 0x1000 words even when the guest writes a larger count.",
+      "                // The native macro's initial parameters and DMA-loaded",
+      "                // words share a vector but not the *input argument* limit.",
+      "                // Lichii/Eglantine cap EACH DMA at 0x1000 words; a caller",
+      "                // with even one original parameter must still be able to",
+      "                // append all 0x1000 words. Bound only aggregate memory.",
+      ""
+    ],
+    "added": [
+      "                if (count > Tegra::NativeAmpereMacroState::MaxFifo)",
+      "                    return false;"
+    ]
+  },
+  {
+    "at": 1165,
+    "removed": [
+      "                const std::size_t words =",
+      "                    (std::min)(std::size_t{count},",
+      "                               Tegra::NativeAmpereMacroState::MaxFifo);"
+    ],
+    "added": [
+      "                const std::size_t words = count;"
+    ]
+  },
+  {
+    "at": 1170,
+    "removed": [
+      "                if (address == DmaReadFifoed &&",
+      "                    (fifo.size() > Tegra::NativeAmpereMacroState::MaxDynamicFifo ||",
+      "                     words > Tegra::NativeAmpereMacroState::MaxDynamicFifo - fifo.size())) {",
+      "                    native_dma_rejection = \"MME DMA load FIFO exhausted\";"
+    ],
+    "added": [
+      "                if (address == DmaReadFifoed) {",
+      "                    if (words > Tegra::NativeAmpereMacroState::MaxFifo - fifo.size())",
+      "                        return false;",
+      "                } else if (ram > dram.size() || words > dram.size() - ram) {"
+    ]
+  },
+  {
+    "at": 1176,
+    "removed": [
+      "                // TU104 MME_DMA_READ writes only in-range DRAM words. Lichii",
+      "                // and Eglantine ignore the tail past 0xc00 instead of",
+      "                // terminating the macro; the FIFOED variant still has its",
+      "                // independent, strict bounded FIFO admission above."
+    ],
+    "added": []
+  },
+  {
+    "at": 1182,
+    "removed": [
+      "                if (!pusher.memory_manager.IsFullyMappedRange(source, bytes)) {",
+      "                    native_dma_rejection = \"MME DMA guest range unmapped\";"
+    ],
+    "added": [
+      "                if (!pusher.memory_manager.IsFullyMappedRange(source, bytes))"
+    ]
+  },
+  {
+    "at": 1185,
+    "removed": [
+      "                }"
+    ],
+    "added": []
+  },
+  {
+    "at": 1191,
+    "removed": [
+      "                if (!pusher.memory_manager.IsFullyMappedRange(source, bytes)) {",
+      "                    native_dma_rejection = \"MME DMA guest mapping changed\";"
+    ],
+    "added": [
+      "                if (!pusher.memory_manager.IsFullyMappedRange(source, bytes))"
+    ]
+  },
+  {
+    "at": 1194,
+    "removed": [
+      "                }"
+    ],
+    "added": []
+  },
+  {
+    "at": 1197,
+    "removed": [
+      "                } else if (ram < dram.size()) {",
+      "                    // DMA_READ changes DRAM; FIFOED modifies only the load FIFO.",
+      "                    // Snapshot after the guest span is authenticated but before",
+      "                    // the first RAM write, preserving rollback on late failure.",
+      "                    before_dram_write();",
+      "                    // Clip at the DRAM boundary without ever forming an",
+      "                    // out-of-range iterator or wrapping a guest u32 cursor.",
+      "                    // ReadBlock above still authenticates the full GPU span",
+      "                    // and flushes its cache-backed contents before copying.",
+      "                    std::copy_n(data.begin(), (std::min)(words, dram.size() - ram),",
+      "                                dram.begin() + ram);"
+    ],
+    "added": [
+      "                } else {",
+      "                    std::copy_n(data.begin(), words, dram.begin() + ram);"
+    ]
+  },
+  {
+    "at": 1211,
+    "removed": [
+      "        // MME register reads must observe the value that Maxwell3D will",
+      "        // actually publish. Shadow RAM Replay replaces an emitted argument",
+      "        // with the previously tracked register, including the DMA address,",
+      "        // word count, and any register read later in the same macro.",
+      "        // Reconstruct tracked shadow writes lazily only if Replay is used:",
+      "        // the normal Track/Passthrough hot path allocates no second map.",
+      "        using ShadowMode = Tegra::Engines::Maxwell3D::Regs::ShadowRamControl;",
+      "        constexpr u32 ShadowControlMethod = MAXWELL3D_REG_INDEX(shadow_ram_control);",
+      "        const ShadowMode initial_shadow_mode = engine.shadow_state.shadow_ram_control;",
+      "        ShadowMode staged_shadow_mode = initial_shadow_mode;",
+      "        std::unordered_map<u32, u32> staged_shadow_ram;",
+      "        bool shadow_replay_materialized = false;",
+      "        const auto project_shadow_value =",
+      "            [&](u32 address, u32 value,",
+      "                std::span<const std::pair<u32, u32>> preceding) -> u32 {",
+      "                if (staged_shadow_mode == ShadowMode::Replay &&",
+      "                    !shadow_replay_materialized) {",
+      "                    ShadowMode earlier_mode = initial_shadow_mode;",
+      "                    for (const auto& [reg, raw] : preceding) {",
+      "                        if (earlier_mode == ShadowMode::Track ||",
+      "                            earlier_mode == ShadowMode::TrackWithFilter)",
+      "                            staged_shadow_ram[reg] = raw;",
+      "                        if (reg == ShadowControlMethod)",
+      "                            earlier_mode = static_cast<ShadowMode>(raw);",
+      "                    }",
+      "                    shadow_replay_materialized = true;",
+      "                }",
+      "                u32 applied = value;",
+      "                if (staged_shadow_mode == ShadowMode::Replay) {",
+      "                    const auto found = staged_shadow_ram.find(address);",
+      "                    applied = found == staged_shadow_ram.end()",
+      "                                  ? engine.shadow_state.reg_array[address]",
+      "                                  : found->second;",
+      "                } else if (shadow_replay_materialized &&",
+      "                           (staged_shadow_mode == ShadowMode::Track ||",
+      "                            staged_shadow_mode == ShadowMode::TrackWithFilter)) {",
+      "                    staged_shadow_ram[address] = value;",
+      "                }",
+      "                // ProcessMethodCall uses the non-shadow argument here, even",
+      "                // if the old mode replayed this control register's value.",
+      "                if (address == ShadowControlMethod)",
+      "                    staged_shadow_mode = static_cast<ShadowMode>(value);",
+      "                return applied;",
+      "            };"
+    ],
+    "added": []
+  },
+  {
+    "at": 1260,
+    "removed": [
+      "                [&] { return !bad_read; }, project_shadow_value);"
+    ],
+    "added": [
+      "                [&] { return !bad_read; });"
+    ]
+  },
+  {
+    "at": 1275,
+    "removed": [
+      "                         : native_dma_rejection",
+      "                               ? std::string_view{native_dma_rejection}"
+    ],
+    "added": []
+  },
+  {
+    "at": 1281,
+    "removed": [
+      "            const int written = std::snprintf(",
+      "                detail.data(), detail.size(),",
+      "                \"native MME interpreter or register access failure: \"",
+      "                \"cause=%.*s macro=0x%x pc=0x%x consumed=%zu/%zu\",",
+      "                static_cast<int>((std::min)(cause.size(), std::size_t{96})),",
+      "                cause.data(), native_macro_method, outcome.pc,",
+      "                outcome.consumed, native_parameters.size());",
+      "            // Only on a rejected GPU-method output: report its register",
+      "            // index once in the existing fatal message. The invoked macro",
+      "            // number (e.g. 0xe18) is NOT necessarily the emitted method.",
+      "            // No instruction words or guest memory contents are logged.",
+      "            if (rejected_emitted_method != ~u32{0} && written >= 0 &&",
+      "                static_cast<std::size_t>(written) < detail.size()) {",
+      "                std::snprintf(detail.data() + written, detail.size() - written,",
+      "                              \" emitted=0x%x\", rejected_emitted_method);",
+      "            }"
+    ],
+    "added": [
+      "            std::snprintf(detail.data(), detail.size(),",
+      "                          \"native MME interpreter or register access failure: \"",
+      "                          \"cause=%.*s macro=0x%x pc=0x%x consumed=%zu/%zu\",",
+      "                          static_cast<int>((std::min)(cause.size(), std::size_t{96})),",
+      "                          cause.data(), native_macro_method, outcome.pc,",
+      "                          outcome.consumed, native_parameters.size());"
+    ]
+  },
+  {
+    "at": 1330,
+    "removed": [
+      "    // Uploads issued by the Compute MME itself can first select the",
+      "    // Compute-only TU104 bank, just like direct GPFIFO writes. Lichii's",
+      "    // ProcessNativeMethod switches the active macro owner on 0x45/0x47.",
+      "    const auto select_compute_upload_bank = [&]() -> Tegra::NativeAmpereMacroState* {",
+      "        if (!native_compute) {",
+      "            const auto banks = Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()",
+      "                                   .AcquireNativeMacroBanks(&pusher.channel_state);",
+      "            if (!banks)",
+      "                pusher.FailNativeSubmission(\"Native Compute process code bank unavailable\");",
+      "            native_compute = std::make_unique<Tegra::NativeAmpereMacroState>(",
+      "                &native_mme_dram, banks->compute);",
+      "        }",
+      "        return native_compute.get();",
+      "    };",
+      "    if (method == 0x45 || method == 0x47)",
+      "        select_compute_upload_bank();"
+    ],
+    "added": [
+      "    if ((method == 0x45 || method == 0x47) && !native_compute) {",
+      "        const auto banks = Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()",
+      "                               .AcquireNativeMacroBanks(&pusher.channel_state);",
+      "        if (!banks)",
+      "            pusher.FailNativeSubmission(\"Native Compute process code bank unavailable\");",
+      "        native_compute = std::make_unique<Tegra::NativeAmpereMacroState>(",
+      "            &native_mme_dram, banks->compute);",
+      "    }"
+    ]
+  },
+  {
+    "at": 1365,
+    "removed": [
+      "    // Publish native Compute uploads through the SAME owner whether",
+      "    // they arrive from the GPFIFO or from a staged MME-generated method.",
+      "    // The Kepler NS1 CallMethod must never receive TU104 code words.",
+      "    const auto upload_native = [&](u32 reg, u32 value) {",
+      "        auto* const bank = (reg == 0x45 || reg == 0x47)",
+      "                               ? select_compute_upload_bank()",
+      "                               : (native_compute ? native_compute.get() : native_3d.get());",
+      "        if (reg == 0x45) {",
+      "            if (!bank->SetCodePointer(value))"
+    ],
+    "added": [
+      "    if (!native_compute_macro_method && method >= 0x45 && method <= 0x48) {",
+      "        if (method == 0x45) {",
+      "            if (values.size() != 1 || !compute_macro->SetCodePointer(values[0]))"
+    ]
+  },
+  {
+    "at": 1375,
+    "removed": [
+      "        } else if (reg == 0x46) {",
+      "            if (!bank->PushCode(value))",
+      "                fail(\"compute MME upload exceeded code RAM\");",
+      "        } else if (reg == 0x47) {",
+      "            if (!bank->SetPositionPointer(value))"
+    ],
+    "added": [
+      "        } else if (method == 0x46) {",
+      "            for (u32 value : values)",
+      "                if (!compute_macro->PushCode(value)) {",
+      "                    fail(\"compute MME upload exceeded code RAM\");",
+      "                    break;",
+      "                }",
+      "        } else if (method == 0x47) {",
+      "            if (values.size() != 1 || !compute_macro->SetPositionPointer(values[0]))"
+    ]
+  },
+  {
+    "at": 1381,
+    "removed": [
+      "        } else if (reg == 0x48) {",
+      "            if (!bank->BindPosition(value, false))",
+      "                fail(\"compute MME entry not uploaded\");"
+    ],
+    "added": [
+      "        } else {",
+      "            for (u32 value : values)",
+      "                if (!compute_macro->BindPosition(value)) {",
+      "                    fail(\"compute MME entry not uploaded\");",
+      "                    break;",
+      "                }"
+    ]
+  },
+  {
+    "at": 1385,
+    "removed": [
+      "        pusher.channel_state.payload->kepler_compute.regs.reg_array[reg] = value;",
+      "    };",
+      "    if (!native_compute_macro_method && method >= 0x45 && method <= 0x48) {",
+      "        // As in Lichii KeplerCompute::CallMultiMethod, a non-incrementing",
+      "        // GPFIFO packet can write the same MME upload pointer repeatedly.",
+      "        // Replay each guest word rather than retiring a valid GPU channel.",
+      "        for (u32 value : values)",
+      "            upload_native(method, value);"
+    ],
+    "added": []
+  },
+  {
+    "at": 1406,
+    "removed": [],
+    "added": [
+      "        } else if (method != native_compute_macro_method &&",
+      "                   method != native_compute_macro_method + 1u) {",
+      "            // Non-incrementing split GPFIFO payloads retain the same method;",
+      "            // incremental parameter packets use the following MME_DATA method.",
+      "            fail(\"compute MME FIFO continuation method mismatch\");",
+      "            return;"
+    ]
+  },
+  {
+    "at": 1407,
+    "removed": [
+      "        // As for C797, C7C0 macro FIFO continuations may target any",
+      "        // 0xe00..0xfff method. Preserve the initial program/position until",
+      "        // the final packet; do not reinterpret a continuation as a new call."
+    ],
+    "added": []
+  },
+  {
+    "at": 1426,
+    "removed": [
+      "        // C7C0's native register array in Lichii/Eglantine has 0x1000",
+      "        // entries. Macro invocation methods 0xe00..0xfff are handled",
+      "        // before any register publication and therefore read as zero;",
+      "        // they are NOT ordinary writable methods. Reject only an actual",
+      "        // out-of-range MME_READ (>= 0x1000), keeping emitted methods",
+      "        // constrained to the separate 0x000..0xdff window below.",
+      "        constexpr u32 NativeComputeReadRegisterEnd = 0x1000;"
+    ],
+    "added": []
+  },
+  {
+    "at": 1434,
+    "removed": [
+      "            if (index >= NativeComputeReadRegisterEnd) {"
+    ],
+    "added": [
+      "            if (index >= NativeComputeRegisterEnd) {"
+    ]
+  },
+  {
+    "at": 1438,
+    "removed": [
+      "            if (index >= NativeComputeRegisterEnd)",
+      "                return 0;"
+    ],
+    "added": []
+  },
+  {
+    "at": 1449,
+    "removed": [
+      "                // The native PCAS/launch trigger is also a readable 3D/Compute",
+      "                // register. Lichii and Eglantine publish the argument before",
+      "                // executing the trigger; a later MME_READ must see that value.",
+      "                // Do not call legacy KeplerCompute::CallMethod here: the",
+      "                // specialized native QMD owner already dispatches it.",
+      "                engine.regs.reg_array[reg] = value;"
+    ],
+    "added": []
+  },
+  {
+    "at": 1456,
+    "removed": [
+      "            } else if (reg >= 0x45 && reg <= 0x48) {",
+      "                // Native MME uploads can be generated by another macro.",
+      "                // Direct and emitted writes must share the same TU104",
+      "                // code/position owner, not the legacy Kepler uploader.",
+      "                upload_native(reg, value);"
+    ],
+    "added": []
+  },
+  {
+    "at": 1487,
+    "removed": [
+      "        if (!result.success || invalid_compute_register_read) {",
+      "            // Retain the FIRST C7C0 interpreter failure before fail() clears",
+      "            // this invocation. This is emitted only on the fatal guest path:",
+      "            // no per-method logging and no guest memory/instruction dump.",
+      "            const std::string_view cause =",
+      "                invalid_compute_register_read",
+      "                    ? std::string_view{\"invalid guest MME register read\"}",
+      "                    : result.error.empty()",
+      "                          ? std::string_view{\"unspecified MME rejection\"}",
+      "                          : result.error;",
+      "            std::array<char, 256> detail{};",
+      "            std::snprintf(detail.data(), detail.size(),",
+      "                          \"compute MME interpreter or register access rejected: \"",
+      "                          \"cause=%.*s macro=0x%x pc=0x%x consumed=%zu/%zu\",",
+      "                          static_cast<int>((std::min)(cause.size(), std::size_t{96})),",
+      "                          cause.data(), native_compute_macro_method, result.pc,",
+      "                          result.consumed, native_compute_parameters.size());",
+      "            fail(detail.data());",
+      "            return;",
+      "        }"
+    ],
+    "added": []
+  },
+  {
+    "at": 1509,
+    "removed": [],
+    "added": [
+      "        if (!result.success || invalid_compute_register_read)",
+      "            fail(\"compute MME interpreter or register access rejected\");"
+    ]
+  },
+  {
+    "at": 1534,
+    "removed": [
+      "            // Mirror the same register publication on direct GPFIFO writes.",
+      "            engine.regs.reg_array[method] = value;"
+    ],
+    "added": []
+  },
+  {
+    "at": 1821,
+    "removed": [
+      "    // Both PCAS and inline QMD3 reach this authenticated native launch.",
+      "    // Neither calls KeplerCompute's legacy launch; drop its upload history",
+      "    // without touching the actual DMA upload state or NS1 dispatch.",
+      "    pusher.channel_state.payload->kepler_compute.RetireNativeUploads();"
+    ],
+    "added": []
+  },
+  {
+    "at": 2103,
+    "removed": [
+      "        // GPFIFO CommandHeader::arg_count is 13 bits (up to 0x1fff words).",
+      "        // A 4096-word cap rejected legal larger C7C0 MME code uploads before",
+      "        // PushCode could validate their actual code-RAM bounds. Keep a hard",
+      "        // packet-size/null-data stop here; the separate macro execution FIFO",
+      "        // and 96-bit code RAM retain their own stricter bounds.",
+      "        constexpr u32 MaxNativeGpMethodWords = (1u << 13) - 1u;",
+      "        if ((amount && !base_start) || amount > MaxNativeGpMethodWords) {",
+      "            // Malformed native submissions must never publish a guest fence."
+    ],
+    "added": [
+      "        if ((amount && !base_start) || amount > 4096) {",
+      "            // The GPFIFO worker must never acknowledge a malformed native",
+      "            // multiword command as executed. ASSERT_MSG/UNIMPLEMENTED_MSG",
+      "            // may be compiled out in release builds, and returning here",
+      "            // would advance the guest completion fence without a dispatch."
+    ]
+  }
+]
+
 def reverse_shipping_puller(source):
+    if git_blob(source) == "9e8a6201c7ee68ed9f8e59afecb5802bc5a21ae0":
+        source = replay_exact_hunks(source, PULLER_20261212_SOURCE_REVERSE)
+        assert git_blob(source) == "86c9033baec612eda6ef89e5d2aee95149dd9921"
     if git_blob(source) == "86c9033baec612eda6ef89e5d2aee95149dd9921":
         # Strict process-shared TU104 macro owner inverse. Only the exact
         # reviewed active C++ blob may take this predecessor path; keep all
@@ -1996,6 +2656,7 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             actual_owner = replay_exact_hunks(actual_owner, DMA_SNAPSHOT_SUCCESSOR_REVERSE)
             assert git_blob(actual_owner) == "76eb30a7e58f17852069a05e2c12cd3c6521967f"
         if path == "engines/puller.cpp" and git_blob(actual_owner) in {
+            "9e8a6201c7ee68ed9f8e59afecb5802bc5a21ae0",
             "86c9033baec612eda6ef89e5d2aee95149dd9921",
             "b4c20081a88742737dff2fc823c5ad45537e2dee",
             "c020ed48229f2b2e4bfdd20e477cc894ebac48e6",

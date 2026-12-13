@@ -209,7 +209,8 @@ struct BufferQueueProducer {
     explicit BufferQueueProducer(BufferQueueCore& c) : core(&c), slots(c.slots) {
         event.queue_mutex = &c.mutex;
     }
-    Status AttachBuffer(s32*, const std::shared_ptr<GraphicBuffer>&);
+    Status AttachBuffer(s32*, const std::shared_ptr<GraphicBuffer>&,
+                        bool nonblocking = false);
     Status DetachNextBuffer(std::shared_ptr<GraphicBuffer>* out_buffer, Fence* out_fence,
                             bool nonblocking = false);
     Status DetachBuffer(s32 slot);

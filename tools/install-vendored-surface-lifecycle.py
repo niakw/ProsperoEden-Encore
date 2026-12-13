@@ -171,11 +171,24 @@ def check() -> tuple[bytes, bytes]:
         raise RuntimeError("Duplicate display ownership prevention missing")
     add_method = text.split("void SurfaceFlinger::AddLayerToDisplayStack(", 1)[1].split(
         "void SurfaceFlinger::RemoveLayerFromDisplayStack(", 1)[0]
-    assert "std::any_of(display->stack.layers.begin()" in add_method
-    assert "return attached->consumer_id == consumer_binder_id;" in add_method
-    assert add_method.index("std::any_of(") < add_method.index("emplace_back(")
-    if text.count("WaitForComposite();") != 2:
-        raise RuntimeError("Unexpected number of explicit composite fence waits")
+    assert "std::find_if(" in add_method
+    assert "return layer->consumer_id == consumer_binder_id;" in add_method
+    assert add_method.index("std::find_if(") < add_method.index("emplace_back(")
+    assert "layer->pending_removal = false;" in add_method
+    close_method = text.split("void SurfaceFlinger::RemoveLayerFromDisplayStack(", 1)[1].split(
+        "void SurfaceFlinger::SetLayerVisibility(", 1)[0]
+    compose_method = text.split("bool SurfaceFlinger::ComposeDisplay(", 1)[1].split(
+        "void SurfaceFlinger::CreateLayer(", 1)[0]
+    assert "gpu->TryWaitForComposite()" in close_method
+    assert "(*attached)->pending_removal = true;" in close_method
+    assert close_method.index("gpu->TryWaitForComposite()") < close_method.index(
+        "m_composer.RemoveLayerLocked(")
+    assert "gpu->TryWaitForComposite()" in compose_method
+    assert compose_method.index("gpu->TryWaitForComposite()") < compose_method.index(
+        "m_composer.RemoveLayerLocked(") < compose_method.index(
+        "m_composer.ComposeLocked(")
+    if text.count("WaitForComposite();") != 1:
+        raise RuntimeError("Unexpected blocking composite wait outside display shutdown")
     check_composer()
     print("SURFACE_LIFECYCLE_VERSIONED_OK exact Eden input SHA and complete sources")
     return before, replacement

@@ -100,6 +100,11 @@ struct Layer {
 struct DisplayStack {
     std::vector<std::shared_ptr<Layer>> layers;
     bool HasLayers() const { return !layers.empty(); }
+    std::shared_ptr<Layer> FindLayer(s32 id) {
+        for (auto& layer : layers)
+            if (layer->consumer_id == id) return layer;
+        return {};
+    }
 };
 struct Display {
     u64 id{};

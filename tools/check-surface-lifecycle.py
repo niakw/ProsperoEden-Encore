@@ -66,7 +66,7 @@ methods = "\n\n".join(
 
 for marker in ("WaitForComposite();", "RemoveLayerLocked(", "RemoveLayerFromDisplayStack("):
     assert marker in methods
-assert methods.count("WaitForComposite();") == 1
+assert methods.count("->WaitForComposite();") == 1
 assert methods.count("gpu->TryWaitForComposite()") == 2
 assert "(*attached)->pending_removal = true;" in methods
 assert "layer->pending_removal = false;" in methods

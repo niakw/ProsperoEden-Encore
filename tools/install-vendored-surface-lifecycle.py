@@ -187,7 +187,7 @@ def check() -> tuple[bytes, bytes]:
     assert compose_method.index("gpu->TryWaitForComposite()") < compose_method.index(
         "m_composer.RemoveLayerLocked(") < compose_method.index(
         "m_composer.ComposeLocked(")
-    if text.count("WaitForComposite();") != 1:
+    if text.count("->WaitForComposite();") != 1:
         raise RuntimeError("Unexpected blocking composite wait outside display shutdown")
     check_composer()
     print("SURFACE_LIFECYCLE_VERSIONED_OK exact Eden input SHA and complete sources")

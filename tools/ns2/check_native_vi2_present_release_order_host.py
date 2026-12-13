@@ -29,6 +29,30 @@ assert present.count('if(!m_poll)')==0
 assert 'std::try_to_lock' in arm and 'guard.owns_lock()' in arm
 assert 'self->Release(true);' in arm
 assert 'self->LockService()' not in arm
+
+# The same nonblocking release contract must apply on TIPC threads. Unlike
+# the timing poll, these callers hold IVi2Session::lock_service; a blocking
+# DetachNextBuffer waits for core allocation while that lock is held and can
+# prevent the 1 ms CoreTiming release pump from retiring earlier guest frames.
+vi2=source.split('class IVi2Session final :',1)[1]
+release=vi2.split('    void Release(bool nonblocking) {',1)[1].split(
+    '    void Present(HLERequestContext& ctx) {',1)[0]
+assert 'DetachNextBuffer(&buffer,&release_fence,nonblocking)' in release
+assert vi2.count('    void Release(bool nonblocking) {')==1
+assert '                Release(true);\n                result=Kernel::ResultBusy;' in vi2
+assert '    void Availability(HLERequestContext& ctx) {\n        Release(true);' in vi2
+assert '        if(p[0]==0xf5&&p[1]==24){\n            Release(true);' in vi2
+assert vi2.count('self->Release(true);')==1
+producer=(ROOT/'vendor/encore-active/eden/src/core/hle/service/nvnflinger/buffer_queue_producer.cpp').read_text()
+detach=producer.split('Status BufferQueueProducer::DetachNextBuffer(',1)[1].split(
+    'Status BufferQueueProducer::AttachBuffer(',1)[0]
+assert 'if (nonblocking) {' in detach
+assert 'if (!lock.try_lock() || core->is_allocating) {' in detach
+assert 'return Status::WouldBlock;' in detach
+assert detach.index('if (nonblocking) {')<detach.index('core->WaitWhileAllocatingLocked();')
+assert 'if (fence_count > fence.fences.size()) break;' in release
+assert 'if (!done) break;' in release
+assert release.index('if (!done) break;')<release.index('IncrementNativeDisplayRelease(')
 teardown=source.split('~IVi2Session() override {',1)[1].split(
     'Result HandleSyncRequest(',1)[0]
 assert teardown.count('Core::Timing::UnscheduleEventType::NoWait')==2

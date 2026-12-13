@@ -7,6 +7,8 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <limits>
 #include <memory>
 #include <string>
 #include <variant>
@@ -54,6 +56,12 @@ public:
 
     void PresentLoading();
     void Composite(std::span<const Tegra::FramebufferConfig> framebuffers) override;
+    // Native PS5 uses this header instead of the vendor's portable Vulkan header.
+    // The guest BufferQueue must not release a source image before its Vulkan read retires.
+    [[nodiscard]] bool IsCompositeGpuComplete() override {
+        const u64 tick = last_composite_tick.load(std::memory_order_acquire);
+        return tick == 0 || (tick != std::numeric_limits<u64>::max() && scheduler.IsFree(tick));
+    }
 
     std::vector<u8> GetAppletCaptureBuffer() override;
 
@@ -79,7 +87,13 @@ private:
                               const Layout::FramebufferLayout& layout, VkFormat format,
                               VkDeviceSize buffer_size);
     void RenderScreenshot(std::span<const Tegra::FramebufferConfig> framebuffers);
-    void RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);
+    bool RenderAppletCaptureLayer(std::span<const Tegra::FramebufferConfig> framebuffers);
+    // Zero from Flush is not a valid retirement receipt: quarantine instead.
+    void PublishCompositeTick(u64 tick) noexcept {
+        last_composite_tick.store(tick ? tick : std::numeric_limits<u64>::max(),
+                                  std::memory_order_release);
+    }
+    void FlushUnpresentedAppletCapture(bool captured);
 
     std::vector<Tegra::FramebufferConfig> applet_capture_layers;
     std::vector<Tegra::FramebufferConfig> screenshot_layer_scratch;
@@ -101,6 +115,7 @@ private:
     MemoryAllocator memory_allocator;
     StateTracker state_tracker;
     Scheduler scheduler;
+    std::atomic<u64> last_composite_tick{};
     Swapchain swapchain;
     PresentManager present_manager;
     BlitScreen blit_swapchain;

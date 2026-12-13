@@ -295,9 +295,11 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         render_window.OnFrameDisplayed();
     };
 
-    RenderAppletCaptureLayer(framebuffers);
+    const bool applet_capture_recorded = RenderAppletCaptureLayer(framebuffers);
 
     if (!render_window.IsShown()) {
+        // Hidden windows still record applet capture reads of guest images.
+        FlushUnpresentedAppletCapture(applet_capture_recorded);
         return;
     }
 
@@ -320,6 +322,8 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     // measurement. Loading/splash work is accounted separately below.
     ::Eden::FrameMetrics::OnSourceComposite();
     if (::Eden::Display::SkipFrame()) {
+        // Skipping scanout must not strand an already-recorded applet capture.
+        FlushUnpresentedAppletCapture(applet_capture_recorded);
         ::Eden::FrameMetrics::OnSourceSkipped();
         gpu.RendererFrameEndNotify();
         rasterizer.TickFrame();
@@ -722,6 +726,7 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     if (postprocess_hud_required)
         blit_swapchain.DrawHudOverlay(device, frame, postprocess_hud);
     const u64 real_tick = scheduler.Flush(*frame->render_ready);
+    PublishCompositeTick(real_tick);
     if (fsr3_captured) {
         if (real_tick != 0 && real_tick > fsr3_last_capture_tick) {
             fsr3_last_capture_tick = real_tick;
@@ -1009,13 +1014,20 @@ std::vector<u8> RendererVulkan::GetAppletCaptureBuffer() {
     return out;
 }
 
-void RendererVulkan::RenderAppletCaptureLayer(
+void RendererVulkan::FlushUnpresentedAppletCapture(bool captured) {
+    if (!captured) return;
+    // Capture consumed a guest image but no swapchain present will flush it.
+    PublishCompositeTick(scheduler.Flush());
+    scheduler.DispatchWork();
+}
+
+bool RendererVulkan::RenderAppletCaptureLayer(
     std::span<const Tegra::FramebufferConfig> framebuffers) {
     const auto capture_layers = Tegra::FilterLayerStack(
         framebuffers, Service::Nvnflinger::LayerStackId::LastFrame, applet_capture_layers);
 
     if (capture_layers.empty())
-        return;
+        return false;
 
     if (!applet_frame.image) {
         // Publish only a complete, correctly sized offscreen owner.
@@ -1035,6 +1047,7 @@ void RendererVulkan::RenderAppletCaptureLayer(
     scheduler.RequestOutsideRenderPassOperationContext();
     blit_applet.DrawToFrame(device, rasterizer, &applet_frame, capture_layers, VideoCore::Capture::Layout, 1,
                             CaptureFormat, false, BlitScreen::FrameTarget::Capture);
+    return true;
 }
 
 } // namespace Vulkan

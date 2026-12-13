@@ -385,8 +385,10 @@ host=once(host,"        F05PipeForward(game,hud);",
 host=once(host,"    F05PipeStart();\n    Core::System system;",
           "    F05PipeStart();\n    F05QueueStart();\n    Core::System system;",
           "queue startup")
-host=once(host,"    F05PipeDrain(260);\n    std::puts(",
-          "    F05QueueDrain(260);\n    F05PipeDrain(260);\n    std::puts(",
+# The 260-frame queue/present drain precedes the independent
+# native Host1x shutdown witness in the source-extracted C++ main.
+host=once(host,"    F05PipeDrain(260);\n#ifdef TEST_NATIVE_OWNER",
+          "    F05QueueDrain(260);\n    F05PipeDrain(260);\n#ifdef TEST_NATIVE_OWNER",
           "queue drain")
 assert "F05QueueSubmit(game,hud);" in host
 assert "F05PipeForward(static_cast<u64>(ids[0]),static_cast<u64>(ids[1]));" in compositor

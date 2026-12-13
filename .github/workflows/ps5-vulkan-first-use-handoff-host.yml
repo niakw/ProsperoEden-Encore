@@ -1,0 +1,24 @@
+name: PS5 Vulkan first-use source owner handoff (host-only)
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/check-ps5-compute-shader-handoff-host.py'
+      - 'tools/check-ps5-f07-compute-translation-priority-host.py'
+      - '.github/workflows/ps5-vulkan-first-use-handoff-host.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source-pinned-compute-graphics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Compute shader notification and actual completed-builder lifetime
+        run: python3 -B tools/check-ps5-compute-shader-handoff-host.py
+      - name: Graphics plus compute first-use priority and queue refunds
+        run: python3 -B tools/check-ps5-f07-compute-translation-priority-host.py

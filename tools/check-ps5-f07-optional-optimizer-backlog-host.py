@@ -297,8 +297,10 @@ struct Witness {
     std::atomic_bool driver_alive{true},builders_drained{},serializer_drained{},serialized{};
     std::atomic<unsigned> active{},calls{},destroyed{};
 };
+struct BuildQueueLifetime {std::mutex mutex;bool destroyed{false};};
 struct GraphicsPipeline {
     struct OptimizeState {std::mutex mutex;std::condition_variable done;bool cancelled{},running{};};
+    std::shared_ptr<BuildQueueLifetime> build_queue_lifetime{std::make_shared<BuildQueueLifetime>()};
     std::shared_ptr<OptimizeState> optimize_state;
     std::atomic_bool is_built{true};
     std::mutex build_mutex;

@@ -26,7 +26,17 @@ assert handoff.count("build_handed_off = true;") == 2
 assert handoff.index("build_task = std::move(func);") < handoff.index("if (thread_worker)")
 assert handoff.index("pending_first_use_compute_builds.fetch_add(1, std::memory_order_release);") < handoff.index("thread_worker->QueueWork([this]")
 assert handoff.index("thread_worker->QueueWork([this]") < handoff.index("build_handed_off = true;")
-assert handoff.count("pending_first_use_compute_builds.fetch_sub(1, std::memory_order_release);") == 2
+# A GPU FIFO callback may take RunBuild first. Count the actual builder, not
+# the queued ticket whose early return would admit speculative optimization.
+assert handoff.count("pending_first_use_compute_builds.fetch_sub(1, std::memory_order_release);") == 1
+assert "thread_worker->QueueWork([this] { RunBuild(); });" in handoff
+func = ctor[ctor.index("    auto func{["):i]
+builder_scope = func[func.index("        SCOPE_EXIT {"):func.index("        };", func.index("        SCOPE_EXIT {")) + len("        };")]
+assert builder_scope.count("pending_first_use_compute_builds.fetch_sub(1, std::memory_order_release);") == 1
+assert "if (counted_first_use)" in builder_scope
+assert func.index("pending_first_use_compute_builds.fetch_sub(1, std::memory_order_release);") < func.index(
+    '::Eden::Performance::ProbeSchedulerOnce("VkPipelineBuilder")')
+assert ctor.count("pending_first_use_compute_builds.fetch_sub(1, std::memory_order_release);") == 2
 assert handoff.count("RunBuild();") >= 2
 assert "F07 counted compute worker handoff" in gen
 assert "F07 compute shader build notification unwind" in gen
@@ -68,8 +78,9 @@ struct Harness {
 
     void RunBuild() {
         if (build_claimed.exchange(true, std::memory_order_acq_rel)) return;
-        build_task();
-        build_task = nullptr;
+        auto task=std::move(build_task);
+        build_task=nullptr;
+        task();
     }
 
     void Build(bool fail_setup) {
@@ -80,7 +91,8 @@ GUARD
         [[maybe_unused]] bool build_handed_off = false;
 #endif
         if (fail_setup) throw std::runtime_error("layout");
-        auto func = [this] {
+        auto func = [this, counted_first_use = (thread_worker != nullptr)] {
+BUILDER_SCOPE
             if (shader_notify) shader_notify->MarkShaderComplete();
         };
 HANDOFF
@@ -136,7 +148,8 @@ int main() {
 # Replace standalone placeholders only: never rewrite result strings containing HANDOFF.
 test = (test.replace("\nMARK\n", "\n" + mark)
             .replace("\nGUARD\n", "\n" + guard)
-            .replace("\nHANDOFF\n", "\n" + handoff + "\n"))
+            .replace("\nHANDOFF\n", "\n" + handoff + "\n")
+            .replace("\nBUILDER_SCOPE\n", "\n" + builder_scope + "\n"))
 compiler = shutil.which("clang++") or shutil.which("g++") or shutil.which("c++")
 assert compiler, "C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="eden-compute-notify-") as directory:

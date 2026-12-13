@@ -266,6 +266,15 @@ public:
         return master_semaphore->IsFree(tick);
     }
 
+    // IsFree reads only the cached GPU tick. A VI2 VSync can be the sole
+    // consumer of a completed submit, with no other thread refreshing it.
+    // Sample the real timeline on a miss, without waiting for the GPU.
+    [[nodiscard]] bool IsRetired(u64 tick) {
+        if (master_semaphore->IsFree(tick)) return true;
+        master_semaphore->Refresh();
+        return master_semaphore->IsFree(tick);
+    }
+
     /// Waits for the given GPU tick, optionally pacing frames.
     /// Generated presents share one game-frame pacing slot.
     void Wait(u64 tick, double target_fps = 0.0, u32 game_frame_presents = 1) {

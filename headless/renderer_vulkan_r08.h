@@ -60,7 +60,7 @@ public:
     // The guest BufferQueue must not release a source image before its Vulkan read retires.
     [[nodiscard]] bool IsCompositeGpuComplete() override {
         const u64 tick = last_composite_tick.load(std::memory_order_acquire);
-        return tick == 0 || (tick != std::numeric_limits<u64>::max() && scheduler.IsFree(tick));
+        return tick == 0 || (tick != std::numeric_limits<u64>::max() && scheduler.IsRetired(tick));
     }
 
     std::vector<u8> GetAppletCaptureBuffer() override;

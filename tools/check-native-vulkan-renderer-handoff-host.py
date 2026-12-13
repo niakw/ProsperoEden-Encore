@@ -408,6 +408,7 @@ R08 = (ROOT / "headless/vulkan_renderer_r08.cpp").read_text()
 R08_H = (ROOT / "headless/renderer_vulkan_r08.h").read_text()
 NATIVE_CMAKE = (ROOT / "headless/vulkan.cmake").read_text()
 NATIVE_GPU = (ROOT / "vendor/encore-active/eden/src/video_core/gpu_gl_native.cpp").read_text()
+R08_SCHEDULER = (ROOT / "headless/vk_scheduler_ps5.h").read_text()
 assert 'vulkan_renderer_r08.cpp' in NATIVE_CMAKE and 'renderer_vulkan_r08.h' in NATIVE_CMAKE
 assert "renderer->IsCompositeGpuComplete()" in NATIVE_GPU
 active = native(R08, "void RendererVulkan::Composite(")
@@ -415,6 +416,9 @@ capture = native(R08, "bool RendererVulkan::RenderAppletCaptureLayer(")
 unpresented = native(R08, "void RendererVulkan::FlushUnpresentedAppletCapture(")
 query = native(R08_H, "[[nodiscard]] bool IsCompositeGpuComplete() override {")
 publish = native(R08_H, "void PublishCompositeTick(u64 tick) noexcept {")
+refresh_poll = native(R08_SCHEDULER, "[[nodiscard]] bool IsRetired(u64 tick) {")
+assert "scheduler.IsRetired(tick)" in query and "scheduler.IsFree(tick)" not in query
+assert "master_semaphore->Refresh();" in refresh_poll
 assert "return false;" in capture and "return true;" in capture
 assert capture.index("blit_applet.DrawToFrame(") < capture.index("return true;")
 assert active.count("FlushUnpresentedAppletCapture(applet_capture_recorded);") == 2
@@ -429,15 +433,26 @@ retirement_cpp = r"""
 #include <limits>
 #include <cstdio>
 using u64=std::uint64_t;
+struct MasterSemaphore {
+    std::atomic<u64> gpu_completed{99}, cached_completed{99};
+    unsigned refreshes{};
+    bool IsFree(u64 tick) const noexcept {
+        return cached_completed.load(std::memory_order_acquire)>=tick;
+    }
+    void Refresh() {
+        ++refreshes;
+        cached_completed.store(gpu_completed.load(std::memory_order_acquire),
+                               std::memory_order_release);
+    }
+};
 struct Scheduler {
-    std::atomic<u64> retired{99};
+    MasterSemaphore timeline;
+    MasterSemaphore* master_semaphore{&timeline};
     u64 next{100};
     unsigned flushes{},dispatches{};
     u64 Flush() {++flushes;return ++next;}
     void DispatchWork() {++dispatches;}
-    bool IsFree(u64 tick) const noexcept {
-        return retired.load(std::memory_order_acquire)>=tick;
-    }
+    __REFRESH_POLL__
 };
 struct RendererBase {
     virtual ~RendererBase()=default;
@@ -457,28 +472,35 @@ int main() {
     assert(r.IsCompositeGpuComplete());
     r.PublishCompositeTick(100);
     assert(!r.IsCompositeGpuComplete());
-    r.scheduler.retired.store(100,std::memory_order_release);
+    r.scheduler.timeline.gpu_completed.store(100,std::memory_order_release);
+    // The true GPU progressed; the cached tick has not. Poll must refresh it.
+    assert(!r.scheduler.timeline.IsFree(100));
     assert(r.IsCompositeGpuComplete());
+    assert(r.scheduler.timeline.refreshes==2);
+    assert(r.IsCompositeGpuComplete() && r.scheduler.timeline.refreshes==2);
     r.FlushUnpresentedAppletCapture(false);
     assert(r.scheduler.flushes==0 && r.scheduler.dispatches==0);
     r.FlushUnpresentedAppletCapture(true);
     assert(r.scheduler.flushes==1 && r.scheduler.dispatches==1);
     assert(r.last_composite_tick.load()==101 && !r.IsCompositeGpuComplete());
-    r.scheduler.retired.store(101,std::memory_order_release);
+    r.scheduler.timeline.gpu_completed.store(101,std::memory_order_release);
+    assert(!r.scheduler.timeline.IsFree(101));
     assert(r.IsCompositeGpuComplete());
     r.FlushUnpresentedAppletCapture(true);
     assert(r.scheduler.flushes==2 && r.scheduler.dispatches==2);
     assert(r.last_composite_tick.load()==102 && !r.IsCompositeGpuComplete());
-    r.scheduler.retired.store(102,std::memory_order_release);
+    r.scheduler.timeline.gpu_completed.store(102,std::memory_order_release);
+    assert(!r.scheduler.timeline.IsFree(102));
     assert(r.IsCompositeGpuComplete());
     r.PublishCompositeTick(0);
     assert(r.last_composite_tick.load()==std::numeric_limits<u64>::max());
     assert(!r.IsCompositeGpuComplete());
-    std::puts("F05_R08_PS5_VULKAN_GPU_RETIREMENT_PASS normal=1 hidden_capture=1 skipped_capture=1 no_capture=1 zero_tick_quarantine=1");
+    std::puts("F05_R08_PS5_VULKAN_GPU_RETIREMENT_PASS normal=1 hidden_capture=1 skipped_capture=1 no_capture=1 zero_tick_quarantine=1 refreshed_stale_gpu_tick=1");
 }
 """
 retirement_cpp=(retirement_cpp.replace("__RETIRE_POLL__",query)
     .replace("__PUBLISH_TICK__",publish)
+    .replace("__REFRESH_POLL__",refresh_poll)
     .replace("__NO_PRESENT__",unpresented))
 with tempfile.TemporaryDirectory(prefix="encore-r08-retirement-") as tmp:
     src=Path(tmp)/"retirement.cpp"

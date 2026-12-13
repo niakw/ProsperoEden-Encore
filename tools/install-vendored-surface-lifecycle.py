@@ -132,6 +132,8 @@ def check_composer() -> tuple[bytes, bytes]:
             compose.index("this->CacheFramebufferLocked(*layer, consumer_id);") <
             compose.index("nvdisp.Composite(composition_stack);")):
         raise RuntimeError("Canonical HardwareComposer lost GPU retirement order")
+    if "!display.pending_removals.contains(layer->consumer_id)" not in compose:
+        raise RuntimeError("Cross-display deferred layer visibility guard missing")
     if compose.count("m_framebuffers.find(consumer_id)") != 1:
         raise RuntimeError("Canonical HardwareComposer framebuffer lookup drift")
     if "m_framebuffers[consumer_id].is_acquired" in compose:
@@ -174,15 +176,18 @@ def check() -> tuple[bytes, bytes]:
     assert "std::find_if(" in add_method
     assert "return layer->consumer_id == consumer_binder_id;" in add_method
     assert add_method.index("std::find_if(") < add_method.index("emplace_back(")
-    assert "layer->pending_removal = false;" in add_method
+    assert "display->pending_removals.erase(consumer_binder_id);" in add_method
     close_method = text.split("void SurfaceFlinger::RemoveLayerFromDisplayStack(", 1)[1].split(
         "void SurfaceFlinger::SetLayerVisibility(", 1)[0]
     compose_method = text.split("bool SurfaceFlinger::ComposeDisplay(", 1)[1].split(
         "void SurfaceFlinger::CreateLayer(", 1)[0]
     assert "gpu->TryWaitForComposite()" in close_method
-    assert "(*attached)->pending_removal = true;" in close_method
+    assert "display->pending_removals.insert(consumer_binder_id);" in close_method
+    assert "other.stack.FindLayer(consumer_binder_id) != nullptr" in close_method
     assert close_method.index("gpu->TryWaitForComposite()") < close_method.index(
         "m_composer.RemoveLayerLocked(")
+    assert "if (!display->pending_removals.empty()) {" in compose_method
+    assert "other.stack.FindLayer(id) != nullptr" in compose_method
     assert "gpu->TryWaitForComposite()" in compose_method
     assert compose_method.index("gpu->TryWaitForComposite()") < compose_method.index(
         "m_composer.RemoveLayerLocked(") < compose_method.index(

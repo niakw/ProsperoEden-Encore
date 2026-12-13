@@ -69,6 +69,7 @@ assert (compose.index("if (!nvdisp.TryWaitForComposite()) {") <
         compose.index("if (no_visible_layers) {") <
         compose.index("this->CacheFramebufferLocked(*layer, consumer_id);"))
 assert "if (layer->visible && !layer->is_overlay &&" in methods
+assert "!display.pending_removals.contains(layer->consumer_id)" in compose
 assert "nvdisp.Composite(composition_stack);" in methods
 assert "if (result == CacheStatus::NoBufferAvailable)" in methods
 assert "return CacheStatus::NoBufferAvailable;" in methods
@@ -129,6 +130,7 @@ fixture = r"""
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 #pragma GCC diagnostic ignored "-Wunused-parameter"
@@ -328,6 +330,7 @@ struct Display {
             return {};
         }
     } stack;
+    std::unordered_set<ConsumerId> pending_removals;
 };
 struct HwcLayer {
     int buffer_handle{}, offset{}, format{}, width{}, height{}, stride{};

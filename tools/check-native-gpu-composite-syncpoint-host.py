@@ -495,6 +495,19 @@ int main() {
     assert(gpu.impl.tick_calls==518);
     assert(renderer.deliveries.size()==260);
 #ifdef TEST_NATIVE_OWNER
+    // The GPU timeline may retire first while the Host1x signaling callback
+    // is still returning. Only BOTH receipts permit nonblocking pruning.
+    gpu.impl.PruneCompletedCompositeGuestActions();
+    assert(gpu.impl.composite_actions.empty());
+    const auto rendered = std::make_shared<std::atomic_bool>(true);
+    const auto still_in_callback = std::make_shared<std::atomic_bool>(false);
+    gpu.impl.composite_actions.push_back({11, 0, rendered, still_in_callback});
+    gpu.impl.PruneCompletedCompositeGuestActions();
+    assert(gpu.impl.composite_actions.size() == 1);
+    still_in_callback->store(true, std::memory_order_release);
+    gpu.impl.PruneCompletedCompositeGuestActions();
+    assert(gpu.impl.composite_actions.empty());
+
     // A Host1x action remains pending while the selected PS5 GPU stops.
     // Deregister it before the owner can be destroyed, then publish its
     // guest syncpoint: no stale callback may render or access its counters.

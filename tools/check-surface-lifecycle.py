@@ -109,7 +109,7 @@ struct DisplayStack {
 struct Display {
     u64 id{};
     DisplayStack stack;
-    std::unordered_set<s32> pending_removals;
+    std::unordered_set<s32> pending_removals{};
 };
 struct MasterLayers { std::vector<std::shared_ptr<Layer>> layers; };
 struct MockGpu {

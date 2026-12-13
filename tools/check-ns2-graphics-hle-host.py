@@ -182,7 +182,7 @@ def main()->int:
         'storage=std::make_shared<std::optional<android::GraphicBuffer>>();',
         'auto& graphic=storage->emplace(nv.GetNvMapFile(),native);',
         'std::shared_ptr<android::GraphicBuffer> buffer(std::move(storage), &graphic);',
-        'c->producer->AttachBuffer(&idx,buffer)',
+        'c->producer->AttachBuffer(&idx,buffer,true)',
         'c->producer->QueueBuffer(idx,input,&output)',
         'c.producer->DetachNextBuffer(',
         'c.release_fences[slot]=release_fence',
@@ -232,15 +232,18 @@ def main()->int:
         vi2_present.index('native->format=pref[6] == 5'))
     assert vi2_present.index('native->format=pref[6] == 5') < (
         vi2_present.index('native->external_format=native->format;')) < (
-        vi2_present.index('c->producer->AttachBuffer(&idx,buffer)'))
+        vi2_present.index('c->producer->AttachBuffer(&idx,buffer,true)'))
     # Preallocate both shared control blocks before GraphicBuffer's NVMap pin.
     # Preserve the aliasing lifetime through AttachBuffer and the queue owner.
     assert vi2_present.index('storage=std::make_shared<std::optional<android::GraphicBuffer>>();') < (
         vi2_present.index('storage->emplace(nv.GetNvMapFile(),native)'))
     assert vi2_present.index('storage->emplace(nv.GetNvMapFile(),native)') < (
-        vi2_present.index('c->producer->AttachBuffer(&idx,buffer)'))
-    assert vi2_present.index('c->producer->AttachBuffer(&idx,buffer)') < (
+        vi2_present.index('c->producer->AttachBuffer(&idx,buffer,true)'))
+    assert vi2_present.index('c->producer->AttachBuffer(&idx,buffer,true)') < (
         vi2_present.index('c->retained[slot]=buffer'))
+    assert 'const auto attached=c->producer->AttachBuffer(&idx,buffer,true);' in vi2_present
+    assert 'else if(attached==android::Status::WouldBlock)' in vi2_present
+    assert 'result=Kernel::ResultBusy;' in vi2_present
     assert 'std::make_shared<android::GraphicBuffer>(' not in vi2_present
     # VI2 201 -> 212 -> 251 is observed in the MKW boot trace. A
     # registered client can query availability before display binding; the

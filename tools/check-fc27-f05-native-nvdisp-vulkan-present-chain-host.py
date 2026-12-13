@@ -108,6 +108,10 @@ host=once(host,"namespace Host1x {\nclass SyncpointManager {",
 assert "class DueComposites" in host and "IsWorkerThread() noexcept" in host
 host=once(host,"__NV_METHODS__",nvmethods,"nvdisp")
 host=once(host,"__GPU_METHODS__",gpumethods,"GPU")
+# The standalone source replay has optional native-only tracking fields.
+# This linked FC27 witness exercises the portable Vulkan GPU owner, so no
+# extra native tracking fields are selected here.
+host=once(host,"__GPU_FIELDS__","","unused native-only GPU fields")
 host=once(host,"__SYNC_METHODS__",syncmethods,"Host1x")
 host=once(host,"namespace Service::Nvidia {",
     """extern "C" void F05PipeStart();

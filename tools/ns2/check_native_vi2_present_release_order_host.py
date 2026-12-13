@@ -25,6 +25,16 @@ assert 'catch (const std::bad_alloc&)' in arm
 assert arm.index('ScheduleLoopingEvent(')<arm.index('m_poll=std::move(timer);')
 assert present.index(start)<present.index('native=std::make_shared<android::NvGraphicBuffer>();')<present.index('storage->emplace(nv.GetNvMapFile(),native)')<present.index('c->producer->QueueBuffer(')
 assert present.count('c->producer->QueueBuffer(')==1
+# Successful QueueBuffer is the only ownership transition permitted to
+# publish the frame as a future GPU-fence dependency. A failed attach or
+# queue cannot introduce a wait on an image that was never submitted.
+assert present.count('c->previous_present_fence_id = fence;')==1
+assert (present.index('if(c->producer->QueueBuffer(idx,input,&output)==') <
+        present.index('c->available&=~(u64{1}<<slot);result=ResultSuccess;') <
+        present.index('c->previous_present_fence_id = fence;') <
+        present.index('c->producer->CancelBuffer(idx,input.fence);'))
+assert 'fence == ~u32{0} ? 0 : p[24];' in present
+
 assert present.count('if(!m_poll)')==0
 assert 'std::try_to_lock' in arm and 'guard.owns_lock()' in arm
 assert 'self->Release(true);' in arm

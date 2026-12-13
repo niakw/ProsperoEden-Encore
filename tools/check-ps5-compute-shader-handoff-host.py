@@ -19,7 +19,10 @@ b = ctor.index("#endif\n", a) + len("#endif\n")
 guard = ctor[a:b]
 start = "    build_task = std::move(func);\n    if (thread_worker) {"
 i = ctor.index(start)
-j = ctor.index("\n}\n\nvoid ComputePipeline::RunBuild()", i)
+# The selected native ComputePipeline now defines a destructor between
+# the constructor and RunBuild, to retire late queued callbacks. Extract the
+# constructor handoff only; the destructor has its own lifetime replay.
+j = ctor.index("\n}\n\nComputePipeline::~ComputePipeline()", i)
 handoff = ctor[i:j]
 assert "if (!build_handed_off && shader_notify)" in guard
 assert handoff.count("build_handed_off = true;") == 2

@@ -186,6 +186,20 @@ print("F07_GRAPHICS_COMPUTE_TRANSLATION_PRIORITY_PASS runtime=1 disk_preload=0"
 qstart=graphics.index("#ifdef PS5_NATIVE\n        // Every queued first-use build is mandatory")
 qend=graphics.index("\n#endif",qstart)+len("\n#endif")
 queue=graphics[qstart:qend]
+# The QueueWork ticket no longer releases the first-use count. The owner
+# Build() task releases it after the actual native pipeline construction,
+# including when Vulkan's FIFO worker claims RunBuild() before shader worker.
+# Compile the production completion guard, not a synthetic decrement in
+# Worker::Run() that could conceal the original early-release race.
+build_start=graphics.index("    auto func{[")
+guard_start=graphics.index("        SCOPE_EXIT {",build_start)
+guard_end=graphics.index("        };",guard_start)+len("        };")
+real_completion_guard=graphics[guard_start:guard_end]
+assert real_completion_guard.count(
+    "pending_first_use_graphics_builds.fetch_sub(1, std::memory_order_release);")==1
+assert "if (fast_first_runtime)" in real_completion_guard
+assert queue.count("pending_first_use_graphics_builds.fetch_sub(1, std::memory_order_release);")==1
+assert "worker_thread->QueueWork([this] { RunBuild(); });" in queue
 queue_cpp=r"""
 #include <atomic>
 #include <cassert>
@@ -210,7 +224,13 @@ struct Worker {
 struct Pipeline {
     unsigned builds{};
     Worker* worker_thread{};
-    void RunBuild(){++builds;}
+    void RunBuild(){
+#ifdef PS5_NATIVE
+        const bool fast_first_runtime = worker_thread != nullptr;
+""" + real_completion_guard + r"""
+#endif
+        ++builds;
+    }
     void Queue(){
 """ + queue + r"""
     }

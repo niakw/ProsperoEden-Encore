@@ -29,7 +29,9 @@ assert handoff.index("thread_worker->QueueWork([this]") < handoff.index("build_h
 # A GPU FIFO callback may take RunBuild first. Count the actual builder, not
 # the queued ticket whose early return would admit speculative optimization.
 assert handoff.count("pending_first_use_compute_builds.fetch_sub(1, std::memory_order_release);") == 1
-assert "thread_worker->QueueWork([this] { RunBuild(); });" in handoff
+assert "thread_worker->QueueWork([this, lease = build_queue_lifetime] {" in handoff
+assert "std::scoped_lock lock{lease->mutex};" in handoff
+assert "if (lease->destroyed) return;" in handoff
 func = ctor[ctor.index("    auto func{["):i]
 builder_scope = func[func.index("        SCOPE_EXIT {"):func.index("        };", func.index("        SCOPE_EXIT {")) + len("        };")]
 assert builder_scope.count("pending_first_use_compute_builds.fetch_sub(1, std::memory_order_release);") == 1
@@ -47,6 +49,8 @@ test = r"""
 #include <cassert>
 #include <cstdio>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -70,7 +74,13 @@ struct Worker {
         job = std::move(fn);
     }
 };
+struct BuildQueueLifetime {
+    std::mutex mutex;
+    bool destroyed{};
+};
 struct Harness {
+    std::shared_ptr<BuildQueueLifetime> build_queue_lifetime =
+        std::make_shared<BuildQueueLifetime>();
     Notify* shader_notify{};
     Worker* thread_worker{};
     std::function<void()> build_task;

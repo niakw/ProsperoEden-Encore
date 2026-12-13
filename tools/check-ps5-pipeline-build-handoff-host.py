@@ -48,7 +48,12 @@ assert ctor.index("build_handed_off = true;") > ctor.index("worker_thread->Queue
 # Keep the construction/notification handoff ordering, without relying on
 # the historical synchronous func() comment removed by the upstream adaptation.
 assert "build_task = std::move(func);" in ctor
-assert "worker_thread->QueueWork([this] { RunBuild(); });" in ctor
+assert "worker_thread->QueueWork([this, lease = build_queue_lifetime] {" in ctor
+assert "std::scoped_lock lock{lease->mutex};" in ctor
+assert "if (lease->destroyed) return;" in ctor
+destructor = source.split("GraphicsPipeline::~GraphicsPipeline()", 1)[1]
+assert destructor.index("build_condvar.wait") < destructor.index(
+    "build_queue_lifetime->destroyed = true;")
 assert ctor.index("build_task = std::move(func);") < ctor.index("    if (worker_thread) {")
 assert ctor.index("build_handed_off = true;") < ctor.index("    } else {\n        build_handed_off = true;\n        RunBuild();")
 assert ctor.count("RunBuild();") >= 2

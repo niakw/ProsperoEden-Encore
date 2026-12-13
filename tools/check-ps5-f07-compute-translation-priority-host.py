@@ -199,11 +199,14 @@ assert real_completion_guard.count(
     "pending_first_use_graphics_builds.fetch_sub(1, std::memory_order_release);")==1
 assert "if (fast_first_runtime)" in real_completion_guard
 assert queue.count("pending_first_use_graphics_builds.fetch_sub(1, std::memory_order_release);")==1
-assert "worker_thread->QueueWork([this] { RunBuild(); });" in queue
+assert "worker_thread->QueueWork([this, lease = build_queue_lifetime] {" in queue
+assert "if (lease->destroyed) return;" in queue
 queue_cpp=r"""
 #include <atomic>
 #include <cassert>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <type_traits>
@@ -221,9 +224,15 @@ struct Worker {
     }
     void Run(){auto f=std::move(pending);assert(f);f();}
 };
+struct BuildQueueLifetime {
+    std::mutex mutex;
+    bool destroyed{};
+};
 struct Pipeline {
     unsigned builds{};
     Worker* worker_thread{};
+    std::shared_ptr<BuildQueueLifetime> build_queue_lifetime =
+        std::make_shared<BuildQueueLifetime>();
     void RunBuild(){
 #ifdef PS5_NATIVE
         const bool fast_first_runtime = worker_thread != nullptr;

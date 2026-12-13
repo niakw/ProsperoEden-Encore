@@ -21,10 +21,10 @@ assert 'F07 graphics first-use counter exported at Vulkan namespace scope' in ge
 assert 'pending_first_use_graphics_builds.fetch_add(1, std::memory_order_release);' in vulkan
 assert vulkan.count('pending_first_use_graphics_builds.fetch_sub(1, std::memory_order_release);') == 2
 assert 'build_task = std::move(func);' in vulkan
-assert 'worker_thread->QueueWork([this] {' in vulkan
+assert 'worker_thread->QueueWork([this, lease = build_queue_lifetime] {' in vulkan
 assert 'void GraphicsPipeline::RunBuild()' in vulkan
 assert 'build_claimed.exchange(true, std::memory_order_acq_rel)' in vulkan
-assert vulkan.index('build_task = std::move(func);') < vulkan.index('worker_thread->QueueWork([this] {')
+assert vulkan.index('build_task = std::move(func);') < vulkan.index('worker_thread->QueueWork([this, lease = build_queue_lifetime] {')
 assert 'SCOPE_EXIT {' in vulkan
 assert '::Eden::Performance::ProbeSchedulerOnce("VkPipelineOptimize");' in vulkan
 assert '::Eden::Performance::ProbeSchedulerOnce("VkPipelineOptimize");' in generator
@@ -45,11 +45,11 @@ assert 'F07 optimized graphics yields to compute builds' in generator
 assert compute.count('pending_first_use_compute_builds.fetch_add(1, std::memory_order_release);') == 1
 assert compute.count('pending_first_use_compute_builds.fetch_sub(1, std::memory_order_release);') == 2
 assert 'build_task = std::move(func);' in compute
-assert 'thread_worker->QueueWork([this] {' in compute
+assert 'thread_worker->QueueWork([this, lease = build_queue_lifetime] {' in compute
 assert 'void ComputePipeline::RunBuild()' in compute
 assert 'build_claimed.exchange(true, std::memory_order_acq_rel)' in compute
 assert compute.index('build_task = std::move(func);') < compute.index('pending_first_use_compute_builds.fetch_add(1, std::memory_order_release);')
-assert compute.index('pending_first_use_compute_builds.fetch_add(1, std::memory_order_release);') < compute.index('thread_worker->QueueWork([this] {')
+assert compute.index('pending_first_use_compute_builds.fetch_add(1, std::memory_order_release);') < compute.index('thread_worker->QueueWork([this, lease = build_queue_lifetime] {')
 assert gate.count('std::scoped_lock lock{state->mutex}') == 1
 assert gate.count('if (state->cancelled) return;') == 1
 assert gate.count('sleep_for') == 1
@@ -75,7 +75,11 @@ for owner, counter, flag, worker in (
     assert "if (" + flag + ")" in func
     assert func.index(counter + ".fetch_sub(1, std::memory_order_release);") < func.index(
         '::Eden::Performance::ProbeSchedulerOnce("VkPipelineBuilder")')
-    assert worker + "->QueueWork([this] { RunBuild(); });" in queue
+    assert worker + "->QueueWork([this, lease = build_queue_lifetime] {" in queue
+    assert "std::scoped_lock lock{lease->mutex};" in queue
+    assert "if (lease->destroyed) return;" in queue
+    assert queue.index("std::scoped_lock lock{lease->mutex};") < queue.index(
+        "if (lease->destroyed) return;") < queue.index("RunBuild();")
     assert queue.count(counter + ".fetch_sub(1, std::memory_order_release);") == 1
     assert "SCOPE_EXIT {" not in queue
 # Extract and compile both actual RunBuild owners, queue failure refunds and
@@ -84,6 +88,9 @@ for owner, counter, flag, worker in (
 import sys
 subprocess.run([sys.executable, "-B", str(
     root / "vendor/tests/ps5_pipeline_first_use_completion_host.py")],
+    check=True, timeout=180)
+subprocess.run([sys.executable, "-B", str(
+    root / "vendor/tests/ps5_pipeline_queued_callback_lifetime_host.py")],
     check=True, timeout=180)
 
 # The queued lifetime flag is now published BEFORE QueueWork, rather than

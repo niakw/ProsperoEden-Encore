@@ -69,6 +69,9 @@ for marker in ("WaitForComposite();", "RemoveLayerLocked(", "RemoveLayerFromDisp
 assert methods.count("->WaitForComposite();") == 1
 assert methods.count("gpu->TryWaitForComposite()") == 2
 assert "(*attached)->pending_removal = true;" in methods
+assert "if (!gpu->TryWaitForComposite()) {" in methods
+assert "*out_swap_interval = 1;" in methods
+assert "*out_compose_speed_scale = 1.0f;" in methods
 assert "layer->pending_removal = false;" in methods
 display_header = (ROOT / "vendor/encore-active/eden/src/core/hle/service/nvnflinger/display.h").read_text()
 assert "bool pending_removal{};" in display_header
@@ -271,13 +274,14 @@ int main() {
         s32 interval = 0;
         f32 speed = 0;
         assert(s.ComposeDisplay(&interval, &speed, 85));
-        assert((s.events == std::vector<std::string>{"try", "try", "compose"}));
+        assert((s.events == std::vector<std::string>{"try", "try"}));
+        assert(interval == 1 && speed == 1.0f);
         assert(layer->pending_removal && s.m_displays[0].stack.layers.size() == 1);
         s.gpu.ready = true;
         assert(!s.ComposeDisplay(&interval, &speed, 85));
         assert(s.m_displays[0].stack.layers.empty());
         assert((s.events == std::vector<std::string>{
-            "try", "try", "compose", "try", "release:51"}));
+            "try", "try", "try", "release:51"}));
     }
     {
         // Close/Open races with GPU retirement: cancel the pending close and
@@ -321,7 +325,7 @@ int main() {
         assert(!s.ComposeDisplay(&interval, &speed, 87));
         assert(s.m_displays[0].stack.layers.empty());
         assert((s.events == std::vector<std::string>{
-            "try", "try", "compose", "try", "release:53"}));
+            "try", "try", "try", "release:53"}));
     }
     std::puts("SURFACE_DEFERRED_VULKAN_RETIREMENT_PASS");
     std::puts("SURFACE_LIFECYCLE_HOST_PASS actual source method bodies, acquired-slot cleanup and fence order");

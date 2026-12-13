@@ -612,9 +612,16 @@ def run() -> int:
                         r"F05_VSYNC_DEFERRED_SUBMISSION_SOURCE_PASS "
                         r"blocked_before_guest_fence=1 completed_after_owner=1\s*\n"
                         r"F05_DISPLAY_SCANOUT_NOT_PROVEN "
-                        r"host_gpu_submit_only -(O0|O2)", result.stdout)
-                    if (records != ["260", "260"] or
-                            completed_modes != ["O0", "O2"]):
+                        r"host_gpu_submit_only (vulkan|ps5-native) -(O0|O2)", result.stdout)
+                    # Both executable owners and both optimization levels
+                    # must emit the full sequence. Losing PS5-native evidence
+                    # must fail even if the portable Vulkan replay still passes.
+                    expected_modes = [
+                        ("vulkan", "O0"), ("vulkan", "O2"),
+                        ("ps5-native", "O0"), ("ps5-native", "O2"),
+                    ]
+                    if (records != ["260"] * len(expected_modes) or
+                            completed_modes != expected_modes):
                         ok, reason = False, "f05_syncpoint_source_replay_evidence_missing"
                     else:
                         fixture_metrics["F05_native_syncpoint_host"] = {

@@ -59,12 +59,20 @@ methods = "\n\n".join(
      extract("DestroyLayer"),
      extract("RemoveDisplay"),
      extract("FindLayer", "std::shared_ptr<Layer>"),
-     extract("AddLayerToDisplayStack"))
+     extract("AddLayerToDisplayStack"),
+     extract("ComposeDisplay", "bool"),
+     extract("SetLayerVisibility"))
 )
 
 for marker in ("WaitForComposite();", "RemoveLayerLocked(", "RemoveLayerFromDisplayStack("):
     assert marker in methods
-assert methods.count("WaitForComposite();") == 2
+assert methods.count("WaitForComposite();") == 1
+assert methods.count("gpu->TryWaitForComposite()") == 2
+assert "(*attached)->pending_removal = true;" in methods
+assert "layer->pending_removal = false;" in methods
+display_header = (ROOT / "vendor/encore-active/eden/src/core/hle/service/nvnflinger/display.h").read_text()
+assert "bool pending_removal{};" in display_header
+assert "bool visible_before_pending{true};" in display_header
 assert "WaitForComposite();" not in original_source
 assert "m_composer.RemoveLayerLocked" not in original_source.split("void SurfaceFlinger::RemoveDisplay", 1)[1].split("bool SurfaceFlinger::ComposeDisplay", 1)[0]
 
@@ -78,16 +86,29 @@ mock = r'''
 #include <vector>
 using u64 = std::uint64_t;
 using s32 = std::int32_t;
+using u32 = std::uint32_t;
+using f32 = float;
 namespace Nvidia { namespace Devices { struct nvdisp_disp0 {}; } }
-struct Layer { s32 consumer_id; };
+struct Layer {
+    s32 consumer_id;
+    bool visible{true};
+    bool pending_removal{};
+    bool visible_before_pending{true};
+};
+struct DisplayStack {
+    std::vector<std::shared_ptr<Layer>> layers;
+    bool HasLayers() const { return !layers.empty(); }
+};
 struct Display {
     u64 id{};
-    struct { std::vector<std::shared_ptr<Layer>> layers; } stack;
+    DisplayStack stack;
 };
 struct MasterLayers { std::vector<std::shared_ptr<Layer>> layers; };
 struct MockGpu {
     std::vector<std::string>* events{};
+    bool ready{true};
     void WaitForComposite() { events->push_back("wait"); }
+    bool TryWaitForComposite() { events->push_back("try"); return ready; }
 };
 struct MockNvDrv {
     MockGpu* gpu{};
@@ -97,6 +118,11 @@ struct MockComposer {
     std::vector<std::string>* events{};
     void RemoveLayerLocked(Display&, s32 id) {
         events->push_back("release:" + std::to_string(id));
+    }
+    u32 ComposeLocked(f32* speed, Display&, MockGpu&) {
+        *speed = 1.0f;
+        events->push_back("compose");
+        return 1;
     }
 };
 class SurfaceFlinger {
@@ -117,6 +143,8 @@ public:
     void RemoveLayerFromDisplayStack(u64 display_id, s32 consumer_binder_id);
     std::shared_ptr<Layer> FindLayer(s32 consumer_binder_id);
     void AddLayerToDisplayStack(u64 display_id, s32 consumer_binder_id);
+    bool ComposeDisplay(s32* out_swap_interval, f32* out_compose_speed_scale, u64 display_id);
+    void SetLayerVisibility(s32 consumer_binder_id, bool visible);
 
     std::shared_ptr<Layer> attach(u64 display, s32 id) {
         auto value = std::make_shared<Layer>(Layer{id});
@@ -174,19 +202,19 @@ int main() {
         s.RemoveLayerFromDisplayStack(1, 7);
         assert(s.m_displays[0].stack.layers.size() == 1);
         assert(s.m_displays[1].stack.layers.size() == 1);
-        assert((s.events == std::vector<std::string>{"wait", "release:7"}));
+        assert((s.events == std::vector<std::string>{"try", "release:7"}));
         s.RemoveLayerFromDisplayStack(1, 7); // no second release
         assert(s.events.size() == 2);
         s.RemoveDisplay(2);
         assert((s.events == std::vector<std::string>{
-            "wait", "release:7", "wait", "release:7"}));
+            "try", "release:7", "wait", "release:7"}));
     }
     {
         SurfaceFlinger s;
         s.m_displays.push_back(Display{42, {}});
         s.attach(42, 7);
         s.RemoveLayerFromDisplayStack(42, 7);
-        assert((s.events == std::vector<std::string>{"wait", "release:7"}));
+        assert((s.events == std::vector<std::string>{"try", "release:7"}));
         assert(s.m_displays[0].stack.layers.empty());
         s.RemoveLayerFromDisplayStack(42, 7); // idempotent; no needless fence waits
         assert(s.events.size() == 2);
@@ -196,7 +224,7 @@ int main() {
         s.m_displays.push_back(Display{99, {}});
         s.attach(99, 17);
         s.DestroyLayer(17); // Container::OnTerminate bypasses CloseLayerLocked
-        assert((s.events == std::vector<std::string>{"wait", "release:17"}));
+        assert((s.events == std::vector<std::string>{"try", "release:17"}));
         assert(s.m_displays[0].stack.layers.empty());
         assert(s.m_layers.layers.empty());
         s.DestroyLayer(17);
@@ -221,11 +249,81 @@ int main() {
         s.attach(2, 6);
         s.DestroyLayer(6);
         assert((s.events == std::vector<std::string>{
-            "wait", "release:6", "wait", "release:6"
+            "try", "release:6", "try", "release:6"
         }));
         assert(s.m_displays[0].stack.layers.empty());
         assert(s.m_displays[1].stack.layers.empty());
     }
+
+    {
+        // Close in flight: logical disappearance must not free a GPU source.
+        SurfaceFlinger s;
+        s.AddDisplay(85);
+        auto layer = s.attach(85, 51);
+        s.gpu.ready = false;
+        s.RemoveLayerFromDisplayStack(85, 51);
+        assert(layer->pending_removal && !layer->visible);
+        assert(layer->visible_before_pending);
+        assert(s.m_displays[0].stack.layers.size() == 1);
+        assert((s.events == std::vector<std::string>{"try"}));
+        s.RemoveLayerFromDisplayStack(85, 51);
+        assert(s.events.size() == 1);
+        s32 interval = 0;
+        f32 speed = 0;
+        assert(s.ComposeDisplay(&interval, &speed, 85));
+        assert((s.events == std::vector<std::string>{"try", "try", "compose"}));
+        assert(layer->pending_removal && s.m_displays[0].stack.layers.size() == 1);
+        s.gpu.ready = true;
+        assert(!s.ComposeDisplay(&interval, &speed, 85));
+        assert(s.m_displays[0].stack.layers.empty());
+        assert((s.events == std::vector<std::string>{
+            "try", "try", "compose", "try", "release:51"}));
+    }
+    {
+        // Close/Open races with GPU retirement: cancel the pending close and
+        // restore the previously negotiated visibility without duplication.
+        SurfaceFlinger s;
+        s.AddDisplay(86);
+        auto layer = s.attach(86, 52);
+        s.gpu.ready = false;
+        s.RemoveLayerFromDisplayStack(86, 52);
+        assert(layer->pending_removal && !layer->visible);
+        s.AddLayerToDisplayStack(86, 52);
+        assert(!layer->pending_removal && layer->visible);
+        assert(s.m_displays[0].stack.layers.size() == 1);
+        assert(s.events.size() == 1);
+        s.SetLayerVisibility(52, false);
+        assert(!layer->visible);
+        s.RemoveLayerFromDisplayStack(86, 52);
+        assert(layer->pending_removal && !layer->visible_before_pending);
+        s.SetLayerVisibility(52, true);
+        assert(!layer->visible && layer->visible_before_pending);
+        s.AddLayerToDisplayStack(86, 52);
+        assert(!layer->pending_removal && layer->visible);
+        assert(s.m_displays[0].stack.layers.size() == 1);
+        assert(s.events.size() == 2);
+    }
+    {
+        // DestroyLayer invalidates master lookup, not the queued GPU buffer.
+        SurfaceFlinger s;
+        s.AddDisplay(87);
+        auto layer = s.attach(87, 53);
+        s.gpu.ready = false;
+        s.DestroyLayer(53);
+        assert(s.m_layers.layers.empty());
+        assert(layer->pending_removal && !layer->visible);
+        assert(s.m_displays[0].stack.layers.size() == 1);
+        s32 interval = 0;
+        f32 speed = 0;
+        assert(s.ComposeDisplay(&interval, &speed, 87));
+        assert(s.m_displays[0].stack.layers.size() == 1);
+        s.gpu.ready = true;
+        assert(!s.ComposeDisplay(&interval, &speed, 87));
+        assert(s.m_displays[0].stack.layers.empty());
+        assert((s.events == std::vector<std::string>{
+            "try", "try", "compose", "try", "release:53"}));
+    }
+    std::puts("SURFACE_DEFERRED_VULKAN_RETIREMENT_PASS");
     std::puts("SURFACE_LIFECYCLE_HOST_PASS actual source method bodies, acquired-slot cleanup and fence order");
 }
 '''
@@ -247,7 +345,21 @@ with tempfile.TemporaryDirectory(prefix="eden-surface-lifecycle-") as tmp:
     # Canonical encore-active owners are authoritative for the disposable
     # pinned scratch tree. Exercise predecessor and arbitrary stale scratch
     # bytes, then require deterministic replacement plus idempotence.
-    dedup_guard = "    // A layer is identified by its consumer binder within a display stack.\n    // Duplicate insertion would compose the same acquired BufferItem twice on\n    // each refresh and could needlessly retain an otherwise released slot.\n    if (std::any_of(display->stack.layers.begin(), display->stack.layers.end(),\n                    [consumer_binder_id](const auto& attached) {\n                        return attached->consumer_id == consumer_binder_id;\n                    })) {\n        return;\n    }\n\n"
+    dedup_guard = """    if (const auto attached = std::find_if(
+            display->stack.layers.begin(), display->stack.layers.end(),
+            [consumer_binder_id](const auto& layer) {
+                return layer->consumer_id == consumer_binder_id;
+            }); attached != display->stack.layers.end()) {
+        // Close/Open can happen before the prior composite retires. Reuse
+        // the same still-owned consumer; don't create a duplicate layer.
+        if (*attached == layer && layer->pending_removal) {
+            layer->pending_removal = false;
+            layer->visible = layer->visible_before_pending;
+        }
+        return;
+    }
+
+"""
     display_guard = (
         "    // A display ID must identify exactly one stack and buffer owner.\n"
         "    if (FindDisplay(display_id) != nullptr) {\n"

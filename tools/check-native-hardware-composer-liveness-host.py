@@ -64,6 +64,11 @@ assert (compose.index("if (!nvdisp.TryWaitForComposite()) {") <
         compose.index("this->ReleaseFramebuffersLocked(display);") <
         compose.index("this->CacheFramebufferLocked(*layer, consumer_id);") <
         compose.index("nvdisp.Composite(composition_stack);"))
+assert (compose.index("if (!nvdisp.TryWaitForComposite()) {") <
+        compose.index("this->ReleaseFramebuffersLocked(display);") <
+        compose.index("if (no_visible_layers) {") <
+        compose.index("this->CacheFramebufferLocked(*layer, consumer_id);"))
+assert "if (layer->visible && !layer->is_overlay &&" in methods
 assert "nvdisp.Composite(composition_stack);" in methods
 assert "if (result == CacheStatus::NoBufferAvailable)" in methods
 assert "return CacheStatus::NoBufferAvailable;" in methods
@@ -559,6 +564,43 @@ int main() {
                 "recovery=1 scope=source_extracted_host\\n",
                 steady_ticks / 2 + 1, paced_game_consumer->acquires,
                 steady_ticks + no_game_ticks + 1, no_game_ticks);
+    // Hiding a previously visible layer cannot strand its acquired frame.
+    // The true Vulkan owner must retire its last GPU read before the
+    // release; the guest must not need a new visible present to get it back.
+    HardwareComposer hidden;
+    Display hidden_display;
+    Nvidia::Devices::nvdisp_disp0 hidden_gpu;
+    auto hidden_consumer = std::make_shared<MockConsumer>();
+    auto hidden_layer = std::make_shared<Layer>();
+    hidden_layer->consumer_id = 73;
+    hidden_layer->buffer_item_consumer = hidden_consumer;
+    hidden_display.stack.layers = {hidden_layer};
+    hidden_consumer->pending.push_back(frame(7001, 4));
+    assert(hidden.ComposeLocked(&speed, hidden_display, hidden_gpu) == 1);
+    assert(hidden.m_framebuffers[73].is_acquired);
+    assert(hidden.m_frame_number == 1);
+    assert(hidden_consumer->releases == 0);
+    assert((hidden_gpu.composed == std::vector<std::vector<int>>{{7001}}));
+    hidden_layer->visible = false;
+    hidden_gpu.gpu_ready = false;
+    const auto hidden_acquires = hidden_consumer->acquires;
+    assert(hidden.ComposeLocked(&speed, hidden_display, hidden_gpu) == 1);
+    assert(hidden_consumer->releases == 0);
+    assert(hidden_consumer->acquires == hidden_acquires);
+    assert(hidden.m_framebuffers[73].is_acquired);
+    assert(hidden.m_frame_number == 1 && hidden_gpu.composed.size() == 1);
+    hidden_gpu.gpu_ready = true;
+    assert(hidden.ComposeLocked(&speed, hidden_display, hidden_gpu) == 1);
+    assert(hidden_consumer->releases == 1);
+    assert(!hidden.m_framebuffers[73].is_acquired);
+    assert(hidden_consumer->acquires == hidden_acquires);
+    assert(hidden.m_frame_number == 1 && hidden_gpu.composed.size() == 1);
+    hidden_layer->visible = true;
+    hidden_consumer->pending.push_back(frame(7002, 1));
+    assert(hidden.ComposeLocked(&speed, hidden_display, hidden_gpu) == 1);
+    assert((hidden_gpu.composed == std::vector<std::vector<int>>{{7001}, {7002}}));
+    std::puts("HIDDEN_COMPOSITOR_GPU_RETIREMENT_PASS");
+
     std::puts("HARDWARE_COMPOSER_FULL_LIVENESS_PASS");
 }
 """

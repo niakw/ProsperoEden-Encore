@@ -391,6 +391,26 @@ int main() {
         s.RemoveLayerFromDisplayStack(91, 62);
         assert(std::count(s.events.begin(), s.events.end(), "release:62") == 1);
     }
+
+    {
+        // Display teardown is not the final owner of a shared layer.
+        // Destroying one display must retain the acquired buffer for the
+        // other display; only the last removed display releases it once.
+        SurfaceFlinger s;
+        s.AddDisplay(93);
+        s.AddDisplay(94);
+        auto layer = std::make_shared<Layer>(Layer{63});
+        s.m_layers.layers.push_back(layer);
+        s.AddLayerToDisplayStack(93, 63);
+        s.AddLayerToDisplayStack(94, 63);
+        s.RemoveDisplay(93);
+        assert(s.m_displays.size() == 1 && s.m_displays[0].id == 94);
+        assert((s.events == std::vector<std::string>{"wait"}));
+        s.RemoveDisplay(94);
+        assert(s.m_displays.empty());
+        assert((s.events == std::vector<std::string>{
+            "wait", "wait", "release:63"}));
+    }
     std::puts("SURFACE_DEFERRED_VULKAN_RETIREMENT_PASS");
     std::puts("SURFACE_LIFECYCLE_HOST_PASS actual source method bodies, acquired-slot cleanup and fence order");
 }

@@ -171,6 +171,10 @@ def check() -> tuple[bytes, bytes]:
     if ("FindDisplay(display_id)" not in add_display or
         add_display.index("FindDisplay(display_id)") > add_display.index("emplace_back(display_id)")):
         raise RuntimeError("Duplicate display ownership prevention missing")
+    remove_display = text.split("void SurfaceFlinger::RemoveDisplay(", 1)[1].split(
+        "bool SurfaceFlinger::ComposeDisplay(", 1)[0]
+    if "other.stack.FindLayer(id) != nullptr" not in remove_display:
+        raise RuntimeError("Display teardown could revoke a shared GPU buffer")
     add_method = text.split("void SurfaceFlinger::AddLayerToDisplayStack(", 1)[1].split(
         "void SurfaceFlinger::RemoveLayerFromDisplayStack(", 1)[0]
     assert "std::find_if(" in add_method

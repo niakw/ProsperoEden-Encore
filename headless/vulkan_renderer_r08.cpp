@@ -305,12 +305,13 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 
     RenderScreenshot(framebuffers);
 #ifdef PS5_NATIVE
-    // Retire only after the final loading copy's exact scheduler tick is
-    // complete. No WaitIdle / Finish in normal gameplay; otherwise retain
-    // the allocation through the existing drained renderer destruction.
+    // Retire only after the final loading copy's actual GPU tick completes.
+    // The cached tick can remain stale when no later submit refreshes it:
+    // keep the first-guest-frame handoff from retaining the loading image.
+    // IsRetired samples the timeline on a miss without WaitIdle / Finish.
     if (!framebuffers.empty() && loading_artwork_tick &&
         loading_artwork_tick != std::numeric_limits<u64>::max() &&
-        scheduler.IsFree(loading_artwork_tick)) {
+        scheduler.IsRetired(loading_artwork_tick)) {
         loading_artwork_buffer = {};
         blit_swapchain.RetireLoadingArtwork();
         Eden::LaunchHandoff::Clear();

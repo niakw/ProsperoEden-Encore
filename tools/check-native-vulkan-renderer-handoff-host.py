@@ -417,6 +417,12 @@ unpresented = native(R08, "void RendererVulkan::FlushUnpresentedAppletCapture(")
 query = native(R08_H, "[[nodiscard]] bool IsCompositeGpuComplete() override {")
 publish = native(R08_H, "void PublishCompositeTick(u64 tick) noexcept {")
 refresh_poll = native(R08_SCHEDULER, "[[nodiscard]] bool IsRetired(u64 tick) {")
+loading_release = native(R08, "if (!framebuffers.empty() && loading_artwork_tick &&")
+assert "scheduler.IsRetired(loading_artwork_tick)" in loading_release
+assert "scheduler.IsFree(loading_artwork_tick)" not in loading_release
+assert "loading_artwork_buffer = {};" in loading_release
+assert "blit_swapchain.RetireLoadingArtwork();" in loading_release
+assert "Eden::LaunchHandoff::Clear();" in loading_release
 assert "scheduler.IsRetired(tick)" in query and "scheduler.IsFree(tick)" not in query
 assert "master_semaphore->Refresh();" in refresh_poll
 assert "return false;" in capture and "return true;" in capture
@@ -433,6 +439,10 @@ retirement_cpp = r"""
 #include <limits>
 #include <cstdio>
 using u64=std::uint64_t;
+namespace Eden::LaunchHandoff {
+inline unsigned clears{};
+void Clear(){++clears;}
+}
 struct MasterSemaphore {
     std::atomic<u64> gpu_completed{99}, cached_completed{99};
     unsigned refreshes{};
@@ -461,6 +471,20 @@ struct RendererBase {
 class RendererVulkan final : public RendererBase {
 public:
     Scheduler scheduler;
+    struct {
+        bool has_guest_frame{};
+        bool empty() const {return !has_guest_frame;}
+    } framebuffers;
+    bool loading_artwork_buffer{true};
+    bool loading_artwork_unavailable{};
+    u64 loading_artwork_tick{};
+    struct {
+        unsigned retires{};
+        void RetireLoadingArtwork(){++retires;}
+    } blit_swapchain;
+    void TryRetireLoading() {
+        __LOADING_RELEASE__
+    }
     std::atomic<u64> last_composite_tick{};
     __RETIRE_POLL__
     __PUBLISH_TICK__
@@ -495,12 +519,29 @@ int main() {
     r.PublishCompositeTick(0);
     assert(r.last_composite_tick.load()==std::numeric_limits<u64>::max());
     assert(!r.IsCompositeGpuComplete());
-    std::puts("F05_R08_PS5_VULKAN_GPU_RETIREMENT_PASS normal=1 hidden_capture=1 skipped_capture=1 no_capture=1 zero_tick_quarantine=1 refreshed_stale_gpu_tick=1");
+    // The loading artwork uses a distinct already-submitted GPU copy.
+    // A guest frame and the REAL GPU tick are both required to retire it.
+    r.loading_artwork_tick=103;
+    r.TryRetireLoading();
+    assert(r.loading_artwork_buffer && r.blit_swapchain.retires==0);
+    r.framebuffers.has_guest_frame=true;
+    r.TryRetireLoading();
+    assert(r.loading_artwork_buffer && r.blit_swapchain.retires==0);
+    r.scheduler.timeline.gpu_completed.store(103,std::memory_order_release);
+    assert(!r.scheduler.timeline.IsFree(103));
+    r.TryRetireLoading();
+    assert(!r.loading_artwork_buffer && r.loading_artwork_unavailable);
+    assert(r.loading_artwork_tick==0 && r.blit_swapchain.retires==1);
+    assert(Eden::LaunchHandoff::clears==1);
+    r.TryRetireLoading();
+    assert(r.blit_swapchain.retires==1 && Eden::LaunchHandoff::clears==1);
+    std::puts("F05_R08_PS5_VULKAN_GPU_RETIREMENT_PASS normal=1 hidden_capture=1 skipped_capture=1 no_capture=1 zero_tick_quarantine=1 refreshed_stale_gpu_tick=1 loading_artwork_retired=1");
 }
 """
 retirement_cpp=(retirement_cpp.replace("__RETIRE_POLL__",query)
     .replace("__PUBLISH_TICK__",publish)
     .replace("__REFRESH_POLL__",refresh_poll)
+    .replace("__LOADING_RELEASE__",loading_release)
     .replace("__NO_PRESENT__",unpresented))
 with tempfile.TemporaryDirectory(prefix="encore-r08-retirement-") as tmp:
     src=Path(tmp)/"retirement.cpp"

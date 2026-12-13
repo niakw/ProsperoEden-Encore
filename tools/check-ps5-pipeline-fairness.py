@@ -59,6 +59,33 @@ assert 'if (cold_build_pending)' in gate
 assert 'F07 quiet-window priority between cold pipeline bursts' in generator
 assert "F07 optimized graphics yields to compute builds" in generator
 assert "pending_first_use_compute_builds.load(std::memory_order_acquire)" in generator
+# First-use priority must follow the actual Vulkan build, not the
+# queued shader ticket. A GPU callback can claim RunBuild first, leaving the
+# shader worker to return without doing any work. The old ticket guard
+# decremented early, admitting background optimization during a cold build.
+for owner, counter, flag, worker in (
+    (vulkan, "pending_first_use_graphics_builds", "fast_first_runtime", "worker_thread"),
+    (compute, "pending_first_use_compute_builds", "counted_first_use", "thread_worker"),
+):
+    func = owner.split("    auto func{[", 1)[1].split("\n    build_task = std::move(func);", 1)[0]
+    queue = owner.split(counter + ".fetch_add(1, std::memory_order_release);", 1)[1].split("\n#else", 1)[0]
+    # The task lifetime guard must fire AFTER completion publication and must
+    # not touch the pipeline object, whose teardown can race publication.
+    assert func.count(counter + ".fetch_sub(1, std::memory_order_release);") == 1
+    assert "if (" + flag + ")" in func
+    assert func.index(counter + ".fetch_sub(1, std::memory_order_release);") < func.index(
+        '::Eden::Performance::ProbeSchedulerOnce("VkPipelineBuilder")')
+    assert worker + "->QueueWork([this] { RunBuild(); });" in queue
+    assert queue.count(counter + ".fetch_sub(1, std::memory_order_release);") == 1
+    assert "SCOPE_EXIT {" not in queue
+# Extract and compile both actual RunBuild owners, queue failure refunds and
+# task-completion guards; detect the original early-release mutant on both
+# GCC and Clang, even if source formatting checks above happen to pass.
+import sys
+subprocess.run([sys.executable, "-B", str(
+    root / "vendor/tests/ps5_pipeline_first_use_completion_host.py")],
+    check=True, timeout=180)
+
 # The queued lifetime flag is now published BEFORE QueueWork, rather than
 # when the worker starts. The fairness gate still checks cancellation before
 # touching the owning pipeline, but must not assume the old flag placement.

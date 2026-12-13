@@ -123,8 +123,11 @@ host=once(host,"        deliveries.push_back(std::move(ids));",
     "native renderer bridge")
 host=once(host,"int main() {\n    Core::System system;",
     "int main() {\n    F05PipeStart();\n    Core::System system;","start pipeline")
-host=once(host,"    assert(renderer.deliveries.size()==260);\n    std::puts(",
-    "    assert(renderer.deliveries.size()==260);\n    F05PipeDrain(260);\n    std::puts(","complete pipeline")
+# The source-extracted F05 replay now includes a native teardown test
+# after the 260 frames. Drain this linked present pipeline before that
+# independent shutdown-only scenario, preserving its exact frame count.
+host=once(host,"    assert(renderer.deliveries.size()==260);\n#ifdef TEST_NATIVE_OWNER",
+    "    assert(renderer.deliveries.size()==260);\n    F05PipeDrain(260);\n#ifdef TEST_NATIVE_OWNER","complete pipeline")
 assert "F05PipeForward(game,hud);" in host and "F05PipeDrain(260);" in host
 
 vulkan=fixture("tools/check-native-vulkan-renderer-handoff-host.py")

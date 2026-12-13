@@ -158,6 +158,7 @@ def check() -> tuple[bytes, bytes]:
     for marker in (
         "void SurfaceFlinger::AddDisplay(",
         "void SurfaceFlinger::RemoveDisplay(",
+        "void SurfaceFlinger::MarkGpuRetiredForServiceTeardown(",
         "void SurfaceFlinger::DestroyLayer(",
         "void SurfaceFlinger::RemoveLayerFromDisplayStack(",
         "void SurfaceFlinger::AddLayerToDisplayStack(",
@@ -175,6 +176,12 @@ def check() -> tuple[bytes, bytes]:
         "bool SurfaceFlinger::ComposeDisplay(", 1)[0]
     if "other.stack.FindLayer(id) != nullptr" not in remove_display:
         raise RuntimeError("Display teardown could revoke a shared GPU buffer")
+    shutdown_mark = text.split(
+        "void SurfaceFlinger::MarkGpuRetiredForServiceTeardown(", 1)[1].split(
+        "void SurfaceFlinger::RemoveDisplay(", 1)[0]
+    assert "m_gpu_retired_for_service_teardown = m_system.IsShuttingDown();" in shutdown_mark
+    assert "m_gpu_retired_for_service_teardown" in remove_display
+    assert "m_system.IsShuttingDown()" in remove_display
     add_method = text.split("void SurfaceFlinger::AddLayerToDisplayStack(", 1)[1].split(
         "void SurfaceFlinger::RemoveLayerFromDisplayStack(", 1)[0]
     assert "std::find_if(" in add_method

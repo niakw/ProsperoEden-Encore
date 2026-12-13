@@ -61,13 +61,18 @@ methods = "\n\n".join(
      extract("FindLayer", "std::shared_ptr<Layer>"),
      extract("AddLayerToDisplayStack"),
      extract("ComposeDisplay", "bool"),
-     extract("SetLayerVisibility"))
+     extract("SetLayerVisibility"),
+     extract("MarkGpuRetiredForServiceTeardown"))
 )
 
 for marker in ("WaitForComposite();", "RemoveLayerLocked(", "RemoveLayerFromDisplayStack("):
     assert marker in methods
 assert methods.count("->WaitForComposite();") == 1
 assert methods.count("gpu->TryWaitForComposite()") == 2
+assert "m_gpu_retired_for_service_teardown = m_system.IsShuttingDown();" in methods
+assert "if (m_system.IsShuttingDown() && !m_gpu_retired_for_service_teardown)" in methods
+assert "if (!m_gpu_retired_for_service_teardown)" in methods
+assert "if (!display || m_system.IsShuttingDown())" in methods
 assert "display->pending_removals.insert(consumer_binder_id);" in methods
 assert "if (!gpu->TryWaitForComposite()) {" in methods
 assert "*out_swap_interval = 1;" in methods
@@ -78,6 +83,33 @@ assert "std::unordered_set<s32> pending_removals;" in display_header
 assert "bool pending_removal{};" not in display_header
 assert "WaitForComposite();" not in original_source
 assert "m_composer.RemoveLayerLocked" not in original_source.split("void SurfaceFlinger::RemoveDisplay", 1)[1].split("bool SurfaceFlinger::ComposeDisplay", 1)[0]
+# PS5 CMake selects the unified native core, whose stop token runs before
+# GPU destruction; its service objects are destroyed only after GPU retirement.
+native_cmake = (ROOT / "headless/CMakeLists.txt").read_text()
+assert 'set(EDEN_REVIEWED_DUAL_NPDM ON)' in native_cmake
+assert 'vendor/encore-active/eden/src/core/core.cpp' in native_cmake
+native_core = (ROOT / "vendor/encore-active/eden/src/core/core.cpp").read_text()
+shutdown = native_core.split("    void ShutdownMainProcess() {", 1)[1].split(
+    "    bool IsShuttingDown()", 1)[0]
+assert (shutdown.index("stop_event.request_stop();") <
+        shutdown.index("gpu_core.reset();") <
+        shutdown.index("services.reset();"))
+vi_loop = (ROOT / "vendor/encore-active/eden/src/core/hle/service/vi/vi.cpp").read_text()
+assert 'std::stop_callback cb(token, [=] { container->OnTerminate(); });' in vi_loop
+vi_container = (ROOT / "vendor/encore-active/eden/src/core/hle/service/vi/container.cpp").read_text()
+vi_destructor = vi_container.split("Container::~Container() {", 1)[1].split(
+    "void Container::OnTerminate()", 1)[0]
+vi_stop = vi_container.split("void Container::OnTerminate() {", 1)[1].split(
+    "SharedBufferManager* Container::GetSharedBufferManager()", 1)[0]
+assert "m_is_shut_down = true;" in vi_stop
+assert "DestroyLayerLocked(" not in vi_stop and "RemoveDisplay(" not in vi_stop
+assert (vi_destructor.index("this->OnTerminate();") <
+        vi_destructor.index("MarkGpuRetiredForServiceTeardown();") <
+        vi_destructor.index("DestroyLayerLocked(") <
+        vi_destructor.index("RemoveDisplay("))
+vi_compose = vi_container.split("bool Container::ComposeOnDisplay(", 1)[1].split(
+    "return m_surface_flinger->ComposeDisplay(", 1)[0]
+assert "if (m_is_shut_down)" in vi_compose
 
 mock = r'''
 #include <algorithm>
@@ -112,6 +144,10 @@ struct Display {
     std::unordered_set<s32> pending_removals{};
 };
 struct MasterLayers { std::vector<std::shared_ptr<Layer>> layers; };
+struct MockSystem {
+    bool shutting_down{};
+    bool IsShuttingDown() const { return shutting_down; }
+};
 struct MockGpu {
     std::vector<std::string>* events{};
     bool ready{true};
@@ -136,6 +172,8 @@ struct MockComposer {
 class SurfaceFlinger {
 public:
     std::vector<std::string> events;
+    MockSystem m_system{};
+    bool m_gpu_retired_for_service_teardown{};
     MockGpu gpu{&events};
     MockNvDrv driver{&gpu};
     MockNvDrv* nvdrv{&driver};
@@ -146,6 +184,7 @@ public:
 
     Display* FindDisplay(u64 display_id);
     void AddDisplay(u64 display_id);
+    void MarkGpuRetiredForServiceTeardown();
     void RemoveDisplay(u64 display_id);
     void DestroyLayer(s32 consumer_binder_id);
     void RemoveLayerFromDisplayStack(u64 display_id, s32 consumer_binder_id);
@@ -410,6 +449,39 @@ int main() {
         assert(s.m_displays.empty());
         assert((s.events == std::vector<std::string>{
             "wait", "wait", "release:63"}));
+    }
+    {
+        // The global stop token runs before gpu_core.reset. A guest buffer
+        // remains owned until the final service destructor, not callback.
+        SurfaceFlinger s;
+        s.AddDisplay(95);
+        s.attach(95, 71);
+        s.gpu.ready = false;
+        s.m_system.shutting_down = true;
+        s.RemoveLayerFromDisplayStack(95, 71);
+        assert(s.m_displays[0].pending_removals.contains(71));
+        assert(s.events.empty());
+        s32 interval = 0;
+        f32 speed = 0;
+        assert(!s.ComposeDisplay(&interval, &speed, 95));
+        assert(s.events.empty());
+        s.RemoveDisplay(95);
+        assert(s.m_displays.size() == 1 && s.events.empty());
+        s.MarkGpuRetiredForServiceTeardown();
+        s.RemoveDisplay(95);
+        assert(s.m_displays.empty());
+        assert((s.events == std::vector<std::string>{"release:71"}));
+    }
+    {
+        // A service lifetime ending without global shutdown must still
+        // wait on the actual GPU owner, not claim backend retirement.
+        SurfaceFlinger s;
+        s.AddDisplay(96);
+        s.attach(96, 72);
+        s.MarkGpuRetiredForServiceTeardown();
+        assert(!s.m_gpu_retired_for_service_teardown);
+        s.RemoveDisplay(96);
+        assert((s.events == std::vector<std::string>{"wait", "release:72"}));
     }
     std::puts("SURFACE_DEFERRED_VULKAN_RETIREMENT_PASS");
     std::puts("SURFACE_LIFECYCLE_HOST_PASS actual source method bodies, acquired-slot cleanup and fence order");

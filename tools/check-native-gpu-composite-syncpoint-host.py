@@ -16,6 +16,9 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 NV = (ROOT/"vendor/encore-active/eden/src/core/hle/service/nvdrv/devices/nvdisp_disp0.cpp").read_text()
 GPU = (ROOT/"vendor/encore-active/eden/src/video_core/gpu_vulkan.cpp").read_text()
+NATIVE_GPU = (ROOT/"vendor/encore-active/eden/src/video_core/gpu_gl_native.cpp").read_text()
+CMAKE = (ROOT/"headless/CMakeLists.txt").read_text()
+assert 'set(EDEN_MAINTAINED_G21_GPU "${EDEN_G21_GPU_ROOT}/gpu_gl_native.cpp")' in CMAKE
 SYNC = (ROOT/"vendor/encore-active/eden/src/video_core/host1x/syncpoint_manager.cpp").read_text()
 SYNC_HDR = (ROOT/"vendor/encore-active/eden/src/video_core/host1x/syncpoint_manager.h").read_text()
 DUE = (ROOT/"vendor/encore-active/eden/src/video_core/due_composites.h").read_text()
@@ -48,6 +51,23 @@ gpu_methods = "\n".join(extract(GPU, marker) for marker in (
     "    bool TryWaitForComposite()",
     "    void WaitForComposite(",
 ))
+native_guest_struct_begin = NATIVE_GPU.index("    struct GuestCompositeAction {")
+native_guest_struct_end = NATIVE_GPU.index(
+    "    void PruneCompletedCompositeGuestActions()", native_guest_struct_begin)
+native_guest_struct = NATIVE_GPU[native_guest_struct_begin:native_guest_struct_end]
+native_methods = "\n".join([
+    extract(NATIVE_GPU, "    void CompositeOnOwner("),
+    native_guest_struct,
+    extract(NATIVE_GPU, "    void PruneCompletedCompositeGuestActions()"),
+    extract(NATIVE_GPU, "    void CancelCompositeGuestActions()"),
+    extract(NATIVE_GPU, "    void TrackCompositeGuestAction("),
+    extract(NATIVE_GPU, "    void RequestComposite("),
+    extract(NATIVE_GPU, "    bool TryWaitForComposite()"),
+    extract(NATIVE_GPU, "    void WaitForComposite("),
+])
+assert "renderer->Composite(composite_layers);" not in native_methods
+assert "VideoCommon::GPUThread::IsWorkerThread()" in native_methods
+assert "sync.DeregisterGuestAction(action.syncpoint, action.handle)" in native_methods
 assert "using ActionHandle = u64;" in SYNC_HDR
 assert "struct DueActions" in SYNC_HDR and "action_done_cv" in SYNC_HDR
 assert "due->pending.splice(" in SYNC
@@ -60,6 +80,8 @@ assert SYNC.index("wait_cv.notify_all();") < SYNC.index("due->pending.splice(")
 
 sync_methods = "\n".join(extract(SYNC, marker) for marker in (
     "SyncpointManager::ActionHandle SyncpointManager::RegisterAction(",
+    "void SyncpointManager::DeregisterAction(",
+    "void SyncpointManager::DeregisterGuestAction(",
     "void SyncpointManager::IncrementGuest(u32 id) {",
     "void SyncpointManager::Increment(",
 ))
@@ -182,6 +204,9 @@ public:
     ActionHandle RegisterAction(std::atomic<u32>&,std::list<RegisteredAction>&,
                                 u32,std::function<void()>&&);
     void IncrementGuest(u32);
+    void DeregisterAction(std::list<RegisteredAction>&, const ActionHandle&);
+    void DeregisterGuestAction(u32 id, const ActionHandle& handle);
+    size_t PendingGuestActions(u32 id) const { return guest_action_storage.at(id).size(); }
 private:
     void Increment(std::atomic<u32>&,std::condition_variable&,
                    std::list<RegisteredAction>&,std::optional<u32> = std::nullopt,
@@ -302,6 +327,7 @@ public:
             assert(signaled_sync_fence>=fence);
         }
 __GPU_METHODS__
+__GPU_FIELDS__
     };
     Impl impl;
     explicit GPU(Core::System& s,Renderer& r):impl(s,r){}
@@ -468,6 +494,22 @@ int main() {
     // callbacks run on the owner and need no extra tick.
     assert(gpu.impl.tick_calls==518);
     assert(renderer.deliveries.size()==260);
+#ifdef TEST_NATIVE_OWNER
+    // A Host1x action remains pending while the selected PS5 GPU stops.
+    // Deregister it before the owner can be destroyed, then publish its
+    // guest syncpoint: no stale callback may render or access its counters.
+    submit({MakeLayer(900,{F{11,1}})}, false);
+    assert(sync.PendingGuestActions(11)==1);
+    assert(!gpu.impl.TryWaitForComposite());
+    gpu.impl.shutting_down.store(true,std::memory_order_release);
+    gpu.impl.CancelCompositeGuestActions();
+    assert(sync.PendingGuestActions(11)==0);
+    assert(gpu.impl.composite_actions.empty());
+    const auto old_deliveries = renderer.deliveries.size();
+    sync.IncrementGuest(11);
+    gpu.impl.Drain();
+    assert(renderer.deliveries.size()==old_deliveries);
+#endif
     std::puts("F05_NV_DISP_GPU_SYNCPOINT_SOURCE_PASS requests=260 delayed_and_immediate_fences=verified owner_thread_only=1 service_signal=1");
     std::puts("F05_VSYNC_DEFERRED_SUBMISSION_SOURCE_PASS blocked_before_guest_fence=1 completed_after_owner=1");
     std::puts("F05_DISPLAY_SCANOUT_NOT_PROVEN host_gpu_submit_only");
@@ -488,21 +530,31 @@ assert "class DueComposites" in cpp
 assert "IsWorkerThread() noexcept" in cpp
 
 cpp=cpp.replace("__NV_METHODS__",nv_methods)
-cpp=cpp.replace("__GPU_METHODS__",gpu_methods)
 cpp=cpp.replace("__SYNC_METHODS__",sync_methods)
-assert "__GPU_METHODS__" not in cpp and "__NV_METHODS__" not in cpp
 compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")
 assert compiler, "C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="eden-f05-native-syncpoint-") as temp:
-    src=Path(temp)/"native.cpp"
-    src.write_text(cpp)
-    for opt in ("-O0","-O2"):
-        exe=Path(temp)/("f05"+opt)
-        build=subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra",
-                              "-Werror","-pthread","-fsanitize=undefined",
-                              "-fno-sanitize-recover=all",str(src),"-o",str(exe)],
-                             capture_output=True,text=True,timeout=50)
-        assert build.returncode==0,(opt,build.stderr[-4500:])
-        run=subprocess.run([str(exe)],capture_output=True,text=True,timeout=25)
-        assert run.returncode==0,(opt,run.stderr[-3000:])
-        print(run.stdout.strip(),opt)
+    for label, methods, extra_fields in (
+        ("vulkan", gpu_methods, ""),
+        ("ps5-native", native_methods, """
+        std::mutex composite_action_mutex;
+        std::list<GuestCompositeAction> composite_actions;
+        """),
+    ):
+        source_text = cpp.replace("__GPU_METHODS__", methods).replace(
+            "__GPU_FIELDS__", extra_fields)
+        assert "__GPU_METHODS__" not in source_text and "__NV_METHODS__" not in source_text
+        if label == "ps5-native":
+            source_text = "#define TEST_NATIVE_OWNER 1\n" + source_text
+        src=Path(temp)/(label+".cpp")
+        src.write_text(source_text)
+        for opt in ("-O0","-O2"):
+            exe=Path(temp)/(label+"-"+opt)
+            build=subprocess.run([compiler,"-std=c++20",opt,"-Wall","-Wextra",
+                                  "-Werror","-pthread","-fsanitize=undefined",
+                                  "-fno-sanitize-recover=all",str(src),"-o",str(exe)],
+                                 capture_output=True,text=True,timeout=50)
+            assert build.returncode==0,(label,opt,build.stderr[-4500:])
+            run=subprocess.run([str(exe)],capture_output=True,text=True,timeout=25)
+            assert run.returncode==0,(label,opt,run.stderr[-3000:])
+            print(run.stdout.strip(),label,opt)

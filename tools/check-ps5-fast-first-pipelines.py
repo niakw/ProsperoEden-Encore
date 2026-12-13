@@ -84,6 +84,26 @@ for node in nodes:
     assert name not in applied_backlog_deltas
     applied_backlog_deltas.add(name)
 assert applied_backlog_deltas == backlog_delta_names
+# The maintained PS5 TU adds a destruction lease after the initial builder
+# publishes ready, but BEFORE the optional optimizer reads its state. Keep
+# the R313 generator parity strict across everything else, including all
+# reviewed quiet-window and backlog edits.
+queue_lease = """#ifdef PS5_NATIVE
+    // A queued shader worker may still wake after is_built publication.
+    // Wait for a callback that started before teardown, then invalidate
+    // pending callbacks without dereferencing their captured stale 'this'.
+    {
+        std::scoped_lock lock{build_queue_lifetime->mutex};
+        build_queue_lifetime->destroyed = true;
+    }
+#endif
+"""
+dtor_state = "    const auto state = optimize_state;\n    if (!state) return;"
+assert generated_worker.count(dtor_state) == 1
+assert source_body.count(queue_lease) == 1
+assert source_body.index("build_condvar.wait(build_lock") < source_body.index(queue_lease)
+assert source_body.index(queue_lease) < source_body.index(dtor_state)
+generated_worker = generated_worker.replace(dtor_state, queue_lease + dtor_state)
 assert generated_worker in source_body
 assert "F07 optimized graphics yields to compute builds" in generator
 assert "std::make_shared<OptimizeState>()" in worker

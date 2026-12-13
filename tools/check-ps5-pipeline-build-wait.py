@@ -13,7 +13,17 @@ guards=[]
 for path in paths:
     data=path.read_text()
     assert '#include "common/scope_exit.h"' in data,path
-    start=data.index("        SCOPE_EXIT {",data.index("    auto func{[this, shader_notify"))
+    func_start=data.index("    auto func{[this, shader_notify")
+    builder_probe=data.index('::Eden::Performance::ProbeSchedulerOnce("VkPipelineBuilder");',func_start)
+    # Native first-use accounting now owns a separate SCOPE_EXIT before the
+    # completion guard. Extract the SECOND real guard, not the counter.
+    native_guard_start=data.index("        SCOPE_EXIT {",func_start)
+    native_guard_end=data.index("        };",native_guard_start)+len("        };")
+    counter_guard=data[native_guard_start:native_guard_end]
+    assert "pending_first_use_" in counter_guard and "fetch_sub(1" in counter_guard
+    assert native_guard_end < builder_probe
+    assert data.rfind("#ifdef PS5_NATIVE",func_start,builder_probe) >= func_start
+    start=data.index("        SCOPE_EXIT {",builder_probe)
     stop=data.index("        };",start)+len("        };")
     guard=data[start:stop]
     assert "is_built.store(true, std::memory_order_release)" in guard

@@ -34,8 +34,19 @@ assert "cpuset_setaffinity" not in probe
 assert scheduler.count('::Eden::Performance::ProbeSchedulerOnce("VulkanWorker");') == 1
 assert scheduler.count('#include "performance.h"') == 1
 for source in (graphics, compute):
-    assert source.count('::Eden::Performance::ProbeSchedulerOnce("VkPipelineBuilder");') == 1
-    assert '#ifdef PS5_NATIVE\n        ::Eden::Performance::ProbeSchedulerOnce' in source
+    marker = '::Eden::Performance::ProbeSchedulerOnce("VkPipelineBuilder");'
+    assert source.count(marker) == 1
+    pos = source.index(marker)
+    # The real builder completion counter is now protected by an earlier
+    # native SCOPE_EXIT; the probe remains native-only, not necessarily
+    # immediately after the #ifdef.
+    native_start = source.rfind("#ifdef PS5_NATIVE", 0, pos)
+    native_end = source.find("#endif", pos)
+    assert native_start >= 0 and native_start < pos < native_end
+    first_use_counter = source[native_start:pos]
+    assert "pending_first_use_" in first_use_counter
+    assert "fetch_sub(1, std::memory_order_release)" in first_use_counter
+    assert "SCOPE_EXIT {" in first_use_counter
 assert generator.count('::Eden::Performance::ProbeSchedulerOnce("VulkanWorker");') == 1
 assert generator.count('::Eden::Performance::ProbeSchedulerOnce("VkPipelineBuilder");') == 1
 assert generator.count("sched_probe_anchor") == 3

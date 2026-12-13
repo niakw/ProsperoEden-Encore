@@ -249,12 +249,15 @@ int main() {
         s.RemoveLayerFromDisplayStack(1, 7);
         assert(s.m_displays[0].stack.layers.size() == 1);
         assert(s.m_displays[1].stack.layers.size() == 1);
-        assert((s.events == std::vector<std::string>{"try", "release:7"}));
+        // Display 2 still owns the same BufferItemConsumer. Display 1
+        // cannot release the only acquired slot at this boundary.
+        assert((s.events == std::vector<std::string>{"try"}));
         s.RemoveLayerFromDisplayStack(1, 7); // no second release
-        assert(s.events.size() == 2);
+        assert(s.events.size() == 1);
         s.RemoveDisplay(2);
+        // Only the final display detaches and releases this slot.
         assert((s.events == std::vector<std::string>{
-            "try", "release:7", "wait", "release:7"}));
+            "try", "wait", "release:7"}));
     }
     {
         SurfaceFlinger s;
@@ -292,11 +295,15 @@ int main() {
         SurfaceFlinger s;
         s.m_displays.push_back(Display{1, {}});
         s.m_displays.push_back(Display{2, {}});
-        s.attach(1, 6);
-        s.attach(2, 6);
+        auto shared = std::make_shared<Layer>(Layer{6});
+        s.m_layers.layers.push_back(shared);
+        s.AddLayerToDisplayStack(1, 6);
+        s.AddLayerToDisplayStack(2, 6);
         s.DestroyLayer(6);
+        // DestroyLayer closes both stacks, but their shared buffer can
+        // be released only after the final detach.
         assert((s.events == std::vector<std::string>{
-            "try", "release:6", "try", "release:6"
+            "try", "try", "release:6"
         }));
         assert(s.m_displays[0].stack.layers.empty());
         assert(s.m_displays[1].stack.layers.empty());

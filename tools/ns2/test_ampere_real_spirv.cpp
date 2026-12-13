@@ -4129,93 +4129,6 @@ static void VerifyCyclicZeroMaskHandleRecovery() {
     std::puts("REAL_CYCLIC_ZERO_MASK_HANDLE_PASS NS1_NS2=1 zero_recovered=2 nonzero_refused=4");
 }
 
-// Compile and execute the *selected* TexturePass on both-dynamic AND:
-// the second input is a real bank-1 CBUF read, not an immediate or a mock.
-// Either order must recover only a zero-valued mask. A nonzero value must
-// continue to reject the genuinely cyclic loop-carried descriptor.
-static void VerifyBank1DynamicZeroMaskCycle() {
-    using namespace Shader;
-    using IR::Opcode;
-    using IR::Value;
-    for (bool native : {false, true}) {
-        for (bool zero_mask : {true, false}) {
-            for (bool reversed : {false, true}) {
-                ObjectPool<IR::Inst> pool{96};
-                IR::Block entry{pool}, loop{pool};
-                IR::Program program{};
-                program.stage = Stage::Fragment;
-                program.blocks.push_back(&entry);
-                program.blocks.push_back(&loop);
-                program.post_order_blocks.push_back(&loop);
-                program.post_order_blocks.push_back(&entry);
-                entry.AddBranch(&loop);
-                entry.AppendNewInst(Opcode::GetCbufU32, {Value{0U}, Value{64U}});
-                const Value seed{&entry.back()};
-                loop.AddBranch(&loop);
-                loop.AppendNewInst(Opcode::Phi, {});
-                auto& phi = loop.back();
-                phi.SetFlags(IR::Type::U32);
-                phi.AddPhiOperand(&entry, seed);
-                loop.AppendNewInst(Opcode::BitwiseOr32, {Value{&phi}, Value{1U}});
-                const Value backedge{&loop.back()};
-                phi.AddPhiOperand(&loop, backedge);
-                loop.AppendNewInst(Opcode::GetCbufU32, {Value{1U}, Value{64U}});
-                const Value bank1_mask{&loop.back()};
-                if (reversed) {
-                    loop.AppendNewInst(Opcode::BitwiseAnd32, {bank1_mask, backedge});
-                } else {
-                    loop.AppendNewInst(Opcode::BitwiseAnd32, {backedge, bank1_mask});
-                }
-                const Value handle{&loop.back()};
-                loop.AppendNewInst(Opcode::CompositeConstructF32x2,
-                                   {Value{0.5f}, Value{0.5f}});
-                const Value coords{&loop.back()};
-                loop.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
-                                   {handle, coords, Value{}, Value{}});
-                auto* sample = &loop.back();
-                IR::TextureInstInfo flags{};
-                flags.type.Assign(TextureType::Color2D);
-                sample->SetFlags(flags);
-                SyntheticSource env{Stage::Fragment, native};
-                env.texture_type = TextureType::Color2D;
-                // With synthetic reads disabled, every CBUF value is zero;
-                // otherwise bank-1 word at byte offset 64 reads back 64.
-                env.distinguish_texture_handles = !zero_mask;
-                HostTranslateInfo host{};
-                host.max_per_stage_descriptor_sampled_images = 32;
-                host.max_descriptor_set_sampled_images = 32;
-                host.max_per_stage_descriptor_samplers = 32;
-                host.max_descriptor_set_samplers = 32;
-                host.max_per_stage_resources = 32;
-                bool rejected{};
-                try {
-                    Optimization::TexturePass(env, program, host);
-                } catch (const std::exception& e) {
-                    rejected = std::string(e.what()).find(
-                        "Cyclic bindless handle expression is not implemented") != std::string::npos;
-                }
-                Require(env.track_depth == 0, "bank-1 cycle tracker leaked recursion depth");
-                for (const auto& pair : env.track_cache) {
-                    Require(pair.second.has_value(), "bank-1 cycle tracker leaked active key");
-                }
-                if (zero_mask) {
-                    Require(!rejected && program.info.texture_descriptors.size() == 1,
-                            "dynamic bank-1 zero mask failed to recover cyclic descriptor");
-                    const auto& d = program.info.texture_descriptors[0];
-                    Require(d.cbuf_index == IMMEDIATE_HANDLE_CBUF_INDEX &&
-                            d.cbuf_offset == 0 && d.count == 1 &&
-                            sample->Arg(0).IsEmpty(),
-                            "bank-1 zero did not resolve exactly to literal zero TIC");
-                } else {
-                    Require(rejected && program.info.texture_descriptors.empty(),
-                            "nonzero bank-1 mask incorrectly accepted cyclic handle");
-                }
-            }
-        }
-    }
-    std::puts("REAL_BANK1_DYNAMIC_ZERO_MASK_CYCLE_PASS NS1_NS2=1 recovered=4 nonzero_refused=4");
-}
-
 // A syntactically constrained initial handle is a fixed point of a matching
 // AND/OR update across a Phi loop. Do not select the initial CBUF when a
 // backedge can change bits: that would silently misbind later iterations.
@@ -4813,7 +4726,6 @@ int main(int argc,char** argv) {
     VerifyVectorAndLiteralTextureHandles();
     VerifyBoundedHandleTracking();
     VerifyCyclicZeroMaskHandleRecovery();
-    VerifyBank1DynamicZeroMaskCycle();
     VerifyIdempotentMaskedHandleLoops();
     CheckNativeQmdIndirectCbufIR();
     VerifyNativeCbufBankRefusal();

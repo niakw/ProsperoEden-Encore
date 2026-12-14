@@ -776,6 +776,8 @@ jobs:
           # cleanup/session closure under Clang and GCC UBSan.
           python3 -B tools/ns2/check_native_gpu_worker_sparse_ipc_host.py
           python3 -B tools/ns2/check_native_gpu_unmap_retirement_host.py
+          # Execute the selected vendor's real NS2 TSG header and ABI decoder.
+          python3 -B vendor/tests/ns2_tsg_late_binding_host.py
           python3 -B tools/ns2/check_nvdrv_pin_failure_propagation_host.py
           python3 -B tools/ns2/check_native_video_decoder_backend_host.py
           python3 -B tools/ns2/check_native_video_decoder_ipc_host.py

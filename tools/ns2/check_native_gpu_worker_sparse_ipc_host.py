@@ -27,11 +27,12 @@ for symbol in ("m_mappings.PrepareSparse(", "as->ReserveNativeSparse4K(",
                "m_mappings.CommitPrepared(", "as->ReleaseNativeSparse4K(",
                "BackGpuOnlyRegion(", "m_shared->events[request->notification]->Signal(kernel)"):
     assert symbol in sparse,symbol
-for symbol in ("GW::DecodeSparseBatch(command)", "ctx.GetReadBufferSize() == bytes",
-               "ctx.GetWriteBufferSize() >= request->count",
-               "DecodeGpuSparseMap(element, *page_shift)",
+for symbol in ("GW::DecodeSparseBatch(command)", "GW::DecodeSparseBufferCount(",
+               "ctx.BufferDescriptorA()", "ctx.BufferDescriptorB()",
+               "ctx.ReadBufferA(0)", "DecodeGpuSparseMap(element, *page_shift)",
                "m_mappings.ContainsSparse(", "std::find(m_memory.begin(), m_memory.end()",
-               "as->RemapNativeSparse(staged)", "ctx.WriteBuffer(selected)",
+               "as->RemapNativeSparse(staged)",
+               "ctx.WriteBufferB(selected.data(), selected.size(), 0)",
                "result = Kernel::ResultOutOfResource;"):
     assert symbol in remap,symbol
 for symbol in ("auto staged_entry = *entry;", "m_dense_regions.upper_bound(",
@@ -108,6 +109,7 @@ struct NativeAS {
     unsigned reserves{}, releases{}, remaps{};
     u32 last_handle{};
     u64 last_source_pages{}, last_reserve_size{}, last_release_size{};
+    std::size_t last_batch_entries{};
     NvResult ReserveNativeSparse4K(u64 begin,u64 size,u8 shift) {
         assert(begin==0x20000 && size>=0x1000 && (size&0xfff)==0 && shift==12);
         ++reserves;last_reserve_size=size;return reserve_result;
@@ -117,8 +119,10 @@ struct NativeAS {
         ++releases;last_release_size=size;return release_result;
     }
     template<class V> NvResult RemapNativeSparse(const V& entries) {
-        assert(entries.size()==1);
-        assert(u64{entries.front().destination_pages}==0x20);
+        assert(!entries.empty() && entries.size()<=256);
+        for (std::size_t i=0;i<entries.size();++i)
+            assert(u64{entries[i].destination_pages}==0x20+i);
+        last_batch_entries=entries.size();
         last_handle=u32{entries.front().handle};
         last_source_pages=u64{entries.front().source_pages};
         ++remaps;return remap_result;
@@ -133,12 +137,29 @@ struct HLERequestContext {
     unsigned response_words{};
     std::vector<u64> reply{};
     u64 output_capacity{1};
+    bool input_a{true}, output_b{true};
+    struct Descriptor {
+        std::size_t bytes{};
+        [[nodiscard]] std::size_t Size() const {return bytes;}
+    };
     const u32* CommandBuffer() const {return packet.data();}
     u32 GetCommand() const {return command;}
-    std::size_t GetReadBufferSize() const {return input.size();}
-    u64 GetWriteBufferSize() const {return output_capacity;}
-    std::span<const u8> ReadBuffer() const {return input;}
-    void WriteBuffer(const std::vector<u8>& selected) {output=selected;}
+    std::vector<Descriptor> BufferDescriptorA() const {
+        return input_a ? std::vector<Descriptor>{{input.size()}} : std::vector<Descriptor>{};
+    }
+    std::vector<Descriptor> BufferDescriptorB() const {
+        return output_b ? std::vector<Descriptor>{{output_capacity}} : std::vector<Descriptor>{};
+    }
+    std::span<const u8> ReadBufferA(std::size_t index) const {
+        assert(input_a && index==0);
+        return input;
+    }
+    std::size_t WriteBufferB(const void* data, std::size_t bytes, std::size_t index) {
+        assert(output_b && index==0 && bytes<=output_capacity);
+        const auto* first=static_cast<const u8*>(data);
+        output.assign(first,first+bytes);
+        return bytes;
+    }
 };
 namespace IPC {
 struct ResponseBuilder {
@@ -382,6 +403,58 @@ int main() {
     assert(dense.m_shared->owner->last_handle==91);
     assert(dense.m_shared->owner->last_source_pages==0);
     assert(dense.system.gpu.waits==1 && ready.signals==2);
+
+    // Lichii/Eglantine: word 8-9 may be 1 for an A buffer containing
+    // multiple remaps. The real worker must execute and acknowledge ALL
+    // entries, not silently apply only the first tile.
+    auto multi=batch();
+    Service::AM::GpuSparseMapRequest second{};
+    second.address=0x21000;
+    second.size=0x1000;
+    second.memory=27;
+    second.kind=0;
+    second.fallback_kind=0;
+    multi.input.resize(2*sizeof(second));
+    std::memcpy(multi.input.data()+sizeof(second),&second,sizeof(second));
+    multi.output_capacity=2;
+    worker.ExecuteSparseMapRequests(multi);
+    assert(multi.reply[0]==0 && multi.reply[1]==2);
+    assert(multi.output.size()==2 && gpu.last_batch_entries==2);
+    assert(gpu.remaps==4 && event.signals==4 && worker.system.gpu.waits==4);
+
+    // The B selected-kind array is optional per both upstreams. It must
+    // not block the valid GPU remap or fall back to a C output descriptor.
+    auto no_b=multi;
+    no_b.output_b=false;
+    no_b.output.clear();
+    no_b.output_capacity=0;
+    worker.ExecuteSparseMapRequests(no_b);
+    assert(no_b.reply[0]==0 && no_b.reply[1]==2 && no_b.output.empty());
+    assert(gpu.remaps==5 && event.signals==5);
+
+    const auto remaps_before=gpu.remaps;
+    const auto waits_before=worker.system.gpu.waits;
+    auto wrong_input=multi;wrong_input.input_a=false;
+    worker.ExecuteSparseMapRequests(wrong_input);
+    assert(wrong_input.reply[0]==Kernel::ResultInvalidSize.raw);
+    auto short_b=multi;short_b.output_capacity=1;
+    worker.ExecuteSparseMapRequests(short_b);
+    assert(short_b.reply[0]==Kernel::ResultInvalidSize.raw);
+    auto broken_stride=multi;broken_stride.input.push_back(0);
+    worker.ExecuteSparseMapRequests(broken_stride);
+    assert(broken_stride.reply[0]==Kernel::ResultInvalidSize.raw);
+    auto wrong_marker=multi;wrong_marker.packet[8]=3;
+    worker.ExecuteSparseMapRequests(wrong_marker);
+    assert(wrong_marker.reply[0]==Kernel::ResultInvalidSize.raw);
+    auto too_many=multi;too_many.input.resize(257*sizeof(second));
+    worker.ExecuteSparseMapRequests(too_many);
+    assert(too_many.reply[0]==Kernel::ResultInvalidSize.raw);
+    assert(gpu.remaps==remaps_before && worker.system.gpu.waits==waits_before);
+    // Previous SDK path with a genuine header count of two remains valid.
+    auto declared_two=multi;declared_two.packet[8]=2;
+    worker.ExecuteSparseMapRequests(declared_two);
+    assert(declared_two.reply[0]==0 && declared_two.reply[1]==2);
+    assert(gpu.remaps==6 && gpu.last_batch_entries==2 && event.signals==6);
 }
 """.replace("__TRANSLATE__",translate).replace("__SPARSE__",sparse).replace("__REMAP__",remap)
 compilers=list(dict.fromkeys(x for x in (shutil.which("clang++"),shutil.which("g++")) if x))
@@ -402,7 +475,7 @@ with tempfile.TemporaryDirectory(prefix="eden-h06-worker214-216-") as directory:
             done=subprocess.run([str(exe)],capture_output=True,text=True,timeout=25)
             assert done.returncode==0,done.stderr[-6500:]
             print("H06_REAL_WORKER_214_216_PASS",Path(cc).name,opt,
-                  "reserve=real ledger remap=real owner fail_closed=1 oom=rollback sparse_zero=1 dense_restore=1 output=exact",
+                  "reserve=real ledger remap=real owner fail_closed=1 oom=rollback sparse_zero=1 dense_restore=1 A_batch=2 B_optional=1 invalid_descriptor=refused",
                   flush=True)
 
 

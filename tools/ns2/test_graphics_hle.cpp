@@ -1194,10 +1194,28 @@ int main(){
         0x011000e8, 7, 0, 0, 0, 0, 0, 0,
         2, 0, 9, 40, 0, 1, 63};
     const auto sparseBatch = WP::DecodeSparseBatch(sparseBatchRaw);
-    require(sparseBatch && sparseBatch->count == 2 &&
+    require(sparseBatch && sparseBatch->header_count == 2 &&
             sparseBatch->address_space == 9 &&
             sparseBatch->notification == 63 && sparseBatch->sync == 1,
             "worker 216 batch count/stride/owner/notification decoded");
+    // The SDK's 216 header field may be one while A contains several
+    // 40-byte requests. Count and bound the ACTUAL A descriptor, and let B
+    // be optional, rather than truncating to the header marker.
+    auto markerOne = sparseBatchRaw;
+    markerOne[8] = 1;
+    const auto markerBatch = WP::DecodeSparseBatch(markerOne);
+    require(markerBatch && markerBatch->header_count == 1 &&
+            WP::DecodeSparseBufferCount(*markerBatch,true,80,true,2)==2 &&
+            WP::DecodeSparseBufferCount(*markerBatch,true,80,false,0)==2,
+            "sparse 216 permits multiple A entries with marker 1 and no B");
+    require(WP::DecodeSparseBufferCount(*sparseBatch,true,80,true,2)==2,
+            "sparse 216 preserves legacy actual-count headers");
+    require(!WP::DecodeSparseBufferCount(*markerBatch,false,80,true,2) &&
+            !WP::DecodeSparseBufferCount(*markerBatch,true,81,true,2) &&
+            !WP::DecodeSparseBufferCount(*markerBatch,true,80,true,1) &&
+            !WP::DecodeSparseBufferCount(*markerBatch,true,257*40,false,0) &&
+            !WP::DecodeSparseBufferCount(*sparseBatch,true,120,true,3),
+            "sparse 216 refuses missing A, partial elements, short B, oversized and mismatched batches");
     auto brokenBatch = sparseBatchRaw;
     brokenBatch[8] = 257;
     require(!WP::DecodeSparseBatch(brokenBatch),

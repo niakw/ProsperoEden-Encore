@@ -352,6 +352,34 @@ int main() {
            normal_release.m_mappings.Count()==0 &&
            normal_release.m_shared->owner->releases==1 &&
            normal_release.system.gpu.waits==1 && normal_release_event.signals==2);
+#ifdef PS5_NATIVE
+    // Replacing an existing 214 region is as destructive as 215. A parked
+    // native GPU channel must preserve the predecessor PTEs and ledger.
+    Service::AM::IGpuWorker pending_replace;
+    Kernel::KEvent pending_replace_event{};
+    setup(pending_replace,pending_replace_event);
+    auto original_region=region();
+    pending_replace.CreateSparseRegion(original_region);
+    assert(original_region.reply[0]==0);
+    pending_replace.system.gpu.native_retire_ok=false;
+    auto refused_replace=region(1,3,0x4000);
+    pending_replace.CreateSparseRegion(refused_replace);
+    assert(refused_replace.reply[0]==Kernel::ResultBusy.raw &&
+           pending_replace.m_shared->owner->releases==0 &&
+           pending_replace.m_shared->owner->reserves==1 &&
+           pending_replace.m_mappings.ContainsSparse(7,0x20000,0x2000) &&
+           pending_replace_event.signals==1 &&
+           pending_replace.system.gpu.native_retire_calls==1);
+    pending_replace.system.gpu.native_retire_ok=true;
+    auto retried_replace=region(1,3,0x4000);
+    pending_replace.CreateSparseRegion(retried_replace);
+    assert(retried_replace.reply[0]==0 &&
+           pending_replace.m_shared->owner->releases==1 &&
+           pending_replace.m_shared->owner->reserves==2 &&
+           pending_replace.m_mappings.ContainsSparse(7,0x20000,0x4000) &&
+           pending_replace_event.signals==2 &&
+           pending_replace.system.gpu.native_retire_calls==2);
+#endif
     Service::AM::IGpuWorker growing;
     Kernel::KEvent grown_event{};
     setup(growing,grown_event);

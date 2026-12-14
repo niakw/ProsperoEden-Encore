@@ -397,11 +397,11 @@ struct NvMap {
         u64 d_address{};
     };
     std::shared_ptr<Handle> GetHandle(int id) {
-        if (id < 0 || id == 903) return {};
+        if (id < 0 || id == 1903) return {};
         auto result = std::make_shared<Handle>();
-        result->allocated = id != 900;
-        result->native_retired = id == 901;
-        result->d_address = id == 902 ? 0 : 0x100000ULL + static_cast<u64>(id);
+        result->allocated = id != 1900;
+        result->native_retired = id == 1901;
+        result->d_address = id == 1902 ? 0 : 0x100000ULL + static_cast<u64>(id);
         return result;
     }
 };
@@ -450,8 +450,8 @@ int main() {
     oversized.acquire_fence.num_fences = 5; // physical array has only 4
     submit({MakeLayer(7,{}), MakeLayer(70,{F{4,1}, F{192,2}}),
             MakeLayer(71,{F{500,1}}), oversized,
-            MakeLayer(900,{F{4,1}}), MakeLayer(901,{}),
-            MakeLayer(902,{}), MakeLayer(903,{})});
+            MakeLayer(1900,{F{4,1}}), MakeLayer(1901,{}),
+            MakeLayer(1902,{}), MakeLayer(1903,{})});
     assert(sync.PendingGuestActions(4)==0);
     assert(sync.PendingGuestActions(6)==0);
     assert(renderer.deliveries.size()==1);
@@ -469,8 +469,8 @@ int main() {
     assert(system.perf.ended==1 && system.perf.begun==1);
     // Valid-looking fences cannot rescue an unmapped, unallocated, freed
     // or unknown buffer. In a fully invalid batch, nothing is submitted.
-    submit({MakeLayer(900,{F{4,1}}), MakeLayer(901,{}),
-            MakeLayer(902,{}), MakeLayer(903,{})});
+    submit({MakeLayer(1900,{F{4,1}}), MakeLayer(1901,{}),
+            MakeLayer(1902,{}), MakeLayer(1903,{})});
     assert(sync.PendingGuestActions(4)==0);
     assert(gpu.impl.last_sync_fence == last_submitted);
     assert(renderer.deliveries.size()==1);

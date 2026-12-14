@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Execute selected NS2 GPU worker 213 and the 102 destructive boundary.
+"""Execute selected NS2 GPU worker 212/213 and the 102 destructive boundary.
 
 This qualifies actual C++ handler/gate under host and PS5_NATIVE preprocessor
 paths, with mock NVDRV operations and real MappingLedger. It does NOT run the
@@ -19,6 +19,11 @@ a="void IGpuWorker::NormalUnmapGpuMemory4K("
 b="void IGpuWorker::CreateSparseRegion("
 assert source.count(a)==source.count(b)==1
 unmap=a+source.split(a,1)[1].split(b,1)[0]
+ma="void IGpuWorker::NormalModifyGpuMemory4K("
+assert source.count(ma)==1
+modify=ma+source.split(ma,1)[1].split(a,1)[0]
+assert modify.count("TryRetireNativeMappings()")==2
+assert modify.count("ModifyNativeKind(")==2
 assert 'm_quarantined_nv_session' in unmap
 assert unmap.count("TryRetireNativeMappings()")==2
 assert unmap.count("UnmapNative4K(")==2
@@ -58,7 +63,13 @@ using DeviceFD=int;
 enum class NvResult {Success,InvalidState};
 namespace Devices {
 struct NativeAS {
-    unsigned unmaps{};
+    unsigned unmaps{}, modifies{};
+    bool modify_ok{true};
+    NvResult ModifyNativeKind(u64 address,u64 size,std::uint8_t) {
+        assert(address==0x20000 && size==0x2000);
+        ++modifies;
+        return modify_ok ? NvResult::Success : NvResult::InvalidState;
+    }
     NvResult UnmapNative4K(u64 address,u64 size) {
         assert(address==0x20000 && size==0x2000);
         ++unmaps;
@@ -68,10 +79,11 @@ struct NativeAS {
 }
 }
 struct HLERequestContext {
-    std::array<u32,9> packet{0xe5,7,7,0x20000,0,0x21fff,0,0,3};
+    std::array<u32,11> packet{0xe5,7,7,0x20000,0,0x21fff,0,0,3};
+    u32 command{213};
     std::vector<u64> reply{};
     const u32* CommandBuffer() const {return packet.data();}
-    u32 GetCommand() const {return 213;}
+    u32 GetCommand() const {return command;}
 };
 namespace IPC {
 struct ResponseBuilder {
@@ -121,6 +133,8 @@ struct SharedState {
     }
     bool SuppressIdentityBeforeImport(IdentityGpuMapping&,u32){return false;}
     bool UnmapBeforeImport(const GW::Unmap4K&){return false;}
+    bool ModifyBeforeImport(const GW::Modify4K&){return false;}
+    bool ModifyIdentityBeforeImport(IdentityGpuMapping&,const GW::Modify4K&){return false;}
 };
 struct IGpuWorker {
     std::mutex m_mutex{};
@@ -132,9 +146,11 @@ struct IGpuWorker {
     System system{};
     Kernel::KernelCore kernel{};
     void NormalUnmapGpuMemory4K(HLERequestContext&);
+    void NormalModifyGpuMemory4K(HLERequestContext&);
     Result Probe102();
 };
 __UNMAP__
+__MODIFY__
 Result IGpuWorker::Probe102() {
     std::vector<int> sparse_restore{1};
     std::vector<int> mapped_memory{};
@@ -142,6 +158,12 @@ Result IGpuWorker::Probe102() {
 __GATE__
     return ResultSuccess;
 }
+}
+static HLERequestContext valid_modify() {
+    HLERequestContext ctx{};
+    ctx.command=212;
+    ctx.packet={0xe4,9,7,0x20000,0,0x21fff,0,0,0,1,3};
+    return ctx;
 }
 int main() {
     using namespace Service::AM;
@@ -175,6 +197,32 @@ int main() {
     assert(duplicate.reply[0]==Kernel::ResultNotFound.raw &&
            ledger.m_shared->owner->unmaps==1 && event.signals==1);
 
+    // Real GSV 212: a successful retirement is required before changing a PTE kind.
+    IGpuWorker modifier;
+    Kernel::KEvent modification_event{};
+    modifier.m_shared->events[3]=&modification_event;
+    assert(modifier.m_mappings.RecordMapped(mapping)==GW::LedgerStatus::Success);
+    modifier.m_quarantined_nv_session=true;
+    auto forbidden_modify=valid_modify();
+    modifier.NormalModifyGpuMemory4K(forbidden_modify);
+    assert(forbidden_modify.reply[0]==Kernel::ResultInvalidState.raw &&
+           forbidden_modify.reply[1]==0 && modifier.m_shared->owner->modifies==0 &&
+           modification_event.signals==0);
+    modifier.m_quarantined_nv_session=false;
+#ifdef PS5_NATIVE
+    modifier.system.gpu.retire_ok=false;
+    auto busy_modify=valid_modify();
+    modifier.NormalModifyGpuMemory4K(busy_modify);
+    assert(busy_modify.reply[0]==Kernel::ResultBusy.raw &&
+           busy_modify.reply[1]==0 && modifier.m_shared->owner->modifies==0 &&
+           modifier.m_mappings.Count()==1 && modification_event.signals==0);
+    modifier.system.gpu.retire_ok=true;
+#endif
+    auto good_modify=valid_modify();
+    modifier.NormalModifyGpuMemory4K(good_modify);
+    assert(good_modify.reply[0]==0 && modifier.m_shared->owner->modifies==1 &&
+           modifier.m_mappings.Count()==1 && modification_event.signals==1);
+
     // Independent 101 identity mapping: no explicit 211 ledger exists.
     IGpuWorker identity;
     Kernel::KEvent identity_event{};
@@ -197,6 +245,27 @@ int main() {
            !identity.m_shared->identity_gpu_mappings.front().HasSpace(7) &&
            identity_event.signals==1);
 
+    IGpuWorker identity_modifier;
+    Kernel::KEvent identity_modifier_event{};
+    identity_modifier.m_shared->events[3]=&identity_modifier_event;
+    identity_modifier.m_shared->identity_gpu_mappings.emplace_back();
+#ifdef PS5_NATIVE
+    identity_modifier.system.gpu.retire_ok=false;
+    auto busy_identity_modify=valid_modify();
+    identity_modifier.NormalModifyGpuMemory4K(busy_identity_modify);
+    assert(busy_identity_modify.reply[0]==Kernel::ResultBusy.raw &&
+           identity_modifier.m_shared->owner->modifies==0 &&
+           identity_modifier.m_shared->identity_gpu_mappings.front().HasSpace(7) &&
+           identity_modifier_event.signals==0);
+    identity_modifier.system.gpu.retire_ok=true;
+#endif
+    auto good_identity_modify=valid_modify();
+    identity_modifier.NormalModifyGpuMemory4K(good_identity_modify);
+    assert(good_identity_modify.reply[0]==0 &&
+           identity_modifier.m_shared->owner->modifies==1 &&
+           identity_modifier.m_shared->identity_gpu_mappings.front().HasSpace(7) &&
+           identity_modifier_event.signals==1);
+
     IGpuWorker destroy;
 #ifdef PS5_NATIVE
     destroy.system.gpu.retire_ok=false;
@@ -206,7 +275,7 @@ int main() {
 #endif
     assert(destroy.Probe102().raw==0);
 }
-""".replace("__UNMAP__",unmap).replace("__GATE__",gate)
+""".replace("__UNMAP__",unmap).replace("__MODIFY__",modify).replace("__GATE__",gate)
 compilers=list(dict.fromkeys(x for x in (shutil.which("clang++"),shutil.which("g++")) if x))
 assert compilers,"At least one C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="encore-native-102-213-") as directory:
@@ -225,7 +294,7 @@ with tempfile.TemporaryDirectory(prefix="encore-native-102-213-") as directory:
                 assert built.returncode==0,built.stderr[-6500:]
                 run=subprocess.run([str(exe)],capture_output=True,text=True,timeout=25)
                 assert run.returncode==0,run.stderr[-6500:]
-                print("NS2_NATIVE_102_213_RETIREMENT_PASS",Path(cc).name,opt,
+                print("NS2_NATIVE_102_212_213_RETIREMENT_PASS",Path(cc).name,opt,
                       "ps5_native="+str(int(native)),
                       "guest_213=real_C++ identity=real_C++ 102=exact_gate",
                       flush=True)

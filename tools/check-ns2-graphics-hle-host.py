@@ -194,7 +194,9 @@ def main()->int:
         'GetSyncpointManager().IsSyncpointAllocated(fence)',
         'c->retained[slot]=buffer',
         'backing_handle->Duplicate(true)',
-        'image->size>backing_handle->orig_size-offset',
+        'image->size > backing_handle->orig_size - offset',
+        'const std::scoped_lock backing_lock{backing_handle->mutex};',
+        '!backing_handle->allocated || backing_handle->native_retired',
         'backing_session->process != m_process',
         'FreeHandle(*id,true)',
         'syncpoints.IsSyncpointRetired(point.id,point.value)',
@@ -653,6 +655,18 @@ def main()->int:
     assert vi2_lease.index('std::make_unique<u32>(backing)') < vi2_lease.index(
         'backing_handle->Duplicate(true)') < vi2_lease.index('lease_token.release()')
     assert vi2_lease.count('catch (const std::bad_alloc&)') == 2
+    # NVMap can be retired independently of the compositor's image ledger.
+    # Require each relevant address/range to be read under its own handle
+    # mutex, and release all three before the backing duplicate/GPU work.
+    assert vi2_lease.index('handle_lock{handle->mutex}') < vi2_lease.index(
+        'image->offset > handle->orig_size')
+    assert vi2_lease.index('parent_lock{parent->mutex}') < vi2_lease.index(
+        'child_address - parent_address')
+    assert vi2_lease.index('backing_lock{backing_handle->mutex}') < vi2_lease.index(
+        'image->size > backing_handle->orig_size - offset')
+    assert vi2_lease.index('backing_session->process != m_process') < vi2_lease.index(
+        'backing_handle->Duplicate(true)')
+    assert vi2_lease.count('native_retired') == 3
     image_create = text.split('void IGraphicsSupervisor::CreateNativeImage(', 1)[1].split(
         'void IGraphicsSupervisor::ConfigureNativeWindowImagePool(', 1)[0]
     assert 'catch (const std::bad_alloc&)' in image_create
@@ -667,6 +681,16 @@ def main()->int:
         'catch (const std::bad_alloc&)') < image_create.index(
         'result = Kernel::ResultOutOfResource;',
         image_create.index('catch (const std::bad_alloc&)'))
+    # Decoder/chat video pools must also preserve the real NVMap backing
+    # session/extent contract before admitting a physical pin.
+    video_pool = text.split('void IGraphicsSupervisor::CreateVideoImagePool(', 1)[1].split(
+        'void IGraphicsSupervisor::DestroyVideoImagePool(', 1)[0]
+    assert video_pool.index('handle->SnapshotNativeRange(0, 0)') < video_pool.index(
+        'handle->Duplicate(true)') < video_pool.index('nvmap.PinHandle(backing, false)')
+    assert 'GetSession(live->session_id)' in video_pool
+    assert 'live->size >= layout->total_bytes' in video_pool
+    assert 'count, backing, live->size,' in video_pool
+    assert 'handle->allocated' not in video_pool and 'handle->size' not in video_pool
     assert (ROOT / 'tools/ns2/check_native_vi2_oom_host.py').is_file()
     for snippet in (
         'm_native_images.Create(',

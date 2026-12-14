@@ -58,7 +58,7 @@ struct KEvent {
     void Signal(KernelCore&) {++signals;}
 };
 }
-namespace Nvidia {
+namespace Service::Nvidia {
 using DeviceFD=int;
 enum class NvResult {Success,InvalidState};
 namespace Devices {

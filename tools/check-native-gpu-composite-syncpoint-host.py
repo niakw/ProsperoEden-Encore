@@ -69,6 +69,15 @@ assert "renderer->Composite(composite_layers);" not in native_methods
 assert "VideoCommon::GPUThread::IsWorkerThread()" in native_methods
 assert "sync.DeregisterGuestAction(action.syncpoint, action.handle)" in native_methods
 assert "using ActionHandle = u64;" in SYNC_HDR
+assert "static constexpr size_t NUM_MAX_SYNCPOINTS = 192;" in SYNC_HDR
+# The source-extracted NV display owner must never forward an impossible
+# Host1x fence to RegisterGuestAction: an invalid ID returns zero without
+# invoking the completion callback and strands the VI2 compositor.
+assert "Tegra::Host1x::SyncpointManager::NUM_MAX_SYNCPOINTS" in nv_methods
+assert "num_fences > acquire.fences.size()" in nv_methods
+assert nv_methods.index("if (invalid_fence)") < nv_methods.index(
+    "output_layers.emplace_back(")
+assert "output_fences.resize(first_fence);" in nv_methods
 assert "struct DueActions" in SYNC_HDR and "action_done_cv" in SYNC_HDR
 assert "due->pending.splice(" in SYNC
 assert "due->running = due->pending.front().id;" in SYNC
@@ -415,8 +424,16 @@ int main() {
         gpu.impl.Drain();
         if (blocking_wait) display.WaitForComposite();
     };
-    // No guest fence => renderer receives native nvdisp mapping immediately.
-    submit({MakeLayer(7,{})});
+    // A malformed acquire fence must drop its entire layer, never count as
+    // satisfied or register a callback that can never fire. Keep other
+    // layers' dependencies intact, including rollback of partially staged
+    // valid fences in an otherwise invalid layer.
+    auto oversized = MakeLayer(72,{F{6,1}});
+    oversized.acquire_fence.num_fences = 5; // physical array has only 4
+    submit({MakeLayer(7,{}), MakeLayer(70,{F{4,1}, F{192,2}}),
+            MakeLayer(71,{F{500,1}}), oversized});
+    assert(sync.PendingGuestActions(4)==0);
+    assert(sync.PendingGuestActions(6)==0);
     assert(renderer.deliveries.size()==1);
     assert((renderer.deliveries.back()==std::vector<u64>{0x100007ULL}));
     assert(gpu.impl.request_swap_counters.empty());
@@ -465,7 +482,8 @@ int main() {
 
     // Guest fence already satisfied at registration: real RegisterAction runs
     // it synchronously. Multiple callbacks must still publish only ONE frame.
-    submit({MakeLayer(11,{F{4,1},F{5,1}})});
+    // Boundary ID 191 is the final VALID legacy Host1x syncpoint.
+    submit({MakeLayer(11,{F{4,1},F{5,1},F{191,0}})});
     assert(renderer.deliveries.size()==4);
     assert(renderer.deliveries.back()[0]==0x10000bULL);
 
@@ -524,7 +542,7 @@ int main() {
     assert(renderer.deliveries.size()==old_deliveries);
 #endif
     std::puts("F05_NV_DISP_GPU_SYNCPOINT_SOURCE_PASS requests=260 delayed_and_immediate_fences=verified owner_thread_only=1 service_signal=1");
-    std::puts("F05_VSYNC_DEFERRED_SUBMISSION_SOURCE_PASS blocked_before_guest_fence=1 completed_after_owner=1");
+    std::puts("F05_VSYNC_DEFERRED_SUBMISSION_SOURCE_PASS blocked_before_guest_fence=1 completed_after_owner=1 malformed_layer_rejected=1 legacy_last_fence=191");
     std::puts("F05_DISPLAY_SCANOUT_NOT_PROVEN host_gpu_submit_only");
 }
 """

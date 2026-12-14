@@ -21,7 +21,9 @@ def extract(begin,end):
     return begin+source.split(begin,1)[1].split(end,1)[0]
 translate=extract("Result TranslateMappingStatus(", "} // namespace\n\nvoid IGpuWorker::NormalMapGpuMemory4K(")
 sparse=extract("void IGpuWorker::CreateSparseRegion(", "void IGpuWorker::DestroySparseRegion(")
+destroy=extract("void IGpuWorker::DestroySparseRegion(", "void IGpuWorker::ExecuteSparseMapRequests(")
 remap=extract("void IGpuWorker::ExecuteSparseMapRequests(", "Result IGpuWorker::RegisterMemory(")
+assert "m_quarantined_nv_session" in destroy and "Kernel::ResultInvalidState" in destroy
 release=extract("Result IGpuWorker::ReleaseMemory(", "void IGpuWorker::CreateGpuAccessibleMemory(")
 for symbol in ("m_mappings.PrepareSparse(", "as->ReserveNativeSparse4K(",
                "m_mappings.CommitPrepared(", "as->ReleaseNativeSparse4K(",
@@ -211,7 +213,7 @@ struct IGpuWorker {
     std::map<std::pair<u32,u64>,Dense> m_dense_regions{};
     System system{};
     Kernel::KernelCore kernel{};
-    bool back_fail{};
+    bool back_fail{}, m_quarantined_nv_session{};
     unsigned backs{}, dense_retires{};
     Result BackGpuOnlyRegion(u32 as,u64 begin,u64 size,u8 shift) {
         assert(as==7 && begin==0x20000 && size>=0x1000 &&
@@ -230,10 +232,12 @@ struct IGpuWorker {
         return true;
     }
     void CreateSparseRegion(HLERequestContext&);
+    void DestroySparseRegion(HLERequestContext&);
     void ExecuteSparseMapRequests(HLERequestContext&);
 };
 __TRANSLATE__
 __SPARSE__
+__DESTROY__
 __REMAP__
 }
 static HLERequestContext region(u32 mode=1,u32 notification=3,u64 size=0x2000) {
@@ -242,6 +246,12 @@ static HLERequestContext region(u32 mode=1,u32 notification=3,u64 size=0x2000) {
     c.command=214;
     const u64 end=0x20000+size-1;
     c.packet={0xe6,10,7,0x20000,0,u32(end),u32(end>>32),12,mode,1,0,notification};
+    return c;
+}
+static HLERequestContext destroy() {
+    HLERequestContext c{};
+    c.command=215;
+    c.packet={0xe7,7,7,0x20000,0,0x21fff,0,0,3};
     return c;
 }
 static HLERequestContext batch(bool with_handle=true) {
@@ -275,6 +285,17 @@ int main() {
     Kernel::KEvent event{};
     setup(worker,event);
     auto& gpu=*worker.m_shared->owner;
+    // Quarantine must reject valid 214/215/216 before any native GMMU mutation.
+    worker.m_quarantined_nv_session=true;
+    auto stopped214=region();worker.CreateSparseRegion(stopped214);
+    auto stopped215=destroy();worker.DestroySparseRegion(stopped215);
+    auto stopped216=batch();worker.ExecuteSparseMapRequests(stopped216);
+    assert(stopped214.reply[0]==Kernel::ResultInvalidState.raw &&
+           stopped215.reply[0]==Kernel::ResultInvalidState.raw &&
+           stopped216.reply[0]==Kernel::ResultInvalidState.raw && stopped216.reply[1]==0);
+    assert(gpu.reserves==0 && gpu.releases==0 && gpu.remaps==0 &&
+           event.signals==0 && worker.system.gpu.waits==0);
+    worker.m_quarantined_nv_session=false;
     auto invalid=region();invalid.packet[7]=9;
     worker.CreateSparseRegion(invalid);
     assert(invalid.reply.size()==1 && invalid.reply[0]==Kernel::ResultNotImplemented.raw);
@@ -292,6 +313,15 @@ int main() {
     worker.CreateSparseRegion(accepted);
     assert(accepted.response_words==2 && accepted.reply[0]==0);
     assert(gpu.reserves==2 && worker.m_mappings.Count()==1 && event.signals==1);
+    Service::AM::IGpuWorker normal_release;
+    Kernel::KEvent normal_release_event{};
+    setup(normal_release,normal_release_event);
+    auto normal_reserve=region();normal_release.CreateSparseRegion(normal_reserve);
+    auto normal_destroy=destroy();normal_release.DestroySparseRegion(normal_destroy);
+    assert(normal_reserve.reply[0]==0 && normal_destroy.reply[0]==0 &&
+           normal_release.m_mappings.Count()==0 &&
+           normal_release.m_shared->owner->releases==1 &&
+           normal_release.system.gpu.waits==1 && normal_release_event.signals==2);
     Service::AM::IGpuWorker growing;
     Kernel::KEvent grown_event{};
     setup(growing,grown_event);
@@ -456,7 +486,7 @@ int main() {
     assert(declared_two.reply[0]==0 && declared_two.reply[1]==2);
     assert(gpu.remaps==6 && gpu.last_batch_entries==2 && event.signals==6);
 }
-""".replace("__TRANSLATE__",translate).replace("__SPARSE__",sparse).replace("__REMAP__",remap)
+""".replace("__TRANSLATE__",translate).replace("__SPARSE__",sparse).replace("__DESTROY__",destroy).replace("__REMAP__",remap)
 compilers=list(dict.fromkeys(x for x in (shutil.which("clang++"),shutil.which("g++")) if x))
 assert compilers,"Host C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="eden-h06-worker214-216-") as directory:

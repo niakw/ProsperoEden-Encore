@@ -21,7 +21,21 @@ assert 'if (--handle_description->pins < 0)' not in body
 assert 'if (handle_description->internal_dupes <= 0)' in owner
 assert 'if (handle_description->dupes <= 0)' in owner
 assert 'return std::nullopt;' in owner
-assert 'if (--handle_description->dupes == 0)' in owner
+# The final external free may NOT unmap while a compositor retains an
+# internal duplicate and pin. The last internal free must retire it instead.
+# Check the actual selected FreeHandleImpl in addition to the real Unpin body.
+release=owner.split('std::optional<NvMap::FreeInfo> NvMap::FreeHandleImpl(',1)[1].split(
+    '\nvoid NvMap::UnmapAllHandles(',1)[0]
+assert 'if (--handle_description->dupes == 0)' not in release
+assert 'if (handle_description->dupes <= 0)' in release
+assert 'if (handle_description->internal_dupes <= 0)' in release
+assert 'if (handle_description->dupes == 0 &&' in release
+assert 'handle_description->internal_dupes == 0)' in release
+assert release.index('--handle_description->dupes;') < release.index(
+    'if (handle_description->dupes == 0 &&') < release.index(
+    'UnmapHandle(*handle_description);') < release.index(
+    'handle_description->pins = 0;') < release.index(
+    'TryRemoveHandle(*handle_description)')
 
 fixture=r'''
 #include <cassert>

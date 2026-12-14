@@ -697,10 +697,45 @@ def main()->int:
         'm_native_images.Destroy(packet[2])',
         'static_cast<u32>(m_next_image_id)',
         'handle->Duplicate(true)',
-        'FreeHandle(\n                image->backing, true)',
         'for (const auto& [image_id, image] : m_native_images.Records())',
     ):
         assert snippet in text, "Missing native image NVMap ownership: " + snippet
+    native_destroy = text.split(
+        'void IGraphicsSupervisor::DestroyNativeImage(HLERequestContext& ctx) {', 1
+    )[1].split(
+        'void IGraphicsSupervisor::CalculateFeatureImagePoolRequirements(', 1
+    )[0]
+    # GSV 430 must refuse to free the final 429 backing while any 426 map
+    # still owns a physical pin. Unlike the old exact-whitespace check this
+    # verifies ordering, guard and the real 427/430 ownership relationship.
+    for snippet in (
+        'm_video_mappings.begin()', 'entry.first.second == id',
+        'result = mapped ? Kernel::ResultBusy : Kernel::ResultInvalidState;',
+        'if (!mapped) {', 'FreeHandle(', 'image->backing, true)',
+        'm_native_images.Destroy(packet[2])',
+    ):
+        assert snippet in native_destroy, "Missing guarded GSV 430 release: " + snippet
+    assert (native_destroy.index('m_video_mappings.begin()') <
+            native_destroy.index('result = mapped ? Kernel::ResultBusy') <
+            native_destroy.index('if (!mapped) {') <
+            native_destroy.index('FreeHandle(') <
+            native_destroy.index('m_native_images.Destroy(packet[2])'))
+    for op, name in ((428, 'QueryVideoGpuImage'), (426, 'MapVideoGpuImage'),
+                     (427, 'UnmapVideoGpuImage')):
+        assert '{' + str(op) + ', &IGraphicsSupervisor::' + name in text
+    native_query = text.split('void IGraphicsSupervisor::QueryVideoGpuImage(', 1)[1].split(
+        'void IGraphicsSupervisor::MapVideoGpuImage(', 1)[0]
+    native_map = text.split('void IGraphicsSupervisor::MapVideoGpuImage(', 1)[1].split(
+        'void IGraphicsSupervisor::UnmapVideoGpuImage(', 1)[0]
+    assert 'DescribeNativeImageForQuery(*image)' in native_query
+    assert native_query.index('m_video_pools.Lookup(packet[2])') < native_query.index(
+        'm_native_images.Get(packet[2])')
+    assert native_map.index('m_video_pools.Lookup(packet[2])') < native_map.index(
+        'm_native_images.Get(packet[2])')
+    assert native_map.index('m_video_mappings.try_emplace(') < native_map.index(
+        'as->MapNativeImage(')
+    assert 'm_video_mappings.erase(staged);' in native_map
+    assert 'second_reply = native->backing_offset;' in native_map
     worker = (ROOT / 'vendor/encore-active/eden/src/core/hle/service/am/service/gpu_worker.cpp').read_text()
     dense = worker.split('Result IGpuWorker::BackGpuOnlyRegion(',1)[1].split(
         'bool IGpuWorker::RetireGpuOnlyRegion(',1)[0]

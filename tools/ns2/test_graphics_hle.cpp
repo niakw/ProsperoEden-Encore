@@ -81,7 +81,8 @@ int main(){
         require(!P::DecodeSyncptSlotCount(packet), "reject invalid Syncpt slot configuration");
     }
     // Execute the selected NS2 GSV GraphicsFrame TIPC decoders, not merely
-    // source-grep receipts. Unknown policy values must fail closed.
+    // source-grep receipts. SDK 0..3 frame-target modes are accepted;
+    // unknown values and malformed packets must still fail closed.
     const std::array<u32, 2> graphicsFrameCreate{16 + 1101, 0};
     const std::array<u32, 2> graphicsFrameInitialize{16 + 1102, 0};
     require(P::IsGraphicsFrameContextCommand(graphicsFrameCreate, 1101) &&
@@ -91,7 +92,7 @@ int main(){
             !P::IsGraphicsFrameContextCommand(
                 std::span<const u32>{graphicsFrameInitialize.data(), 1}, 1102),
             "GSV GraphicsFrame wrong command and truncated packets rejected");
-    for (const u32 length : {0u, 286u, 316u, 376u}) {
+    for (const u32 length : {0u, 1u, 2u, 3u, 286u, 316u, 376u}) {
         const std::array<u32, 3> packet{16 + 1111, 1, length};
         const auto mode = P::DecodeGraphicsFrameSetting(packet, 1111);
         require(mode && mode->command == 1111 && mode->value == length,
@@ -108,7 +109,8 @@ int main(){
                 "GSV frame timeslice accepts valid modes");
     }
     for (const std::array<u32, 3> malformed : {
-             std::array<u32, 3>{16 + 1111, 1, 1},
+             std::array<u32, 3>{16 + 1111, 1, 4},
+             std::array<u32, 3>{16 + 1111, 1, 0xffffffffu},
              std::array<u32, 3>{16 + 1112, 1, 3},
              std::array<u32, 3>{16 + 1113, 1, 2},
              std::array<u32, 3>{16 + 1111, 2, 286}}) {

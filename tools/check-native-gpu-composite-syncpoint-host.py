@@ -83,6 +83,9 @@ assert "output_fences.resize(first_fence);" in nv_methods
 assert "const auto handle = nvmap.GetHandle(layer.buffer_handle);" in nv_methods
 assert "std::scoped_lock lock{handle->mutex};" in nv_methods
 assert "handle->allocated && !handle->native_retired" in nv_methods
+assert "handle->pins > 0" in nv_methods
+assert "layer.offset < handle->size" in nv_methods
+assert "std::numeric_limits<u64>::max() - layer.offset" in nv_methods
 assert nv_methods.index("if (!buffer_address)") < nv_methods.index(
     "output_layers.emplace_back(")
 assert ".address = buffer_address," in nv_methods
@@ -127,6 +130,7 @@ cpp = r"""
 #include <deque>
 #include <functional>
 #include <list>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -394,6 +398,8 @@ struct NvMap {
         NvCore::SessionId session_id{1};
         bool allocated{true};
         bool native_retired{};
+        std::int64_t pins{1};
+        u64 size{4096};
         u64 d_address{};
     };
     std::shared_ptr<Handle> GetHandle(int id) {
@@ -401,7 +407,9 @@ struct NvMap {
         auto result = std::make_shared<Handle>();
         result->allocated = id != 1900;
         result->native_retired = id == 1901;
-        result->d_address = id == 1902 ? 0 : 0x100000ULL + static_cast<u64>(id);
+        result->pins = id == 1904 ? 0 : 1;
+        result->d_address = id == 1902 ? 0 : id == 1906
+            ? std::numeric_limits<u64>::max() - 1 : 0x100000ULL + static_cast<u64>(id);
         return result;
     }
 };
@@ -469,8 +477,13 @@ int main() {
     assert(system.perf.ended==1 && system.perf.begun==1);
     // Valid-looking fences cannot rescue an unmapped, unallocated, freed
     // or unknown buffer. In a fully invalid batch, nothing is submitted.
+    auto outside = MakeLayer(1905,{});
+    outside.offset = 4096; // Exact end: no framebuffer byte is owned.
+    auto overflow = MakeLayer(1906,{});
+    overflow.offset = 3; // Device base MAX-1 + 3 would wrap.
     submit({MakeLayer(1900,{F{4,1}}), MakeLayer(1901,{}),
-            MakeLayer(1902,{}), MakeLayer(1903,{})});
+            MakeLayer(1902,{}), MakeLayer(1903,{}),
+            MakeLayer(1904,{}), outside, overflow});
     assert(sync.PendingGuestActions(4)==0);
     assert(gpu.impl.last_sync_fence == last_submitted);
     assert(renderer.deliveries.size()==1);

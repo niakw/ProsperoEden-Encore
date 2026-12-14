@@ -145,7 +145,14 @@ start='std::optional<NvMap::FreeInfo> NvMap::FreeHandle('
 end='void NvMap::UnmapAllHandles('
 actual=nvmap_source[nvmap_source.index(start):nvmap_source.index(end)]
 assert 'if (handle_description->native_retired) return 0;' in nvmap_source
-assert 'if (!allocated || native_retired)' in nvmap_source
+# Run the actual maintained Duplicate method in this same native C++ fixture:
+# a stale external shared_ptr must never revive a fully retired handle.
+duplicate_begin='NvResult NvMap::Handle::Duplicate(bool internal_session) {'
+duplicate_end='\nNvMap::NvMap('
+assert nvmap_source.count(duplicate_begin)==1
+actual_duplicate=nvmap_source[nvmap_source.index(duplicate_begin):
+                              nvmap_source.index(duplicate_end,nvmap_source.index(duplicate_begin))]
+assert '(dupes <= 0 && internal_dupes <= 0 && pins <= 0)' in actual_duplicate
 exclusive=r"""
 #include <cassert>
 #include <cstdint>
@@ -156,15 +163,17 @@ exclusive=r"""
 #include <stdexcept>
 #define LOG_WARNING(...) ((void)0)
 #define LOG_DEBUG(...) ((void)0)
+enum class NvResult { Success, BadValue };
 struct NvMap {
     struct Handle {
         using Id=unsigned;
         Id id{};
         std::mutex mutex;
         int dupes{1}, internal_dupes{}, pins{};
-        bool native_retired{}, device_locked{};
+        bool native_retired{}, device_locked{}, allocated{true};
         std::uint64_t d_address{0x1000}, address{0x2000}, size{0x1000};
         struct { struct { bool Value() const {return false;} } map_uncached; } flags;
+        NvResult Duplicate(bool internal_session);
     };
     struct FreeInfo {std::uint64_t address,size; bool was_uncached,was_device_locked,can_unlock;};
     std::unordered_map<unsigned,std::shared_ptr<Handle>> handles;
@@ -189,6 +198,7 @@ struct NvMap {
     std::optional<FreeInfo> FreeHandleIfUnpinned(Handle::Id handle);
     std::optional<FreeInfo> FreeHandleImpl(Handle::Id handle,bool internal_session,bool exclusive_native);
 };
+__DUPLICATE__
 __ACTUAL__
 int main(){
     NvMap n;
@@ -217,8 +227,23 @@ int main(){
     try{n.FreeHandleIfUnpinned(7);assert(false);}catch(const std::bad_alloc&){}
     assert(bad->native_retired&&bad->dupes==0&&bad->d_address&&n.GetHandle(7));
     assert(!n.FreeHandleIfUnpinned(7));
+    // The global table may erase the last reference while a caller still
+    // owns a shared_ptr. Duplicate must refuse to resurrect that orphan.
+    n.Add(8);auto orphan=n.GetHandle(8);n.handles.erase(8);
+    orphan->dupes=0;orphan->pins=0;orphan->internal_dupes=0;
+    assert(orphan->Duplicate(true)==NvResult::BadValue);
+    assert(orphan->internal_dupes==0);
+    // A real remaining pin is a live owner, even after the guest FD closes.
+    n.Add(9);auto pinned=n.GetHandle(9);pinned->dupes=0;pinned->pins=1;
+    assert(pinned->Duplicate(true)==NvResult::Success);
+    assert(pinned->internal_dupes==1);
+    // Exclusive native retirement and unallocated handles are never revived.
+    n.Add(10);auto retired=n.GetHandle(10);retired->native_retired=true;
+    assert(retired->Duplicate(true)==NvResult::BadValue);
+    n.Add(11);auto empty=n.GetHandle(11);empty->allocated=false;
+    assert(empty->Duplicate(true)==NvResult::BadValue);
 }
-""".replace('__ACTUAL__',actual)
+""".replace('__ACTUAL__',actual).replace('__DUPLICATE__',actual_duplicate)
 with tempfile.TemporaryDirectory(prefix='encore-exclusive-nvmap-free-') as temp:
     fixture=Path(temp)/'actual-nvmap-free.cpp';fixture.write_text(exclusive)
     for compiler in compilers:

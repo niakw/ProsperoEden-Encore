@@ -340,16 +340,35 @@ def main()->int:
     # requirements-only calculator with 391/691/1291 below.
     for unknown in (12, 327, 437, 1061):
         assert ('{'+str(unknown)+', &IGraphicsSupervisor::') not in text
-    # Lichii-known IDs below are deliberately registered and fail closed.
+    # Lichii-known feature commands with no actual owners must fail closed.
+    # GSV 494 is separately admitted below as an authenticated, resource-free
+    # GPU-group permission check, not as a fabricated feature implementation.
     lichii_fail_closed = (
         5, 120, 121, 122, 123, 124, 125, 131, 133,
         311, 312, 321, 361, 424, 425, 436,
-        461, 462, 463, 464, 465, 466, 467, 468, 494,
+        461, 462, 463, 464, 465, 466, 467, 468,
         801, 802, 803, 811, 812, 813, 814, 861,
         1091, 1601, 1602, 1603, 1611, 1612,
     )
     for command in lichii_fail_closed:
         assert ('{'+str(command)+', &IGraphicsSupervisor::UnavailableDocumentedFeature') in text, command
+    assert '{494, &IGraphicsSupervisor::CheckGpuPermission494, "CheckPermission494"}' in text
+    assert '{494, &IGraphicsSupervisor::UnavailableDocumentedFeature' not in text
+    perm494 = text.split(
+        'void IGraphicsSupervisor::CheckGpuPermission494(HLERequestContext& ctx) {', 1
+    )[1].split('\n}', 1)[0]
+    assert 'm_bootstrap.CheckGpuPermission494(packet)' in perm494
+    assert 'TranslateBootstrap(' in perm494
+    assert 'rb.Push(result.raw);' in perm494
+    assert 'ctx.AddMoveObject(' not in perm494
+    bootstrap = (
+        ROOT / 'vendor/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor_bootstrap.h'
+    ).read_text()
+    permission494_owner = bootstrap.split(
+        'Status CheckGpuPermission494(std::span<const U32> packet) const {', 1
+    )[1].split('\n    }', 1)[0]
+    assert 'packet[0] != 16 + 494 || packet[1] != 0' in permission494_owner
+    assert 'phase == Phase::Ready ? Status::Success : Status::InvalidState' in permission494_owner
     # EglantinePS5 and Lichii treat 1501-1503 as permission acknowledgements
     # rather than requiring an artificial Create -> Initialize state machine.
     # Preserve the authenticated GSV and the exact empty TIPC packet guard.

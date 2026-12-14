@@ -85,9 +85,35 @@ struct KEvent {
 namespace Service::Nvidia {
 using DeviceFD=int;
 enum class NvResult {Success,InvalidState,InsufficientMemory};
+namespace NvCore {
+struct SessionId { std::size_t id{}; };
+}
 struct FakeHandle {
+    std::mutex mutex{};
     bool allocated{true};
+    bool native_retired{};
+    int dupes{1};
+    int internal_dupes{};
+    int pins{};
     u64 orig_size{0x4000};
+    u64 size{0x4000};
+    u8 kind{};
+    NvCore::SessionId session_id{};
+    struct NativeRangeSnapshot {
+        NvCore::SessionId session_id{};
+        u64 orig_size{};
+        u8 kind{};
+        u64 size{};
+    };
+    [[nodiscard]] std::optional<NativeRangeSnapshot> SnapshotNativeRange(
+        u64 offset, u64 length) {
+        const std::scoped_lock lock{mutex};
+        if (!allocated || native_retired ||
+            (dupes <= 0 && internal_dupes <= 0 && pins <= 0) ||
+            offset > orig_size || length > orig_size - offset)
+            return std::nullopt;
+        return NativeRangeSnapshot{session_id, orig_size, kind, size};
+    }
 };
 struct NvMapFile {
     std::shared_ptr<FakeHandle> handle=std::make_shared<FakeHandle>();
@@ -343,6 +369,43 @@ int main() {
     worker.CreateSparseRegion(accepted);
     assert(accepted.response_words==2 && accepted.reply[0]==0);
     assert(gpu.reserves==2 && worker.m_mappings.Count()==1 && event.signals==1);
+    // Exercise the selected 216 worker against its current NVMap liveness
+    // contract, not the older FakeHandle that could not even compile it.
+    auto backing=worker.m_module->container.nvmap.handle;
+    assert(backing->SnapshotNativeRange(0x3000,0x1000));
+    assert(!backing->SnapshotNativeRange(0x3001,0x1000));
+    assert(!backing->SnapshotNativeRange(0x4001,0));
+    {
+        const std::scoped_lock lk{backing->mutex};
+        backing->native_retired=true;
+    }
+    auto retired=batch();
+    worker.ExecuteSparseMapRequests(retired);
+    assert(retired.reply[0]==Kernel::ResultInvalidCurrentMemory.raw &&
+           retired.reply[1]==0 && gpu.remaps==0 &&
+           worker.system.gpu.waits==0 && event.signals==1);
+    {
+        const std::scoped_lock lk{backing->mutex};
+        backing->native_retired=false;
+        backing->allocated=false;
+    }
+    auto unallocated=batch();
+    worker.ExecuteSparseMapRequests(unallocated);
+    assert(unallocated.reply[0]==Kernel::ResultInvalidCurrentMemory.raw &&
+           unallocated.reply[1]==0 && gpu.remaps==0 && event.signals==1);
+    {
+        const std::scoped_lock lk{backing->mutex};
+        backing->allocated=true;
+        backing->dupes=0;
+    }
+    auto unowned=batch();
+    worker.ExecuteSparseMapRequests(unowned);
+    assert(unowned.reply[0]==Kernel::ResultInvalidCurrentMemory.raw &&
+           unowned.reply[1]==0 && gpu.remaps==0 && event.signals==1);
+    {
+        const std::scoped_lock lk{backing->mutex};
+        backing->dupes=1;
+    }
     Service::AM::IGpuWorker normal_release;
     Kernel::KEvent normal_release_event{};
     setup(normal_release,normal_release_event);

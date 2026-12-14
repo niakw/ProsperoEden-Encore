@@ -189,12 +189,12 @@ enum class BlendMode { Opaque };
 struct FramebufferConfig {
     u64 address{};
     // Match the native framebuffer ABI: device offset and dimensions are u32.
-    u32 offset{},width{},height{},stride{};
+    std::uint32_t offset{},width{},height{},stride{};
     int pixel_format{};
     int transform_flags{},crop_rect{};
     BlendMode blending{};
     bool native_tiling{};
-    u32 layer_stack_mask{};
+    std::uint32_t layer_stack_mask{};
 };
 namespace Host1x {
 class SyncpointManager {
@@ -373,10 +373,10 @@ struct Fence {
 };
 struct HwcLayer {
     int buffer_handle{};
-    u32 offset{},width{},height{},stride{}; // Actual HwcLayer unsigned layout.
+    std::uint32_t offset{},width{},height{},stride{}; // Actual HwcLayer unsigned layout.
     int format{};
     int transform{},crop_rect{},blending{};
-    u32 layer_stack_mask{};
+    std::uint32_t layer_stack_mask{};
     Fence acquire_fence{};
 };
 }

@@ -1520,6 +1520,37 @@ int main(){
     const auto next_image = multi_images.Create(16, 98304, *multi_requirements, preferences, 0, 3);
     require(next_image && *next_image == 11, "GSV 429 never reuses retired image IDs");
 
+    // Execute the selected GSV 428 native-window descriptor implementation,
+    // not a copied query formula. 428 returns backed metadata, never a fake VA.
+    const auto native_428 = DescribeNativeImageForQuery(*multi_images.Get(12));
+    require(native_428 && native_428->backing_offset == 32768 &&
+            native_428->fields[0] == (1ULL | (u64{preferences[1]} << 32)) &&
+            native_428->fields[1] == preferences[2] &&
+            native_428->fields[2] ==
+                (u64{preferences[4]} | (u64{preferences[5]} << 32)) &&
+            native_428->fields[4] == 0x100000001ULL &&
+            native_428->fields[5] == (u64{32768} << 32),
+            "GSV 428 returns native 429 image metadata and real pool offset");
+    const auto last_428 = DescribeNativeImageForQuery(*multi_images.Get(13));
+    require(last_428 && last_428->backing_offset == 65536,
+            "GSV 428 tracks 429's later image offsets independently");
+    auto hdr_428 = *multi_images.Get(12);
+    hdr_428.preference[6] = 4;
+    hdr_428.preference[7] = 2;
+    require(DescribeNativeImageForQuery(hdr_428).has_value(),
+            "GSV 428 accepts 429-qualified RGB10A2 block-format 2");
+    hdr_428.preference[6] = 0;
+    require(!DescribeNativeImageForQuery(hdr_428),
+            "GSV 428 never describes an unqualified colour format");
+    hdr_428 = *multi_images.Get(12);
+    hdr_428.size = 1ULL << 32;
+    require(!DescribeNativeImageForQuery(hdr_428),
+            "GSV 428 refuses a size that would truncate its u32 ABI");
+    hdr_428 = *multi_images.Get(12);
+    hdr_428.offset = std::numeric_limits<u64>::max();
+    require(!DescribeNativeImageForQuery(hdr_428),
+            "GSV 428 refuses an overflowing backing offset");
+
     // Native video pools (911) are distinct from 429 native image handles.
     // Both kinds must reject foreign backing before any GPU VA allocation.
     std::array<u32,16> video{};

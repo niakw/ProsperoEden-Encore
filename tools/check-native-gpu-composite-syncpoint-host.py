@@ -78,6 +78,14 @@ assert "num_fences > acquire.fences.size()" in nv_methods
 assert nv_methods.index("if (invalid_fence)") < nv_methods.index(
     "output_layers.emplace_back(")
 assert "output_fences.resize(first_fence);" in nv_methods
+# NvMap handle invalidation must never turn a missing SMMU mapping into a
+# black zero-address GPU composite, even when the acquire fence is valid.
+assert "const auto handle = nvmap.GetHandle(layer.buffer_handle);" in nv_methods
+assert "std::scoped_lock lock{handle->mutex};" in nv_methods
+assert "handle->allocated && !handle->native_retired" in nv_methods
+assert nv_methods.index("if (!buffer_address)") < nv_methods.index(
+    "output_layers.emplace_back(")
+assert ".address = buffer_address," in nv_methods
 assert "struct DueActions" in SYNC_HDR and "action_done_cv" in SYNC_HDR
 assert "due->pending.splice(" in SYNC
 assert "due->running = due->pending.front().id;" in SYNC
@@ -381,11 +389,21 @@ public:
 };
 Tegra::BlendMode ConvertBlending(int){return Tegra::BlendMode::Opaque;}
 struct NvMap {
-    struct Handle { NvCore::SessionId session_id{1}; };
-    std::shared_ptr<Handle> GetHandle(int id){
-        return id>=0?std::make_shared<Handle>():std::shared_ptr<Handle>{};
+    struct Handle {
+        std::mutex mutex;
+        NvCore::SessionId session_id{1};
+        bool allocated{true};
+        bool native_retired{};
+        u64 d_address{};
+    };
+    std::shared_ptr<Handle> GetHandle(int id) {
+        if (id < 0 || id == 903) return {};
+        auto result = std::make_shared<Handle>();
+        result->allocated = id != 900;
+        result->native_retired = id == 901;
+        result->d_address = id == 902 ? 0 : 0x100000ULL + static_cast<u64>(id);
+        return result;
     }
-    u64 GetHandleAddress(int id){return 0x100000ULL+static_cast<u64>(id);}
 };
 class nvdisp_disp0 {
 public:
@@ -431,7 +449,9 @@ int main() {
     auto oversized = MakeLayer(72,{F{6,1}});
     oversized.acquire_fence.num_fences = 5; // physical array has only 4
     submit({MakeLayer(7,{}), MakeLayer(70,{F{4,1}, F{192,2}}),
-            MakeLayer(71,{F{500,1}}), oversized});
+            MakeLayer(71,{F{500,1}}), oversized,
+            MakeLayer(900,{F{4,1}}), MakeLayer(901,{}),
+            MakeLayer(902,{}), MakeLayer(903,{})});
     assert(sync.PendingGuestActions(4)==0);
     assert(sync.PendingGuestActions(6)==0);
     assert(renderer.deliveries.size()==1);
@@ -444,6 +464,14 @@ int main() {
     const u64 last_submitted = gpu.impl.last_sync_fence;
     submit({MakeLayer(72,{F{4,1},F{192,2}}),
             MakeLayer(73,{F{500,1}})});
+    assert(gpu.impl.last_sync_fence == last_submitted);
+    assert(renderer.deliveries.size()==1);
+    assert(system.perf.ended==1 && system.perf.begun==1);
+    // Valid-looking fences cannot rescue an unmapped, unallocated, freed
+    // or unknown buffer. In a fully invalid batch, nothing is submitted.
+    submit({MakeLayer(900,{F{4,1}}), MakeLayer(901,{}),
+            MakeLayer(902,{}), MakeLayer(903,{})});
+    assert(sync.PendingGuestActions(4)==0);
     assert(gpu.impl.last_sync_fence == last_submitted);
     assert(renderer.deliveries.size()==1);
     assert(system.perf.ended==1 && system.perf.begun==1);

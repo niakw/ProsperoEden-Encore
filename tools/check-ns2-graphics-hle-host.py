@@ -415,9 +415,18 @@ def main()->int:
     assert len(known_optional_gsv) == len(set(known_optional_gsv)) == 63
     assert '{126, &IGraphicsSupervisor::QuerySessionMode, "GetSessionFlag"}' in text
     assert 'm_bootstrap.QuerySessionMode(packet, mode)' in text
-    for command in (1501, 1502):
-        assert f'{{{command}, &IGraphicsSupervisor::InitializeInterModuleImageContext' in text
-    assert 'm_bootstrap.InitializeInterModuleImageContext(packet, ctx.GetCommand())' in text
+    for command in (1501, 1502, 1503):
+        assert f'{{{command}, &IGraphicsSupervisor::CheckInterModuleImagePermission' in text
+    assert 'm_bootstrap.CheckInterModuleImagePermission(packet, ctx.GetCommand())' in text
+    permission_owner = text.split(
+        'void IGraphicsSupervisor::CheckInterModuleImagePermission(HLERequestContext& ctx) {', 1
+    )[1].split('\n}', 1)[0]
+    assert 'TranslateBootstrap(' in permission_owner
+    assert 'rb.Push(result.raw);' in permission_owner
+    bootstrap_owner = (ROOT / 'vendor/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor_bootstrap.h').read_text()
+    assert 'command != 1501 && command != 1502 && command != 1503' in bootstrap_owner
+    assert 'phase == Phase::Ready ? Status::Success : Status::InvalidState' in bootstrap_owner
+    assert 'inter_module_image_created' not in bootstrap_owner
     for command in known_optional_gsv:
         assert ('{'+str(command)+', &IGraphicsSupervisor::UnavailableDocumentedFeature') in text, (
             f'optional GSV command {command} missing explicit fail-closed dispatch')

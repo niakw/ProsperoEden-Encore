@@ -744,24 +744,38 @@ int main(){
             mode==0xffffffffu, "malformed mode query has no output");
     require(state.QuerySessionMode(queryMode,mode)==GS::Status::Success &&
             mode==0, "root mode 0 skips unsupported mode-1 command 120");
+    // EglantinePS5 and Lichii treat 1501-1503 as repeated permission
+    // probes rather than a Create->Initialize resource lifecycle. The
+    // authenticated GSV and packet ABI remain mandatory.
     const std::array<GP::U32,2> createInter{16+1501,0};
     const std::array<GP::U32,2> initInter{16+1502,0};
+    const std::array<GP::U32,2> permissionInter{16+1503,0};
     GS::State unbootedInter{0xabc};
-    require(unbootedInter.InitializeInterModuleImageContext(createInter,1501)==GS::Status::InvalidState,
-            "inter-module context cannot bypass authenticated bootstrap");
-    require(state.InitializeInterModuleImageContext(initInter,1502)==GS::Status::InvalidState,
-            "1502 cannot precede 1501");
+    require(unbootedInter.CheckInterModuleImagePermission(createInter,1501)==GS::Status::InvalidState,
+            "permission check cannot bypass authenticated bootstrap");
+    require(unbootedInter.CheckInterModuleImagePermission(initInter,1502)==GS::Status::InvalidState,
+            "1502 cannot bypass authenticated bootstrap");
+    require(state.CheckInterModuleImagePermission(initInter,1502)==GS::Status::Success,
+            "1502 is not ordered behind 1501");
     auto malformedInter=createInter;
     malformedInter[1]=1;
-    require(state.InitializeInterModuleImageContext(malformedInter,1501)==GS::Status::InvalidPacket,
-            "reject unexpected payload without advancing context");
-    require(state.InitializeInterModuleImageContext(createInter,1501)==GS::Status::Success &&
-            !state.InterModuleImageReady() &&
-            state.InitializeInterModuleImageContext(createInter,1501)==GS::Status::InvalidState &&
-            state.InitializeInterModuleImageContext(initInter,1502)==GS::Status::Success &&
-            state.InterModuleImageReady() &&
-            state.InitializeInterModuleImageContext(initInter,1502)==GS::Status::InvalidState,
-            "1501/1502 create and initialize session context before any real GPU object");
+    require(state.CheckInterModuleImagePermission(malformedInter,1501)==GS::Status::InvalidPacket,
+            "reject unexpected permission payload");
+    auto wrongHeader=initInter;
+    wrongHeader[0]=16+1501;
+    require(state.CheckInterModuleImagePermission(wrongHeader,1502)==GS::Status::InvalidPacket,
+            "reject mismatched permission command header");
+    const std::array<GP::U32,1> shortInter{16+1501};
+    require(state.CheckInterModuleImagePermission(shortInter,1501)==GS::Status::InvalidPacket,
+            "reject truncated permission IPC packet");
+    for (int repeat=0; repeat<3; ++repeat) {
+        require(state.CheckInterModuleImagePermission(createInter,1501)==GS::Status::Success &&
+                state.CheckInterModuleImagePermission(initInter,1502)==GS::Status::Success &&
+                state.CheckInterModuleImagePermission(permissionInter,1503)==GS::Status::Success,
+                "GSV permissions must be idempotent and accept all three known commands");
+    }
+    require(state.CheckInterModuleImagePermission(createInter,1504)==GS::Status::InvalidPacket,
+            "unrecognized permission command fails closed");
     require(!state.GpuContextReady(), "inter-module context does not create a GPU context");
     require(state.InitializeGpuContext(activateGpu,402)==GS::Status::InvalidState &&
             !state.GpuContextReady(),

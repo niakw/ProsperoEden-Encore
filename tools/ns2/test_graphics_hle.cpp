@@ -428,13 +428,31 @@ int main(){
     require(!CalculateNativeImageRequirements(preferences,1),"reject unknown color layout");
 
     // GSV 1510 sizing has its own alignment contract, distinct from 429.
-    // Lichii 0288882f restricts the 4 KiB exception to single kind-2 RGBA8.
+    // Current Lichii nx2 confirms the 4 KiB exception for RGBA8 and RGB10A2.
     std::array<u32,16> sizing{};
     sizing[1]=2; sizing[2]=(63u<<16)|127u; sizing[4]=7;
     sizing[5]=8; sizing[6]=1; sizing[7]=1;
     const auto single_size=CalculateNativeImageSizingRequirements(sizing,1);
     require(single_size && single_size->size==65536 && single_size->alignment==4096,
             "GSV 1510 preserves proven single kind-2 RGBA8 exception");
+    // NVN's HDR RGB10A2 window uses the SAME page-aligned image base
+    // under block-format 1 or 2. A larger requirement conflicts with 429.
+    sizing[6]=4;
+    for (const u32 block_format : {1u, 2u}) {
+        sizing[7]=block_format;
+        const auto rgb10_size=CalculateNativeImageSizingRequirements(sizing,1);
+        const auto rgb10_publication=CalculateNativeImageRequirements(sizing,1);
+        require(rgb10_size && rgb10_publication &&
+                rgb10_size->size==65536 && rgb10_size->alignment==4096 &&
+                rgb10_size->alignment==rgb10_publication->alignment,
+                "GSV 1510/429 RGB10A2 one-image 4KiB alignment parity");
+    }
+    sizing[7]=1;
+    const auto rgb10_multi=CalculateNativeImageSizingRequirements(sizing,2);
+    require(rgb10_multi && rgb10_multi->size==131072 &&
+            rgb10_multi->alignment==8192,
+            "GSV 1510 RGB10A2 multi-image retains 8KiB block-row alignment");
+    sizing[6]=1;
     const auto multiple_size=CalculateNativeImageSizingRequirements(sizing,2);
     require(multiple_size && multiple_size->size==131072 && multiple_size->alignment==8192,
             "GSV 1510 multi-image allocation retains block-row alignment");

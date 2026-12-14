@@ -346,10 +346,18 @@ def main()->int:
         311, 312, 321, 361, 424, 425, 436,
         461, 462, 463, 464, 465, 466, 467, 468, 494,
         801, 802, 803, 811, 812, 813, 814, 861,
-        1091, 1503, 1601, 1602, 1603, 1611, 1612,
+        1091, 1601, 1602, 1603, 1611, 1612,
     )
     for command in lichii_fail_closed:
         assert ('{'+str(command)+', &IGraphicsSupervisor::UnavailableDocumentedFeature') in text, command
+    # EglantinePS5 and Lichii treat 1501-1503 as permission acknowledgements
+    # rather than requiring an artificial Create -> Initialize state machine.
+    # Preserve the authenticated GSV and the exact empty TIPC packet guard.
+    for cmd in (1501, 1502, 1503):
+        assert ('{'+str(cmd)+', &IGraphicsSupervisor::CheckInterModuleImagePermission') in text, cmd
+    assert 'command != 1501 && command != 1502 && command != 1503' in (
+        ROOT / 'vendor/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor_bootstrap.h'
+    ).read_text()
     # VI2 53 now has a reviewed native timestamp reply. The other Lichii-
     # documented IDs are intentionally registered but must reject unknown
     # payloads: a structural stub is not an implemented ABI.

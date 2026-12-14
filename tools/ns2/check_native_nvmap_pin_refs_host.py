@@ -30,12 +30,20 @@ assert 'if (--handle_description->dupes == 0)' not in release
 assert 'if (handle_description->dupes <= 0)' in release
 assert 'if (handle_description->internal_dupes <= 0)' in release
 assert 'if (handle_description->dupes == 0 &&' in release
-assert 'handle_description->internal_dupes == 0)' in release
+assert 'handle_description->internal_dupes == 0 &&' in release
+assert 'handle_description->pins == 0)' in release
 assert release.index('--handle_description->dupes;') < release.index(
     'if (handle_description->dupes == 0 &&') < release.index(
+    'handle_description->pins == 0)') < release.index(
     'UnmapHandle(*handle_description);') < release.index(
-    'handle_description->pins = 0;') < release.index(
     'TryRemoveHandle(*handle_description)')
+# A native AS-GPU mapping can own only a pin. Guest-last must retain the
+# mapping, then final UnpinHandle must reclaim and remove that handle.
+assert 'handle_description->dupes == 0 &&' in body
+assert 'handle_description->internal_dupes == 0' in body
+assert 'UnmapHandle(*handle_description)' in body
+assert 'TryRemoveHandle(*handle_description)' in body
+assert 'handle_description.pins == 0 && handle_description.d_address == 0' in owner
 
 fixture=r'''
 #include <cassert>
@@ -52,14 +60,27 @@ struct NvMap {
   Id id{};
   std::mutex mutex;
   std::int64_t pins{};
+  std::int32_t dupes{1}, internal_dupes{};
+  std::uint64_t d_address{};
   std::optional<std::list<std::shared_ptr<Handle>>::iterator> unmap_queue_entry{};
  };
  std::unordered_map<Handle::Id,std::shared_ptr<Handle>> handles;
  std::list<std::shared_ptr<Handle>> unmap_queue;
  std::mutex unmap_queue_lock;
+ int unmaps{};
  std::shared_ptr<Handle> GetHandle(Handle::Id id) {
   auto it=handles.find(id);
   return it!=handles.end()?it->second:nullptr;
+ }
+ void UnmapHandle(Handle& h) {
+  assert(h.d_address && "double unmap");
+  ++unmaps;
+  h.d_address=0;
+ }
+ bool TryRemoveHandle(const Handle& h) {
+  if (h.dupes || h.internal_dupes || h.pins || h.d_address) return false;
+  handles.erase(h.id);
+  return true;
  }
  void UnpinHandle(Handle::Id id);
 };
@@ -83,6 +104,24 @@ int main(){
  assert(h->pins==0 && n.unmap_queue.size()==1);
  n.UnpinHandle(1);
  assert(h->pins==0 && n.unmap_queue.size()==1);
+ // A native GMMU pin remains after the guest's last NvMap FD is gone.
+ // Only its final UnpinHandle can unmap and remove the orphaned handle.
+ auto native=std::make_shared<NvMap::Handle>();
+ native->id=2;native->dupes=0;native->pins=1;native->d_address=0x2000;
+ n.handles.emplace(2,native);
+ n.UnpinHandle(2);
+ assert(native->pins==0 && native->d_address==0 && n.unmaps==1);
+ assert(n.GetHandle(2)==nullptr);
+ n.UnpinHandle(2);
+ assert(n.unmaps==1);
+ // An internal VI2 owner still prevents native retirement.
+ auto vi2=std::make_shared<NvMap::Handle>();
+ vi2->id=3;vi2->dupes=0;vi2->internal_dupes=1;
+ vi2->pins=1;vi2->d_address=0x3000;
+ n.handles.emplace(3,vi2);
+ n.UnpinHandle(3);
+ assert(vi2->pins==0 && vi2->d_address==0x3000 && n.unmaps==1);
+ assert(n.GetHandle(3));
 }
 '''.replace('__REAL_UNPIN__',body)
 compilers=list(dict.fromkeys(filter(None,(shutil.which('clang++'),shutil.which('g++')))))
@@ -102,4 +141,4 @@ with tempfile.TemporaryDirectory(prefix='eden-nvmap-refs-') as folder:
             check=subprocess.run([str(exe)],env=env,text=True,capture_output=True,timeout=15)
             assert check.returncode==0,(cmd,check.stderr[-2000:])
             print(Path(compiler).name,optimization,'P1_NVDRV_REAL_UNPIN_REFS_PASS',flush=True)
-print('P1_NVDRV_PIN_REFCOUNT_OWNER_PASS unknown=refused double_unpin=preserved queue_once=1 free_refs_guarded=1')
+print('P1_NVDRV_PIN_REFCOUNT_OWNER_PASS unknown=refused double_unpin=preserved queue_once=1 native_final_pin=retired vi2_internal=preserved free_refs_guarded=1')

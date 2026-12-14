@@ -370,7 +370,9 @@ struct Fence {
     std::array<Nvidia::NvFence,4> fences{};
 };
 struct HwcLayer {
-    int buffer_handle{},offset{},width{},height{},stride{},format{};
+    int buffer_handle{};
+    u32 offset{}; // Match production HwcLayer's unsigned ABI; never mask sign warnings.
+    int width{},height{},stride{},format{};
     int transform{},crop_rect{},blending{},layer_stack_mask{};
     Fence acquire_fence{};
 };

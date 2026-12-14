@@ -781,6 +781,9 @@ jobs:
           python3 -B tools/ns2/check_nvdrv_pin_failure_propagation_host.py
           python3 -B tools/ns2/check_native_video_decoder_backend_host.py
           python3 -B tools/ns2/check_native_video_decoder_ipc_host.py
+          # Actual selected codec guest write and GPU invalidation with
+          # retired, unpinned and unowned NVMap negatives (Clang/GCC UBSan).
+          python3 -B tools/ns2/check_native_video_guest_surface_write_owner_host.py
           python3 -B tools/ns2/check_native_video_eos_host.py
           python3 -B tools/ns2/check_native_video_work_buffer_host.py
           python3 -B tools/ns2/check_native_video_ready_event_host.py

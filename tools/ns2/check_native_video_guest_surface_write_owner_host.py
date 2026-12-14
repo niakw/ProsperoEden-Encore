@@ -17,7 +17,7 @@ ROOT=Path(__file__).resolve().parents[2]
 P=ROOT/"vendor/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp"
 source=P.read_text()
 start="bool IGraphicsSupervisor::WriteVideoSurface("
-end="\n// 901 and 1001 are the SDK's video codec/server-context admission calls."
+end="\n// 901 is the SDK video *decoder* context admission call."
 assert source.count(start)==source.count(end)==1
 owner=start+source.split(start,1)[1].split(end,1)[0]
 for requirement in (
@@ -27,6 +27,11 @@ for requirement in (
     "GetMemory().WriteBlock(", "system.GPU().InvalidateRegion("):
     assert requirement in owner,requirement
 assert owner.index("GetMemory().WriteBlock(") < owner.index("system.GPU().InvalidateRegion(")
+assert owner.index("handle_lock{handle->mutex}") < owner.index(
+    "device_address = handle->d_address;") < owner.index("GetMemory().WriteBlock(")
+for token in ("handle->native_retired", "handle->internal_dupes <= 0",
+              "handle->pins <= 0", "handle->size < record->size"):
+    assert token in owner, token
 cpp=r"""
 #include <algorithm>
 #include <cassert>
@@ -42,6 +47,8 @@ cpp=r"""
 #include <vector>
 #include <cstdio>
 using u8=std::uint8_t;using u32=std::uint32_t;using u64=std::uint64_t;
+using DAddr=u64;
+namespace Nvidia::NvCore {struct SessionId {u32 id{};};}
 namespace Common {struct ProcessAddress{u64 address;};}
 struct VideoSurface {
  struct Layout {std::size_t image_bytes{};bool nv12{};} layout;
@@ -70,16 +77,25 @@ struct GuestMemory {
  }
 };
 struct KProcess {GuestMemory memory;GuestMemory& GetMemory(){return memory;}};
-struct NvMapHandle {bool allocated{};u64 address{},d_address{};u32 session_id{};};
+struct NvMapHandle {
+ std::mutex mutex;
+ bool allocated{true},native_retired{};
+ int internal_dupes{1},pins{1};
+ u64 size{4096};
+ u64 address{0x2000},d_address{0x9000};
+ Nvidia::NvCore::SessionId session_id{34};
+};
 struct NvMapFile {
- std::optional<NvMapHandle> handle;
- const NvMapHandle* GetHandle(u64 id){return id==12&&handle?&*handle:nullptr;}
+ std::shared_ptr<NvMapHandle> handle;
+ NvMapHandle* GetHandle(u64 id){return id==12?handle.get():nullptr;}
 };
 struct Session {KProcess* process{};};
 struct ModuleContainer {
  NvMapFile nvmap;Session session;
  NvMapFile& GetNvMapFile(){return nvmap;}
- const Session* GetSession(u32 id)const{return id==34?&session:nullptr;}
+ const Session* GetSession(Nvidia::NvCore::SessionId id)const{
+  return id.id==34?&session:nullptr;
+ }
 };
 struct NativeModule {ModuleContainer container;ModuleContainer& GetContainer(){return container;}};
 struct GPU {
@@ -104,7 +120,7 @@ int main(){
  IGraphicsSupervisor owner{{},{},{},&module,&process,{},sys};
  owner.m_video_pools.view=VideoPoolView{12,0,384};
  owner.m_native_memory.record=MemoryRecord{true,0x2000,4096};
- module.container.nvmap.handle=NvMapHandle{true,0x2000,0x9000,34};
+ module.container.nvmap.handle=std::make_shared<NvMapHandle>();
  module.container.session.process=&process;
  VideoSurface surface{{384,true},9,12,0x2000,false};
  std::vector<u8> pixels(384);
@@ -135,10 +151,28 @@ int main(){
   owner.m_video_pools.view->offset=4095;
   assert(!owner.WriteVideoSurface(9,surface,pixels)&&safe());
   owner.m_video_pools.view=save;}
- {auto save=module.container.nvmap.handle;
-  module.container.nvmap.handle->allocated=false;
+ {auto& handle=*module.container.nvmap.handle;
+  handle.allocated=false;
   assert(!owner.WriteVideoSurface(9,surface,pixels)&&safe());
-  module.container.nvmap.handle=save;}
+  handle.allocated=true;
+  handle.native_retired=true;
+  assert(!owner.WriteVideoSurface(9,surface,pixels)&&safe());
+  handle.native_retired=false;
+  handle.internal_dupes=0;
+  assert(!owner.WriteVideoSurface(9,surface,pixels)&&safe());
+  handle.internal_dupes=1;
+  handle.pins=0;
+  assert(!owner.WriteVideoSurface(9,surface,pixels)&&safe());
+  handle.pins=1;
+  handle.size=1024;
+  assert(!owner.WriteVideoSurface(9,surface,pixels)&&safe());
+  handle.size=4096;
+  handle.d_address=0;
+  assert(!owner.WriteVideoSurface(9,surface,pixels)&&safe());
+  handle.d_address=0x9000;
+  handle.address=0x3000;
+  assert(!owner.WriteVideoSurface(9,surface,pixels)&&safe());
+  handle.address=0x2000;}
  process.memory.valid=false;
  assert(!owner.WriteVideoSurface(9,surface,pixels)&&safe());
  process.memory.valid=true;
@@ -153,7 +187,7 @@ int main(){
         sys.gpu.address==0x9000&&sys.gpu.bytes==pixels.size());
  assert(std::equal(pixels.begin(),pixels.end(),process.memory.bytes.begin()));
  std::puts("H05_REAL_GUEST_WRITE_OWNER_PASS bytes=384 gpu_invalidation_after_write=1"
-           " invalid_mapping_and_foreign_process=refused negative_cases=12"
+           " invalid_mapping_and_foreign_process=refused retired_unpinned_unowned=refused negative_cases=18"
            " real_video_tipc=no real_vulkan_fence=no");
 }
 """.replace("__REAL_OWNER__",owner)

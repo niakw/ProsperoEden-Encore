@@ -438,6 +438,16 @@ int main() {
     assert((renderer.deliveries.back()==std::vector<u64>{0x100007ULL}));
     assert(gpu.impl.request_swap_counters.empty());
 
+    // If every layer was rejected, nvdisp must not enqueue an empty
+    // renderer composite or count a phantom frame. A blank draw here
+    // could overwrite the last valid image during a transient bad fence.
+    const u64 last_submitted = gpu.impl.last_sync_fence;
+    submit({MakeLayer(72,{F{4,1},F{192,2}}),
+            MakeLayer(73,{F{500,1}})});
+    assert(gpu.impl.last_sync_fence == last_submitted);
+    assert(renderer.deliveries.size()==1);
+    assert(system.perf.ended==1 && system.perf.begun==1);
+
     // Two distinct outstanding fences. Registration finishes before the
     // renderer can submit: the native VSync admission must return false.
     submit({MakeLayer(8,{F{4,1}}),MakeLayer(9,{F{5,1}})}, false);

@@ -75,7 +75,7 @@ inline constexpr Result ResultSuccess{0};
 namespace Kernel {
 inline constexpr Result ResultInvalidCombination{1},ResultNotImplemented{2},
     ResultNotFound{3},ResultInvalidState{4},ResultOutOfResource{5},
-    ResultInvalidSize{6},ResultInvalidCurrentMemory{7};
+    ResultInvalidSize{6},ResultInvalidCurrentMemory{7},ResultBusy{8};
 struct KernelCore {};
 struct KEvent {
     unsigned signals{};
@@ -181,8 +181,13 @@ inline void TraceNs2WorkerResult(unsigned,u32){}
 template<class T> void TraceNs2GpuRegion214(const u32*,const T&,u32,bool){}
 inline void TraceNs2GpuSparse216(u64,u64,u64,u32){}
 struct FakeGPU {
-    unsigned waits{};
+    unsigned waits{}, native_retire_calls{};
+    bool native_retire_ok{true};
     void WaitForIdle() {++waits;}
+    bool TryRetireNativeMappings() {
+        ++waits; ++native_retire_calls;
+        return native_retire_ok;
+    }
 };
 struct System {
     FakeGPU gpu{};
@@ -285,6 +290,31 @@ int main() {
     Kernel::KEvent event{};
     setup(worker,event);
     auto& gpu=*worker.m_shared->owner;
+#ifdef PS5_NATIVE
+    // A parked/abandoned native queue must never release the old backing.
+    Service::AM::IGpuWorker pending;
+    Kernel::KEvent pending_event{};
+    setup(pending,pending_event);
+    auto pending_region=region();pending.CreateSparseRegion(pending_region);
+    assert(pending_region.reply[0]==0);
+    pending.system.gpu.native_retire_ok=false;
+    auto refused216=batch();pending.ExecuteSparseMapRequests(refused216);
+    auto refused215=destroy();pending.DestroySparseRegion(refused215);
+    assert(refused216.reply[0]==Kernel::ResultBusy.raw && refused216.reply[1]==0);
+    assert(refused215.reply[0]==Kernel::ResultBusy.raw);
+    assert(pending.m_shared->owner->remaps==0 &&
+           pending.m_shared->owner->releases==0 &&
+           pending.m_mappings.Count()==1 && pending_event.signals==1 &&
+           pending.system.gpu.native_retire_calls==2);
+    pending.system.gpu.native_retire_ok=true;
+    auto retry216=batch();pending.ExecuteSparseMapRequests(retry216);
+    auto retry215=destroy();pending.DestroySparseRegion(retry215);
+    assert(retry216.reply[0]==0 && retry216.reply[1]==1 &&
+           retry215.reply[0]==0 && pending.m_mappings.Count()==0 &&
+           pending.m_shared->owner->remaps==1 &&
+           pending.m_shared->owner->releases==1 &&
+           pending.system.gpu.native_retire_calls==4);
+#endif
     // Quarantine must reject valid 214/215/216 before any native GMMU mutation.
     worker.m_quarantined_nv_session=true;
     auto stopped214=region();worker.CreateSparseRegion(stopped214);
@@ -491,22 +521,23 @@ compilers=list(dict.fromkeys(x for x in (shutil.which("clang++"),shutil.which("g
 assert compilers,"Host C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="eden-h06-worker214-216-") as directory:
     cpp=Path(directory)/"owner.cpp";cpp.write_text(fixture)
-    for cc in compilers:
-        for opt in ("-O0","-O2"):
-            exe=Path(directory)/(Path(cc).name+opt)
-            args=[cc,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
-                  "-fsanitize=undefined","-fno-sanitize-recover=all",
-                  "-I"+str(vendor/"encore-active/eden/src"),
-                  "-I"+str(vendor/"encore-active/eden/src"),
-                  "-I"+str(vendor/"sources/eden/src"),
-                  str(cpp),"-o",str(exe)]
-            built=subprocess.run(args,capture_output=True,text=True,timeout=65,env=os.environ.copy())
-            assert built.returncode==0,built.stderr[-6500:]
-            done=subprocess.run([str(exe)],capture_output=True,text=True,timeout=25)
-            assert done.returncode==0,done.stderr[-6500:]
-            print("H06_REAL_WORKER_214_216_PASS",Path(cc).name,opt,
-                  "reserve=real ledger remap=real owner fail_closed=1 oom=rollback sparse_zero=1 dense_restore=1 A_batch=2 B_optional=1 invalid_descriptor=refused",
-                  flush=True)
+    for native in (False, True):
+        for cc in compilers:
+            for opt in ("-O0","-O2"):
+                exe=Path(directory)/(Path(cc).name+opt)
+                args=[cc,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
+                      "-fsanitize=undefined","-fno-sanitize-recover=all",
+                      "-I"+str(vendor/"encore-active/eden/src"),
+                      "-I"+str(vendor/"encore-active/eden/src"),
+                      "-I"+str(vendor/"sources/eden/src")] + \
+                     (["-DPS5_NATIVE=1"] if native else []) + [str(cpp),"-o",str(exe)]
+                built=subprocess.run(args,capture_output=True,text=True,timeout=65,env=os.environ.copy())
+                assert built.returncode==0,built.stderr[-6500:]
+                done=subprocess.run([str(exe)],capture_output=True,text=True,timeout=25)
+                assert done.returncode==0,done.stderr[-6500:]
+                print("H06_REAL_WORKER_214_216_PASS",Path(cc).name,opt, "ps5_native="+str(int(native)),
+                      "reserve=real ledger remap=real owner fail_closed=1 oom=rollback sparse_zero=1 dense_restore=1 A_batch=2 B_optional=1 invalid_descriptor=refused",
+                      flush=True)
 
 
 # Execute the ACTUAL selected worker's failed dense-214 cleanup and NVDRV

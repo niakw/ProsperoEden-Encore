@@ -162,11 +162,11 @@ struct NvMap {
         Id id{};
         std::mutex mutex;
         int dupes{1}, internal_dupes{}, pins{};
-        bool native_retired{};
+        bool native_retired{}, device_locked{};
         std::uint64_t d_address{0x1000}, address{0x2000}, size{0x1000};
         struct { struct { bool Value() const {return false;} } map_uncached; } flags;
     };
-    struct FreeInfo {std::uint64_t address,size; bool was_uncached,can_unlock;};
+    struct FreeInfo {std::uint64_t address,size; bool was_uncached,was_device_locked,can_unlock;};
     std::unordered_map<unsigned,std::shared_ptr<Handle>> handles;
     std::mutex unmap_queue_lock;
     unsigned unmapped{};
@@ -179,7 +179,7 @@ struct NvMap {
         ++unmapped; h.d_address=0;
     }
     bool TryRemoveHandle(const Handle& h){
-        if(h.dupes || h.internal_dupes)return false;
+        if(h.dupes || h.internal_dupes || h.pins)return false;
         handles.erase(h.id);return true;
     }
     void Add(unsigned id){
@@ -202,14 +202,17 @@ int main(){
     }
     n.Add(4);
     auto f=n.FreeHandleIfUnpinned(4);
-    assert(f&&f->can_unlock&&n.unmapped==1&&!n.GetHandle(4));
+    assert(f&&f->can_unlock&&!f->was_device_locked&&n.unmapped==1&&!n.GetHandle(4));
     assert(!n.FreeHandleIfUnpinned(4));
-    n.Add(5);auto stale=n.GetHandle(5);
+    n.Add(5);auto stale=n.GetHandle(5);stale->device_locked=true;
     f=n.FreeHandleIfUnpinned(5);
-    assert(f&&!f->can_unlock&&stale->native_retired&&stale->dupes==0&&n.unmapped==2);
+    assert(f&&!f->can_unlock&&f->was_device_locked&&stale->native_retired&&stale->dupes==0&&n.unmapped==2);
     n.Add(6);n.GetHandle(6)->pins=1;
     f=n.FreeHandle(6,false);
-    assert(f&&f->can_unlock&&n.unmapped==3);
+    assert(f&&!f->can_unlock&&n.unmapped==2&&n.GetHandle(6)->pins==1);
+    // The guest ref is gone, but the live GPU pin keeps the handle resident.
+    // Model the later pin retirement explicitly, without forcing a guest free.
+    assert(n.GetHandle(6)->dupes==0);
     n.Add(7);n.fail_unmap=true;auto bad=n.GetHandle(7);
     try{n.FreeHandleIfUnpinned(7);assert(false);}catch(const std::bad_alloc&){}
     assert(bad->native_retired&&bad->dupes==0&&bad->d_address&&n.GetHandle(7));

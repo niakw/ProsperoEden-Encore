@@ -169,6 +169,10 @@ struct IGpuWorker {
 __UNMAP__
 __MODIFY__
 Result IGpuWorker::Probe102(bool with_sparse) {
+    // The full shipping ReleaseMemory receives this handle as its argument.
+    // The extracted subpath needs the same identifier, not a bypass of its
+    // newly added alias-owner check.
+    const u32 id=27;
     std::vector<int> sparse_restore{};
     if (with_sparse) sparse_restore.push_back(1);
     std::vector<int> mapped_memory{};

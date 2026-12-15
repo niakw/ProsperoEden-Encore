@@ -227,7 +227,8 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-cold-stalls-") as d:
 
 # P0.1: compile the EXACT source-derived graphics shader failure handler.
 # In quiet PS5 mode it must not reconstruct CFGs or write .ash files.
-# Developer opt-in still dumps; secondary diagnostic exceptions are contained.
+# An already-detailed NS1 failure may dump at most 16 first-use shader stages
+# per cache; explicit developer opt-in and secondary error isolation remain.
 catch_anchor = "} catch (const Shader::Exception& exception) {"
 function_anchor = "std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(\n    ShaderPools& pools"
 start = pipeline.index(catch_anchor, pipeline.index(function_anchor))
@@ -240,7 +241,11 @@ assert pipeline.count(end_marker) == 1, "Native Ampere graphics catch owner chan
 end = pipeline.index(end_marker, start)
 catch_fragment = pipeline[start:end]
 assert catch_fragment.count("env.Dump(hash, key.unique_hashes[index]);") == 1
-assert "if (Settings::values.dump_guest_shaders)" in catch_fragment
+assert "if (Settings::values.dump_guest_shaders || capture_failed_ns1_shader)" in catch_fragment
+assert "shader_error_receipts.load(std::memory_order_relaxed) <= 16" in catch_fragment
+assert "EDEN_VULKAN_FAILED_SHADER_STAGE" in catch_fragment
+assert "if (!Settings::values.dump_guest_shaders &&" in pipeline
+assert "env.Dump(key.Hash(), key.unique_hash);" in pipeline
 assert "Failed shader diagnostic dump:" in catch_fragment
 assert catch_fragment.rstrip().endswith("}")
 assert catch_fragment.count("env.Dump(hash, key.unique_hashes[index]);") == 1
@@ -314,12 +319,13 @@ namespace GuestShaderRetryPolicy = ::Vulkan::GuestShaderRetryPolicy;
 // The actual PipelineCache owns this counter; isolated Probe owns one.
 std::atomic<unsigned> shader_error_receipts{};
 namespace Service::Nvidia::Devices {
+inline bool native_shader_channel{};
 struct NativeGpuChannelRegistry {
     static NativeGpuChannelRegistry& Instance() {
         static NativeGpuChannelRegistry singleton;
         return singleton;
     }
-    bool CaptureGraphicsTicket(const void*) const { return false; }
+    bool CaptureGraphicsTicket(const void*) const { return native_shader_channel; }
 };
 }
 void* maxwell3d{};
@@ -375,7 +381,25 @@ int main() {
     Settings::values.dump_guest_shaders = false;
     Eden::Performance::detailed_gpu_profile.store(true);
     assert(!Probe(pools, key, stages));
+    assert(errors == 1 && warnings == 0 && built_cfgs == 2 && dumps == 2 && hashes == 2);
+    // The existing 128-reason budget has a stricter 16-failure *dump*
+    // budget. The seventeenth failure is still reported, but is not
+    // recompiled for debug and cannot write guest shader bytes.
+    for (unsigned attempt = 1; attempt < 16; ++attempt) {
+        reset();
+        assert(!Probe(pools, key, stages));
+        assert(errors == 1 && built_cfgs == 2 && dumps == 2 && hashes == 2);
+    }
+    reset();
+    assert(!Probe(pools, key, stages));
     assert(errors == 1 && built_cfgs == 0 && dumps == 0 && hashes == 1);
+    // An authenticated NS2 channel must not inherit the NS1 dump path.
+    shader_error_receipts.store(0, std::memory_order_relaxed);
+    Service::Nvidia::Devices::native_shader_channel = true;
+    reset();
+    assert(!Probe(pools, key, stages));
+    assert(errors == 1 && built_cfgs == 0 && dumps == 0 && hashes == 0);
+    Service::Nvidia::Devices::native_shader_channel = false;
     Eden::Performance::detailed_gpu_profile.store(false);
 #endif
 }
@@ -395,6 +419,6 @@ with tempfile.TemporaryDirectory(prefix="eden-f07-shader-failure-dump-") as dire
             assert built.returncode == 0, (command, built.stderr[-5000:])
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
             assert ran.returncode == 0, (defines, opt, ran.stderr[-5000:])
-print("F07_SHADER_FAILURE_DUMP_HOST_PASS quiet_no_second_cfg=1 opt_in=1 diagnostic_fail_safe=1 native=1 desktop=1 O0=1 O2=1")
+print("F07_SHADER_FAILURE_DUMP_HOST_PASS quiet_no_second_cfg=1 detailed_first16=1 native_ns2_skipped=1 opt_in=1 diagnostic_fail_safe=1 native=1 desktop=1 O0=1 O2=1")
 
 print("PASS F07 pinned generator + native pipeline event timing + texture stage attribution")

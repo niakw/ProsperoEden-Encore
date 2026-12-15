@@ -99,7 +99,7 @@ int main() {
     FailAt(2);
     assert(!channels.AcquireNativeQmdSession(&c));
     ConfirmUsed(2);
-    const auto qmd=channels.AcquireNativeQmdSession(&c);
+    auto qmd=channels.AcquireNativeQmdSession(&c);
     assert(qmd && qmd->proof==42);
     assert(channels.AcquireNativeQmdSession(&c)==qmd);
     assert(channels.IsCurrent(&c,*ticket));
@@ -111,7 +111,7 @@ int main() {
         assert(!channels.AcquireNativeMacroBanks(&c));
         ConfirmUsed(fail);
     }
-    const auto macro=channels.AcquireNativeMacroBanks(&c);
+    auto macro=channels.AcquireNativeMacroBanks(&c);
     assert(macro && macro->graphics && macro->compute);
     assert(macro->graphics!=macro->compute);
     assert(channels.AcquireNativeMacroBanks(&c)==macro);
@@ -152,14 +152,54 @@ int main() {
     assert(new_ticket && new_ticket->channel_generation != ticket->channel_generation);
     assert(!channels.AcquireGraphicsTranslationCache(&graphics,*ticket));
     assert(!channels.AcquireComputeTranslationCache(&compute,*ticket));
-    const auto new_qmd=channels.AcquireNativeQmdSession(&c);
-    assert(new_qmd && new_qmd!=qmd);
-    const auto new_macro=channels.AcquireNativeMacroBanks(&c);
-    assert(new_macro && new_macro!=macro &&
-           new_macro->graphics!=macro->graphics &&
-           new_macro->compute!=macro->compute);
+    // The generation survives a channel detach. QMDs and both MME code
+    // banks must be the SAME process resources; fresh allocations here
+    // silently discard all uploaded TU104 programs.
+    auto new_qmd=channels.AcquireNativeQmdSession(&c);
+    assert(new_qmd && new_qmd==qmd);
+    auto new_macro=channels.AcquireNativeMacroBanks(&c);
+    assert(new_macro && new_macro==macro &&
+           new_macro->graphics==macro->graphics &&
+           new_macro->compute==macro->compute);
+    Tegra::NativeAmpereMacroState rebound{nullptr,new_macro->graphics};
+    assert(rebound.UploadedWords()==1);
+    // Conversely, graphics and compute translations belong to the channel
+    // bind epoch, never to the process-scoped MME/QMD lifetime.
+    assert(channels.BindGraphicsEngine(&c,&graphics,1));
+    assert(channels.BindComputeEngine(&c,&compute,2));
+    const auto rebound_gcache=channels.AcquireGraphicsTranslationCache(&graphics,*new_ticket);
+    const auto rebound_ccache=channels.AcquireComputeTranslationCache(&compute,*new_ticket);
+    assert(rebound_gcache && rebound_ccache &&
+           rebound_gcache!=gcache && rebound_ccache!=ccache);
+    // Drop every external bundle reference: the real process registry must
+    // retain the banks after its last channel unbind, and release them only
+    // after the final GPU-session unregister invokes its retirement owner.
+    std::weak_ptr<Tegra::NativeQmdSession> qmd_lifetime=qmd;
+    std::weak_ptr<Tegra::NativeAmpereMacroBanks> macro_lifetime=macro;
+    qmd.reset(); macro.reset(); new_qmd.reset(); new_macro.reset();
+    channels.Unbind(&c);
+    assert(!qmd_lifetime.expired() && !macro_lifetime.expired());
+    processes.Unregister(&p);
+    channels.RetireProcessGeneration(&p,new_ticket->generation);
+    assert(qmd_lifetime.expired() && macro_lifetime.expired());
+    // Reusing the same process address in a NEW GPU epoch must start from
+    // empty code RAM, and must not inherit stale generation ticket rights.
+    assert(processes.Register(&p));
+    assert(channels.Bind(&c,&p));
+    const auto fresh_ticket=channels.CaptureTicket(&c);
+    assert(fresh_ticket && fresh_ticket->generation!=new_ticket->generation);
+    assert(!channels.IsCurrent(&c,*new_ticket));
+    auto fresh_qmd=channels.AcquireNativeQmdSession(&c);
+    auto fresh_macro=channels.AcquireNativeMacroBanks(&c);
+    assert(fresh_qmd && fresh_macro && fresh_macro->graphics && fresh_macro->compute);
+    Tegra::NativeAmpereMacroState fresh{nullptr,fresh_macro->graphics};
+    assert(fresh.UploadedWords()==0);
+    std::weak_ptr<Tegra::NativeAmpereMacroBanks> fresh_lifetime=fresh_macro;
+    fresh_qmd.reset(); fresh_macro.reset();
     channels.Unbind(&c);
     processes.Unregister(&p);
+    channels.RetireProcessGeneration(&p,fresh_ticket->generation);
+    assert(fresh_lifetime.expired());
     std::puts("P0_2_GPU_REAL_QMD_SHADER_AND_MME_BANK_OWNER_OOM_PASS");
 }
 '''

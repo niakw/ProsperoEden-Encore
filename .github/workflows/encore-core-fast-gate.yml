@@ -354,6 +354,9 @@ jobs:
           python3 -B tools/stage-ps5-graphics-enums.py --self-test
           python3 -B tools/check-vendored-vulkan-fork.py
           python3 -B tools/check-ps5-radv-64bit-arithmetic-host.py
+          # Compile the actual selected NS1 shader failure handler, not a
+          # copied mock: quiet path, detailed first-16 dumps, NS2 exclusion.
+          python3 -B tools/check-ps5-f07-cold-stalls-host.py
       # A CMake-selected native override must have exactly one graph owner
       # and one catalogue row before the longer GPU and JIT host replays.
       - name: Active native source ownership and graph parity

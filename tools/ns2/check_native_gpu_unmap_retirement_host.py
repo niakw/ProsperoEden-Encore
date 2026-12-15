@@ -29,10 +29,16 @@ assert unmap.count("TryRetireNativeMappings()")==2
 assert unmap.count("UnmapNative4K(")==2
 release=source.split("Result IGpuWorker::ReleaseMemory(",1)[1].split(
     "void IGpuWorker::CreateGpuAccessibleMemory(",1)[0]
-start="    if (!sparse_restore.empty() || !mapped_memory.empty() ||"
+# Extract the exact new producer of the raw-NVDRV-alias decision as well
+# as the fence gate. Starting at the old `if` omitted its C++ owner and let
+# an obsolete witness compile without exercising 102's true admission.
+start="    bool has_native_aliases{};"
 end="    // All allocations completed before this point."
 assert release.count(start)==1 and release.count(end)==1
 gate=start+release.split(start,1)[1].split(end,1)[0]
+assert gate.index("HasNativeMappingsOfHandle(id)") < gate.index(
+    "TryRetireNativeMappings()")
+assert gate.index("has_native_aliases ||") < gate.index("TryRetireNativeMappings()")
 assert gate.index("TryRetireNativeMappings()") < len(gate)
 assert gate.index("return Kernel::ResultBusy;") > gate.index("TryRetireNativeMappings()")
 cpp=r"""
@@ -42,6 +48,7 @@ cpp=r"""
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <vector>
 #include "core/hle/service/am/service/gpu_worker_protocol.h"
@@ -63,8 +70,13 @@ using DeviceFD=int;
 enum class NvResult {Success,InvalidState};
 namespace Devices {
 struct NativeAS {
-    unsigned unmaps{}, modifies{};
-    bool modify_ok{true};
+    unsigned unmaps{}, modifies{}, alias_scans{};
+    bool modify_ok{true}, has_aliases{false};
+    bool HasNativeMappingsOfHandle(u32 handle) {
+        assert(handle==27);
+        ++alias_scans;
+        return has_aliases;
+    }
     NvResult ModifyNativeKind(u64 address,u64 size,std::uint8_t) {
         assert(address==0x20000 && size==0x2000);
         ++modifies;
@@ -123,7 +135,12 @@ struct FakeGPU {
 struct System {FakeGPU gpu{};FakeGPU& GPU(){return gpu;}};
 struct SharedState {
     std::mutex mutex{};
-    struct Spaces {bool Owns(u32 as) const{return as==7;}} address_spaces{};
+    struct Spaces {
+        bool Owns(u32 as) const{return as==7;}
+        std::array<std::optional<u32>,1> OwnedIds() const {
+            return {std::optional<u32>{7}};
+        }
+    } address_spaces{};
     std::array<Kernel::KEvent*,GW::MaxNotifications> events{};
     std::vector<IdentityGpuMapping> identity_gpu_mappings{};
     std::shared_ptr<Nvidia::Devices::NativeAS> owner=
@@ -147,12 +164,13 @@ struct IGpuWorker {
     Kernel::KernelCore kernel{};
     void NormalUnmapGpuMemory4K(HLERequestContext&);
     void NormalModifyGpuMemory4K(HLERequestContext&);
-    Result Probe102();
+    Result Probe102(bool with_sparse=false);
 };
 __UNMAP__
 __MODIFY__
-Result IGpuWorker::Probe102() {
-    std::vector<int> sparse_restore{1};
+Result IGpuWorker::Probe102(bool with_sparse) {
+    std::vector<int> sparse_restore{};
+    if (with_sparse) sparse_restore.push_back(1);
     std::vector<int> mapped_memory{};
     auto identity_it=m_shared->identity_gpu_mappings.end();
 __GATE__
@@ -266,14 +284,34 @@ int main() {
            identity_modifier.m_shared->identity_gpu_mappings.front().HasSpace(7) &&
            identity_modifier_event.signals==1);
 
+    // Preserve the original sparse 102 barrier test, independent of aliases.
     IGpuWorker destroy;
 #ifdef PS5_NATIVE
     destroy.system.gpu.retire_ok=false;
-    assert(destroy.Probe102().raw==Kernel::ResultBusy.raw &&
+    assert(destroy.Probe102(true).raw==Kernel::ResultBusy.raw &&
            destroy.system.gpu.calls==1);
     destroy.system.gpu.retire_ok=true;
 #endif
-    assert(destroy.Probe102().raw==0);
+    assert(destroy.Probe102(true).raw==0);
+    // New contract: a raw NVDRV alias ALONE requires the same genuine fence.
+    IGpuWorker raw_alias;
+    raw_alias.m_shared->owner->has_aliases=true;
+#ifdef PS5_NATIVE
+    raw_alias.system.gpu.retire_ok=false;
+    assert(raw_alias.Probe102().raw==Kernel::ResultBusy.raw &&
+           raw_alias.system.gpu.calls==1 &&
+           raw_alias.m_shared->owner->alias_scans==1);
+    raw_alias.system.gpu.retire_ok=true;
+#endif
+    assert(raw_alias.Probe102().raw==0 &&
+           raw_alias.m_shared->owner->has_aliases &&
+           raw_alias.m_shared->owner->alias_scans>=1);
+    // No owned mapping/alias: do not fabricate GPU work or an unnecessary
+    // fence. A raw alias from a different handle cannot trigger 102's gate.
+    IGpuWorker empty;
+    empty.system.gpu.retire_ok=false;
+    assert(empty.Probe102().raw==0 && empty.system.gpu.calls==0 &&
+           empty.m_shared->owner->alias_scans==1);
 }
 """.replace("__UNMAP__",unmap).replace("__MODIFY__",modify).replace("__GATE__",gate)
 compilers=list(dict.fromkeys(x for x in (shutil.which("clang++"),shutil.which("g++")) if x))

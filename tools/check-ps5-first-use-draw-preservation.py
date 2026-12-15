@@ -15,8 +15,13 @@ vk = (ROOT / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeli
 gp = (ROOT / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline_cost.cpp").read_text()
 generator = (ROOT / "tools/prepare-vulkan-port.py").read_text()
 start = vk.index("GraphicsPipeline* PipelineCache::BuiltPipeline(")
-stop = vk.index("std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(", start)
+# The function's closing brace is at column zero. The source may define new
+# helpers between BuiltPipeline and CreateGraphicsPipeline; none belongs to
+# the executable draw-first-use witness.
+stop = vk.index("\n}\n", start) + len("\n}\n")
 actual = vk[start:stop]
+assert actual.count("GraphicsPipeline* PipelineCache::BuiltPipeline(") == 1
+assert actual.rstrip().endswith("}")
 assert actual.count("#ifdef PS5_NATIVE") == 1
 assert "return pipeline;" in actual.split("#ifdef PS5_NATIVE", 1)[1].split("#endif", 1)[0]
 assert "ps5_first_use_new" in generator

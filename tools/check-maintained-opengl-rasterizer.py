@@ -61,6 +61,41 @@ for before, after in dma_edits:
     assert baseline.count(before) == 1, "pinned OpenGL DMA owner moved"
     baseline = baseline.replace(before, after, 1)
 
+# Query reports can remain GPU-pending even when no buffer is dirty.
+# The production OpenGL owner and its development mirror must both retain
+# the precise QueryCache condition before the low-accuracy early return.
+# Reconstruct the reviewed runtime change instead of weakening the
+# byte-for-byte comparison to the pinned source.
+query_before = (
+    "    if (!Settings::IsGPULevelHigh()) {\n"
+    "        return false;\n"
+    "    }\n"
+    "    if (True(which & VideoCommon::CacheType::TextureCache)) {"
+)
+query_after = (
+    "    // Query reports can still live in the GPU query cache even when\n"
+    "    // BufferCache finds no dirty bytes. A native GPFIFO submission must\n"
+    "    // not reuse a CPU snapshot over pending query-produced command words.\n"
+    "    // Query coherency is mandatory regardless of the NS1 GPU accuracy preset.\n"
+    "    if (True(which & VideoCommon::CacheType::QueryCache) &&\n"
+    "        query_cache.IsRegionGpuModified(addr, size)) {\n"
+    "        return true;\n"
+    "    }\n"
+) + query_before
+flush_sig = "bool RasterizerOpenGL::MustFlushRegion(DAddr addr, u64 size, VideoCommon::CacheType which) {"
+flush_end = "\nVideoCore::RasterizerDownloadArea RasterizerOpenGL::GetFlushArea("
+assert baseline.count(flush_sig) == baseline.count(flush_end) == 1
+flush_prefix, flush_rest = baseline.split(flush_sig, 1)
+flush_body, flush_suffix = flush_rest.split(flush_end, 1)
+assert flush_body.count(query_before) == 1
+assert "query_cache.IsRegionGpuModified(addr, size)" not in flush_body
+baseline = flush_prefix + flush_sig + flush_body.replace(
+    query_before, query_after, 1
+) + flush_end + flush_suffix
+assert baseline.split(flush_sig, 1)[1].split(flush_end, 1)[0].count(
+    "query_cache.IsRegionGpuModified(addr, size)"
+) == 1
+
 # Replay the reviewed compute-indirect and physical inline-DMA admission deltas.
 for before, after in (
     ("    if (indirect_address) {\n        // DispatchIndirect\n        static constexpr auto sync_info = VideoCommon::ObtainBufferSynchronize::FullSynchronize;\n        const auto post_op = VideoCommon::ObtainBufferOperation::DiscardWrite;\n        const auto [buffer, offset] =\n            buffer_cache.ObtainBuffer(*indirect_address, 12, sync_info, post_op);\n        glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, buffer->Handle());\n        glDispatchComputeIndirect(static_cast<GLintptr>(offset));\n        return;\n    }\n",

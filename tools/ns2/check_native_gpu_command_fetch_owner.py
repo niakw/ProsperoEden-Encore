@@ -294,7 +294,27 @@ int main(){
     auto count=p.memory_manager.reads.size();assert(p.StepBoundary(true)&&p.memory_manager.reads.size()==count);
     p.Push(make_list({9},1));assert(p.native_snapshot_refresh_pending);assert(p.StepBoundary(true));
     assert(p.memory_manager.reads.size()==count+1&&p.dma_pushbuffer.back().submitted_words[0].argument==90);
-    p.NoteNativeAcquireResolved(true);count=p.memory_manager.reads.size();assert(p.StepBoundary(true)&&p.memory_manager.reads.size()==count);
+    // A GPU-produced release is a real command-memory freshness boundary.
+    // The guest changed list 7 after the earlier CPU-side snapshot. The
+    // formerly accepted no-refresh behavior would execute 70 rather than 777.
+    p.NoteNativeAcquireResolved(true);count=p.memory_manager.reads.size();
+    assert(p.StepBoundary(true)&&p.memory_manager.reads.size()==count+5);
+    assert((std::vector<u64>(p.memory_manager.reads.end()-5,p.memory_manager.reads.end())
+            ==std::vector<u64>{3,5,7,8,9}));
+    assert(front.snapshot_epoch==3&&front.submitted_valid[2]==1
+           &&front.submitted_words[4].argument==30);
+    assert(front.submitted_words[0].argument==99
+           &&front.submitted_words[2].argument==99);
+    bool refreshed_gpu_written_suffix=false;
+    p.dma_pushbuffer.ForEach([&](CommandList& list) {
+        if(list.command_lists.size()==2&&list.command_lists[0].addr==7) {
+            assert(list.snapshot_epoch==3&&list.submitted_valid[0]==1
+                   &&list.submitted_words[0].argument==777);
+            refreshed_gpu_written_suffix=true;
+        }
+    });
+    assert(refreshed_gpu_written_suffix
+           &&p.dma_pushbuffer.back().snapshot_epoch==3);
     {
         DmaPusher q;fill(q);q.Push(make_list({1,2}));q.NoteNativeAcquireResolved(false);
         auto lease=q.dma_pushbuffer.front().native_submission_lease;

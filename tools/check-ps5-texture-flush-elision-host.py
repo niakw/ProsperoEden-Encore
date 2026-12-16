@@ -18,7 +18,14 @@ def extract(s):
     assert s.count(start)==s.count(end)==1
     return s[s.index(start):s.index(end,s.index(start))]
 body=extract(raster)
-assert body==extract(bridge) and body!=extract(pinned)
+# Preserve the complete pre-fix BufferCache/TextureCache ABI byte-for-byte:
+# only the reviewed QueryCache addition may differ from the bridge owner.
+# Do not weaken the existing readback, texture, range or mutex assertions.
+native_query_delta="    // The PS5 native Vulkan build selects this rasterizer instead of\n    // vk_rasterizer.cpp. TU104 MME_DMA_READ probes QueryCache-only dirty\n    // reports before retiring their host fences. Query coherence cannot\n    // depend on the texture accuracy preset or BufferCache ownership.\n    if (True(which & VideoCommon::CacheType::QueryCache) &&\n        query_cache.IsRegionGpuModified(addr, size)) {\n        return true;\n    }\n"
+assert body.count(native_query_delta)==1
+assert body.replace(native_query_delta, "")==extract(bridge) and body!=extract(pinned)
+assert body.index("query_cache.IsRegionGpuModified(addr, size)") < body.index(
+    "if (!Settings::IsGPULevelHigh())")
 assert body.count("::Eden::ImagePages::NeverHeld(addr, size)")==2
 assert "size == 0 || !::Eden::ImagePages::NeverHeld(addr, size)" in body
 assert body.index("buffer_cache.IsRegionGpuModified(addr, size)") < body.index(
@@ -60,8 +67,10 @@ struct Cache{
  bool IsRegionGpuModified(DAddr,u64){++probes;return gpu_modified;}
 };
 struct Query{
- unsigned calls{};
+ unsigned calls{},probes{};
+ bool dirty{};
  void FlushRegion(DAddr,u64){++calls;}
+ bool IsRegionGpuModified(DAddr,u64){++probes;return dirty;}
 };
 class RasterizerVulkan{
 public:
@@ -112,6 +121,16 @@ int main(){
  x.buffer_cache.gpu_modified=false;
  assert(!x.MustFlushRegion(50*p,p,all));
  assert(x.buffer_cache.probes==2 && x.texture_cache.probes==4);
+ // The PS5 owner must see a pending query independently of texture
+ // accuracy, without weakening any legacy texture/buffer assertions.
+ Settings::high=false;
+ const auto query=VideoCommon::CacheType::QueryCache;
+ x.query_cache.dirty=true;
+ assert(x.MustFlushRegion(50*p,p,query));
+ const unsigned checks=x.query_cache.probes;
+ x.query_cache.dirty=false;
+ assert(!x.MustFlushRegion(50*p,p,query));
+ assert(x.query_cache.probes==checks+1);
 }
 """.replace("__BODY__",body)
 compiler=shutil.which("clang++-18") or shutil.which("clang++")

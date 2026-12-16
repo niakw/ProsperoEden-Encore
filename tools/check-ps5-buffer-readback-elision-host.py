@@ -16,7 +16,14 @@ def extract(x):
  assert x.count(begin)==x.count(end)==1
  return x[x.index(begin):x.index(end,x.index(begin))]
 body=extract(raster)
-assert body==extract(bridge) and body!=extract(pinned)
+# Preserve the complete pre-fix BufferCache/TextureCache ABI byte-for-byte:
+# only the reviewed QueryCache addition may differ from the bridge owner.
+# Do not weaken the existing readback, texture, range or mutex assertions.
+native_query_delta="    // The PS5 native Vulkan build selects this rasterizer instead of\n    // vk_rasterizer.cpp. TU104 MME_DMA_READ probes QueryCache-only dirty\n    // reports before retiring their host fences. Query coherence cannot\n    // depend on the texture accuracy preset or BufferCache ownership.\n    if (True(which & VideoCommon::CacheType::QueryCache) &&\n        query_cache.IsRegionGpuModified(addr, size)) {\n        return true;\n    }\n"
+assert body.count(native_query_delta)==1
+assert body.replace(native_query_delta, "")==extract(bridge) and body!=extract(pinned)
+assert body.index("query_cache.IsRegionGpuModified(addr, size)") < body.index(
+    "if (!Settings::IsGPULevelHigh())")
 assert body.count("::Eden::BufferPages::NeverRegistered(addr, size)")==2
 assert body.count("::Eden::ImagePages::NeverHeld(addr, size)")==2
 assert body.index("buffer_cache.DownloadMemory(addr, size)") < body.index(
@@ -49,7 +56,10 @@ struct Cache{
  void DownloadMemory(DAddr,u64){++downloads;}
  bool IsRegionGpuModified(DAddr,u64){++checks;return modified;}
 };
-struct Query{unsigned calls{};void FlushRegion(DAddr,u64){++calls;}};
+struct Query{unsigned calls{},probes{};bool dirty{};
+ void FlushRegion(DAddr,u64){++calls;}
+ bool IsRegionGpuModified(DAddr,u64){++probes;return dirty;}
+};
 class RasterizerVulkan{
 public:
  Cache buffer_cache,texture_cache;Query query_cache;
@@ -99,6 +109,15 @@ int main(){
  Settings::high=false;
  assert(!r.MustFlushRegion(70*p,p,all));
  assert(r.texture_cache.checks==1);
+ // MME probe uses the native QueryCache path even in Low accuracy mode.
+ // It must not depend on BufferCache/TextureCache dirty ownership.
+ const auto query=VideoCommon::CacheType::QueryCache;
+ r.query_cache.dirty=true;
+ assert(r.MustFlushRegion(70*p,p,query));
+ const unsigned checks=r.query_cache.probes;
+ r.query_cache.dirty=false;
+ assert(!r.MustFlushRegion(70*p,p,query));
+ assert(r.query_cache.probes==checks+1);
 }
 """.replace("__REAL__",body)
 cxx=shutil.which("clang++-18") or shutil.which("clang++")

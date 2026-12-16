@@ -235,6 +235,9 @@ struct IGpuWorker {
     std::shared_ptr<Shared> m_shared=std::make_shared<Shared>();
     std::shared_ptr<Nvidia::Module> m_module=std::make_shared<Nvidia::Module>();
     std::vector<u32> m_memory{27};
+    // Keep the new GSV-102 live owner in this source-extracted 216 fixture.
+    // A scheduled unregister must reject 216 remaps of the same handle.
+    std::map<u32,u32> m_deferred_releases{};
     GW::MappingLedger m_mappings{};
     struct Dense {
         u64 address{}, size{}, alias{};
@@ -507,6 +510,25 @@ int main() {
     worker.ExecuteSparseMapRequests(foreign);
     assert(foreign.reply[0]==Kernel::ResultNotFound.raw && gpu.remaps==0);
     worker.m_memory.push_back(27);
+
+    // GSV sub-102 accepted: new sparse views of this handle are forbidden.
+    // The failed 216 may not mutate the GMMU, block for a GPU retirement
+    // fence or signal a successful completion. Unrelated memory is unaffected.
+    worker.m_deferred_releases.emplace(27,3);
+    const auto rejected_remaps = gpu.remaps;
+    const auto rejected_waits = worker.system.gpu.waits;
+    const auto rejected_signals = event.signals;
+    auto unregistering=batch();
+    worker.ExecuteSparseMapRequests(unregistering);
+    assert(unregistering.reply[0]==Kernel::ResultBusy.raw &&
+           unregistering.reply[1]==0 && unregistering.output.empty() &&
+           gpu.remaps==rejected_remaps &&
+           worker.system.gpu.waits==rejected_waits &&
+           event.signals==rejected_signals);
+    // GSV-102 finalization has retired the old backing and removed its
+    // pending request; a new generation may now map its own live handle.
+    worker.m_deferred_releases.erase(27);
+
     gpu.remap_result=Service::Nvidia::NvResult::InsufficientMemory;
     auto remap_oom=batch();
     worker.ExecuteSparseMapRequests(remap_oom);

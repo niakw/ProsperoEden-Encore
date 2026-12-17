@@ -10,6 +10,7 @@ int main() {
     using VideoCommon::NativeRootTableSpan;
     using VideoCommon::NativeRootTableWord;
     using VideoCommon::NativeRootTableStorageWords;
+    using VideoCommon::NativeRootBankWord;
     struct RootTables {
         std::array<std::array<std::uint32_t,64>,8> tables{};
         bool loaded{};
@@ -23,6 +24,20 @@ int main() {
             assert(NativeRootTableWord(roots,offset)==0x12340000U+offset);
         }
     }
+    for (std::uint32_t bank = 24; bank <= 31; ++bank) {
+        for (std::uint32_t offset = 0; offset < 256; offset += 4) {
+            assert(NativeRootBankWord(roots, bank, offset) ==
+                   0x12340000U + (bank - 24U) * 256U + offset);
+        }
+        assert(!NativeRootBankWord(roots, bank, 256));
+        assert(!NativeRootBankWord(roots, bank, 253));
+    }
+    for (const std::uint32_t bad_bank : {0U, 17U, 18U, 23U, 32U, 255U}) {
+        assert(!NativeRootBankWord(roots, bad_bank, 0));
+    }
+    roots.loaded = false;
+    assert(!NativeRootBankWord(roots, 24, 0));
+    roots.loaded = true;
     assert(NativeRootTableSpan(roots,0,2044));
     assert(!NativeRootTableSpan(roots,0,2048));
     assert(!NativeRootTableSpan(roots,0,4,false));

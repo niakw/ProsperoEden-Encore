@@ -284,6 +284,35 @@ int main() {
     Require(single_table.size()==1 && single_table[0].entries==1 &&
             single_table[0].cbuf_index==7 && single_table[0].cbuf_offset==0xffc0U,
             "canonical BRX with one exact CBUF target is a valid dispatch");
+    // The true native NVN2 BRX selector can read only its own 256-byte root
+    // table. Every accepted motif must stay inside one of banks 24..31;
+    // 18..23 are neither Maxwell CBUF banks nor legal root selectors.
+    for (u32 bank = 24; bank < 32; ++bank) {
+        auto native_root = motif;
+        native_root[2].words[1] = (bank << 22) | (192U << 6);
+        const auto roots = TrackCaptureIndirectBranches(native_root);
+        Require(roots.size() == 1 && roots[0].cbuf_index == bank &&
+                roots[0].cbuf_offset == 192 && roots[0].entries == 16,
+                "BRX NVN2 root-bank last 16-word table accepted");
+        native_root[2].words[1] = (bank << 22) | (196U << 6);
+        Require(TrackCaptureIndirectBranches(native_root).empty(),
+                "BRX root-bank 16-word table may not cross next table");
+        native_root[0].words[1] = 0; // one-word table at final 252.
+        native_root[2].words[1] = (bank << 22) | (252U << 6);
+        const auto final_word = TrackCaptureIndirectBranches(native_root);
+        Require(final_word.size() == 1 && final_word[0].entries == 1 &&
+                final_word[0].cbuf_offset == 252,
+                "BRX can read last aligned root word without overflowing");
+        native_root[2].words[1] = (bank << 22) | (256U << 6);
+        Require(TrackCaptureIndirectBranches(native_root).empty(),
+                "BRX root-bank read beyond 256 bytes rejected");
+    }
+    for (u32 bank : {18U, 23U}) {
+        auto reserved = motif;
+        reserved[2].words[1] = (bank << 22) | (192U << 6);
+        Require(TrackCaptureIndirectBranches(reserved).empty(),
+                "BRX reserved nonphysical and nonroot bank rejected");
+    }
     // A verified indirect CBUF target can exceed the old 4096-word shader
     // limit only if the exact destination exists in the captured source.
     std::vector<Instruction> large_branch(4098,

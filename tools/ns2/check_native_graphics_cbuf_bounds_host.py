@@ -14,6 +14,18 @@ source=OWNER.read_text()
 assert source.count('NativeGraphicsCbufWordAdmissible(')==1
 assert source.index('NativeGraphicsCbufWordAdmissible(') < source.index('IsFullyMappedRange(address, sizeof(u32))')
 assert 'cbuf.enabled, cbuf.address, cbuf.size, offset' in source
+# Actual BRX native code must resolve 24..31 through the root tables,
+# before physical CBUF admission/GMMU mapping. The guest shader capture
+# itself is tested in test_ampere_gpu_capture, with all failure guards.
+root_branch = 'if (bank >= 24 && bank <= 31)'
+assert source.count(root_branch) == 1
+assert source.count('NativeRootBankWord(owner->engine->root_tables, bank, offset)') == 1
+assert source.index(root_branch) < source.index('if (bank >= buffers.size()) return {};')
+capture = (ROOT / 'vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/program_capture.h').read_text()
+assert 'const bool root_table = bank >= 24 && bank <= 31;' in capture
+assert 'const u32 window = root_table ? 256U : 0x10000U;' in capture
+assert '(!root_table && bank >= 18)' in capture
+
 assert HEADER.is_file()
 env=dict(os.environ)
 sdk=Path('/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk')

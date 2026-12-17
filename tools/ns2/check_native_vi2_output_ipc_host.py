@@ -36,6 +36,9 @@ members = {
     "Encoding": method("    void Encoding(HLERequestContext& ctx) {"),
     "Limit": method("    void Limit(HLERequestContext& ctx) {"),
     "Event": method("    void Event(HLERequestContext& ctx) {"),
+    "Open": method("    void Open(HLERequestContext& ctx) {"),
+    "Close": method("    void Close(HLERequestContext& ctx) {"),
+    "Signal": method("    void Signal(u32 bit) {"),
     "NotificationLimit": next(line for line in source.splitlines()
                               if "static constexpr u32 Vi2NotificationLimit =" in line),
 }
@@ -133,17 +136,48 @@ namespace Service::AM {
 struct FakeVi {
     s64 width{2560}, height{1440};
     Result status{ResultSuccess};
+    Result open_status{ResultSuccess}, close_status{ResultSuccess};
+    unsigned opens{}, closes{};
+    Result OpenDefaultDisplay(u64* id) {
+        ++opens;
+        if (open_status.IsSuccess()) *id=7;
+        return open_status;
+    }
+    Result CloseDisplay(u64 id) {
+        assert(id==7); ++closes; return close_status;
+    }
     Result GetDisplayResolution(s64* w, s64* h, u64) const {
         if (!status.IsSuccess()) return status;
         *w=width; *h=height;
         return ResultSuccess;
     }
 };
+namespace VI {
+enum class Policy { Compositor };
+struct IManagerRootService {
+    FakeVi* vi{};
+    Result GetDisplayService(FakeVi** out, Policy) {
+        *out=vi; return ResultSuccess;
+    }
+};
+}
+struct FakeServiceManager {
+    VI::IManagerRootService root{};
+    template <typename T> T* GetService(const char*, bool) { return &root; }
+};
+struct FakeSystem {
+    FakeServiceManager manager{};
+    FakeServiceManager& ServiceManager() { return manager; }
+};
 struct Client { u64 token; };
 class IVi2Session {
 public:
+    static constexpr u64 Default=GraphicsSupervisorProtocol::Vi2DefaultDisplayName;
+    FakeSystem system{};
     FakeVi* m_vi{};
     std::optional<u64> m_display{};
+    std::optional<u32> m_display_notification{};
+    u32 m_slots{}, m_refs{};
     std::vector<Client> m_clients{};
     int kernel{};
     FakeContext m_context{};
@@ -154,6 +188,9 @@ public:
 __NOTIFICATIONLIMIT__
 __LIMIT__
 __EVENT__
+__OPEN__
+__CLOSE__
+__SIGNAL__
 
 __W__
 __FIND__
@@ -264,6 +301,47 @@ int main() {
     assert(ctx.reply[0]==0 && ctx.copy_handles==1 && ctx.move_handles==0 &&
            service.m_event->readable.refs==1 && service.m_event->signaled);
     assert(!service.m_move_event_reply);
+    // Real command 101/102 bodies, with the display boundary mocked.
+    // The guest supplies an index, not a constant 1. Failed closes must
+    // neither release ownership nor wake the guest.
+    IVi2Session display{};
+    display.system.manager.root.vi=&real_vi;
+    display.m_event=&display.m_context.event;
+    SetQuery(ctx,101); ctx.words[1]=3; ctx.words[4]=7;
+    display.m_slots=1U<<7; // already used by a layer
+    display.Open(ctx);
+    assert(ctx.reply[0]==Kernel::ResultInvalidState.raw && !display.m_display);
+    display.m_slots=0;
+    ctx.words[4]=32; display.Open(ctx);
+    assert(ctx.reply[0]==Kernel::ResultInvalidCombination.raw);
+    ctx.words[4]=0; display.Open(ctx);
+    assert(ctx.reply[0]==Kernel::ResultInvalidCombination.raw);
+    ctx.words[4]=7; real_vi.open_status=Kernel::ResultInvalidState;
+    display.Open(ctx);
+    assert(!display.m_display && !display.m_display_notification && !display.m_slots);
+    real_vi.open_status=ResultSuccess;
+    display.Open(ctx);
+    assert(ctx.reply[0]==0 && display.m_display==7 && display.m_display_notification==7 &&
+           display.m_slots==(1U<<7) && display.m_refs==1);
+    ctx.words[4]=8; display.Open(ctx);
+    assert(ctx.reply[0]==Kernel::ResultInvalidState.raw && display.m_refs==1);
+    ctx.words[4]=7; display.Open(ctx);
+    assert(ctx.reply[0]==0 && display.m_refs==2);
+    SetQuery(ctx,102); display.Close(ctx);
+    assert(ctx.reply[0]==0 && display.m_refs==1 && display.m_display==7 &&
+           display.m_notes[0]==(1U<<7) && display.m_event->signaled);
+    display.m_notes.fill(0); display.m_event->signaled=false;
+    real_vi.close_status=Kernel::ResultInvalidState; display.Close(ctx);
+    assert(ctx.reply[0]==Kernel::ResultInvalidState.raw && display.m_refs==1 &&
+           display.m_slots==(1U<<7) && !display.m_notes[0] && !display.m_event->signaled);
+    real_vi.close_status=ResultSuccess; display.Close(ctx);
+    assert(ctx.reply[0]==0 && !display.m_display && !display.m_display_notification &&
+           !display.m_refs && !display.m_slots && display.m_notes[0]==(1U<<7) &&
+           display.m_event->signaled);
+    display.m_notes.fill(0); display.m_event->signaled=false;
+    display.Close(ctx);
+    assert(ctx.reply[0]==Kernel::ResultNotFound.raw && !display.m_notes[0] &&
+           !display.m_event->signaled);
     std::puts("H04_REAL_VI2_IPC_OWNER_PASS maxres=2 encoding=0x14 notification_limit=31 event_slot_max=7 move=1 copy=1 move_oom_rollback=1");
 }
 """

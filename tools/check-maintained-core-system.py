@@ -162,6 +162,42 @@ def reverse_1952(text: str, native: bool) -> str:
 # Linux headless compiles core_standard.cpp; PS5 dual NS1/NS2 compiles core.cpp.
 # Undo the *exact* reviewed P0 port only on the audit copy before comparing
 # the predecessor to the unchanged G14/#1932/#1952 source oracle.
+def reverse_portable_teardown(current: str) -> str:
+    # Preserve the exact predecessor oracle after checking the new live
+    # ordering against the active native VI/NVDRV lifetime contract.
+    old = """        // Keep SM's NVDRV factories (and their Module/Container) alive while
+        // the GPU still holds address-space leases. Stop service producers
+        // first, but release GPU channels before the NVMap owner or KProcess.
+        if (service_manager) service_manager->Close();
+        kernel.CloseServices();
+        services.reset();
+        gpu_core.reset();
+        if (service_manager) service_manager->ReleaseRegisteredHandlersForShutdown();
+        kernel.ShutdownCores();"""
+    new = """        // Match the native Core::System lifetime contract: VI's final
+        // Container destructor may release acquired buffers only after GPU
+        // retirement. The stop token above already quiesces composition.
+        // Keep NVDRV/Host1x alive while the GPU drains its channel leases.
+        gpu_core.reset();
+        if (service_manager) service_manager->Close();
+        kernel.CloseServices();
+        applet_manager.DropPendingProcess();
+        if (service_manager) service_manager->ReleaseRegisteredHandlersForShutdown();
+        services.reset();
+        kernel.ShutdownCores();"""
+    assert current.count(new) == 1, "portable teardown contract drift"
+    shutdown = current.split("    void ShutdownMainProcess() {", 1)[1].split(
+        "\n    bool IsShuttingDown()", 1)[0]
+    order = ("stop_event.request_stop();", "kernel.SuspendEmulation(true);",
+             "gpu_core.reset();", "service_manager->Close();", "kernel.CloseServices();",
+             "applet_manager.DropPendingProcess();",
+             "service_manager->ReleaseRegisteredHandlersForShutdown();",
+             "services.reset();", "kernel.ShutdownCores();", "host1x_core.reset();")
+    positions = [shutdown.index(marker) for marker in order]
+    assert positions == sorted(positions), "portable VI/GPU/SM lifetime order"
+    return current.replace(new, old, 1)
+
+
 def reverse_ns2_host_prekernel_port(current: str, ps5_owner: str) -> str:
     assert git_blob(current) == "2a2ed2d3dc674130e12f363da07d9656b322d12f", (
         "unreviewed active Linux Core::System source drift"
@@ -269,7 +305,7 @@ for native in (False, True):
         historical = actual
         if not native:
             historical = reverse_ns2_host_prekernel_port(
-                actual, (active / "core.cpp").read_text())
+                reverse_portable_teardown(actual), (active / "core.cpp").read_text())
             assert git_blob(historical) == "66044906df9d92e6152031478a2d8b4e52c23203"
             old_order = "        kernel.SuspendEmulation(true);\n        kernel.CloseServices();\n        kernel.ShutdownCores();\n        services.reset();\n        service_manager.reset();\n        fs_controller.Reset();\n        core_timing.ClearPendingEvents();\n        app_loader.reset();\n        audio_core.reset();\n        gpu_core.reset();"
             new_order = "        kernel.SuspendEmulation(true);\n        // Keep SM's NVDRV factories (and their Module/Container) alive while\n        // the GPU still holds address-space leases. Stop service producers\n        // first, but release GPU channels before the NVMap owner or KProcess.\n        if (service_manager) service_manager->Close();\n        kernel.CloseServices();\n        services.reset();\n        gpu_core.reset();\n        if (service_manager) service_manager->ReleaseRegisteredHandlersForShutdown();\n        kernel.ShutdownCores();\n        service_manager.reset();\n        fs_controller.Reset();\n        core_timing.ClearPendingEvents();\n        app_loader.reset();\n        audio_core.reset();"

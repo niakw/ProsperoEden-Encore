@@ -236,6 +236,62 @@ static void CheckNativeQmdIndirectCbufIR() {
 // P2.3: drive the real SPIR-V emitter through a malformed native IR bank.
 // A QMD3 has eight CBUFs; shared NS1's larger uniform table is not an
 // excuse to access a missing reflected bank or an invalid array slot.
+// Real production IR pass: only a native Fragment's known zero dither bias
+// may be stripped from float-bit values (including fully proven Phi inputs).
+// Wrong stage, operand order, source type or bank offset must stay unchanged.
+static void VerifyNativeFragmentBlitIntegerBias() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    const auto check = [](bool native, bool float_source, bool subtract,
+                          bool bias_first, u32 offset, bool phi,
+                          bool mixed_phi, bool expected) {
+        ObjectPool<IR::Inst> pool{32};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.stage = Stage::Fragment;
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        block.AppendNewInst(Opcode::GetCbufU32, {Value{17U}, Value{offset}});
+        const Value bias{&block.back()};
+        block.AppendNewInst(Opcode::BitCastU32F32, {Value{1.0f}});
+        Value float_bits{&block.back()};
+        if (phi) {
+            block.AppendNewInst(Opcode::BitCastU32F32, {Value{0.5f}});
+            const Value second{&block.back()};
+            block.AppendNewInst(Opcode::Phi,
+                                {float_bits, mixed_phi ? Value{42U} : second});
+            float_bits = Value{&block.back()};
+        }
+        const Value other = float_source ? float_bits : Value{42U};
+        block.AppendNewInst(subtract ? Opcode::ISub32 : Opcode::IAdd32,
+                            {bias_first ? bias : other, bias_first ? other : bias});
+        IR::Inst* const arithmetic = &block.back();
+        block.AppendNewInst(Opcode::BitCastF32U32, {Value{arithmetic}});
+        IR::Inst* const cast = &block.back();
+        SyntheticSource env{Stage::Fragment, native};
+        Optimization::BlitConstantsPass(env, program);
+        const bool stripped = cast->Arg(0).TryInstRecursive() != arithmetic;
+        Require(stripped == expected,
+                "native fragment blit dither bias changed an unproven integer path");
+        if (expected) {
+            Require(cast->Arg(0).TryInstRecursive() == other.TryInstRecursive(),
+                    "blit dither did not preserve original float bits");
+        }
+    };
+    check(true, true, false, false, 0x10U, false, false, true);
+    check(true, true, false, true,  0x14U, false, false, true);
+    check(true, true, true,  false, 0x18U, false, false, true);
+    check(true, true, true,  true,  0x18U, false, false, false);
+    check(false,true, false, false, 0x10U, false, false, false);
+    check(true, false,false, false, 0x10U, false, false, false);
+    check(true, true, false, false, 0x04U, false, false, false);
+    check(true, true, false, false, 0x20U, false, false, false);
+    check(true, true, false, false, 0x10U, true,  false, true);
+    check(true, true, false, false, 0x10U, true,  true,  false);
+    std::puts("NS2 active fragment blit float-bit/dither Phi and negative controls: PASS");
+}
+
 static void VerifyNativeCbufBankRefusal() {
     for (const u32 bank : {7U, 8U, 255U}) {
         Shader::ObjectPool<Shader::IR::Inst> pool{8};
@@ -4866,6 +4922,7 @@ int main(int argc,char** argv) {
     VerifyCyclicSelfSubtractionHandles();
     VerifyIdempotentMaskedHandleLoops();
     CheckNativeQmdIndirectCbufIR();
+    VerifyNativeFragmentBlitIntegerBias();
     VerifyNativeCbufBankRefusal();
     VerifyNativeGraphicsCbufBanks(argv[1]);
     VerifyNativeIndirectCbufSelectors(argv[1]);

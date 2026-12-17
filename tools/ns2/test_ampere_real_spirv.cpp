@@ -254,13 +254,31 @@ static void VerifyNativeFragmentBlitIntegerBias() {
         program.post_order_blocks.push_back(&block);
         block.AppendNewInst(Opcode::GetCbufU32, {Value{17U}, Value{offset}});
         const Value bias{&block.back()};
-        block.AppendNewInst(Opcode::BitCastU32F32, {Value{1.0f}});
-        Value float_bits{&block.back()};
+        Value float_bits{};
+        IR::Block incoming_left{pool};
+        IR::Block incoming_right{pool};
         if (phi) {
-            block.AppendNewInst(Opcode::BitCastU32F32, {Value{0.5f}});
-            const Value second{&block.back()};
-            block.AppendNewInst(Opcode::Phi,
-                                {float_bits, mixed_phi ? Value{42U} : second});
+            program.blocks.push_back(&incoming_left);
+            program.blocks.push_back(&incoming_right);
+            program.post_order_blocks.push_back(&incoming_left);
+            program.post_order_blocks.push_back(&incoming_right);
+            incoming_left.AppendNewInst(Opcode::BitCastU32F32, {Value{1.0f}});
+            const Value first{&incoming_left.back()};
+            incoming_right.AppendNewInst(Opcode::BitCastU32F32, {Value{0.5f}});
+            const Value second{&incoming_right.back()};
+            incoming_left.AddBranch(&block);
+            incoming_right.AddBranch(&block);
+            // Phi is variable-arity: build the real SSA incoming edges,
+            // not AppendNewInst(Phi, {arg0, arg1}), whose arity is zero.
+            block.AppendNewInst(Opcode::Phi, {});
+            auto& merge = block.back();
+            merge.SetFlags(IR::Type::U32);
+            merge.AddPhiOperand(&incoming_left, first);
+            merge.AddPhiOperand(&incoming_right,
+                                mixed_phi ? Value{42U} : second);
+            float_bits = Value{&merge};
+        } else {
+            block.AppendNewInst(Opcode::BitCastU32F32, {Value{1.0f}});
             float_bits = Value{&block.back()};
         }
         const Value other = float_source ? float_bits : Value{42U};

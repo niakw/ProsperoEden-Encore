@@ -352,7 +352,7 @@ stride_owners = [
     root/"vendor/encore-active/eden/src/video_core/renderer_vulkan"/name
     for name in ("vk_graphics_pipeline.cpp", "vk_graphics_pipeline_cost.cpp")
 ]
-guard_start = "    if (key.state.dynamic_vertex_input && !key.state.extended_dynamic_state &&"
+guard_start = "    if (key.state.dynamic_vertex_input &&"
 guards = []
 for path in stride_owners:
     source = path.read_text()
@@ -380,7 +380,7 @@ int main() {
         Preserve({{dynamic,eds}},&m);
         assert(m.dirty.flags[0]==buffer);
         m.dirty.flags[0]=false; // Geometry update consumes this flag.
-        assert(m.dirty.flags[1]==(input||(dynamic&&!eds&&buffer)));
+        assert(m.dirty.flags[1]==(input||(dynamic&&buffer)));
     }
 }
 """

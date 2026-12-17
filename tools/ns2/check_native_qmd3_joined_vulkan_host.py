@@ -397,7 +397,7 @@ struct Puller {
     std::optional<PendingNativeAcquire> pending_native_acquire;
     bool ResumeNativeAcquire(DmaPusher&);
     bool PendingNativeAcquireHasGpuProducer(const DmaPusher&)const;
-    void ProcessNativeSemaphoreExecute(DmaPusher&,u32);
+    void ProcessNativeSemaphoreExecute(DmaPusher&,u32,bool legacy_trigger=false);
     void ProcessNativeComputeQmd(DmaPusher&,u32,u32,u32);
     void ProcessNativeComputeQmdAt(DmaPusher&,GPUVAddr,u32,u32,u32);
 };

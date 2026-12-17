@@ -2751,7 +2751,24 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                 "ProcessCommands(headers);"
             )
             assert 'throw std::runtime_error("Native GPFIFO command unmapped at GPU fetch")' not in actual_owner
-        elif path == "engines/puller.cpp" and git_blob(actual_owner) == "17ba34e29be0db060ff7315e9eaae119cd181773":
+        elif path == "engines/puller.cpp" and git_blob(actual_owner) in {
+            "17ba34e29be0db060ff7315e9eaae119cd181773",
+            "fc3de28f326c971ccce388a49051a7cb5ff53385",
+        }:
+            if git_blob(actual_owner) == "fc3de28f326c971ccce388a49051a7cb5ff53385":
+                # Exact C76F successor after the real Ring Racers 0x7 fault.
+                # Preserve the frozen owner and all existing invariants.
+                for token in (
+                    "NativeSemaphore::DecodeLegacyControl(control)",
+                    "NativeSemaphore::LegacyAddress(regs.reg_array[4], regs.reg_array[5])",
+                    "regs.reg_array[legacy_trigger ? 6 : 0x19]",
+                    "ProcessNativeSemaphoreExecute(dma_pusher, method_call.argument, true);",
+                ):
+                    assert token in actual_owner, token
+                dispatch = actual_owner.split("void Puller::CallPullerMethod(", 1)[1].split(
+                    "// Research-only native Ampere 3D MME.", 1)[0]
+                assert "#ifdef PS5_NATIVE" not in dispatch
+                assert dispatch.count("reject_unsupported_native();") == 5
             # The shipping P0/P1 Puller has added native C797/C7C0,
             # transactional TU104 MME/CBUF reads, and async semaphore
             # retirement since the frozen G20 NS1/NS2 snapshot.

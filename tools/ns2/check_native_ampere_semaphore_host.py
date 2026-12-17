@@ -18,16 +18,19 @@ for symbol in ("ProcessNativeSemaphoreExecute(dma_pusher, method_call.argument)"
 method_owner = puller.split(
     "void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_call) {",
     1)[1].split("// Research-only native Ampere 3D MME.", 1)[0]
-assert method_owner.count("reject_unsupported_native();") == 6
-# Legacy Maxwell 0x7 would return after one failed acquire and could report
-# native GPFIFO completion. The real Ampere command uses SEM_EXECUTE at 0x1b.
+assert method_owner.count("reject_unsupported_native();") == 5
+# The real C76F exposes both semaphore encodings. Native 0x7 must use
+# the same strict retirement/park owner as 0x1b, never the NS1 fallback.
 legacy = method_owner.split("case BufferMethods::SemaphoreOperation: {", 1)[1].split(
     "case BufferMethods::NonStallInterrupt:", 1)[0]
-assert legacy.index("reject_unsupported_native();") < legacy.index(
-    "ProcessSemaphoreTriggerMethod(dma_pusher);")
+assert "IsNative(&dma_pusher.channel_state)" in legacy
+assert "ProcessNativeSemaphoreExecute(dma_pusher, method_call.argument, true);" in legacy
+assert legacy.index("ProcessNativeSemaphoreExecute(") < legacy.index(
+    "else\n            ProcessSemaphoreTriggerMethod(dma_pusher);")
+assert "reject_unsupported_native();" not in legacy
 assert "ProcessNativeSemaphoreExecute(dma_pusher, method_call.argument);" in method_owner
 assert "Native GPFIFO puller method unsupported" in method_owner
-assert "#ifdef PS5_NATIVE" in method_owner
+assert "#ifdef PS5_NATIVE" not in method_owner
 for name in ("NonStallInterrupt", "MemOpA", "MemOpC", "MemOpD", "Yield"):
     assert "BufferMethods::" + name in method_owner
 assert "ProcessNativeSemaphoreExecute(dma_pusher, method_call.argument);" in method_owner
@@ -140,6 +143,16 @@ int main() {
   assert(!AcquireReady(1,0,0).has_value());
   assert(!AcquireReady(6,0,0).has_value());
   assert(!AcquireReady(7,0,0).has_value());
+  assert(LegacyAddress(0xff,0x1003)==0xff00001000ULL);
+  assert(DecodeLegacyControl(1)==0 && DecodeLegacyControl(0x1001)==0);
+  assert(DecodeLegacyControl(4)==3 && DecodeLegacyControl(8)==4);
+  assert(AcquireReady(*DecodeLegacyControl(4),0,0xffffffffU)==true);
+  assert(AcquireReady(*DecodeLegacyControl(4),0xffffffffU,0)==false);
+  assert(DecodeLegacyControl(0x01000002)==1);
+  assert(DecodeLegacyControl(0x01100002)==1);
+  assert(!DecodeLegacyControl(2) && !DecodeLegacyControl(0x01000010));
+  assert(!DecodeLegacyControl(0) && !DecodeLegacyControl(3));
+  assert(!DecodeLegacyControl(0x01000001) && !DecodeLegacyControl(0x80000002));
 }
 """
 with tempfile.TemporaryDirectory(prefix="ampere-sem-") as folder:

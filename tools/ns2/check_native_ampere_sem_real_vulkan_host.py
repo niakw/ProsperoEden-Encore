@@ -299,7 +299,7 @@ struct Puller{
     std::optional<PendingNativeAcquire> pending_native_acquire{};
     bool ResumeNativeAcquire(DmaPusher&);
     bool PendingNativeAcquireHasGpuProducer(const DmaPusher&)const;
-    void ProcessNativeSemaphoreExecute(DmaPusher&,u32);
+    void ProcessNativeSemaphoreExecute(DmaPusher&,u32,bool legacy_trigger=false);
 };
 __REAL_HELPER__
 __REAL_OWNER__
@@ -377,6 +377,46 @@ int main(int argc,char** argv) {
             guest.Set(7);
             assert(channel_b.ResumeNativeAcquire(b));
             assert(!channel_b.pending_native_acquire && gpu.release_fences==0);
+
+            // Real C76F SEMAPHORED owner: use the independent 0x4..0x6
+            // bank, preserve the modern bank, and wait for actual Vulkan
+            // retirement before a second channel may consume the payload.
+            channel_b.regs.reg_array[4]=0;
+            channel_b.regs.reg_array[5]=0x1000;
+            channel_b.regs.reg_array[6]=0x55;
+            channel_a.regs.reg_array[4]=0;
+            channel_a.regs.reg_array[5]=0x1000;
+            channel_a.regs.reg_array[6]=0x55;
+            channel_a.ProcessNativeSemaphoreExecute(a,1,true);
+            assert(channel_a.pending_native_acquire && !channel_a.ResumeNativeAcquire(a));
+            const auto prior_queries=gpu.queries;
+            channel_b.ProcessNativeSemaphoreExecute(b,0x01000002,true);
+            assert(gpu.queries==prior_queries+1 && gpu.completion && guest.Get()==7);
+            assert(!channel_a.ResumeNativeAcquire(a));
+            gpu.CompleteQueuedVulkanWork();
+            assert(guest.Get()==0x55 && channel_a.ResumeNativeAcquire(a));
+            assert(!channel_a.pending_native_acquire &&
+                   channel_b.regs.reg_array[0x19]==7);
+            channel_a.regs.reg_array[6]=0xffffffffU;
+            guest.Set(0);
+            channel_a.ProcessNativeSemaphoreExecute(a,4,true);
+            assert(!channel_a.pending_native_acquire);
+            channel_a.regs.reg_array[6]=4;
+            channel_a.ProcessNativeSemaphoreExecute(a,8,true);
+            assert(channel_a.pending_native_acquire && !channel_a.ResumeNativeAcquire(a));
+            guest.Set(4);
+            assert(channel_a.ResumeNativeAcquire(a));
+            const auto after_queries=gpu.queries;
+            for (const u32 control : {2U,0x10U,0U,3U}) {
+                bool refused=false;
+                try { channel_b.ProcessNativeSemaphoreExecute(b,control,true); }
+                catch(const std::runtime_error& error) {
+                    refused=std::string_view{error.what()}.find("unsupported control or 16-byte release")!=std::string_view::npos;
+                }
+                assert(refused);
+            }
+            assert(gpu.queries==after_queries && !gpu.completion && guest.Get()==4 &&
+                   !channel_b.pending_native_acquire);
             cleanup();
             std::puts("G10_REAL_NATIVE_SEM_GMMU_ADMISSION_PASS"
                       " mapped_release=1 invalid_release=refused"

@@ -2525,6 +2525,17 @@ reader_maintained = active / "eden/src/video_core/shader_cache_reader.inc"
 # owner. Reverse only the three exact authenticated-graphics additions and
 # still require byte-for-byte parity with the generated historical source.
 shader_mesh = shader_maintained.read_text()
+# Reverse the root-table reader on the audit copy only, preserving the
+# prior immutable shader snapshot and bounds receipts byte-for-byte.
+if "Invalid or unloaded NVN2 root table word" in shader_mesh:
+    for newer, older in (
+        ("#include \"video_core/shader_environment.h\"\n#include \"video_core/native_graphics_cbuf_bounds.h\"\n", "#include \"video_core/shader_environment.h\"\n"),
+        ("        // NVN2 root tables are register-owned, not GMMU-backed. The native\n        // shader path is synchronous; never bypass the immutable worker snapshot.\n        if (NativeRootTableAlias(cbuf_index, cbuf.enabled)) {\n            const auto word = NativeRootTableWord(maxwell3d->root_tables, cbuf_offset);\n            if (!word) {\n                throw Shader::LogicError(\"Invalid or unloaded NVN2 root table word\");\n            }\n            value = *word;\n        } else {\n            ASSERT(cbuf.enabled);\n            if (cbuf_offset < cbuf.size) {\n                value = gpu_memory->Read<u32>(cbuf.address + cbuf_offset);\n            }\n        }", "        ASSERT(cbuf.enabled);\n        if (cbuf_offset < cbuf.size) {\n            value = gpu_memory->Read<u32>(cbuf.address + cbuf_offset);\n        }"),
+    ):
+        assert shader_mesh.count(newer) == 1
+        shader_mesh = shader_mesh.replace(newer, older, 1)
+    raw = shader_mesh.encode()
+    assert hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest() == "ca5f9983ead0eb5df51e7191b506c4498229b447"
 # Reverse only the reviewed CBUF bounds guards before checking the exact snapshot owner.
 if "Graphics CBUF index out of bounds" in shader_mesh:
     for newer, older in (

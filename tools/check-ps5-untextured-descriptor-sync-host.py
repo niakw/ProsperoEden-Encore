@@ -202,10 +202,12 @@ cbuf_fixture=r"""
 using u32=std::uint32_t;
 using u64=std::uint64_t;
 using GPUVAddr=u64;
+#include "video_core/native_graphics_cbuf_bounds.h"
 struct GpuMemory {
     bool mapped{true};
     bool IsGranularRange(GPUVAddr,u64) const { return mapped; }
     bool IsFullyMappedRange(GPUVAddr,u64) const { return mapped; }
+    template <typename T> T Read(GPUVAddr addr) const { return static_cast<T>(addr); }
 };
 struct Shader {
     static constexpr u32 IMMEDIATE_HANDLE_CBUF_INDEX=0xfffe;
@@ -235,10 +237,12 @@ struct Info {
 struct Checker {
     struct Cbuf { bool enabled{true}; u64 size{u64{1} << 32}; GPUVAddr address{}; };
     std::array<Cbuf,18> cbufs{};
+    struct RootTables { std::array<std::array<u32,64>,8> tables{}; bool loaded{}; } root_tables;
     GpuMemory memory{};
     GpuMemory* gpu_memory{&memory};
-    bool Check(const Info& info) const {
+    bool Check(const Info& info, u32* word=nullptr, u32 bank=0, u32 offset=0) const {
 INJECT
+        if (word) *word = read_cbuf_word(bank, offset);
         return true;
     }
 };
@@ -316,6 +320,36 @@ int main(){
     assert(!checker.Check(info));
     checker.cbufs[0].address=0;
     assert(checker.Check(info));
+    auto& desc=info.texture_descriptors[0];
+    desc.cbuf_index=17;
+    desc.size_shift=2;
+    desc.cbuf_offset=2044;
+    checker.cbufs[17].enabled=false;
+    assert(!checker.Check(info)); // root tables have not been loaded
+    checker.root_tables.loaded=true;
+    checker.root_tables.tables[7][63]=0x12345678;
+    u32 value{};
+    assert(checker.Check(info,&value,17,2044) && value==0x12345678);
+    checker.root_tables.tables[7][63]=0x87654321;
+    assert(checker.Check(info,&value,17,2044) && value==0x87654321);
+    desc.count=2;
+    assert(!checker.Check(info)); // final root word would exceed 2048 bytes
+    desc.cbuf_offset=2040;
+    assert(checker.Check(info));
+    desc.count=3; desc.cbuf_offset=0; desc.size_shift=1;
+    assert(!checker.Check(info)); // unaligned intermediate root word
+    desc.count=1; desc.size_shift=2; desc.cbuf_offset=3;
+    assert(!checker.Check(info)); // misaligned root word
+    desc.cbuf_offset=2044;
+    checker.cbufs[17].enabled=true; checker.cbufs[17].address=0x10000;
+    assert(checker.Check(info,&value,17,2044) && value==0x107fc);
+    checker.cbufs[17].enabled=false;
+    desc.cbuf_index=0; desc.cbuf_offset=0;
+    desc.has_secondary=true; desc.secondary_cbuf_index=17;
+    desc.secondary_cbuf_offset=2044; desc.secondary_is_dynamic=false;
+    assert(checker.Check(info,&value,17,2044) && value==0x87654321);
+    desc.secondary_is_dynamic=true; desc.count=2;
+    assert(!checker.Check(info));
 }
 """
 with tempfile.TemporaryDirectory(prefix="encore-graphics-cbuf-admit-") as directory:
@@ -341,16 +375,17 @@ with tempfile.TemporaryDirectory(prefix="encore-graphics-cbuf-admit-") as direct
         assert owner.index("mapped_handle_span(desc.cbuf_index",begin) < owner.index(
             "const auto read_handle{",begin)
         assert actual.index("desc.cbuf_index >= cbufs.size()") < owner.index(
-            "ASSERT(cbufs[desc.cbuf_index].enabled)",begin)
+            "ASSERT(cbufs[desc.cbuf_index].enabled ||",begin)
         file=Path(directory)/(label+".cpp")
         file.write_text(cbuf_fixture.replace("INJECT",actual))
         for opt in ("-O0","-O2"):
             binary=Path(directory)/(label+opt)
             subprocess.run(["c++","-std=c++20",opt,"-Wall","-Wextra","-Werror",
                             "-fsanitize=undefined","-fno-sanitize-recover=all",
+                            "-I",str(root/"vendor/encore-active/eden/src"),
                             *extra,str(file),"-o",str(binary)],check=True,timeout=45)
             subprocess.run([str(binary)],check=True,timeout=20)
-            print("GRAPHICS_CBUF_HANDLE_ADMISSION_PASS",label,opt)
+            print("GRAPHICS_CBUF_HANDLE_ADMISSION_PASS",label,opt,"root_words=live")
 
 
 # Compile the exact maintained Kepler compute descriptor admission policy;

@@ -190,6 +190,28 @@ block_end_at = src.index(block_end, block_at) + len(block_end)
 block_path = src[block_at:block_end_at]
 assert block_path.count("GuestDequeueBlockedScope blocking_scope;") == 1
 assert block_path.count("WaitForDequeueCondition(lk)") == 1
+# Verify the production waiter exits before any slot mutation when stopped.
+wait_owner = src[src.index("Status BufferQueueProducer::WaitForFreeSlotThenRelock("):
+                 src.index("Status BufferQueueProducer::DequeueBuffer(")]
+stop_gate = "if (core->dequeue_shutdown)"
+assert wait_owner.count(stop_gate) == 1
+assert wait_owner.index(stop_gate) < wait_owner.index("core->GetMaxBufferCountLocked(async)")
+stop_method_begin = "void BufferQueueProducer::CancelPendingDequeuesForShutdown() {"
+assert src.count(stop_method_begin) == 1
+stop_method = src[src.index(stop_method_begin):
+                  src.index("Status BufferQueueProducer::RequestBuffer(", src.index(stop_method_begin))]
+assert stop_method.count("core->SignalDequeueCondition();") == 1
+assert "core->dequeue_shutdown = true;" in stop_method
+assert "FreeBufferLocked(" not in stop_method and "buffer_wait_event->Signal(" not in stop_method
+stop_method = stop_method.replace("BufferQueueProducer::", "Producer::")
+vi = (ROOT / "vendor/encore-active/eden/src/core/hle/service/vi/container.cpp").read_text()
+vi_stop = vi.split("void Container::OnTerminate() {",1)[1].split(
+    "SharedBufferManager* Container::GetSharedBufferManager()",1)[0]
+assert "CancelPendingDequeuesForShutdown()" in vi_stop
+assert vi_stop.index("m_is_shut_down = true;") < vi_stop.index(
+    "CancelPendingDequeuesForShutdown()")
+assert "DestroyLayerLocked" not in vi_stop and "RemoveDisplay" not in vi_stop
+
 
 condition_fixture = r"""
 #include <atomic>
@@ -204,24 +226,27 @@ inline std::atomic<bool> detailed_gpu_profile{true};
 inline std::atomic<unsigned> guest_dequeue_blocked{};
 __SCOPE__
 }
-enum class Status { NoError };
+enum class Status { NoError, NoInit };
 struct BufferQueueCore {
     std::mutex mutex{};
     std::atomic<unsigned> dequeue_epoch{};
     std::condition_variable dequeue_condition{};
+    bool dequeue_shutdown{};
     void SignalDequeueCondition();
     bool WaitForDequeueCondition(std::unique_lock<std::mutex>&);
 };
 __CORE_METHODS__
 struct Producer {
     BufferQueueCore* core;
+    void CancelPendingDequeuesForShutdown();
     Status BlockOnce(std::atomic<int>& entered) {
         std::unique_lock lk{core->mutex};
         entered.fetch_add(1, std::memory_order_release);
 __BLOCK_PATH__
-        return Status::NoError;
+        return core->dequeue_shutdown ? Status::NoInit : Status::NoError;
     }
 };
+__STOP_METHOD__
 int main() {
     using namespace Eden::Performance;
     BufferQueueCore core{};
@@ -261,12 +286,31 @@ int main() {
     quiet.join();
     assert(guest_dequeue_blocked.load() == 0);
 #endif
+    // The production VI stop callback wakes eight real source-selected host
+    // waiters WITHOUT freeing an acquired buffer or publishing guest events.
+    entered.store(0);
+    const auto before_stop_epoch = core.dequeue_epoch.load(std::memory_order_relaxed);
+    std::vector<std::thread> stopped;
+    for (int i = 0; i < 8; ++i) {
+        stopped.emplace_back([&] { assert(producer.BlockOnce(entered) == Status::NoInit); });
+    }
+    while (entered.load(std::memory_order_acquire) != 8)
+        std::this_thread::yield();
+    producer.CancelPendingDequeuesForShutdown();
+    for (auto& waiter : stopped) waiter.join();
+    assert(core.dequeue_shutdown);
+    assert(core.dequeue_epoch.load(std::memory_order_relaxed) == before_stop_epoch + 1);
+    producer.CancelPendingDequeuesForShutdown();
+    assert(core.dequeue_epoch.load(std::memory_order_relaxed) == before_stop_epoch + 1);
+    assert(guest_dequeue_blocked.load(std::memory_order_acquire) == 0);
+    std::puts("F05_NATIVE_VI_STOP_DEQUEUE_PASS waiters=8 no_early_buffer_release=1");
     std::puts("F05_NATIVE_DEQUEUE_CONDITION_INFLIGHT_PASS waiters=8 "
               "active_gauge_correct=1 restored=1 disabled_quiet=1 "
               "scope=source_extracted_native_condvar");
 }
 """.replace("__SCOPE__", scope).replace(
-    "__CORE_METHODS__", core_methods).replace("__BLOCK_PATH__", block_path)
+    "__CORE_METHODS__", core_methods).replace("__BLOCK_PATH__", block_path).replace(
+    "__STOP_METHOD__", stop_method)
 
 with tempfile.TemporaryDirectory(prefix="encore-f05-condvar-live-") as tmp:
     source = Path(tmp) / "native-condvar.cpp"
@@ -290,5 +334,6 @@ with tempfile.TemporaryDirectory(prefix="encore-f05-condvar-live-") as tmp:
             )
             assert run.returncode == 0, (mode, profile_on, run.stderr[-7000:])
             assert run.stdout.count("F05_NATIVE_DEQUEUE_CONDITION_INFLIGHT_PASS") == 1
+            assert run.stdout.count("F05_NATIVE_VI_STOP_DEQUEUE_PASS") == 1
             print("profile=" + str(int(profile_on)), mode, run.stdout.strip(), flush=True)
 print("F05_CONDITION_WAITER_HOST_ONLY_NOT_GUEST_IPC_OR_FC27_PROGRESS")

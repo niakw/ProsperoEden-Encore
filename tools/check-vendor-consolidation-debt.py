@@ -355,6 +355,18 @@ dequeue_maintained = (active / "eden/src" / dequeue_rel).read_text()
 def queue_blob(source):
     raw = source.encode()
     return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+# Reconcile the verified VI host-dequeue stop-token fix before legacy
+# producer receipts. This is an audit copy; no native runtime is altered.
+if queue_blob(dequeue_maintained) == "d17bf37b527d2df727f82b950018548855e8295e":
+    for newer, older in (
+        ("// Release-wake registrations exist only for active producers and are\n// removed on destruction; the queue", "// Keep the pinned BufferQueueProducer declaration unchanged. Registrations\n// exist only for active producers and are removed on destruction; the queue"),
+        ("void BufferQueueProducer::CancelPendingDequeuesForShutdown() {\n    // The global VI stop callback can run while Vulkan is still retiring.\n    // Do not disconnect the consumer, free buffers or signal guest release:\n    // only unblock a host IPC thread so ServerManager can finish its loop.\n    std::scoped_lock lk{core->mutex};\n    if (core->dequeue_shutdown) return;\n    core->dequeue_shutdown = true;\n    core->SignalDequeueCondition(); // broadcast under the shared slot mutex\n}\n\n", ""),
+        ("    while (try_again) {\n        if (core->dequeue_shutdown) {\n            // No slot can be handed to the guest after VI shutdown begins.\n            return Status::NoInit;\n        }\n        if (core->is_abandoned) {", "    while (try_again) {\n        if (core->is_abandoned) {"),
+    ):
+        assert dequeue_maintained.count(newer) == 1, "VI shutdown wake inverse drift"
+        dequeue_maintained = dequeue_maintained.replace(newer, older, 1)
+    assert queue_blob(dequeue_maintained) == "39b85f6196dd4181ed394cd40621d21531078069", (
+        "VI shutdown wake predecessor changed")
 # Exact VI2 poll-only detach delta: project to the already qualified
 # predecessor before the existing historical producer checks.
 poll_detach_before = "Status BufferQueueProducer::DetachNextBuffer(std::shared_ptr<GraphicBuffer>* out_buffer,\n                                             Fence* out_fence) {\n    if (out_buffer == nullptr) {\n        LOG_ERROR(Service_Nvnflinger, \"out_buffer must not be nullptr\");\n        return Status::BadValue;\n    } else if (out_fence == nullptr) {\n        LOG_ERROR(Service_Nvnflinger, \"out_fence must not be nullptr\");\n        return Status::BadValue;\n    }\n\n    std::unique_lock lock{core->mutex};\n    core->WaitWhileAllocatingLocked();\n\n    if (core->is_abandoned) {\n        LOG_ERROR(Service_Nvnflinger, \"BufferQueue has been abandoned\");\n        return Status::NoInit;\n    }\n\n    // Find the oldest valid slot\n    int found = BufferQueueCore::INVALID_BUFFER_SLOT;\n    for (int s = 0; s < BufferQueueDefs::NUM_BUFFER_SLOTS; ++s) {\n        if (slots[s].buffer_state == BufferState::Free && slots[s].graphic_buffer != nullptr) {\n            if (found == BufferQueueCore::INVALID_BUFFER_SLOT ||\n                slots[s].frame_number < slots[found].frame_number) {\n                found = s;\n            }\n        }\n    }\n\n    if (found == BufferQueueCore::INVALID_BUFFER_SLOT) {\n        return Status::NoMemory;\n    }\n\n    LOG_DEBUG(Service_Nvnflinger, \"Detached slot {}\", found);\n\n    *out_buffer = slots[found].graphic_buffer;\n    *out_fence = slots[found].fence;\n\n    core->FreeBufferLocked(found);\n    // Publish host dequeue-generation transition under the queue lock,\n    // then signal the Binder guest event only after dropping that lock.\n    core->SignalDequeueCondition();\n    lock.unlock();\n    buffer_wait_event->Signal(service_context.kernel);\n\n    return Status::NoError;\n}\n\n"

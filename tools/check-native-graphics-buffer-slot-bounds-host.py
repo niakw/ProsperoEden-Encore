@@ -509,8 +509,8 @@ struct Runtime {u32 GetStorageBufferAlignment()const{return 256;}};
 template<class P>struct BufferCache {
     Memory* gpu_memory;Runtime runtime;
     Binding StorageBufferBinding(GPUVAddr,u32,bool,bool,bool,
-                                 std::optional<u64>=std::nullopt,
-                                 std::optional<u64>=std::nullopt)const;
+                                 std::optional<u64> = std::nullopt,
+                                 std::optional<u64> = std::nullopt)const;
 };
 template<class P>
 """ + grab(current, "Binding BufferCache<P>::StorageBufferBinding(") + r"""

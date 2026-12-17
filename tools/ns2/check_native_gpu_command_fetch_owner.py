@@ -411,7 +411,19 @@ int main(){
         assert(p.StepBoundary());assert((p.executed==std::vector<u32>{22,3}));assert(p.acquire_count==1&&p.reads==2&&p.dma_pushbuffer.empty());
     }
     {DmaPusher p;init(p);p.park_on_acquire=true;assert(!p.StepBoundary());assert(p.pending&&p.command_resume_offset==1&&p.executed.empty()&&p.acquire_count==1&&!p.dma_pushbuffer.empty());p.pending=false;p.NoteNativeAcquireResolved(false);assert(p.StepBoundary());assert((p.executed==std::vector<u32>{22,3}));assert(p.acquire_count==1&&p.dma_pushbuffer.empty());}
-    {DmaPusher p;init(p);p.gpu_producer=true;assert(p.StepBoundary());assert((p.executed==std::vector<u32>{2,3}));assert(p.reads==1&&p.dma_pushbuffer.empty());}
+    // A real GPU-produced release is also a command-image freshness boundary.
+    // The first step consumes only the semaphore, then restarts the unread
+    // suffix. The next step must see the GPU's new value (22), not the
+    // initial SafeRead scratch value (2); do not replay the acquire.
+    {DmaPusher p;init(p);p.gpu_producer=true;
+        assert(p.StepBoundary());
+        assert(p.executed.empty()&&p.acquire_count==1&&p.command_resume_offset==1
+               &&p.reads==1&&p.native_snapshot_epoch.load()==2
+               &&!p.dma_pushbuffer.empty());
+        assert(p.StepBoundary());
+        assert((p.executed==std::vector<u32>{22,3}));
+        assert(p.acquire_count==1&&p.reads==2&&p.dma_pushbuffer.empty());
+    }
     {DmaPusher p;init(p,false);assert(p.StepBoundary());assert((p.executed==std::vector<u32>{2,3}));assert(p.reads==1&&p.dma_pushbuffer.empty());}
 }
 '''.replace("__NOTE__",note).replace("__SAFE__",safe_branch).replace("__DECODER__",decoder)

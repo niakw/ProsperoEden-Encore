@@ -492,9 +492,11 @@ int main(){
     assert(fifoed_state.SetCodePointer(0));
     for(W w:code) assert(fifoed_state.PushCode(w));
     assert(fifoed_state.SetPositionPointer(0) && fifoed_state.BindPosition(0));
+    // The production effects owner passes a staged-register-write callback.
+    // FIFOED changes only the load FIFO, not readable GPU registers.
     const auto fifoed_effect=[](W address,W count,std::vector<W>& load_fifo,
                                 Tegra::NativeAmpereMacroState::DataRam&,
-                                const auto&, const auto&) {
+                                const auto&, const auto&, const auto&) {
         if(address==0x158) {
             if(count!=1) return false;
             load_fifo.push_back(0xD00DFEED);
@@ -557,9 +559,11 @@ int main(){
     assert(dma_state.SetCodePointer(0));
     for(W w:code) assert(dma_state.PushCode(w));
     assert(dma_state.SetPositionPointer(0) && dma_state.BindPosition(0));
+    // DMA_READ changes DRAM and snapshots it, but this synthetic instruction
+    // has no additional GPU register side effect to project.
     const auto dma_effect=[](W address,W count,std::vector<W>&,
                              Tegra::NativeAmpereMacroState::DataRam& ram,
-                             const auto&, const auto& before_write) {
+                             const auto&, const auto& before_write, const auto&) {
         if(address==0x157) {
             assert(count==1);
             before_write();

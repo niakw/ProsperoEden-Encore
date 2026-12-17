@@ -75,6 +75,12 @@ struct SyntheticSource final : Shader::Environment {
     bool HasHLEMacroState() const override { return false; }
     std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(u32,u32) override { return {}; }
     void Dump(u64,u64) override { std::abort(); }
+    void SetIndexedOutputMap(size_t generic, u8 mask) {
+        Require(generic < 32, "indexed output map overflow");
+        auto& byte = sph.vtg.omap_generic_vector[generic / 2];
+        const unsigned shift = static_cast<unsigned>(generic % 2) * 4U;
+        byte = static_cast<u8>((byte & ~(0xfU << shift)) | ((mask & 0xfU) << shift));
+    }
 };
 static void Emit(std::vector<u8>& out,u32 a,u32 b=0,u32 c=0,u32 d=0) {
     for (u32 w:{a,b,c,d})
@@ -1621,6 +1627,89 @@ static void VerifyRealTransformFeedbackSpirv(const std::string& prefix) {
             "native G02 Xfb Fragment stage silently accepted");
     std::printf("P2_G02_REAL_XFB_SPLIT_SPIRV_EMITTED words=%zu stores=%u stage_refused=1\n",
                 words.size(),stores);
+}
+
+// Lichii #3471: indexed stores use ONLY header output-map locations, while
+// direct SetAttribute outputs remain declared even if omitted by the map.
+// Run the actual shader reflection and SPIR-V emitter for NS1 and native NS2.
+static void VerifyIndexedStoreDirectOutputs(const std::string& prefix) {
+    using namespace Shader;
+    using IR::Attribute;
+    using IR::Opcode;
+    using IR::Value;
+    for (const bool native : {false,true}) {
+        ObjectPool<IR::Inst> pool{16};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.stage=Stage::VertexB;
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        // A merged VertexA program may carry an inherited header-only output:
+        // it must not be reinterpreted as a new direct store.
+        program.info.stores.Set(Attribute::Generic3X);
+        block.AppendNewInst(Opcode::SetAttributeIndexed,
+                            {Value{u32{0x80}},Value{f32{1.25f}},Value{u32{0}}});
+        block.AppendNewInst(Opcode::SetAttribute,
+                            {Value{Attribute::Generic2X},Value{f32{2.25f}},Value{u32{0}}});
+        auto& node=program.syntax_list.emplace_back();
+        node.type=IR::AbstractSyntaxNode::Type::Block;
+        node.data.block=&block;
+        program.syntax_list.emplace_back().type=IR::AbstractSyntaxNode::Type::Return;
+
+        SyntheticSource env{Stage::VertexB,native};
+        env.SetIndexedOutputMap(0,15);
+        Optimization::CollectShaderInfoPass(env,program);
+        Require(program.info.stores_indexed_attributes,
+                "actual SetAttributeIndexed was not collected");
+        Require(program.info.stores.Generic(0)&&program.info.stores.Generic(2)&&
+                !program.info.stores.Generic(3),
+                "output map removed direct output or retained inherited output");
+        Require(program.info.indexed_stores.Generic(0)&&
+                !program.info.indexed_stores.Generic(2)&&
+                !program.info.indexed_stores.Generic(3),
+                "indexed store gained forbidden direct-only outputs");
+        Require(!program.info.indexed_stores.AnyComponent(Attribute::PositionX),
+                "indexed store invented position");
+
+        Profile profile{};
+        profile.supported_spirv=0x00010500;
+        Backend::Bindings bindings{};
+        const auto words=Backend::SPIRV::EmitSPIRV(profile,RuntimeInfo{},program,bindings);
+        Require(words.size()>5&&words[0]==0x07230203U,
+                "indexed/direct output shader emitted no SPIR-V");
+        bool direct_location=false,map_location=false,map_case=false;
+        bool rogue_case=false;
+        u32 dispatch_count{};
+        for (size_t i=5;i<words.size();) {
+            const u32 n=words[i]>>16;
+            const auto op=words[i]&0xffffU;
+            Require(n&&n<=words.size()-i,"invalid indexed-store SPIR-V record");
+            if (op==static_cast<u32>(spv::Op::OpDecorate) && n>=4 &&
+                words[i+2]==30U /* Location */) {
+                direct_location|=words[i+3]==2U;
+                map_location|=words[i+3]==0U;
+            }
+            if (op==static_cast<u32>(spv::Op::OpSwitch) && n>=3) {
+                ++dispatch_count;
+                for (u32 j=3;j+1<n;j+=2) {
+                    const u32 attr=words[i+j];
+                    map_case|=attr==(static_cast<u32>(Attribute::Generic0X)>>2);
+                    rogue_case|=attr==(static_cast<u32>(Attribute::Generic2X)>>2)||
+                                attr==(static_cast<u32>(Attribute::Generic3X)>>2);
+                }
+            }
+            i+=n;
+        }
+        Require(map_location&&direct_location&&map_case&&!rogue_case&&dispatch_count>=1,
+                "indexed store dispatch/outputs diverged from guest header and direct IR");
+        const auto name=prefix+(native?"-native":"-ns1")+"-indexed-direct-output.spv";
+        std::ofstream out{name,std::ios::binary|std::ios::trunc};
+        Require(bool(out),"unable to write indexed/direct output SPIR-V");
+        out.write(reinterpret_cast<const char*>(words.data()),
+                  static_cast<std::streamsize>(words.size()*sizeof(u32)));
+        Require(bool(out),"incomplete indexed/direct output SPIR-V module");
+    }
+    std::puts("INDEXED_DIRECT_OUTPUT_SPIRV_PASS ns1_ns2=1 header_g0=1 direct_g2=1 inherited_g3_excluded=1 dispatch_exact=1");
 }
 
 // P2.4/G03: exercise actual non-generic tessellation patch inputs/outputs.
@@ -4959,6 +5048,7 @@ int main(int argc,char** argv) {
     VerifyFinalStorageBudget();
     VerifyFinalSampledBudget(argv[1]);
     VerifyRealTransformFeedbackSpirv(argv[1]);
+    VerifyIndexedStoreDirectOutputs(argv[1]);
     VerifyRealTessPatchSpirv(argv[1]);
     std::array<u8,0x50> header{};
     constexpr u32 pred=7U<<12,exit_true=7U<<23;

@@ -143,9 +143,9 @@ bool dump_ir{};
 // a second pass. Its pre-pass IR is dumped locally only on exception.
 #define TEXTURE_PASS_SYMBOL "_ZN6Shader12Optimization11TexturePassERNS_11EnvironmentERNS_2IR7ProgramERKNS_17HostTranslateInfoE"
 extern "C" void RealTexturePass(Shader::Environment&,Shader::IR::Program&,
-    const Shader::HostTranslateInfo&) asm("__real__" TEXTURE_PASS_SYMBOL);
+    const Shader::HostTranslateInfo&) asm("__real_" TEXTURE_PASS_SYMBOL);
 extern "C" void WrapTexturePass(Shader::Environment&,Shader::IR::Program&,
-    const Shader::HostTranslateInfo&) asm("__wrap__" TEXTURE_PASS_SYMBOL);
+    const Shader::HostTranslateInfo&) asm("__wrap_" TEXTURE_PASS_SYMBOL);
 void WrapTexturePass(Shader::Environment& env,Shader::IR::Program& program,
                      const Shader::HostTranslateInfo& host) {
     std::string before;

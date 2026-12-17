@@ -23,6 +23,8 @@ struct State {
     std::map<int, std::vector<std::array<std::int16_t, 512>>> audio;
     bool guest_input = false;
     std::chrono::steady_clock::time_point guest_start;
+    // Host-only, set by the graphical witness after actual guest compositions.
+    std::chrono::steady_clock::time_point host_pad_frame_ready{};
     bool host_pad_stimulus_complete = false;
     std::chrono::steady_clock::time_point host_pad_stimulus_completed_at{};
 };
@@ -30,6 +32,7 @@ extern State state;
 void BeginGuestCycle();
 void CheckGuestCycle();
 // Completed bounded host PadRead stimuli; guest consumption remains unverified.
+void HostPadFrameReady();
 bool HostPadStimulusCompleted();
 std::array<std::int16_t, 960> HighRendererReference();
 bool RendererPcmMatches(std::span<const std::int16_t> pcm, bool high = false);

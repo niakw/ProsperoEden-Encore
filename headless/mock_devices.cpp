@@ -51,8 +51,16 @@ void BeginGuestCycle() {
     state.audio_opens = state.audio_closes = state.audio_drains = 0;
     state.guest_input = true;
     state.guest_start = std::chrono::steady_clock::now();
+    state.host_pad_frame_ready = {};
     state.host_pad_stimulus_complete = false;
     state.host_pad_stimulus_completed_at = {};
+}
+void HostPadFrameReady() {
+    std::scoped_lock lock(state.mutex);
+    if (state.host_pad_frame_ready == std::chrono::steady_clock::time_point{}) {
+        state.host_pad_frame_ready = std::chrono::steady_clock::now();
+        std::fputs("EDEN_HOST_PAD_STIMULUS stage=composite_ready\n", stderr);
+    }
 }
 bool HostPadStimulusCompleted() {
     std::scoped_lock lock(state.mutex);
@@ -184,24 +192,34 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
     if ((input_probe_mode == "confirm" || input_probe_mode == "confirm-late" ||
          four_step) && capacity > 0) {
         static const auto first_read = std::chrono::steady_clock::now();
-        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - first_read).count();
         auto sample = ps5::pad::neutral_data();
         sample.connected = 1;
         unsigned step = 0;
-        // A bounded post-title observation can request the same normal Pad
-        // path later without altering the proven earlier HID edge witness.
-        // This is a Linux-only fixture, not a title-specific PS5 input mode.
-        const auto begin = input_probe_mode == "confirm-late" ? 26000LL : 14000LL;
+        // The real NS2 witnesses can stop submitting before 26 s. Anchor
+        // their existing gameplay-late plan to four compositor callbacks,
+        // rather than spending the entire useful input window in neutral.
+        // Keep all other fixture schedules and the post-input image oracle.
+        const bool frame_relative = gameplay_probe && input_probe_mode == "confirm-late";
+        if (frame_relative &&
+            state.host_pad_frame_ready == std::chrono::steady_clock::time_point{}) {
+            data[0] = sample;
+            return 1;
+        }
+        const auto origin = frame_relative ? state.host_pad_frame_ready : first_read;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - origin).count();
+        const auto begin = frame_relative ? 100LL :
+                           input_probe_mode == "confirm-late" ? 26000LL : 14000LL;
+        const auto gap = frame_relative ? 500LL : 2000LL;
         if (gameplay_probe && elapsed >= begin && elapsed < begin + 250) {
             sample.buttons = ps5::pad::kButtonCross;
             step = 1;
-        } else if (gameplay_probe && elapsed >= begin + 2000 &&
-                   elapsed < begin + 2250) {
+        } else if (gameplay_probe && elapsed >= begin + gap &&
+                   elapsed < begin + gap + 250) {
             sample.buttons = ps5::pad::kButtonUp;
             step = 2;
-        } else if (gameplay_probe && elapsed >= begin + 4000 &&
-                   elapsed < begin + 4250) {
+        } else if (gameplay_probe && elapsed >= begin + 2 * gap &&
+                   elapsed < begin + 2 * gap + 250) {
             sample.buttons = ps5::pad::kButtonRight;
             step = 3;
         } else if (!gameplay_probe && elapsed >= begin && elapsed < begin + 250) {

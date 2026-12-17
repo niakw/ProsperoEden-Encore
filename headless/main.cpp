@@ -2644,6 +2644,14 @@ int main(int argc, char** argv) {
                         if (composited) {
                             if (++completion->composed_frames == 1)
                                 completion->first_composite = now;
+#ifndef PS5_NATIVE
+                            // Release the bounded NS2 input plan while the
+                            // guest is still producing images. A composition
+                            // is only a timing anchor, never gameplay proof.
+                            if (ns2_guest && capture_after_host_pad &&
+                                completion->composed_frames == 4)
+                                Eden::Mock::HostPadFrameReady();
+#endif
                         }
                         if (sustained_host_capture && !composited) return;
                         if (capture_after_host_pad) {

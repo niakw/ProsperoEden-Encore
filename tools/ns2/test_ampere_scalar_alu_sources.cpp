@@ -108,6 +108,41 @@ int main() {
     Require(((gpr_word>>20)&255)==22, "native register source unchanged");
     Require(Bridge(register_form).Ready(), "normal FRND remains accepted in the full bridge");
 
+    // Exact fragment instruction rejected in real Ring Racers attempt 3.
+    const Instruction ring_i2f{{0x00037b06U,0x00800100U,0x00201400U,0x000e4200U}};
+    const auto ring_out=Bridge(ring_i2f);
+    Require(Reviewed(ring_i2f) && ring_out.Ready(), "Ring Racers I2F.S32 CBUF lowers");
+    Require(ring_out.maxwell_instructions[ring_out.source_instruction_offsets[0]] ==
+            (0x4cb8000000000000ULL | (7ULL<<16) | (2ULL<<34) | (1ULL<<20) | 0x2a03ULL),
+            "Ring Racers retains c[2][4], signed F32 destination R3");
+    for (const u32 round : {0U,1U,2U,3U}) {
+        for (const u32 sign : {0U,1U}) {
+            for (const auto& [bank,offset] : std::array<std::pair<u32,u32>,4>{{
+                 {0,0},{7,508},{17,65532},{31,252}}}) {
+                const Instruction inst{{0x00032b06U,(bank<<22)|(offset<<6),
+                    0x00201000U|(sign<<10)|(round<<14),0x000e4200U}};
+                const auto out=Bridge(inst);
+                Require(out.Ready(),out.reason.data());
+                const u64 word=out.maxwell_instructions[out.source_instruction_offsets[0]];
+                const u32 expected_bank=bank>=24?17:bank;
+                const u32 expected_offset=offset+(bank>=24?(bank-24)*256:0);
+                Require((word>>51)==0x997U && (word&255)==3 &&
+                        ((word>>16)&15)==2 && ((word>>8)&3)==2 && ((word>>10)&3)==2 &&
+                        ((word>>13)&1)==sign && ((word>>39)&3)==round &&
+                        ((word>>34)&31)==expected_bank && ((word>>20)&0x3fff)==expected_offset/4,
+                        "I2F32 CBUF preserves sign, rounding, predicate, root remap");
+            }
+        }
+    }
+    for (const u32 bits : {0x00800040U,18U<<22,(31U<<22)|(256U<<6),0x00800100U|(1U<<28),0x00800101U}) {
+        auto inst=ring_i2f;
+        inst.words[1]=bits;
+        Require(!Bridge(inst).Ready(),"I2F32 rejects unaligned, out-of-range or modified CBUF");
+    }
+    auto invalid_ring=ring_i2f;
+    invalid_ring.words[2]=0x00301400U;
+    Require(!Bridge(invalid_ring).Ready(),"I2F32 refuses wide integer mode on narrow opcode");
+
     // nxnative 622f58fe: movie upscaler uses I2F.F32.U64.RP c[1][0].
     // Exercise the real reviewed bridge, all four rounding modes, both signs,
     // and exact source encoding. Numerical IR/SPIR-V execution is separate.

@@ -2694,7 +2694,7 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                 "void DmaPusher::RefreshQueuedNativeSnapshots() {",
                 "NativeGpfifoFetchMapped(",
                 "native_submission_lease->load(std::memory_order_acquire)",
-                "native_snapshot_epoch.fetch_add(1, std::memory_order_release);",
+                "const u64 epoch = NativeSnapshotEpoch();",
                 "ProcessCommands(submitted.subspan(command_resume_offset));",
                 "ProcessCommands(std::span<const CommandHeader>{",
                 "native_snapshot_restart = false;",

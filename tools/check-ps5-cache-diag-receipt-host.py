@@ -33,6 +33,10 @@ reviewed_sources = {
     REVIEWED_CACHE_VERSION_21_BLOB,
     REVIEWED_FRAGMENT_SHUFFLE_FALLBACK_BLOB,
     REVIEWED_FRAGMENT_SHUFFLE_WITNESS_BLOB,
+    # The current active owner remains byte-reversible to its previous
+    # verified source even after the compiler-driven cache v22 transition.
+    "61bf9cac0979b183a6a73cf4dc0327005008a66a",
+    "8a335d070713e20d78b7c005527749f49f957f68",
 }
 if was_diagnostic:
     assert raw_blob in reviewed_sources
@@ -53,6 +57,13 @@ rejects(source + "\n// unrelated native source drift\n")
 rejects(source.replace("PipelineCache", "PipelineCacheX", 1))
 rejects(source + "\n// ENCORE_PS5_CACHE_DIAG_BEGIN\n")
 rejects(source + "\n// ENCORE_PS5_CACHE_DIAG_END\n")
+if raw_blob == "8a335d070713e20d78b7c005527749f49f957f68":
+    assert source.count("constexpr u32 CACHE_VERSION = 22;") == 1
+    prior = source.replace("constexpr u32 CACHE_VERSION = 22;",
+                           "constexpr u32 CACHE_VERSION = 21;", 1)
+    assert git_blob(prior) == "61bf9cac0979b183a6a73cf4dc0327005008a66a"
+    rejects(source.replace("constexpr u32 CACHE_VERSION = 22;",
+                           "constexpr u32 CACHE_VERSION = 23;", 1))
 if raw_blob == REVIEWED_FRAGMENT_SHUFFLE_WITNESS_BLOB:
     assert source.count("EDEN_FRAGMENT_SHUFFLE_FALLBACK count=%u hash=0x%016llx") == 1
     assert source.count("fragment_shuffle_witness") == 2

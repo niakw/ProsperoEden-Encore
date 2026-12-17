@@ -50,7 +50,7 @@ class RecordedEnvironment final : public Shader::Environment {
     u32 local{},bound{},low{},high{},viewport{},shared{};
     std::array<u32,3> workgroup{};
 public:
-    // Wire layout: GenericEnvironment::Serialize, cache version 21.
+    // Wire layout: GenericEnvironment::Serialize, native cache versions 21 and 22.
     // Marker is from shader_environment.cpp. A capture predating the
     // null-TIC ABI is rejected rather than silently interpreted.
     explicit RecordedEnvironment(Reader& r) {
@@ -182,7 +182,12 @@ int main(int argc,char** argv) {
             std::ifstream in(path,std::ios::binary);
             if(!in.read(r.bytes.data(),r.bytes.size())) throw std::runtime_error("capture read failed");
             const auto magic=r.get<std::array<char,8>>();
-            if(magic!=std::array<char,8>{'y','u','z','u','c','a','c','h'}||r.get<u32>()!=21)
+            const u32 version = r.get<u32>();
+            // v22 invalidates stale compiled texture specializations; the
+            // serialized environment layout is unchanged from v21. The
+            // standalone replay tool may still read archived v21 captures.
+            if(magic!=std::array<char,8>{'y','u','z','u','c','a','c','h'}||
+               (version!=21&&version!=22))
                 throw std::runtime_error("unsupported cache header/version");
             const auto count=r.get<u32>();
             if(count==0||count>6)throw std::runtime_error("invalid environment count");

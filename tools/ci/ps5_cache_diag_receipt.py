@@ -366,6 +366,16 @@ def normalize_for_historical_proof(source: str) -> tuple[str, bool]:
     The normalized output is only used by source-integrity comparison.
     It must NOT replace the compiled production vendor file.
     """
+    # FC27 native SPIR-V / null-TIC changes invalidate cached texture
+    # types and prebuilt Vulkan driver pipelines. Reverse only the one
+    # authenticated v22 header line for immutable historical R23 receipts.
+    # An unrelated edit is rejected by the exact Git blob before normalization.
+    if git_blob(source) == "8a335d070713e20d78b7c005527749f49f957f68":
+        assert source.count("constexpr u32 CACHE_VERSION = 22;") == 1
+        source = source.replace("constexpr u32 CACHE_VERSION = 22;",
+                                "constexpr u32 CACHE_VERSION = 21;", 1)
+        assert git_blob(source) == "61bf9cac0979b183a6a73cf4dc0327005008a66a", (
+            "Cache v22 exact predecessor drift", git_blob(source))
     if git_blob(source) == "4f6f13318f27436a04964bcb98e8fee3b720db7e":
         source = reverse_reviewed_source(source, [("        .max_per_stage_descriptor_samplers = device.GetMaxPerStageDescriptorSamplers(),\n        .max_per_stage_descriptor_storage_buffers = device.GetMaxPerStageDescriptorStorageBuffers(),", "        .max_per_stage_descriptor_samplers = device.GetMaxPerStageDescriptorSamplers(),")], "SSBO stage capacity")
         assert git_blob(source) == "24da5e7f7a11828c177fff959ea72f3dbe95dd6e"

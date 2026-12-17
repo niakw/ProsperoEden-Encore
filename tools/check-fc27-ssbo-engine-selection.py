@@ -114,6 +114,38 @@ active_ctx=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_
 pinned_ctx=V/"sources/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
 assert blob(active_mem)=="6e6994343df4a1e3930495f8fd575c4329bfa8c4"
 assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
+# Reconstruct the historical context exactly before checking its fixed blob.
+# Lichii #3471 adds an indexed-only dispatch selector, not any SSBO change.
+# This reversible delta is an additional strict admission check on the current
+# source and preserves the original historical blob and its expected hash.
+current_ctx = active_ctx.read_bytes()
+indexed_start = current_ctx.index(b"const auto make_store{")
+indexed_end = current_ctx.index(b"    if (info.loads_indexed_attributes) {", indexed_start)
+new_store = current_ctx[indexed_start:indexed_end]
+indexed_guard = (
+    b"        // Direct outputs remain declared, but an indexed write may only\n"
+    b"        // target attributes listed by the actual guest output map.\n"
+    b"        const bool indexed_position{\n"
+    b"            info.indexed_stores.AnyComponent(IR::Attribute::PositionX) &&\n"
+    b"            info.stores.AnyComponent(IR::Attribute::PositionX)};\n"
+    b"        const auto indexed_generic = [&](size_t index) {\n"
+    b"            return info.indexed_stores.Generic(index) && info.stores.Generic(index);\n"
+    b"        };\n"
+    b"        const bool indexed_clip_distances{\n"
+    b"            info.indexed_stores.ClipDistances() && info.stores.ClipDistances()};\n"
+)
+assert new_store.count(indexed_guard) == 1, "indexed-store guard changed"
+old_store = new_store.replace(indexed_guard, b"", 1)
+for new, old, expected_count in (
+    (b"if (indexed_position)", b"if (info.stores.AnyComponent(IR::Attribute::PositionX))", 2),
+    (b"if (!indexed_generic(index))", b"if (!info.stores.Generic(index))", 2),
+    (b"if (indexed_clip_distances)", b"if (info.stores.ClipDistances())", 2),
+):
+    assert old_store.count(new) == expected_count, (new, old_store.count(new))
+    old_store = old_store.replace(new, old)
+historical_ctx = current_ctx[:indexed_start] + old_store + current_ctx[indexed_end:]
+assert historical_ctx != current_ctx
+
 # Also reverse the exact reviewed native mesh CullPrimitive output delta
 # (54cd5a30). The FC27 historical blob is still the identical required hash.
 assert historical_blob(active_ctx, (
@@ -164,7 +196,7 @@ assert historical_blob(active_ctx, (
      b"      requires_coherent_global_memory{program.info.requires_coherent_global_memory},\n"
      b"      texture_rescaling_index{bindings.texture_scaling_index},",
      b"      stage{program.stage}, texture_rescaling_index{bindings.texture_scaling_index},"),
-))=="f79a26724b750363917ea447f3c0e2748f9c96bd"
+), source=historical_ctx)=="f79a26724b750363917ea447f3c0e2748f9c96bd"
 assert blob(pinned_ctx)=="ef1f3f2ee83d3d44a571c03f19399dbe0697dd7e"
 
 for needle in (

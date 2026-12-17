@@ -321,6 +321,7 @@ handle_fixture = r"""
 #include <cassert>
 #include <cstdint>
 #include <type_traits>
+#include "video_core/native_graphics_cbuf_bounds.h"
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using GPUVAddr = std::uint64_t;
@@ -364,7 +365,15 @@ struct Memory {
 };
 static u32 TexturePair(u32 raw, bool) { return raw; }
 int main() {
-    const std::array<Buffer, 2> cbufs{{{0,true},{64,true}}};
+    std::array<Buffer, 18> cbufs{{{0,true},{64,true}}};
+    cbufs[17].enabled=false;
+    [[maybe_unused]] struct RootTables {
+        std::array<std::array<u32,64>,8> tables{};
+        bool loaded{true};
+    } root_tables;
+    root_tables.tables[7][61]=0x1234;
+    root_tables.tables[7][62]=0x5678;
+    root_tables.tables[7][63]=0x42;
     [[maybe_unused]] const struct { u32 const_buffer_enable_mask; } qmd{3};
     [[maybe_unused]] const u32 attribute_handle = 42;
     const bool via_header_index = false;
@@ -455,6 +464,7 @@ int main() {
     };
     verify_storage(Shader::ImageDescriptor{});
     verify_storage(Shader::ImageBufferDescriptor{});
+    __ROOT_VERIFY__
     constexpr std::array<u32, 8> values{0,1,7,0x12345003U,0x80000000U,
                                           0xffff0000U,0xffffffffU,0xabcdefffU};
     constexpr std::array<u32, 8> masks{0,1,0x55555555U,0xaaaaaaaaU,
@@ -489,15 +499,48 @@ with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
         start = source.index("const auto read_handle{[&](const auto& desc, u32 index)")
         end = source.index("}};", start) + len("}};")
         handle = source[start:end]
+        root_verify = ""
+        if owner.parent == owner_dir and owner.name.startswith("vk_graphics_pipeline"):
+            word_start = source.index("const auto read_cbuf_word =")
+            word_end = source.index("};",word_start)+2
+            assert word_end < start
+            handle = source[word_start:word_end]+"\n"+handle
+            root_verify = r"""
+    const auto verify_root = [&](auto desc) {
+        desc.cbuf_index=17;
+        desc.cbuf_offset=2036;
+        desc.size_shift=2;
+        desc.count=2;
+        assert(read_handle(desc,0)==0x1234);
+        assert(read_handle(desc,1)==0x5678);
+        desc.has_secondary=true;
+        desc.secondary_cbuf_index=17;
+        desc.secondary_cbuf_offset=2044;
+        desc.secondary_shift_left=16;
+        assert(read_handle(desc,0)==0x421234);
+        assert(read_handle(desc,1)==0x425678);
+        desc.primary_mask=0xff;
+        desc.literal_bits=0x80000000;
+        assert(read_handle(desc,1)==0x80420078);
+        root_tables.tables[7][62]=0xabcd;
+        assert(read_handle(desc,1)==0x804200cd);
+        root_tables.tables[7][62]=0x5678;
+    };
+    verify_root(Shader::TextureDescriptor{});
+    verify_root(Shader::TextureBufferDescriptor{});
+    verify_root(Shader::ImageDescriptor{});
+    verify_root(Shader::ImageBufferDescriptor{});
+"""
         binding = "auto* gpu_memory = &memory;" if pointer else "auto& gpu_memory = memory;"
         fixture = handle_fixture.replace("__HANDLE_SENTINELS__", sentinels).replace(
             "__SECONDARY_OFFSET_HELPER__", helper).replace(
-            "__MEMORY_BINDING__", binding).replace("__READ_HANDLE__", handle)
+            "__MEMORY_BINDING__", binding).replace("__READ_HANDLE__", handle).replace(
+            "__ROOT_VERIFY__", root_verify)
         cpp = Path(temp) / (owner.stem + ".cpp")
         exe = Path(temp) / owner.stem
         cpp.write_text(fixture)
         subprocess.run([compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=undefined", "-fno-sanitize-recover=all",
-                        str(cpp), "-o", str(exe)], check=True, timeout=45)
+                        "-I",str(owner_dir.parent.parent),str(cpp), "-o", str(exe)], check=True, timeout=45)
         subprocess.run([str(exe)], check=True, timeout=20)
         print(f"FIXED_SECONDARY_SAMPLER_PASS owner={owner.name} descriptors=4 affine=1 shared_index=1 immediate=1 literal_bits=1 right_shift=1 storage_pair=1", flush=True)

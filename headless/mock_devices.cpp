@@ -185,7 +185,11 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
         return value ? std::string_view{value} : std::string_view{};
     }();
     const bool menu_gameplay = input_probe_mode == "confirm" && gameplay_mode == "menu";
-    const bool gameplay_probe = menu_gameplay ||
+    // A public menu-driven game may have four successive selection screens.
+    // Keep Quake's existing A/A/A/Up and all other profiles untouched.
+    const bool menu_four = input_probe_mode == "confirm" && gameplay_mode == "menu-four";
+    const bool menu_sequence = menu_gameplay || menu_four;
+    const bool gameplay_probe = menu_sequence ||
         ((input_probe_mode == "confirm" || input_probe_mode == "confirm-late") &&
          gameplay_mode == "1");
     const bool fire_step = input_probe_mode == "confirm-four-move-fire";
@@ -215,15 +219,16 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
         const auto gap = frame_relative ? 500LL : 2000LL;
         // Menu-driven games may require Solo -> New Game -> confirmation.
         // Leave the original A/Up/Right and NS2 timing unchanged.
-        if (menu_gameplay) {
-            for (unsigned i = 0; i < 3; ++i) {
+        if (menu_sequence) {
+            for (unsigned i = 0; i < (menu_four ? 4U : 3U); ++i) {
                 if (elapsed >= begin + i * gap && elapsed < begin + i * gap + 250) {
                     sample.buttons = ps5::pad::kButtonCross;
                     step = i + 1;
                     break;
                 }
             }
-            if (elapsed >= begin + 3 * gap && elapsed < begin + 3 * gap + 1200) {
+            if (menu_gameplay &&
+                elapsed >= begin + 3 * gap && elapsed < begin + 3 * gap + 1200) {
                 sample.buttons = ps5::pad::kButtonUp;
                 step = 4;
             }
@@ -277,16 +282,17 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
             reported_steps |= 1U << step;
             std::fprintf(stderr,
                          "EDEN_HOST_PAD_STIMULUS stage=mock_read step=%u button=%s\n",
-                         step, menu_gameplay ? (step == 4 ? "up" : "a") : gameplay_probe
+                         step, menu_four ? "a" :
+                               menu_gameplay ? (step == 4 ? "up" : "a") : gameplay_probe
                                    ? step == 1 ? "a" : step == 2 ? "up" : "right"
                                    : step == 1 ? "plus" : step == 5 ? "up" :
                                      step == 6 ? "zr" : "a");
         }
         data[0] = sample;
         const unsigned terminal = fire_step ? 6u : move_step ? 5u :
-                                  (four_step || menu_gameplay) ? 4u : 3u;
+                                  (four_step || menu_sequence) ? 4u : 3u;
         const unsigned required = fire_step ? 0x7eU : move_step ? 0x3eU :
-                                  (four_step || menu_gameplay) ? 0x1eU : 0x0eU;
+                                  (four_step || menu_sequence) ? 0x1eU : 0x0eU;
         if (step == terminal && (reported_steps & required) == required &&
             !state.host_pad_stimulus_complete) {
             state.host_pad_stimulus_complete = true;

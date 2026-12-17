@@ -56,7 +56,7 @@ for source_body in (native_bodies["gpu_gl_host.cpp"],
     assert source_body.index("InvalidateGPUCache();") < source_body.index("->FlushRegion(")
 wait_body = vulkan.split("    void WaitForSyncOperation(const u64 fence) {", 1)[1].split(
     "\n    void WaitForIdle()", 1)[0]
-for needle in ("shutting_down.load(std::memory_order_relaxed)",
+for needle in ("!sync_requests_stopped",
                "::Eden::PeekGpuFailure()",
                "sync_request_cv.wait_for(lck, std::chrono::milliseconds(100))"):
     assert needle in wait_body, needle
@@ -220,6 +220,7 @@ struct FakeGpu {
     std::atomic<u64> current_sync_fence{};
     std::atomic<u64> last_sync_fence{};
     std::condition_variable sync_request_cv;
+    std::atomic_bool shutting_down{};
 @@TICK@@
 };
 int main() {
@@ -323,6 +324,7 @@ struct FakeGpu {
     std::atomic<u64> current_sync_fence{};
     std::atomic<u64> last_sync_fence{};
     std::condition_variable sync_request_cv;
+    std::atomic_bool shutting_down{};
 @@REQUEST@@
 @@TICK@@
 };
@@ -440,3 +442,81 @@ with tempfile.TemporaryDirectory(prefix="encore-applet-capture-") as tmp:
                        check=True, timeout=45)
         subprocess.run([str(binary)], check=True, timeout=45)
 print("NATIVE_GPU_APPLET_CAPTURE_LIFETIME_PASS success=1 cancellation=1 failure=1")
+
+
+# Same real Vulkan owner used by the Linux graphical games, not the GL
+# fixture alone. Cancellation must join before releasing callback waiters.
+shutdown_start = "    void NotifyShutdown() {"
+shutdown_end = "    /// Obtain the CPU Context"
+shutdown = shutdown_start + vulkan.split(shutdown_start,1)[1].split(shutdown_end,1)[0]
+wait_start = "    void WaitForSyncOperation(const u64 fence) {"
+wait = wait_start + wait_body
+current_start = "    [[nodiscard]] u64 CurrentSyncRequestFence() const {"
+current = current_start + vulkan.split(current_start,1)[1].split(wait_start,1)[0]
+shutdown_fixture = r"""
+#include "gpu_failure.h"
+#include <atomic>
+#include <cassert>
+#include <condition_variable>
+#include <chrono>
+#include <cstdint>
+#include <functional>
+#include <list>
+#include <mutex>
+#include <semaphore>
+#include <thread>
+#include <utility>
+using u64=std::uint64_t;
+struct Worker {
+    std::thread thread;
+    std::atomic_bool stopping{};
+    void Stop() {
+        stopping.store(true,std::memory_order_release);
+        if(thread.joinable()) thread.join();
+    }
+};
+struct GPU {
+    std::mutex sync_request_mutex,sync_mutex;
+    std::condition_variable sync_request_cv,sync_cv;
+    std::list<std::function<void()>> sync_requests;
+    std::atomic<u64> current_sync_fence{},last_sync_fence{};
+    std::atomic_bool shutting_down{};
+    bool sync_requests_stopped{};
+    Worker gpu_thread;
+@@METHODS@@
+};
+int main(){
+    using namespace std::chrono_literals;
+    GPU g;
+    std::binary_semaphore active{0},finish{0};
+    std::atomic_bool returned=false;
+    int value=0;
+    auto first=g.RequestSyncOperation([&]{value=7;active.release();finish.acquire();});
+    auto second=g.RequestSyncOperation([&]{assert(false);});
+    g.gpu_thread.thread=std::thread([&]{g.TickWork();});
+    active.acquire();
+    std::thread waiter([&]{g.WaitForSyncOperation(second);assert(value==7);returned=true;});
+    std::thread stop([&]{g.NotifyShutdown();});
+    while(!g.gpu_thread.stopping.load(std::memory_order_acquire)) std::this_thread::yield();
+    auto rejected=g.RequestSyncOperation([&]{assert(false);});
+    assert(rejected>second);
+    std::this_thread::sleep_for(20ms);
+    assert(!returned);
+    finish.release();stop.join();waiter.join();
+    assert(returned && g.sync_requests.empty());
+    assert(g.CurrentSyncRequestFence()==first && g.last_sync_fence==second);
+    g.WaitForSyncOperation(rejected);
+    assert(g.CurrentSyncRequestFence()<rejected);
+    g.NotifyShutdown();
+}
+"""
+with tempfile.TemporaryDirectory(prefix="encore-vulkan-shutdown-") as tmp:
+    source=Path(tmp)/"shutdown.cpp"
+    source.write_text(shutdown_fixture.replace("@@METHODS@@",request_source+current+wait+tick+shutdown))
+    for opt in ("0","2"):
+        binary=Path(tmp)/("shutdown_O"+opt)
+        subprocess.run([clang,"-std=c++20","-O"+opt,"-g","-Wall","-Wextra","-Werror",
+                        "-pthread","-fsanitize=address,undefined","-fno-sanitize-recover=all",
+                        "-I",str(root/"headless"),str(source),"-o",str(binary)],check=True,timeout=45)
+        subprocess.run([str(binary)],check=True,timeout=15)
+print("VULKAN_SHUTDOWN_CANCEL_PASS active_callback_joined abandoned_fence_not_advanced")

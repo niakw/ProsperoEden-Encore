@@ -303,10 +303,10 @@ int main() {
     producer.CancelPendingDequeuesForShutdown();
     assert(core.dequeue_epoch.load(std::memory_order_relaxed) == before_stop_epoch + 1);
     assert(guest_dequeue_blocked.load(std::memory_order_acquire) == 0);
-    std::puts("F05_NATIVE_VI_STOP_DEQUEUE_PASS waiters=8 no_early_buffer_release=1");
     std::puts("F05_NATIVE_DEQUEUE_CONDITION_INFLIGHT_PASS waiters=8 "
               "active_gauge_correct=1 restored=1 disabled_quiet=1 "
               "scope=source_extracted_native_condvar");
+    std::puts("F05_NATIVE_VI_STOP_DEQUEUE_PASS waiters=8 no_early_buffer_release=1");
 }
 """.replace("__SCOPE__", scope).replace(
     "__CORE_METHODS__", core_methods).replace("__BLOCK_PATH__", block_path).replace(

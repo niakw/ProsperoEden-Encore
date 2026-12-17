@@ -354,6 +354,14 @@ def run() -> int:
                         r"^NATIVE_NVN_DEQUEUE_PROFILE_PASS (dev|release) (-O[02])$",
                         result.stdout, re.MULTILINE,
                     )
+                    # The original F05 epoch/profile modes must remain PASS.
+                    # Require the new exact server-stop cancellation receipt in
+                    # all four builds, not merely a successful compile.
+                    stop_wakes = re.findall(
+                        r"^F05_NATIVE_VI_STOP_DEQUEUE_PASS waiters=(\d+) "
+                        r"no_early_buffer_release=(\d+)$",
+                        result.stdout, re.MULTILINE,
+                    )
                     excludes = "F05_CONDITION_WAITER_HOST_ONLY_NOT_GUEST_IPC_OR_FC27_PROGRESS" in result.stdout
                     expected_modes = [
                         ("0", "-O0", "8", "1", "1", "1"),
@@ -366,7 +374,7 @@ def run() -> int:
                     ] or prior_probe != [
                         ("release","-O0"), ("release","-O2"),
                         ("dev","-O0"), ("dev","-O2"),
-                    ] or not excludes):
+                    ] or stop_wakes != [("8", "1")]*4 or not excludes):
                         ok, reason = False, "f05_native_dequeue_inflight_profile_witness_missing"
                     else:
                         fixture_metrics["F05_native_dequeue_inflight_host"] = {
@@ -375,6 +383,9 @@ def run() -> int:
                             "release_path_no_counter": True,
                             "profile_off_no_counter": True,
                             "scope_clears_on_release": True,
+                            "vi_stop_wakes": 8,
+                            "no_early_gpu_buffer_release": True,
+                            "vi_stop_profiles": 4,
                             "compile_modes": ["O0","O2"],
                             "scope": "source-extracted maintained BufferQueueCore condvar and "
                                      "selected producer blocking scope, mock host waiters; "

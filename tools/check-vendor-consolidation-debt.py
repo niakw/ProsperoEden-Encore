@@ -2525,6 +2525,16 @@ reader_maintained = active / "eden/src/video_core/shader_cache_reader.inc"
 # owner. Reverse only the three exact authenticated-graphics additions and
 # still require byte-for-byte parity with the generated historical source.
 shader_mesh = shader_maintained.read_text()
+# Reverse only the reviewed CBUF bounds guards before checking the exact snapshot owner.
+if "Graphics CBUF index out of bounds" in shader_mesh:
+    for newer, older in (
+        ("        const auto& buffers = maxwell3d->state.shader_stages[stage_index].const_buffers;\n        if (cbuf_index >= buffers.size()) {\n            throw Shader::LogicError(\"Graphics CBUF index out of bounds\");\n        }\n        const auto& cbuf = buffers[cbuf_index];", "        const auto& cbuf{maxwell3d->state.shader_stages[stage_index].const_buffers[cbuf_index]};"),
+        ("    if (cbuf_index >= qmd.const_buffer_config.size()) {\n        throw Shader::LogicError(\"Compute CBUF index out of bounds\");\n    }\n    ASSERT(((qmd.const_buffer_enable_mask.Value() >> cbuf_index) & 1) != 0);", "    ASSERT(((qmd.const_buffer_enable_mask.Value() >> cbuf_index) & 1) != 0);"),
+    ):
+        assert shader_mesh.count(newer) == 1
+        shader_mesh = shader_mesh.replace(newer, older, 1)
+    raw = shader_mesh.encode()
+    assert hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest() == "2ed48cbbcc9b1c5ee963c78410a6e5caeeafaab1"
 # The immutable worker snapshot successor changes this maintained owner again.
 # Seal the complete current blob and its worker-isolation witnesses. Older pins
 # continue through the detailed reversible historical proof below.

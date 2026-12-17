@@ -61,7 +61,8 @@ struct SyntheticSource final : Shader::Environment {
     Shader::TexturePixelFormat ReadTexturePixelFormat(u32) override { return texture_format; }
     bool IsTexturePixelFormatInteger(u32) override { return false; }
     u32 ReadViewportTransformState() override { return 0; }
-    u32 TextureBoundBuffer() const override { return 0; }
+    u32 texture_bound_buffer{};
+    u32 TextureBoundBuffer() const override { return texture_bound_buffer; }
     u32 local_size{};
     u32 local_high_size{};
     u32 LocalMemorySize() const override { return local_size; }
@@ -2651,6 +2652,55 @@ static void VerifyPairedStorageHandles() {
     std::puts("REAL_PAIRED_STORAGE_HANDLES_PASS NS1_NS2=1 families=2 fixed=1 mixed=1 dynamic=1 independent_rejected=1");
 }
 
+// Execute the bound instruction path as well as bindless reflection.
+static void VerifyBoundTextureBankBoundaries() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false,true}) {
+        for (u32 bank : {0U,17U,18U,31U,0xffffffffU}) {
+            ObjectPool<IR::Inst> pool{32};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage=Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment,native};
+            env.texture_type=TextureType::Color2D;
+            env.texture_bound_buffer=bank;
+            env.reject_cbuf_reads=bank>=Info::MAX_CBUFS;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images=64;
+            host.max_descriptor_set_sampled_images=64;
+            host.max_per_stage_descriptor_samplers=64;
+            host.max_descriptor_set_samplers=64;
+            host.max_per_stage_resources=64;
+            block.AppendNewInst(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+            const Value coords{&block.back()};
+            block.AppendNewInst(Opcode::BoundImageSampleImplicitLod,{Value{64U},coords,Value{},Value{}});
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(TextureType::Color2D);
+            block.back().SetFlags(flags);
+            if (bank>=Info::MAX_CBUFS) {
+                bool rejected{};
+                try { Optimization::TexturePass(env,program,host); }
+                catch (const std::exception& e) {
+                    rejected=std::string(e.what()).find("Invalid bound texture CBUF bank")!=std::string::npos;
+                }
+                Require(rejected && program.info.texture_descriptors.empty(),
+                        "invalid bound bank escaped before reflection");
+            } else {
+                Optimization::TexturePass(env,program,host);
+                Require(program.info.texture_descriptors.size()==1 &&
+                        program.info.texture_descriptors[0].cbuf_index==bank &&
+                        program.info.texture_descriptors[0].cbuf_offset==64U,
+                        "valid bound bank regressed");
+            }
+        }
+    }
+    std::puts("REAL_BOUND_TEXTURE_BANK_BOUNDARIES_PASS NS1_NS2=1");
+}
+
 // A rejected load must not reflect the CBUF word used to address it.
 static void VerifyHandleLoadBoundaries() {
     using namespace Shader;
@@ -4800,6 +4850,7 @@ int main(int argc,char** argv) {
     VerifyMultiplicativeTextureStride();
     VerifyPairedStorageHandles();
     VerifyHandleLoadBoundaries();
+    VerifyBoundTextureBankBoundaries();
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();
     VerifyWideCbufTextureHandleLanes();

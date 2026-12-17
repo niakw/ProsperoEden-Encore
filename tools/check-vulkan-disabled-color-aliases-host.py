@@ -85,6 +85,7 @@ struct Maxwell3D {
 #pragma once
 #include <array>
 #include <bit>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 using u8 = std::uint8_t;
@@ -93,7 +94,10 @@ using u64 = std::uint64_t;
 namespace VideoCommon {
 inline constexpr std::size_t NUM_RT=8;
 using ImageViewId = u32;
-struct Extent2D { u32 width{},height{}; };
+struct Extent2D {
+    constexpr auto operator<=>(const Extent2D&) const noexcept = default;
+    u32 width{}, height{};
+};
 }
 ''')
     cpp = r'''

@@ -71,6 +71,10 @@ program = f"#define ACTIVE_STORAGE_SLOTS {capacity}\n" + r"""
 #include <limits>
 #include <optional>
 #include "video_core/native_graphics_cbuf_bounds.h"
+// The production owner is namespace VideoCommon; the isolated C++ fixture
+// extracts its member body into a global test class without changing it.
+using VideoCommon::NativeRootTableAlias;
+using VideoCommon::NativeRootTableStorageWords;
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using GPUVAddr = std::uint64_t;

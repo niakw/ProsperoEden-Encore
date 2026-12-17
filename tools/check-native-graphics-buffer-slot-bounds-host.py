@@ -69,6 +69,8 @@ program = f"#define ACTIVE_STORAGE_SLOTS {capacity}\n" + r"""
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
+#include <optional>
+#include "video_core/native_graphics_cbuf_bounds.h"
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using GPUVAddr = std::uint64_t;
@@ -92,7 +94,11 @@ struct TextureBinding {
 struct ConstBuffer { GPUVAddr address{100}; u32 size{4096}; bool enabled{true}; };
 struct ShaderStage { std::array<ConstBuffer, 18> const_buffers{}; };
 struct StageState { std::array<ShaderStage, NUM_STAGES> shader_stages{}; };
-struct Maxwell { StageState state; };
+struct RootTables {
+    std::array<std::array<u32,64>,8> tables{};
+    bool loaded{};
+};
+struct Maxwell { StageState state; RootTables root_tables; };
 struct ComputeConfig { u32 size{4096}; GPUVAddr Address() const { return 100; } };
 struct LaunchDescription {
     u32 const_buffer_enable_mask{0xff};
@@ -136,12 +142,20 @@ template <class P> struct BufferCache {
     Runtime runtime{};
     unsigned storage_reads{};
     bool missing_storage{};
+    std::optional<u64> last_resolved_addr{};
+    std::optional<u64> last_resolved_size{};
     StorageBinding StorageBufferBinding(GPUVAddr address, u32 bank, bool writable,
-                                         bool has_size_word, bool nvn_sized=false) {
-        assert(has_size_word && !nvn_sized);
+                                        bool has_size_word, bool nvn_sized=false,
+                                        std::optional<u64> resolved_addr=std::nullopt,
+                                        std::optional<u64> resolved_size=std::nullopt) {
+        assert((!resolved_addr && has_size_word && !nvn_sized) ||
+               (resolved_addr && nvn_sized &&
+                (!has_size_word || resolved_size.has_value())));
         ++storage_reads;
+        last_resolved_addr = resolved_addr;
+        last_resolved_size = resolved_size;
         if (missing_storage) return NULL_BINDING;
-        return {1, address, bank, writable, 64};
+        return {1, resolved_addr.value_or(address), bank, writable, 64};
     }
     TextureBinding GetTextureBufferBinding(GPUVAddr, u32, PixelFormat) { return {1}; }
 """ + address_helper + "\n" + iterator + r"""
@@ -337,6 +351,56 @@ int main() {
     assert(state.enabled_storage_buffers[1] ==
            ((u64{1} << 3) | (u64{1} << 32) | (u64{1} << 63)));
     assert(state.written_storage_buffers[1] == state.enabled_storage_buffers[1]);
+    // Real selected graphics binding consumes register-owned NVN2 SSBO
+    // pointer and optional size, even if the descriptor's GMMU page is absent.
+    {
+        State roots_state{};
+        BufferCache<void> roots_cache{};
+        roots_cache.channel_state=&roots_state;
+        roots_cache.maxwell3d=&maxwell;
+        roots_cache.kepler_compute=&compute;
+        auto& table=maxwell.root_tables;
+        auto& bank=maxwell.state.shader_stages[0].const_buffers[17];
+        bank.enabled=false;
+        table.tables[7][60]=0x10020U;
+        table.tables[7][61]=0;
+        table.tables[7][62]=0x2000U;
+        table.tables[7][63]=0;
+        roots_cache.memory.mapped=false; // no GMMU descriptor read
+        const auto reads_before=roots_cache.storage_reads;
+        assert(!roots_cache.BindGraphicsStorageBuffer(0,4,17,2032,true));
+        assert(roots_cache.storage_reads==reads_before);
+        assert(roots_state.storage_buffers[0][4].buffer_id==0);
+        table.loaded=true;
+        assert(roots_cache.BindGraphicsStorageBuffer(0,4,17,2032,true));
+        assert(roots_cache.last_resolved_addr==0x10020U);
+        assert(roots_cache.last_resolved_size==0x2000U);
+        assert(roots_state.storage_buffers[0][4].address==0x10020U);
+        assert((roots_state.written_storage_buffers[0]&(u64{1}<<4))!=0);
+        table.tables[7][60]=0x10040U;
+        assert(roots_cache.BindGraphicsStorageBuffer(0,4,17,2032,true));
+        assert(roots_state.storage_buffers[0][4].address==0x10040U);
+        assert(!roots_cache.BindGraphicsStorageBuffer(0,4,17,2044,true));
+        assert(roots_state.storage_buffers[0][4].buffer_id==0);
+        assert((roots_state.written_storage_buffers[0]&(u64{1}<<4))==0);
+        assert(!roots_cache.BindGraphicsStorageBuffer(0,4,17,2033,true));
+        table.tables[7][62]=0x3000;
+        table.tables[7][63]=0;
+        assert(roots_cache.BindGraphicsStorageBuffer(0,4,17,2040,false));
+        assert(roots_cache.last_resolved_addr==0x3000);
+        assert(!roots_cache.last_resolved_size);
+        // A genuine bank-17 CBUF overrides the same root-table bytes.
+        bank.enabled=true;
+        roots_cache.memory.mapped=true;
+        assert(roots_cache.BindGraphicsStorageBuffer(0,4,17,16,false));
+        assert(roots_state.storage_buffers[0][4].address==116);
+        assert(!roots_cache.last_resolved_addr);
+        bank.enabled=false;
+        table.loaded=false;
+        assert(!roots_cache.BindGraphicsStorageBuffer(0,4,17,2032,true));
+        assert((roots_state.written_storage_buffers[0]&(u64{1}<<4))==0);
+        bank.enabled=true;
+    }
     // Compute constant-buffer enable mask and its table only cover 0..7.
     cache.BindComputeStorageBuffer(0, 7, 0, true);
     assert(state.enabled_compute_storage_buffers == 1U);
@@ -384,6 +448,7 @@ with tempfile.TemporaryDirectory(prefix="encore-gfx-bound-") as directory:
         binary = Path(directory) / ("bound" + opt)
         subprocess.run([compiler, "-std=c++20", opt, "-Wall", "-Wextra", "-Werror",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        "-I",str(root/"vendor/encore-active/eden/src"),
                         str(source), "-o", str(binary)], check=True, timeout=45)
         subprocess.run([str(binary)], check=True, timeout=20)
         print("NATIVE_GRAPHICS_SLOT_BOUNDS_PASS", opt)
@@ -393,6 +458,10 @@ with tempfile.TemporaryDirectory(prefix="encore-gfx-bound-") as directory:
 # descriptor prefix. Upstream's unchecked subtraction could wrap and bind an
 # unrelated host owner, especially across a remap inside the alignment.
 ssbo_owner = grab(current, "Binding BufferCache<P>::StorageBufferBinding(")
+assert "resolved_addr ? *resolved_addr" in ssbo_owner
+assert "resolved_addr ? resolved_size.value_or(0)" in ssbo_owner
+assert ssbo_owner.index("resolved_addr ? *resolved_addr") < ssbo_owner.index(
+    "IsWithinGPUAddressRange(gpu_addr)")
 assert "const u64 prefix_bytes = gpu_addr - aligned_gpu_addr;" in ssbo_owner
 assert "size > (std::numeric_limits<GPUVAddr>::max)() - gpu_addr" in ssbo_owner
 assert ssbo_owner.index("size > (std::numeric_limits<GPUVAddr>::max)() - gpu_addr") < ssbo_owner.index(
@@ -426,10 +495,11 @@ struct Binding {DAddr device_addr{};GPUVAddr gpu_addr{};u32 size{};BufferId buff
 constexpr Binding NULL_BINDING{};
 struct Memory {
     u64 gpu=0x10020,word=4096,layout=128_MiB;
+    u32 reads{};
     u64 address_space_size=1ull<<40;  // Matches the active GMMU default.
     bool IsWithinGPUAddressRange(GPUVAddr addr) const {return addr<address_space_size;}
     std::optional<DAddr> aligned=0x20000,actual=0x20020;
-    template<class T>T Read(u64 a){return static_cast<T>(a==0x1000?gpu:word);}
+    template<class T>T Read(u64 a){++reads;return static_cast<T>(a==0x1000?gpu:word);}
     u64 GetMemoryLayoutSize(u64){return layout;}
     std::optional<DAddr> GpuToCpuAddress(u64 a){
         return a==Common::AlignDown(gpu,256)?aligned:actual;
@@ -438,7 +508,9 @@ struct Memory {
 struct Runtime {u32 GetStorageBufferAlignment()const{return 256;}};
 template<class P>struct BufferCache {
     Memory* gpu_memory;Runtime runtime;
-    Binding StorageBufferBinding(GPUVAddr,u32,bool,bool,bool)const;
+    Binding StorageBufferBinding(GPUVAddr,u32,bool,bool,bool,
+                                 std::optional<u64>=std::nullopt,
+                                 std::optional<u64>=std::nullopt)const;
 };
 template<class P>
 """ + grab(current, "Binding BufferCache<P>::StorageBufferBinding(") + r"""
@@ -446,6 +518,21 @@ int main(){
     Memory m;BufferCache<void> b{&m,{}};
     auto get=[&](bool w){return b.StorageBufferBinding(0x1000,0,w,true,false);};
     assert(get(true).size==4128 && get(false).size==8192);
+    // Resolved root records must bypass *all* GMMU descriptor-word reads,
+    // but still pass the original target-VA/physical-range safety contract.
+    const u32 before_reads=m.reads;
+    const auto root=b.StorageBufferBinding(0,17,true,true,true,
+                                           std::optional<u64>{0x10020},
+                                           std::optional<u64>{4096});
+    assert(root.size==8_MiB+32 && m.reads==before_reads);
+    assert(b.StorageBufferBinding(0,17,true,true,true,
+                                  std::optional<u64>{0},
+                                  std::optional<u64>{4096}).size==0);
+    assert(m.reads==before_reads);
+    assert(b.StorageBufferBinding(0,17,false,true,true,
+                                  std::optional<u64>{0x10020},
+                                  std::optional<u64>{64_MiB}).size==64_MiB+4096);
+    assert(m.reads==before_reads);
     m.layout=1ull<<32; m.word=64_MiB;
     assert(get(true).size==64_MiB+32);assert(get(false).size==64_MiB+4096);
     m.word=0;assert(get(true).size==8_MiB+32);assert(get(false).size==8_MiB+4096);

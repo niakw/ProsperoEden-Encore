@@ -188,7 +188,8 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
     // A public menu-driven game may have four successive selection screens.
     // Keep Quake's existing A/A/A/Up and all other profiles untouched.
     const bool menu_four = input_probe_mode == "confirm" && gameplay_mode == "menu-four";
-    const bool menu_sequence = menu_gameplay || menu_four;
+    const bool menu_five = input_probe_mode == "confirm" && gameplay_mode == "menu-five";
+    const bool menu_sequence = menu_gameplay || menu_four || menu_five;
     const bool gameplay_probe = menu_sequence ||
         ((input_probe_mode == "confirm" || input_probe_mode == "confirm-late") &&
          gameplay_mode == "1");
@@ -220,7 +221,7 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
         // Menu-driven games may require Solo -> New Game -> confirmation.
         // Leave the original A/Up/Right and NS2 timing unchanged.
         if (menu_sequence) {
-            for (unsigned i = 0; i < (menu_four ? 4U : 3U); ++i) {
+            for (unsigned i = 0; i < (menu_five ? 5U : menu_four ? 4U : 3U); ++i) {
                 if (elapsed >= begin + i * gap && elapsed < begin + i * gap + 250) {
                     sample.buttons = ps5::pad::kButtonCross;
                     step = i + 1;
@@ -282,16 +283,16 @@ int scePadRead(int, ps5::pad::Data* data, int capacity) {
             reported_steps |= 1U << step;
             std::fprintf(stderr,
                          "EDEN_HOST_PAD_STIMULUS stage=mock_read step=%u button=%s\n",
-                         step, menu_four ? "a" :
+                         step, (menu_four || menu_five) ? "a" :
                                menu_gameplay ? (step == 4 ? "up" : "a") : gameplay_probe
                                    ? step == 1 ? "a" : step == 2 ? "up" : "right"
                                    : step == 1 ? "plus" : step == 5 ? "up" :
                                      step == 6 ? "zr" : "a");
         }
         data[0] = sample;
-        const unsigned terminal = fire_step ? 6u : move_step ? 5u :
+        const unsigned terminal = fire_step ? 6u : (move_step || menu_five) ? 5u :
                                   (four_step || menu_sequence) ? 4u : 3u;
-        const unsigned required = fire_step ? 0x7eU : move_step ? 0x3eU :
+        const unsigned required = fire_step ? 0x7eU : (move_step || menu_five) ? 0x3eU :
                                   (four_step || menu_sequence) ? 0x1eU : 0x0eU;
         if (step == terminal && (reported_steps & required) == required &&
             !state.host_pad_stimulus_complete) {

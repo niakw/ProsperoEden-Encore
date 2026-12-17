@@ -189,6 +189,24 @@ def main():
     binary = OUT / "ns2-real-spirv"
     run([cxx, "-pthread", "-Wl,--gc-sections", "-o", str(binary)] +
         [str(obj) for _, obj in jobs] + ["-latomic"])
+    # Build the private offline replay CLI from the same real compiler objects,
+    # not from a simplified IR witness. A static executable permits local
+    # reproduction without uploading proprietary guest captures to Actions.
+    replay = ROOT / "tools/ns1/replay_shader_capture.cpp"
+    replay_obj = OUT / "ns1-replay.o"
+    surface_obj = OUT / "ns1-surface.o"
+    run(flags + ["-c", str(replay), "-o", str(replay_obj)])
+    run(flags + ["-c", str(mesh_root / "video_core/surface.cpp"), "-o", str(surface_obj)])
+    replay_exe = OUT / "ns1-shader-replay"
+    texture_symbol = "_ZN6Shader12Optimization11TexturePassERNS_11EnvironmentERNS_2IR7ProgramERKNS_17HostTranslateInfoE"
+    run([cxx, "-static", "-pthread", "-Wl,--gc-sections", "-Wl,--wrap="+texture_symbol,
+         "-o", str(replay_exe), str(replay_obj), str(surface_obj)] +
+        [str(obj) for src,obj in jobs if src != fixture] + ["-latomic"])
+    # The binary must actually execute, including on an ordinary host.
+    usage = subprocess.run([str(replay_exe)], capture_output=True, text=True)
+    if usage.returncode != 2 or "usage: ns1-shader-replay" not in usage.stderr:
+        raise RuntimeError("offline shader replay CLI did not execute")
+    print("NS1_OFFLINE_REPLAY_TOOL_LINKED real_compiler=1 captures_uploaded=0", flush=True)
     print(run([str(binary), str(OUT / "synthetic")]).stdout, end="")
     # Real live native LDC 0xb82 reaches QMD3 CBUF banks 0 and 7; BRX
     # reaches the actual Maxwell CFG/IR/Sirit loop+conditional dispatch.

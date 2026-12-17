@@ -2357,6 +2357,9 @@ int main(int argc, char** argv) {
 #if !defined(PS5_NATIVE)
                     bool unverified_frame_has_rgb = false;
 #endif
+                    unsigned progress_samples = 0;
+                    unsigned progress_first_frame = 0;
+                    std::chrono::steady_clock::time_point progress_first_time{};
                     unsigned composed_frames = 0;
                     std::chrono::steady_clock::time_point first_composite{};
                     std::chrono::steady_clock::time_point next_capture{};
@@ -2616,27 +2619,33 @@ int main(int argc, char** argv) {
                     // witness retains its existing scheduling and threshold.
                     const auto* guest_process = system.ApplicationProcess();
                     const bool ns2_guest = guest_process && guest_process->IsSwitch2();
-                    const unsigned max_capture_attempts = ns2_guest ? 24U : 8U;
-                    // Linux-only: paired input comparison must capture AFTER
-                    // the last actual host PadRead stimulus, never on a timer.
-                    const bool capture_after_host_pad = [] {
+                    // Reuse the same compositor and screenshot owner for a bounded
+                    // progression witness. It is a host observation policy, not
+                    // a different renderer, emulator, or PS5 runtime option.
+                    const std::string_view host_capture_policy = [] {
 #ifdef PS5_NATIVE
-                        return false;
+                        return std::string_view{};
 #else
                         const char* setting = std::getenv("EDEN_HOST_CAPTURE_AFTER_PAD_STIMULUS");
-                        return setting && std::string_view{setting} == "confirm";
+                        return setting ? std::string_view{setting} : std::string_view{};
 #endif
                     }();
+                    const bool sustained_host_capture = host_capture_policy == "sustained";
+                    const unsigned max_capture_attempts = sustained_host_capture ? 36U :
+                        ns2_guest ? 24U : 8U;
+                    const bool capture_after_host_pad = sustained_host_capture ||
+                        host_capture_policy == "confirm";
                     auto* renderer = &system.GPU().Renderer();
                     auto request = [completion, host_pixels, host_layout, renderer,
                                     ns2_guest, max_capture_attempts,
-                                    capture_after_host_pad](bool composited) {
+                                    capture_after_host_pad, sustained_host_capture](bool composited) {
                         std::lock_guard lock(completion->mutex);
                         const auto now = std::chrono::steady_clock::now();
                         if (composited) {
                             if (++completion->composed_frames == 1)
                                 completion->first_composite = now;
                         }
+                        if (sustained_host_capture && !composited) return;
                         if (capture_after_host_pad) {
 #ifndef PS5_NATIVE
                             if (!Eden::Mock::HostPadStimulusCompleted()) return;
@@ -2668,7 +2677,7 @@ int main(int argc, char** argv) {
                         renderer->RequestScreenshot(host_pixels->data(),
                             [completion, host_pixels, host_layout, ns2_guest,
                              mature_ns2_frame, frame_count, composite_age,
-                             max_capture_attempts](bool invert_y) {
+                             max_capture_attempts, sustained_host_capture, now](bool invert_y) {
                                 // The renderer has completed its GPU copy.
                                 // Ignore alpha, matching the RGB PPM validator.
                                 // A one-pixel difference is NOT game output:
@@ -2784,11 +2793,10 @@ int main(int argc, char** argv) {
                                     (completion->capture_attempts == 1 ||
                                      (varied && (!completion->unverified_frame_has_rgb ||
                                                  mature_ns2_frame)));
-                                if (save_unverified) {
-                                    constexpr const char* partial = "host-frame.ppm.unverified.partial";
-                                    constexpr const char* output = "host-frame.ppm";
+                                const auto write_host_capture = [&](const char* output) {
+                                    const std::string partial = std::string(output) + ".partial";
                                     bool written = false;
-                                    if (std::FILE* frame = std::fopen(partial, "wb")) {
+                                    if (std::FILE* frame = std::fopen(partial.c_str(), "wb")) {
                                         written = std::fprintf(frame, "P6\n%u %u\n255\n",
                                                                host_layout.width, host_layout.height) > 0;
                                         std::vector<unsigned char> row(
@@ -2808,15 +2816,64 @@ int main(int argc, char** argv) {
                                         }
                                         written = std::fclose(frame) == 0 && written;
                                     }
-                                    if (written) written = std::rename(partial, output) == 0;
+                                    if (written) written = std::rename(partial.c_str(), output) == 0;
+                                    if (!written) std::remove(partial.c_str());
+                                    return written;
+                                };
+                                if (save_unverified) {
+                                    const bool written = write_host_capture("host-frame.ppm");
                                     if (written) completion->unverified_frame_has_rgb = varied;
-                                    if (!written) std::remove(partial);
                                     std::fprintf(stderr,
                                                  "EDEN_HOST_FRAME stage=unverified_frame_saved success=%u\n",
                                                  unsigned(written));
                                 }
+                                if (sustained_host_capture) {
+                                    // Three bounded, raw RGB readbacks from a single
+                                    // execution. Count only compositor callbacks AFTER
+                                    // the first completed post-pad capture request.
+                                    const unsigned samples = completion->progress_samples;
+                                    const auto age = samples == 0 ? 0LL :
+                                        static_cast<long long>(
+                                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                now - completion->progress_first_time).count());
+                                    const unsigned frames = samples == 0 ? 0U :
+                                        frame_count - completion->progress_first_frame;
+                                    const bool due = samples == 0 ||
+                                        (samples == 1 && age >= 5000 && frames >= 1) ||
+                                        (samples == 2 && age >= 10000 && frames >= 30);
+                                    if (varied && mature_ns2_frame && due && samples < 3) {
+                                        const std::string output =
+                                            "host-progress-" + std::to_string(samples + 1) + ".ppm";
+                                        if (!write_host_capture(output.c_str())) {
+                                            completion->failure = std::make_exception_ptr(
+                                                std::runtime_error("Linux progression capture write failed"));
+                                        } else {
+                                            if (samples == 0) {
+                                                completion->progress_first_frame = frame_count;
+                                                completion->progress_first_time = now;
+                                            }
+                                            ++completion->progress_samples;
+                                            std::fprintf(stderr,
+                                                "EDEN_HOST_FRAME stage=progress_sample index=%u frames=%u age_ms=%lld\n",
+                                                completion->progress_samples, frames, age);
+                                        }
+                                    }
+                                    completion->capture_in_flight = false;
+                                    if (completion->failure ||
+                                        (completion->progress_samples < 3 &&
+                                         completion->capture_attempts >= max_capture_attempts)) {
+                                        if (!completion->failure)
+                                            completion->failure = std::make_exception_ptr(
+                                                std::runtime_error("Linux post-input progression not established"));
+                                        completion->wake.notify_one();
+                                        return;
+                                    }
+                                    if (completion->progress_samples < 3) return;
+                                } else
 #endif
-                                completion->capture_in_flight = false;
+                                {
+                                    completion->capture_in_flight = false;
+                                }
                                 std::fprintf(stderr, "EDEN_HOST_FRAME stage=capture_callback varied=%u\n", static_cast<unsigned>(varied));
                                 if (mature_ns2_frame &&
                                     (varied || completion->capture_attempts >= max_capture_attempts)) {

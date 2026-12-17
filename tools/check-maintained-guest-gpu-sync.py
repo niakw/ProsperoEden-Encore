@@ -2751,6 +2751,39 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                 "ProcessCommands(headers);"
             )
             assert 'throw std::runtime_error("Native GPFIFO command unmapped at GPU fetch")' not in actual_owner
+        elif path == "engines/puller.cpp" and git_blob(actual_owner) == "17ba34e29be0db060ff7315e9eaae119cd181773":
+            # The shipping P0/P1 Puller has added native C797/C7C0,
+            # transactional TU104 MME/CBUF reads, and async semaphore
+            # retirement since the frozen G20 NS1/NS2 snapshot.
+            # Recognize ONLY its exact reviewed complete blob, with
+            # executable owner, native-channel and rollback protections.
+            # Keep all old G20 reverse transforms and DEV byte parity as-is.
+            for marker in (
+                "void Puller::ProcessBindMethod(DmaPusher& dma_pusher",
+                "void Puller::CallNative3D(DmaPusher& pusher, u32 method,",
+                "native_3d->ExecuteStagedWithEffects(",
+                "Tegra::NativeMmeCbufWriteOverlay staged_cbuf_writes;",
+                "staged_cbuf_writes.StageIfCbufData(",
+                "staged_cbuf_writes.Apply(source,",
+                "if (!Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance().IsNative(",
+                'FailNativeSubmission("Native Ampere 3D macro channel unavailable")',
+                'fail("native macro interrupted by ordinary GPU register write");',
+                "void Puller::CallNativeCompute(DmaPusher& pusher,",
+                "bool Puller::ResumeNativeAcquire(",
+                "void Puller::ProcessNativeSemaphoreExecute",
+                "void Puller::ProcessFenceActionMethod(DmaPusher& dma_pusher)",
+            ):
+                assert marker in actual_owner, marker
+            assert actual_owner.index("staged_cbuf_writes.StageIfCbufData(") < (
+                actual_owner.index("NativeMME::ProjectNative3DRegisterEffects(")
+            )
+            assert actual_owner.index("pusher.memory_manager.ReadBlock(source, data.data(), bytes);") < (
+                actual_owner.index("staged_cbuf_writes.Apply(source,")
+            )
+            assert actual_owner.index("native_3d->ExecuteStagedWithEffects(") < (
+                actual_owner.index("if (!outcome.success || bad_read)")
+            )
+            assert "void Puller::ProcessSemaphoreAcquire" in expected_owner
         else:
             assert actual_owner == expected_owner, path
 assert "foreach(unit dma_pusher engines/puller)" not in CMAKE

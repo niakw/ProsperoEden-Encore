@@ -184,3 +184,53 @@ with tempfile.TemporaryDirectory(prefix="encore-native-svc-timeout-") as td:
                   ("NATIVE_SVC_TIMEOUT_SATURATION_PASS" if is_fixed else
                    "PINNED_SVC_TIMEOUT_BOUNDARY_WITNESS_PASS"))
 print("NATIVE_HLE_SVC_TIMEOUT_HOST_ONLY_NO_CONSOLE_PROOF")
+
+
+# Exercise the exact bounded wait receipt used by both the SVC and frontend.
+# Names must survive the service's unregister, and completed waits must not
+# be attributed to an unrelated future wait or reused handle.
+with tempfile.TemporaryDirectory(prefix="encore-guest-wait-") as directory:
+    work = Path(directory)
+    source = work / "receipt.cpp"
+    source.write_text(r'''
+#include "core/hle/kernel/guest_wait_witness.h"
+#include <cassert>
+#include <string_view>
+struct Obj {
+    const char* GetTypeName() const { return "KReadableEvent"; }
+};
+int main() {
+    using namespace Eden::GuestWaitWitness;
+    Reset();
+    Obj a,b;
+    Obj* objs[]{&a,&b};
+    unsigned handles[]{0x81,0x82};
+    RegisterEvent(&a,"Vi2Notify");
+    Record(85,-1,2,objs,handles);
+    auto result=Snapshot(85);
+    assert(result.count==2 && result.timeout_ns==-1);
+    assert(result.targets[0].handle==0x81);
+    assert(std::string_view(result.targets[0].owner.text.data())=="Vi2Notify");
+    assert(std::string_view(result.targets[1].type.text.data())=="KReadableEvent");
+    assert(result.targets[1].owner.text[0]==0);
+    UnregisterEvent(&a);
+    assert(std::string_view(Snapshot(85).targets[0].owner.text.data())=="Vi2Notify");
+    Complete(85);
+    assert(Snapshot(85).count==0);
+    RegisterEvent(&a,"NativeVi2Vsync");
+    Record(85,123,1,objs,handles);
+    assert(std::string_view(Snapshot(85).targets[0].owner.text.data())=="NativeVi2Vsync");
+    Complete(85);
+    for(unsigned i=1;i<100;++i) {
+        Record(i,-1,1,objs,handles);
+        Complete(i);
+    }
+    assert(Snapshot(1).count==0);
+}
+''')
+    binary = work / "receipt"
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                    "-pthread", "-I", str(root / "vendor/encore-active/eden/src"),
+                    str(source), "-o", str(binary)], check=True, timeout=30)
+    subprocess.run([str(binary)], check=True, timeout=10)
+print("GUEST_WAIT_OBJECT_RECEIPT_PASS lifetime=copy complete=clear")

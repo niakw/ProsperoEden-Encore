@@ -141,6 +141,9 @@ extern "C" int sceNetInit();
 #include "core/hle/kernel/k_process.h"  // every build: the game's code address (jit_list.h)
 #if defined(PS5_NATIVE) || defined(EDEN_HOST_VULKAN)
 #include "core/hle/kernel/k_thread.h"
+#if defined(EDEN_HOST_VULKAN) && !defined(PS5_NATIVE)
+#include "core/hle/kernel/guest_wait_witness.h"
+#endif
 #endif
 #if defined(EDEN_HOST_VULKAN) && !defined(PS5_NATIVE)
 #include <array>
@@ -3465,6 +3468,24 @@ int main(int argc, char** argv) {
                                     static_cast<unsigned long long>(thread.pc),
                                     static_cast<unsigned long long>(thread.lr),
                                     static_cast<unsigned long long>(thread.sp));
+                            }
+                            // Capture names copied by the SVC while it owns
+                            // the handle references. The thread-state sample
+                            // and this receipt can race a completed wait; an
+                            // absent record is not an inferred target.
+                            for (std::size_t i = 0; i < count; ++i) {
+                                const auto& thread = snapshot[i];
+                                if (thread.reason != 3) continue;
+                                const auto wait = Eden::GuestWaitWitness::Snapshot(thread.id);
+                                for (unsigned j = 0; j < std::min<unsigned>(
+                                        wait.count, wait.targets.size()); ++j) {
+                                    const auto& target = wait.targets[j];
+                                    std::fprintf(stderr,
+                                        "EDEN_HOST_GUEST_WAIT_OBJECT tid=%llu handle=%#x type=%s owner=%s timeout_ns=%lld count=%u\n",
+                                        static_cast<unsigned long long>(thread.id), target.handle,
+                                        target.type.text.data(), target.owner.text.data(),
+                                        static_cast<long long>(wait.timeout_ns), wait.count);
+                                }
                             }
                             // The saved SVC PC is shared by every sleeping
                             // libounce thread. To identify the guest caller

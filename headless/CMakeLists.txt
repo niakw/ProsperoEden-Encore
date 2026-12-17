@@ -5647,6 +5647,10 @@ if(EDEN_HOST_VULKAN AND NOT PS5_NATIVE)
         set_property(SOURCE "${unit}" TARGET_DIRECTORY ${target}
             APPEND PROPERTY COMPILE_DEFINITIONS EDEN_HOST_FRAME_TRACE=1)
     endfunction()
+    # The canonical host copies the complete active source tree. Enable the
+    # two existing wait/event owners, not a second kernel or native profile.
+    eden_host_frame_trace_owner(core "hle/kernel/svc/svc_synchronization[.]cpp")
+    eden_host_frame_trace_owner(core "hle/service/kernel_helpers[.]cpp")
     eden_host_frame_trace_owner(core "hle/service/am/service/graphics_supervisor[.]cpp")
     eden_host_frame_trace_owner(core "hle/service/vi/conductor[.]cpp")
     eden_host_frame_trace_owner(core "hle/service/nvnflinger/surface_flinger[.]cpp")

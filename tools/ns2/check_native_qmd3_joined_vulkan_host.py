@@ -92,6 +92,10 @@ void RecordGpuFailure(std::exception_ptr why){fatal=why;}
 std::exception_ptr PeekGpuFailure(){return fatal;}
 }
 struct MemoryManager {
+    GPUVAddr shim_base{};
+    u32 shim_stride{4096};
+    GPUVAddr GetNativeSyncpointShim()const{return shim_base;}
+    u32 GetNativeSyncpointShimStride()const{return shim_stride;}
     Tegra::NativeQmdScheduler::Descriptor qmd{};
     u32 guest{},replacement{777};
     bool qmd_mapped{true},program_mapped{true},release_mapped{true},remapped{};
@@ -197,7 +201,26 @@ struct FakeGpuWorker {
     void FlushCommands(){++flushes;}
     void OnCommandListEnd(){++ends;}
 };
+namespace Tegra::Host1x {
+struct SyncpointManager {
+    static constexpr u32 NativeSyncpointCount=288;
+    std::array<u64,NativeSyncpointCount> epochs{};
+    std::array<u32,NativeSyncpointCount> retired{};
+    std::array<bool,NativeSyncpointCount> in_flight{};
+    u64 GetNativeShimEpoch(u32 id)const{return epochs.at(id);}
+    u32 GetNativeRetiredShimValue(u32 id)const{return retired.at(id);}
+    bool HasPendingGpuRetirement(u32 id)const{return in_flight.at(id);}
+};
+}
+struct FakeHost1x {
+    Tegra::Host1x::SyncpointManager counters{};
+    auto& GetSyncpointManager(){return counters;}
+    const auto& GetSyncpointManager()const{return counters;}
+};
 struct FakeSystem {
+    FakeHost1x host{};
+    auto& Host1x(){return host;}
+    const auto& Host1x()const{return host;}
     FakeGpuWorker gpu{};
     bool IsPoweredOn()const{return true;}
     bool IsShuttingDown()const{return false;}
@@ -393,6 +416,8 @@ struct Puller {
         GPUVAddr address{};u32 value{},operation{};u64 cpu_address{};
         const void* process{};
         u64 process_generation{},channel_generation{};
+        u64 shim_epoch{};
+        u32 shim_id{};
     };
     std::optional<PendingNativeAcquire> pending_native_acquire;
     bool ResumeNativeAcquire(DmaPusher&);

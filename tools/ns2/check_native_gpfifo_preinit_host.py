@@ -295,6 +295,11 @@ struct SyncpointManager {
     struct Info {bool reserved{}; std::shared_ptr<std::atomic<bool>> native_wait_lease;};
     std::array<Info,SyncpointCount> syncpoints{};
     std::mutex reservation_lock;
+    struct Host {
+        std::array<bool,192> live{};
+        Host& GetSyncpointManager(){return *this;}
+        void SetNativeShimReservation(u32 id,bool reserved){live.at(id)=reserved;}
+    } host1x;
     void FreeSyncpoint(u32 id);
     std::shared_ptr<const std::atomic<bool>> CaptureNativeSyncpointLease(u32 id);
 };

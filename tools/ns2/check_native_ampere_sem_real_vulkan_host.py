@@ -204,6 +204,10 @@ enum class CacheType {BufferCache};
 }
 struct MemoryManager {
     VulkanGuestWord& guest;
+    GPUVAddr shim_base{};
+    u32 shim_stride{4096};
+    GPUVAddr GetNativeSyncpointShim()const{return shim_base;}
+    u32 GetNativeSyncpointShimStride()const{return shim_stride;}
     bool mapped{true};
     bool cpu_alias{true};
     bool fail_read{};
@@ -267,7 +271,26 @@ struct Rasterizer {
     }
     void ReleaseFences(){++release_fences;}
 };
+namespace Tegra::Host1x {
+struct SyncpointManager {
+    static constexpr u32 NativeSyncpointCount=288;
+    std::array<u64,NativeSyncpointCount> epochs{};
+    std::array<u32,NativeSyncpointCount> retired{};
+    std::array<bool,NativeSyncpointCount> in_flight{};
+    u64 GetNativeShimEpoch(u32 id)const{return epochs.at(id);}
+    u32 GetNativeRetiredShimValue(u32 id)const{return retired.at(id);}
+    bool HasPendingGpuRetirement(u32 id)const{return in_flight.at(id);}
+};
+}
+struct FakeHost1x {
+    Tegra::Host1x::SyncpointManager counters{};
+    auto& GetSyncpointManager(){return counters;}
+    const auto& GetSyncpointManager()const{return counters;}
+};
 struct FakeSystem {
+    FakeHost1x host{};
+    auto& Host1x(){return host;}
+    const auto& Host1x()const{return host;}
     bool powered{true}, shutting_down{};
     bool IsPoweredOn()const{return powered;}
     bool IsShuttingDown()const{return shutting_down;}
@@ -295,6 +318,8 @@ struct Puller{
         u64 cpu_address{};
         const void* process{};
         u64 process_generation{},channel_generation{};
+        u64 shim_epoch{};
+        u32 shim_id{};
     };
     std::optional<PendingNativeAcquire> pending_native_acquire{};
     bool ResumeNativeAcquire(DmaPusher&);
@@ -417,7 +442,54 @@ int main(int argc,char** argv) {
             }
             assert(gpu.queries==after_queries && !gpu.completion && guest.Get()==4 &&
                    !channel_b.pending_native_acquire);
+            // Exact owner: the shim has NO RAM mapping. A pending wait must
+            // observe retired values, never write or consume a recycled ID.
+            Eden::fatal={};
+            memory.shim_base=0xc000000000ULL;
+            memory.mapped=false;
+            auto& counters=a.system.Host1x().GetSyncpointManager();
+            counters.epochs[192]=1;
+            counters.retired[192]=2;
+            channel_a.regs.reg_array[4]=0xc0;
+            channel_a.regs.reg_array[5]=192*4096;
+            channel_a.regs.reg_array[6]=3;
+            channel_a.ProcessNativeSemaphoreExecute(a,4,true);
+            assert(channel_a.pending_native_acquire &&
+                   channel_a.pending_native_acquire->shim_id==192 &&
+                   !channel_a.ResumeNativeAcquire(a));
+            assert(!channel_a.PendingNativeAcquireHasGpuProducer(a));
+            counters.retired[192]=3;
+            assert(channel_a.ResumeNativeAcquire(a) && !channel_a.pending_native_acquire);
+            channel_a.regs.reg_array[0x18]=0xc0;
+            channel_a.regs.reg_array[0x17]=4096;
+            channel_a.regs.reg_array[0x19]=10;
+            counters.epochs[1]=1;
+            counters.retired[1]=9;
+            counters.in_flight[1]=true;
+            channel_a.ProcessNativeSemaphoreExecute(a,2);
+            assert(channel_a.pending_native_acquire && channel_a.PendingNativeAcquireHasGpuProducer(a));
+            assert(!channel_a.ResumeNativeAcquire(a));
+            counters.retired[1]=10;
+            assert(channel_a.ResumeNativeAcquire(a));
+            channel_a.regs.reg_array[0x19]=11;
+            channel_a.ProcessNativeSemaphoreExecute(a,2);
+            counters.epochs[1]=3;
+            counters.retired[1]=11;
+            bool stale=false;
+            try { (void)channel_a.ResumeNativeAcquire(a); }
+            catch(const std::runtime_error& error) {
+                stale=std::string_view{error.what()}.find("parked shim reservation retired")!=std::string_view::npos;
+            }
+            assert(stale && channel_a.pending_native_acquire);
+            channel_a.pending_native_acquire.reset();
+            assert(rejected(channel_a,a,1,"invalid or writable shim access"));
+            channel_a.regs.reg_array[0x17]=4096+4;
+            assert(rejected(channel_a,a,2,"invalid or writable shim access"));
+            channel_a.regs.reg_array[0x17]=2*4096;
+            assert(rejected(channel_a,a,2,"shim counter not reserved"));
+            assert(gpu.queries==after_queries && !gpu.completion && guest.Get()==4);
             cleanup();
+            std::puts("G10_REAL_NATIVE_SHIM_ACQUIRE_PASS retired_only=1 recycle_refused=1 read_only=1");
             std::puts("G10_REAL_NATIVE_SEM_GMMU_ADMISSION_PASS"
                       " mapped_release=1 invalid_release=refused"
                       " missing_cpu_alias=refused invalid_control=refused"

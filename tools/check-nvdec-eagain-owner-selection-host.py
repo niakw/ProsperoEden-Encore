@@ -973,6 +973,14 @@ CTRL_HDR=V/"encore-active/eden/src/video_core/host1x/control.h"
 sync_blob=blob(SYNC_CPP)
 SYNC_SOURCE=SYNC_CPP.read_text()
 sync_receipt_source=SYNC_SOURCE
+if sync_blob=="586ea286871899a0162b734808e61a43f3dc59ca":
+    # Reverse only the reviewed virtual counter reservation change on audit bytes.
+    for newer,older in [("            SetNativeShimReservation(id, true);\n",""),("    if (native_guest_actions[id].empty()) {\n        SetNativeShimReservation(id, false);\n        display_release_used[id - NativeDisplayReleaseBegin] = false;\n    }","    if (native_guest_actions[id].empty())\n        display_release_used[id - NativeDisplayReleaseBegin] = false;")]:
+        assert sync_receipt_source.count(newer)==1
+        sync_receipt_source=sync_receipt_source.replace(newer,older,1)
+    raw=sync_receipt_source.encode()
+    sync_blob=hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
+    assert sync_blob=="b72050a91992fa58ab8d1ebb19daffa789681194"
 if sync_blob=="b72050a91992fa58ab8d1ebb19daffa789681194":
     # Reverse only the reviewed retirement handoff on the historical audit copy.
     for newer,older in [["void SyncpointManager::IncrementGuest(u32 id, const std::function<void()>& on_published) {\n    if (id >= NUM_MAX_SYNCPOINTS) {\n        LOG_ERROR(HW_GPU, \"Ignoring increment of invalid syncpoint {:#x}\", id);\n        return;\n    }\n    Increment(syncpoints_guest[id], wait_guest_cv, guest_action_storage[id],\n              std::nullopt, &wrapping_guest_actions[id], on_published);\n}\n",""],["                                 std::list<RegisteredAction>* wrapping_storage,\n                                 const std::function<void()>& on_published) {","                                 std::list<RegisteredAction>* wrapping_storage) {"],["    // No action callback may execute while the submitting owner still holds\n    // its external retirement lease. The counter is already visible here.\n    if (on_published) on_published();\n",""]]:
@@ -1133,6 +1141,14 @@ assert hashlib.sha1(b"blob "+str(len(_sync_prior)).encode()+bytes([0])+_sync_pri
 print("NS1_HOST1X_THROWING_ACTION_EXACT_REVERSE_PASS prior_blob=103ed91c running_cleanup=1")
 sync_hdr_blob=blob(SYNC_HDR)
 sync_receipt_header=SYNC_HDR.read_text()
+if sync_hdr_blob=="fc00854123056f784c0349cd599a464d957a9a80":
+    # Reverse only the reviewed virtual counter reservation change on audit bytes.
+    for newer,older in [("    // Reservation epochs authenticate virtual semaphore reads, independently\n    // of the RAM-backed semaphore registry. Owners serialize reserve/free.\n    // Odd epochs are live; even epochs are unreserved. Counters never reset.\n    void SetNativeShimReservation(u32 id, bool live) noexcept {\n        if (id >= NativeSyncpointCount) return;\n        auto& epoch = native_shim_epochs[id];\n        const u64 old = epoch.load(std::memory_order_relaxed);\n        if (bool(old & 1U) != live)\n            epoch.store(old + 1, std::memory_order_release);\n    }\n    u64 GetNativeShimEpoch(u32 id) const noexcept {\n        return id < NativeSyncpointCount\n            ? native_shim_epochs[id].load(std::memory_order_acquire) : 0;\n    }\n    // A native GPU wait cannot consume the earlier producer-visible increment.\n    u32 GetNativeRetiredShimValue(u32 id) const {\n        return IsNativeDisplayReleaseId(id)\n            ? static_cast<u32>(GetNativeGuestSyncpointValue(id))\n            : GetHostSyncpointValue(id);\n    }\n",""),("    std::array<std::atomic<u64>, NativeSyncpointCount> native_shim_epochs{};\n","")]:
+        assert sync_receipt_header.count(newer)==1
+        sync_receipt_header=sync_receipt_header.replace(newer,older,1)
+    raw=sync_receipt_header.encode()
+    sync_hdr_blob=hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
+    assert sync_hdr_blob=="87363a7369ae46136b909733e96beb740dfbf0ed"
 if sync_hdr_blob=="87363a7369ae46136b909733e96beb740dfbf0ed":
     # Reverse only the reviewed retirement publication hook on the audit copy.
     for newer,older in [["    // Publish the guest counter before relinquishing an external submission\n    // lease. The hook must only release that lease and notify its waiters;\n    // it runs under the syncpoint guard, before any guest action callback.\n    void IncrementGuest(u32 syncpoint_id, const std::function<void()>& on_published);\n",""],["                   std::list<RegisteredAction>* wrapping_storage = nullptr,\n                   const std::function<void()>& on_published = {});","                   std::list<RegisteredAction>* wrapping_storage = nullptr);"]]:

@@ -2754,8 +2754,16 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
         elif path == "engines/puller.cpp" and git_blob(actual_owner) in {
             "17ba34e29be0db060ff7315e9eaae119cd181773",
             "fc3de28f326c971ccce388a49051a7cb5ff53385",
+            "0bc6030e8fc8e2d92ea12085bbd24d9c854929f8",
         }:
-            if git_blob(actual_owner) == "fc3de28f326c971ccce388a49051a7cb5ff53385":
+            if git_blob(actual_owner) == "0bc6030e8fc8e2d92ea12085bbd24d9c854929f8":
+                for token in ("NativeShimContains(dma_pusher, address)",
+                              "GetNativeRetiredShimValue(*id)",
+                              "counters.GetNativeShimEpoch(*id) != pending.shim_epoch",
+                              "invalid or writable shim access"):
+                    assert token in actual_owner, token
+            if git_blob(actual_owner) in {"fc3de28f326c971ccce388a49051a7cb5ff53385",
+                                          "0bc6030e8fc8e2d92ea12085bbd24d9c854929f8"}:
                 # Exact C76F successor after the real Ring Racers 0x7 fault.
                 # Preserve the frozen owner and all existing invariants.
                 for token in (

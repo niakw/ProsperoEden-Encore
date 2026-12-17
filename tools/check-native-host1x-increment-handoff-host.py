@@ -53,6 +53,30 @@ using Tegra::Host1x::SyncpointManager;
 using namespace std::chrono_literals;
 
 int main(){
+  {
+    SyncpointManager shim;
+    assert(shim.GetNativeShimEpoch(1)==0);
+    shim.SetNativeShimReservation(1,true);
+    const auto e=shim.GetNativeShimEpoch(1);
+    assert(e&1);
+    shim.IncrementGuest(1);
+    assert(shim.GetNativeShimSyncpointValue(1)==1 && shim.GetNativeRetiredShimValue(1)==0);
+    shim.IncrementHost(1);
+    assert(shim.GetNativeRetiredShimValue(1)==1);
+    shim.SetNativeShimReservation(1,false);
+    assert(!(shim.GetNativeShimEpoch(1)&1));
+    shim.SetNativeShimReservation(1,true);
+    assert(shim.GetNativeShimEpoch(1)!=e);
+    const auto display=shim.TryAllocateNativeDisplayRelease();
+    assert(display && (shim.GetNativeShimEpoch(*display)&1));
+    const auto de=shim.GetNativeShimEpoch(*display);
+    shim.IncrementNativeDisplayRelease(*display);
+    assert(shim.GetNativeRetiredShimValue(*display)==1);
+    shim.FreeNativeDisplayRelease(*display);
+    assert(!(shim.GetNativeShimEpoch(*display)&1));
+    const auto reused=shim.TryAllocateNativeDisplayRelease();
+    assert(reused==display && shim.GetNativeShimEpoch(*reused)!=de && shim.GetNativeRetiredShimValue(*reused)==1);
+  }
   SyncpointManager m;
 
   // Reentrance: maintained callbacks run outside the global action-list lock.

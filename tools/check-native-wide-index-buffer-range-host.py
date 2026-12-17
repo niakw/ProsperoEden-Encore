@@ -29,7 +29,22 @@ assert "const u64 required = (u64{index.first} + required_count) * element_bytes
 assert validate.index("u64 required_count = index.count;") < validate.index(
     "const u64 required = (u64{index.first} + required_count) * element_bytes;")
 assert "const u64 index_count" in body
-assert "gpu_addr_end > gpu_addr_begin" in body
+assert "maxwell3d->GetIndexBufferByteSize(index_buffer_ref)" in body
+owner=(root/"vendor/encore-active/eden/src/video_core/engines/maxwell_3d.cpp").read_text()
+regs_header=(root/"vendor/encore-active/eden/src/video_core/engines/maxwell_3d.h").read_text()
+helper_begin=regs_header.index("    static constexpr u64 DecodeNativeVertexSize(")
+helper_end=regs_header.index("    u32 GetMaxCurrentVertices();",helper_begin)
+helpers=regs_header[helper_begin:helper_end].replace("    u64 GetVertexStreamByteSize(size_t index) const;","")
+size_begin=owner.index("u64 Maxwell3D::GetIndexBufferByteSize(")
+size_end=owner.index("\nu32 Maxwell3D::ProcessShadowRam(",size_begin)
+size_owner=owner[size_begin:size_end]
+dirty_begin=owner.index("void Maxwell3D::ProcessDirtyRegisters(")
+dirty_end=owner.index("\nvoid Maxwell3D::ProcessMethodCall(",dirty_begin)
+dirty_owner=owner[dirty_begin:dirty_end]
+assert "GetIndexBufferByteSize(regs.index_buffer)" in size_owner
+assert "end > begin ? end - begin : 0" in size_owner
+vertex_begin=regs_header.index("    static constexpr u32 NativeVertexSizeMethodBase")
+helpers=regs_header[vertex_begin:helper_begin]+helpers
 assert "static_cast<u64>(~u32{0})" in body
 assert "const u32 address_size = static_cast<u32>(gpu_addr_end - gpu_addr_begin)" in legacy
 assert "const u32 draw_size = (index_buffer_ref.count + index_buffer_ref.first)" in legacy
@@ -46,12 +61,14 @@ cpp=r"""
 #include <limits>
 #include <type_traits>
 #include <cstring>
+#include <climits>
 using u32=std::uint32_t;
 using u64=std::uint64_t;
 using DAddr=u64;
 using GPUVAddr=u64;
 using BufferId=u32;
-namespace Dirty { constexpr u32 IndexBuffer=0; }
+namespace VideoCommon::Dirty { constexpr u32 IndexBuffer=0,VertexBuffers=1,VertexBuffer0=2; }
+namespace Dirty=VideoCommon::Dirty;
 namespace Maxwell {
 enum class PrimitiveTopology { Triangles, Quads, QuadStrip };
 }
@@ -95,10 +112,30 @@ struct DrawState {
     Maxwell::PrimitiveTopology topology{};
     IndexReference index_buffer{};
 };
-struct Graphics {
+struct Maxwell3D {
+    struct Regs {
+        using IndexBuffer=IndexReference;
+        static constexpr u32 NumVertexArrays=32;
+        std::array<u32,0xe00> reg_array{};
+        IndexBuffer index_buffer{};
+    } regs{};
     struct {DrawState draw_state{};} draw_manager{};
-    struct {std::array<bool,1> flags{true};} dirty{};
+    struct {std::array<bool,34> flags{true}; std::array<std::array<u32,0xe00>,1> tables{};} dirty{};
+    bool native{};
+    struct {u64 GetMemoryLayoutSize(GPUVAddr,u64 bytes) {return bytes;}} memory_manager;
+    u32 GetMaxCurrentVertices(){return 0;}
+    size_t EstimateIndexBufferSize();
+    void ProcessDirtyRegisters(u32 method,u32 argument);
+""" + helpers + r"""
 };
+using Graphics=Maxwell3D;
+namespace Service::Nvidia::Devices {
+struct NativeGpuChannelRegistry {
+    static NativeGpuChannelRegistry& Instance(){static NativeGpuChannelRegistry r;return r;}
+    bool CaptureGraphicsTicket(const Maxwell3D* p)const{return p->native;}
+};
+}
+""" + size_owner + dirty_owner + r"""
 struct Memory {
     bool mapped{true}, contiguous{true}, split_mapped{false};
     u32 GetID()const{return 1;}
@@ -379,6 +416,51 @@ int main(){
     g.dirty.flags[Dirty::IndexBuffer]=true;
     cache.UpdateIndexBuffer();
     assert(state.index_buffer.size==0 && !cache.ValidateIndexBinding());
+
+    // Actual C797 method writes (both words), owner decode, cache update and
+    // index admission. Legacy limit intentionally zero on a valid NS2 draw.
+    g.native=true; mem.contiguous=true;
+    ref.start=0x2000;ref.end=0;ref.first=2;ref.count=16;
+    constexpr u32 method=Graphics::NativeIndexSizeMethodBase;
+    static_assert(method==0x8e);
+    g.dirty.tables[0].fill(1); // ordinary dirty table does NOT select IndexBuffer
+    g.dirty.flags[0]=false;
+    g.ProcessDirtyRegisters(method,0);
+    assert(g.dirty.flags[0]);
+    g.dirty.flags[0]=false;
+    g.ProcessDirtyRegisters(method+1,256);
+    assert(g.dirty.flags[0]);
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==72 && cache.ValidateIndexBinding());
+    g.regs.index_buffer=ref;
+    assert(g.EstimateIndexBufferSize()==64);
+    cache.current_draw_indirect=&cache;
+    g.dirty.flags[0]=true;
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==256 && cache.ValidateIndexBinding());
+    g.ProcessDirtyRegisters(method,1);
+    assert(g.GetIndexBufferByteSize(ref)==(u64{1}<<32)+256);
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==0 && !cache.ValidateIndexBinding());
+    cache.current_draw_indirect=nullptr;
+    g.ProcessDirtyRegisters(method,0xffffff00);
+    assert(g.GetIndexBufferByteSize(ref)==256);
+    g.ProcessDirtyRegisters(method+1,0);
+    ref.end=ref.start+4096; // no fallback to Maxwell limit for native
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==0 && !cache.ValidateIndexBinding());
+    g.ProcessDirtyRegisters(method+1,256);
+    ref.start=~u64{0}-127;
+    assert(g.GetIndexBufferByteSize(ref)==0);
+    ref.start=0x2000;ref.end=0x3000;
+    g.native=false;
+    g.dirty.flags[0]=false;
+    g.ProcessDirtyRegisters(method+1,0);
+    assert(!g.dirty.flags[0]);
+    assert(g.GetIndexBufferByteSize(ref)==4096);
+    g.dirty.flags[0]=true;
+    cache.UpdateIndexBuffer();
+    assert(state.index_buffer.size==72 && cache.ValidateIndexBinding());
 }
 """
 cpp=cpp.replace("#include <unordered_map>","#include <unordered_map>\n#include <type_traits>")

@@ -158,6 +158,16 @@ with tempfile.TemporaryDirectory(prefix="encore-native-svc-timeout-") as td:
             assert "eden_wait64_selected_source" in cmake
             threading = (native / name).read_text()
             assert fixed in threading and old not in threading
+        if name == "svc_synchronization.cpp":
+            # Reverse only the three exact Linux-only wait-receipt hunks.
+            # The entire remaining SVC must still match pinned + saturation.
+            for reviewed in (
+                "#if defined(EDEN_HOST_FRAME_TRACE) && !defined(PS5_NATIVE)\n#include \"core/hle/kernel/guest_wait_witness.h\"\n#endif\n\n",
+                "#if defined(EDEN_HOST_FRAME_TRACE) && !defined(PS5_NATIVE)\n    // Store only active handle waits, including lower-priority producers.\n    // The SVC still owns every reference; no pointer escapes this record.\n    const auto witness_tid = GetCurrentThread(system.Kernel()).GetThreadId();\n    const bool record_wait = timeout_ns != 0 && num_handles > 0;\n    if (record_wait) {\n        Eden::GuestWaitWitness::Record(witness_tid, timeout_ns,\n                                      static_cast<unsigned>(num_handles),\n                                      objs.data(), handles.data());\n    }\n#endif\n",
+                "#if defined(EDEN_HOST_FRAME_TRACE) && !defined(PS5_NATIVE)\n    if (record_wait) Eden::GuestWaitWitness::Complete(witness_tid);\n#endif\n",
+            ):
+                assert maintained.count(reviewed) == 1, "wait receipt source drift"
+                maintained = maintained.replace(reviewed, "", 1)
         assert maintained == expected, (
             "maintained SVC not exact pinned + deadline/Wait64 ABI: " + name)
         for label, source, is_fixed in (("pinned", pinned, False),

@@ -2681,6 +2681,37 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                 "parked_methods.clear();",
             ):
                 assert marker in actual_owner, marker
+        elif path == "dma_pusher.cpp" and git_blob(actual_owner) == "ac85a416ae9dd8cbe7cc641316bba2f6dc7979cf":
+            # Current shipping owner successor of the original frozen G20
+            # receipt. Approve only this immutable *complete* source blob:
+            # native epoch leases, strict inter-list fences, CPU/GPU snapshot
+            # invalidation and live suffix fetch supersede the old checksum.
+            # Do NOT relax the historical byte-for-byte oracle for dev and
+            # unmodified owners, or let a future unreviewed blob through.
+            assert git_blob(expected_owner) == "bf6d179292a749e9be1e89c619803c4700407f90"
+            for marker in (
+                "bool DmaPusher::ResumeNativeAcquire() {",
+                "void DmaPusher::RefreshQueuedNativeSnapshots() {",
+                "NativeGpfifoFetchMapped(",
+                "native_submission_lease->load(std::memory_order_acquire)",
+                "native_snapshot_epoch.fetch_add(1, std::memory_order_release);",
+                "ProcessCommands(submitted.subspan(command_resume_offset));",
+                "ProcessCommands(std::span<const CommandHeader>{",
+                "native_snapshot_restart = false;",
+                "SignalNativeFence([state]()",
+                'FailNativeSubmission("Native GPFIFO command unmapped at GPU fetch");',
+                'FailNativeSubmission("Native GPFIFO entry shortened during acquire");',
+                "const bool native_channel =",
+                "parked_methods.clear();",
+            ):
+                assert marker in actual_owner, marker
+            assert actual_owner.count(
+                'FailNativeSubmission("Native GPFIFO method on unbound subchannel")'
+            ) == 2
+            assert actual_owner.index("NativeGpfifoFetchMapped(") < actual_owner.index(
+                "ProcessCommands(std::span<const CommandHeader>{"
+            )
+            assert 'throw std::runtime_error("Native GPFIFO command unmapped at GPU fetch")' not in actual_owner
         elif path == "dma_pusher.cpp" and git_blob(actual_owner) in {"5cf42158c7cc4462bc9a12a18b482cbd6de20bf8", "861e85c5edf0fe0f1a15f2a5ad47a84d4eb0452c", "76eb30a7e58f17852069a05e2c12cd3c6521967f"}:
             if git_blob(actual_owner) == "861e85c5edf0fe0f1a15f2a5ad47a84d4eb0452c":
                 assert "rasterizer->ReleaseFences(true);" in actual_owner

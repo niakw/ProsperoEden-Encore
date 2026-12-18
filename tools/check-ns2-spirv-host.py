@@ -9,6 +9,7 @@ from pathlib import Path
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 
@@ -206,6 +207,29 @@ def main():
     usage = subprocess.run([str(replay_exe)], capture_output=True, text=True)
     if usage.returncode != 2 or "usage: ns1-shader-replay" not in usage.stderr:
         raise RuntimeError("offline shader replay CLI did not execute")
+    # Exercise the actual linked replay parser with archived v21 records
+    # (before null-TIC marker) and with the current v22 marker. The fixtures
+    # intentionally contain no executable guest shader program. A correct
+    # decode must reach the fail-closed missing-instruction path.
+    for version, marker in ((21, False), (22, True)):
+        record = bytearray(b"yuzucach" + struct.pack("<II", version, 1))
+        record.extend(struct.pack("<5Q7I", 8, 0, 0, int(marker), 0,
+                                  0, 0, 0, 0, 0, 0, 4))
+        record.extend(bytes(8))
+        if marker:
+            record.extend(struct.pack("<QI", 0xffffffff00000001, 1))
+        record.extend(bytes(0x50))  # real ProgramHeader wire size
+        record.extend(bytes(1))  # opaque pipeline key tail
+        capture = OUT / f"abi-only-v{version}.bin"
+        capture.write_bytes(record)
+        replay_result = subprocess.run([str(replay_exe), str(capture)],
+                                       capture_output=True, text=True)
+        if (replay_result.returncode != 1 or
+                "status=CAPTURE_INCOMPLETE reason=instruction " not in replay_result.stdout or
+                "REPLAY_FILE status=INVALID" in replay_result.stdout):
+            raise RuntimeError(f"offline v{version} ABI check failed: "
+                               f"{replay_result.stdout} {replay_result.stderr}")
+    print("NS1_OFFLINE_REPLAY_ARCHIVED_ABI_PASS v21_no_marker=1 v22_marker=1", flush=True)
     print("NS1_OFFLINE_REPLAY_TOOL_LINKED real_compiler=1 captures_uploaded=0", flush=True)
     print(run([str(binary), str(OUT / "synthetic")]).stdout, end="")
     # Real live native LDC 0xb82 reaches QMD3 CBUF banks 0 and 7; BRX

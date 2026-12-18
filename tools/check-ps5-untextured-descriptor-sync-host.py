@@ -209,6 +209,7 @@ struct GpuMemory {
     bool IsFullyMappedRange(GPUVAddr,u64) const { return mapped; }
     template <typename T> T Read(GPUVAddr addr) const { return static_cast<T>(addr); }
 };
+namespace VideoCommon { struct CbufBinding { GPUVAddr address{}; u32 size{}; }; }
 struct Shader {
     static constexpr u32 IMMEDIATE_HANDLE_CBUF_INDEX=0xfffe;
     static constexpr u32 ATTRIBUTE_HANDLE_CBUF_INDEX=0xffff;
@@ -220,6 +221,7 @@ struct Spec {
 };
 struct Desc {
     u32 count{1};
+    u32 handle_program{~0U};
     u32 cbuf_index{};
     u32 secondary_cbuf_index{};
     u32 size_shift{};
@@ -229,6 +231,7 @@ struct Desc {
     bool secondary_is_dynamic{};
 };
 struct Info {
+    std::vector<u32> handle_programs;
     std::vector<Desc> texture_buffer_descriptors;
     std::vector<Desc> image_buffer_descriptors;
     std::vector<Desc> texture_descriptors;
@@ -409,11 +412,13 @@ struct GpuMemory {
     bool IsGranularRange(GPUVAddr,u64) const { return mapped && granular; }
     bool IsFullyMappedRange(GPUVAddr,u64) const { return mapped; }
 };
+namespace VideoCommon { struct CbufBinding { GPUVAddr address{}; u32 size{}; }; }
 struct Shader {
     static constexpr u32 IMMEDIATE_HANDLE_CBUF_INDEX=0xfffe;
 };
 struct Desc {
     u32 count{1};
+    u32 handle_program{~0U};
     u32 cbuf_index{};
     u32 secondary_cbuf_index{};
     u32 size_shift{};
@@ -423,6 +428,7 @@ struct Desc {
     bool secondary_is_dynamic{};
 };
 struct Info {
+    std::vector<u32> handle_programs;
     std::vector<Desc> texture_buffer_descriptors;
     std::vector<Desc> image_buffer_descriptors;
     std::vector<Desc> texture_descriptors;

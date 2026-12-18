@@ -28,7 +28,7 @@ graphics_memo = extract(
     "    const auto config_stage{[&](size_t stage) LAMBDA_FORCEINLINE {")
 compute_memo = extract(
     compute, "    struct ComputeSamplerMemo {",
-    "#endif\n    const auto read_handle{[&](const auto& desc, u32 index) {")
+    "#endif\n    const auto cbuf_binding{[&](u32 cbuf) -> VideoCommon::CbufBinding {")
 assert graphics.count("std::array<SamplerMemo, 16> sampler_memo;") == 1
 assert "occupied_sampler_slots & bit" in graphics_memo
 assert "occupied_sampler_slots |= bit;" in graphics_memo
@@ -45,7 +45,9 @@ assert "for (std::size_t offset = 0; offset < sampler_memo.size(); ++offset)" in
 assert compute.index("#ifdef PS5_NATIVE\n    // Descriptor synchronization") < compute.index(
     "    struct ComputeSamplerMemo")
 assert compute.index("    struct ComputeSamplerMemo") < compute.index(
-    "#endif\n    const auto read_handle")
+    "#endif\n    const auto cbuf_binding")
+assert compute.index("#endif\n    const auto cbuf_binding") < compute.index(
+    "    const auto read_handle{[&](const auto& desc, u32 index) {")
 
 CPP = r"""
 #include <array>

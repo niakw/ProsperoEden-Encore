@@ -499,6 +499,11 @@ with tempfile.TemporaryDirectory(prefix="encore-fixed-sampler-") as temp:
         start = source.index("const auto read_handle{[&](const auto& desc, u32 index)")
         end = source.index("}};", start) + len("}};")
         handle = source[start:end]
+        # The draw-time handle program branch is qualified by the shared
+        # descriptor/handle host test; strip only that reviewed branch so this
+        # sampler-memo fixture keeps its frozen descriptor-handle stub.
+        handle = re.sub(r"\n\s*if \(desc\.handle_program != ~0U\) \{.*?\n\s*\}\n",
+                        "\n", handle, count=1, flags=re.S)
         root_verify = ""
         if owner.parent == owner_dir and owner.name.startswith("vk_graphics_pipeline"):
             word_start = source.index("const auto read_cbuf_word =")

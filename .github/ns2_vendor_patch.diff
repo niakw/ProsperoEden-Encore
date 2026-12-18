@@ -1,0 +1,220 @@
+diff --git a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+index 17bdf140e..91f3f7cf1 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
++++ b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+@@ -332,18 +332,25 @@ private:
+             : syncpoint < HostSyncpoints
+                 ? static_cast<u64>(manager.GetGuestSyncpointValue(syncpoint))
+                 : std::numeric_limits<u64>::max();
+-#ifndef PS5_NATIVE
+-        // Bounded host qualification: correlate the queried producer with
+-        // NVDRV's reserved target, without changing counter semantics.
++        // Bounded qualification: correlate the queried producer with NVDRV's
++        // reserved target, without changing counter semantics.
+         const auto sample = ++m_counter_queries;
+         if (sample <= 32 || (sample & (sample - 1)) == 0) {
++#ifdef PS5_NATIVE
++            std::fprintf(stderr,
++                "EDEN_NS2_SYNCPT_QUERY sample=%u id=%u guest=%llu retired=%u\n",
++                sample, syncpoint, static_cast<unsigned long long>(value),
++                syncpoint < HostSyncpoints
++                    ? system.Host1x().GetSyncpointManager().GetHostSyncpointValue(syncpoint)
++                    : 0U);
++#else
+             LOG_INFO(Service_NVDRV, "EDEN_HOST_NS2_SYNCPT_QUERY sample={} id={} guest={} retired={}",
+                      sample, syncpoint, value,
+                      syncpoint < HostSyncpoints
+                          ? system.Host1x().GetSyncpointManager().GetHostSyncpointValue(syncpoint)
+                          : 0U);
+-        }
+ #endif
++        }
+         NativeTipcReplyWords(ctx, {static_cast<u32>(value), static_cast<u32>(value >> 32),
+                                    display_release ? 1U : 0U});
+     }
+@@ -388,6 +395,31 @@ private:
+         const u32 slot = wait->slot;
+         const u32 syncpoint = wait->id;
+         const u64 value = wait->threshold;
++#ifdef PS5_NATIVE
++        {
++            static std::atomic<u32> wait_trace{};
++            const auto n = wait_trace.fetch_add(1, std::memory_order_relaxed) + 1;
++            if (n <= 48 || (n & (n - 1)) == 0) {
++                auto& trace_manager = system.Host1x().GetSyncpointManager();
++                const bool host_id =
++                    syncpoint < Tegra::Host1x::SyncpointManager::NUM_MAX_SYNCPOINTS;
++                const bool native_id =
++                    syncpoint < Tegra::Host1x::SyncpointManager::NativeSyncpointCount;
++                std::fprintf(stderr,
++                    "EDEN_NS2_SYNCPT_WAIT slot=%u id=%u target=%llu wide=%u "
++                    "guest=%u host=%u native=%llu count=%u\n",
++                    slot, syncpoint, static_cast<unsigned long long>(value),
++                    unsigned(wait->wide),
++                    host_id ? trace_manager.GetGuestSyncpointValue(syncpoint) : 0U,
++                    host_id ? trace_manager.GetHostSyncpointValue(syncpoint) : 0U,
++                    native_id
++                        ? static_cast<unsigned long long>(
++                              trace_manager.GetNativeGuestSyncpointValue(syncpoint))
++                        : 0ULL,
++                    n);
++            }
++        }
++#endif
+         auto* event = EventFor(slot);
+         if (!event) {
+             IPC::ResponseBuilder rb{ctx, 2};
+@@ -468,9 +500,7 @@ private:
+     u32 m_configured_slots{MaxSlots};
+     std::shared_ptr<SharedState> m_shared = std::make_shared<SharedState>();
+     std::atomic<u32> m_trace_count{};
+-#ifndef PS5_NATIVE
+     u64 m_counter_queries{};
+-#endif
+ };
+ 
+ struct NativeSyncptState : std::enable_shared_from_this<NativeSyncptState> {
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/nvdrv.cpp b/encore-active/eden/src/core/hle/service/nvdrv/nvdrv.cpp
+index 6e85f8c87..9c499afca 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/nvdrv.cpp
++++ b/encore-active/eden/src/core/hle/service/nvdrv/nvdrv.cpp
+@@ -5,6 +5,8 @@
+ // SPDX-FileCopyrightText: 2021 Skyline Team and Contributors
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++#include <atomic>
++#include <cstdio>
+ #include <utility>
+ 
+ #include <fmt/ranges.h>
+@@ -230,6 +232,16 @@ NvResult Module::VerifyFD(DeviceFD fd) const {
+ }
+ 
+ DeviceFD Module::Open(const std::string& device_name, NvCore::SessionId session_id) {
++#ifdef PS5_NATIVE
++    const auto trace_open = [&device_name](DeviceFD opened_fd) {
++        static std::atomic<unsigned> trace_count{};
++        const auto n = trace_count.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (n <= 96 || (n & (n - 1)) == 0) {
++            std::fprintf(stderr, "EDEN_NS2_NVD_OPEN device=%s fd=%d count=%u\n",
++                         device_name.c_str(), opened_fd, n);
++        }
++    };
++#endif
+     auto it = builders.find(device_name);
+     const auto* session = container.GetSession(session_id);
+     const bool is_switch2_session =
+@@ -251,6 +263,9 @@ DeviceFD Module::Open(const std::string& device_name, NvCore::SessionId session_
+             open_files.erase(fd);
+             throw;
+         }
++#ifdef PS5_NATIVE
++        trace_open(fd);
++#endif
+         return fd;
+     }
+     if (it == builders.end()) {
+@@ -274,6 +289,9 @@ DeviceFD Module::Open(const std::string& device_name, NvCore::SessionId session_
+         throw;
+     }
+ 
++#ifdef PS5_NATIVE
++    trace_open(fd);
++#endif
+     return fd;
+ }
+ 
+@@ -291,7 +309,21 @@ NvResult Module::Ioctl1(DeviceFD fd, Ioctl command, std::span<const u8> input,
+         return NvResult::NotImplemented;
+     }
+ 
+-    return itr->second->Ioctl1(fd, command, input, output);
++    const NvResult result = itr->second->Ioctl1(fd, command, input, output);
++#ifdef PS5_NATIVE
++    if (result != NvResult::Success) {
++        static std::atomic<unsigned> failure_count{};
++        const auto n = failure_count.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (n <= 64 || (n & (n - 1)) == 0) {
++            std::fprintf(stderr,
++                         "EDEN_NS2_NVD_IOCTL_FAIL op=1 fd=%d ioctl=%08X in=%zu out=%zu "
++                         "result=%u count=%u\n",
++                         fd, command.raw, input.size(), output.size(),
++                         static_cast<unsigned>(result), n);
++        }
++    }
++#endif
++    return result;
+ }
+ 
+ NvResult Module::Ioctl2(DeviceFD fd, Ioctl command, std::span<const u8> input,
+@@ -308,7 +340,21 @@ NvResult Module::Ioctl2(DeviceFD fd, Ioctl command, std::span<const u8> input,
+         return NvResult::NotImplemented;
+     }
+ 
+-    return itr->second->Ioctl2(fd, command, input, inline_input, output);
++    const NvResult result = itr->second->Ioctl2(fd, command, input, inline_input, output);
++#ifdef PS5_NATIVE
++    if (result != NvResult::Success) {
++        static std::atomic<unsigned> failure_count{};
++        const auto n = failure_count.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (n <= 64 || (n & (n - 1)) == 0) {
++            std::fprintf(stderr,
++                         "EDEN_NS2_NVD_IOCTL_FAIL op=2 fd=%d ioctl=%08X in=%zu inl=%zu "
++                         "out=%zu result=%u count=%u\n",
++                         fd, command.raw, input.size(), inline_input.size(), output.size(),
++                         static_cast<unsigned>(result), n);
++        }
++    }
++#endif
++    return result;
+ }
+ 
+ NvResult Module::Ioctl3(DeviceFD fd, Ioctl command, std::span<const u8> input, std::span<u8> output,
+@@ -325,7 +371,21 @@ NvResult Module::Ioctl3(DeviceFD fd, Ioctl command, std::span<const u8> input, s
+         return NvResult::NotImplemented;
+     }
+ 
+-    return itr->second->Ioctl3(fd, command, input, output, inline_output);
++    const NvResult result = itr->second->Ioctl3(fd, command, input, output, inline_output);
++#ifdef PS5_NATIVE
++    if (result != NvResult::Success) {
++        static std::atomic<unsigned> failure_count{};
++        const auto n = failure_count.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (n <= 64 || (n & (n - 1)) == 0) {
++            std::fprintf(stderr,
++                         "EDEN_NS2_NVD_IOCTL_FAIL op=3 fd=%d ioctl=%08X in=%zu out=%zu "
++                         "inl_out=%zu result=%u count=%u\n",
++                         fd, command.raw, input.size(), output.size(),
++                         inline_output.size(), static_cast<unsigned>(result), n);
++        }
++    }
++#endif
++    return result;
+ }
+ 
+ NvResult Module::Close(DeviceFD fd) {
+diff --git a/encore-active/eden/src/video_core/engines/puller.cpp b/encore-active/eden/src/video_core/engines/puller.cpp
+index 0c8d079f9..561ad944a 100644
+--- a/encore-active/eden/src/video_core/engines/puller.cpp
++++ b/encore-active/eden/src/video_core/engines/puller.cpp
+@@ -1834,6 +1834,20 @@ void Puller::ProcessNativeComputeReportSemaphore(DmaPusher& pusher, u32 control)
+     const bool reduction_enabled = (control & (1U << 3)) != 0;
+     const std::size_t write_bytes =
+         (reduction_enabled || one_word) ? sizeof(u32) : 16U;
++    // Donkey Kong Bananza programs SET_REPORT_SEMAPHORE_A-D with a cleared
++    // address and operation=0 (release) at startup: operation=0 address=0x0.
++    // A cleared address cannot name guest memory, so the report has no
++    // observable destination. Lichii/EglantinePS5 do not fail the channel on
++    // this encoding; aborting the submission leaves the title stuck. Ignore
++    // only this exact no-op encoding; any nonzero address or other operation
++    // keeps the strict admission below.
++    if (address == 0 && operation == 0) {
++        LOG_WARNING(HW_GPU,
++                    "Native Compute report semaphore ignored: null address no-op "
++                    "control={:#x} regs={:#x},{:#x},{:#x}",
++                    control, regs[0x6c0], regs[0x6c1], regs[0x6c2]);
++        return;
++    }
+     if ((operation != 0 && operation != 2) ||
+         !Tegra::NativeComputeSemaphoreSpanValid(address, write_bytes) ||
+         !memory->IsFullyMappedRange(address, write_bytes)) {

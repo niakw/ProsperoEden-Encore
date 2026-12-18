@@ -82,11 +82,23 @@ public:
             const u64 key=r.get<u64>();const u32 val=r.get<u32>();
             if(!cbufs.emplace(key,val).second) throw std::runtime_error("duplicate recorded CBUF");
         }
+        // Mirror FileEnvironment::Deserialize exactly. Archived v21
+        // environments predate the null-TIC marker; they remain readable
+        // after dropping ambiguous 1D types, never inventing texture data.
         constexpr u64 null_marker=0xffffffff00000001ULL;
         const auto marker=cbufs.find(null_marker);
-        if(marker==cbufs.end()||marker->second!=1)
-            throw std::runtime_error("unsupported null-TIC capture ABI");
-        cbufs.erase(marker);
+        const bool current=marker!=cbufs.end() && marker->second==1;
+        if(marker!=cbufs.end()) cbufs.erase(marker);
+        if(!current) {
+            for(auto it=types.begin();it!=types.end();) {
+                if(it->second==Shader::TextureType::Color1D) {
+                    formats.erase(it->first);
+                    it=types.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
         for(u64 i=0;i<nr;++i) {
             const u64 key=r.get<u64>(); const u32 val=r.get<u32>();
             if(val>static_cast<u32>(Shader::ReplaceConstant::DrawID) ||

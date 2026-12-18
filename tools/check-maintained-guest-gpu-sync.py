@@ -2755,8 +2755,10 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             "17ba34e29be0db060ff7315e9eaae119cd181773",
             "fc3de28f326c971ccce388a49051a7cb5ff53385",
             "0bc6030e8fc8e2d92ea12085bbd24d9c854929f8",
+            "0c8d079f93107b2ce1655ad4ce6350b236050413",
         }:
-            if git_blob(actual_owner) == "0bc6030e8fc8e2d92ea12085bbd24d9c854929f8":
+            if git_blob(actual_owner) in {"0bc6030e8fc8e2d92ea12085bbd24d9c854929f8",
+                                          "0c8d079f93107b2ce1655ad4ce6350b236050413"}:
                 for token in ("NativeShimContains(dma_pusher, address)",
                               "GetNativeRetiredShimValue(*id)",
                               "counters.GetNativeShimEpoch(*id) != pending.shim_epoch",
@@ -2777,6 +2779,31 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                     "// Research-only native Ampere 3D MME.", 1)[0]
                 assert "#ifdef PS5_NATIVE" not in dispatch
                 assert dispatch.count("reject_unsupported_native();") == 5
+            if git_blob(actual_owner) == "0c8d079f93107b2ce1655ad4ce6350b236050413":
+                # Exact C76F successor after the real NS2 DKB/Pokopia MEM_OP_D
+                # (method 0xd sub 6) fault. Native MEM_OP_A/C only store
+                # controls; MEM_OP_D maps each documented L2/TLB operation to
+                # one host cache flush plus fence retirement. Unknown
+                # operations stay refused with the exact argument, and NS1
+                # keeps its historical policy.
+                for token in (
+                    "NativeSemaphore::DecodeLegacyControl(control)",
+                    "NativeSemaphore::LegacyAddress(regs.reg_array[4], regs.reg_array[5])",
+                    "regs.reg_array[legacy_trigger ? 6 : 0x19]",
+                    "ProcessNativeSemaphoreExecute(dma_pusher, method_call.argument, true);",
+                    "const u32 operation = method_call.argument >> 27;",
+                    "arg=0x%08x",
+                ):
+                    assert token in actual_owner, token
+                dispatch = actual_owner.split("void Puller::CallPullerMethod(", 1)[1].split(
+                    "// Research-only native Ampere 3D MME.", 1)[0]
+                assert "#ifdef PS5_NATIVE" not in dispatch
+                assert dispatch.count("reject_unsupported_native();") == 4
+                memop = dispatch.split("case BufferMethods::MemOpC:", 1)[1].split(
+                    "case BufferMethods::SemaphoreAcquire:", 1)[0]
+                assert memop.index("if (!known_operation)") < memop.index(
+                    "InvalidateGPUCache();")
+                assert memop.index("InvalidateGPUCache();") < memop.index("ReleaseFences();")
             # The shipping P0/P1 Puller has added native C797/C7C0,
             # transactional TU104 MME/CBUF reads, and async semaphore
             # retirement since the frozen G20 NS1/NS2 snapshot.

@@ -18,7 +18,7 @@ for symbol in ("ProcessNativeSemaphoreExecute(dma_pusher, method_call.argument)"
 method_owner = puller.split(
     "void Puller::CallPullerMethod(DmaPusher& dma_pusher, const MethodCall& method_call) {",
     1)[1].split("// Research-only native Ampere 3D MME.", 1)[0]
-assert method_owner.count("reject_unsupported_native();") == 5
+assert method_owner.count("reject_unsupported_native();") == 4
 # The real C76F exposes both semaphore encodings. Native 0x7 must use
 # the same strict retirement/park owner as 0x1b, never the NS1 fallback.
 legacy = method_owner.split("case BufferMethods::SemaphoreOperation: {", 1)[1].split(
@@ -33,6 +33,16 @@ assert "Native GPFIFO puller method unsupported" in method_owner
 assert "#ifdef PS5_NATIVE" not in method_owner
 for name in ("NonStallInterrupt", "MemOpA", "MemOpC", "MemOpD", "Yield"):
     assert "BufferMethods::" + name in method_owner
+# Real C76F MEM_OP_A/C only store controls; MEM_OP_D executes the selected
+# L2/TLB operation. A native channel maps every documented operation to a
+# host cache flush plus fence retirement; unknown operations stay refused
+# and report the exact argument.
+memop = method_owner.split("case BufferMethods::MemOpC:", 1)[1].split(
+    "case BufferMethods::SemaphoreAcquire:", 1)[0]
+assert "method_call.argument >> 27" in memop
+assert "arg=0x%08x" in memop
+assert memop.index("if (!known_operation)") < memop.index("InvalidateGPUCache();")
+assert memop.index("InvalidateGPUCache();") < memop.index("ReleaseFences();")
 assert "ProcessNativeSemaphoreExecute(dma_pusher, method_call.argument);" in method_owner
 assert "ProcessSemaphoreAcquire(dma_pusher);" in method_owner
 # A native FENCE_ACTION acquire without a real syncpoint wait must never be

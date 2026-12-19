@@ -1,0 +1,277 @@
+diff --git a/encore-active/eden/src/core/hle/kernel/guest_fault_dump.h b/encore-active/eden/src/core/hle/kernel/guest_fault_dump.h
+new file mode 100644
+index 000000000..5994248e1
+--- /dev/null
++++ b/encore-active/eden/src/core/hle/kernel/guest_fault_dump.h
+@@ -0,0 +1,70 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++// Diagnostic-only helper: bounded read-only dump of the guest objects around
++// a fatal guest fault (queue builder flags, channel info, TSG handle and the
++// stack words). Built on PS5 (__PROSPERO__) only, fatal path only.
++#if defined(__PROSPERO__)
++#include <cstdio>
++#include "common/common_types.h"
++#include "core/hle/kernel/k_memory_block.h"
++#include "core/hle/kernel/k_process.h"
++#include "core/hle/kernel/svc.h"
++#include "core/hle/kernel/svc_types.h"
++
++namespace Eden::GuestFaultDump {
++
++inline bool ReadWord(Kernel::KProcess* process, u64 address, u64& out) {
++    try {
++        return process->GetMemory().ReadBlock(address, &out, sizeof(out));
++    } catch (...) {
++        return false;
++    }
++}
++
++inline void DumpWindow(Kernel::KProcess* process, const char* tag, u64 base, u64 size) {
++    Kernel::KMemoryInfo mem_info{};
++    Kernel::Svc::PageInfo mem_page{};
++    u64 first{};
++    const bool ok = base >= 0x1000 && (base & 7U) == 0 &&
++                    !process->GetPageTable().QueryInfo(&mem_info, &mem_page, base).IsError() &&
++                    ReadWord(process, base, first);
++    if (!ok) {
++        std::fprintf(stderr, "EDEN_GUEST_FAULT_MEM tag=%s base=0x%llx unavailable\n", tag,
++                     static_cast<unsigned long long>(base));
++        return;
++    }
++    for (u64 off = 0; off < size; off += 32) {
++        u64 w[4]{};
++        bool all = true;
++        for (u64 k = 0; k < 4 && off + k * 8 < size; ++k) {
++            all = ReadWord(process, base + off + k * 8, w[k]) && all;
++        }
++        std::fprintf(stderr,
++                     "EDEN_GUEST_FAULT_MEM tag=%s base=0x%llx off=0x%03llx "
++                     "%016llx %016llx %016llx %016llx ok=%d\n",
++                     tag, static_cast<unsigned long long>(base),
++                     static_cast<unsigned long long>(off),
++                     static_cast<unsigned long long>(w[0]),
++                     static_cast<unsigned long long>(w[1]),
++                     static_cast<unsigned long long>(w[2]),
++                     static_cast<unsigned long long>(w[3]), all ? 1 : 0);
++    }
++}
++
++inline void DumpObjects(Kernel::KProcess* process, u64 r19, u64 r21, u64 r22, u64 r24,
++                        u64 r25, u64 sp) {
++    if (!process) {
++        return;
++    }
++    DumpWindow(process, "x19", r19, 0x180);
++    DumpWindow(process, "x21", r21, 0x180);
++    DumpWindow(process, "x22", r22, 0x180);
++    DumpWindow(process, "x24", r24, 0x80);
++    DumpWindow(process, "x25", r25, 0x180);
++    DumpWindow(process, "sp", sp, 0x100);
++}
++
++} // namespace Eden::GuestFaultDump
++#endif
+diff --git a/encore-active/eden/src/core/hle/kernel/physical_core_dev.cpp b/encore-active/eden/src/core/hle/kernel/physical_core_dev.cpp
+index b507b2b00..4aac424a5 100644
+--- a/encore-active/eden/src/core/hle/kernel/physical_core_dev.cpp
++++ b/encore-active/eden/src/core/hle/kernel/physical_core_dev.cpp
+@@ -4,6 +4,7 @@
+ #include "performance.h"
+ #include "core/hle/kernel/k_process.h"
+ #include "core/hle/kernel/guest_a64_callsite.h"
++#include "core/hle/kernel/guest_fault_dump.h"
+ #include "core/arm/debug.h"
+ #if defined(__PROSPERO__)
+ extern "C" void eden_ns2_dump_recent_svc(
+@@ -224,6 +225,12 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
+                         static_cast<unsigned long long>(fault_context.fp),
+                         static_cast<unsigned long long>(fault_context.lr),
+                         static_cast<unsigned long long>(fault_context.sp));
++#if defined(__PROSPERO__)
++                    Eden::GuestFaultDump::DumpObjects(process, fault_context.r[19],
++                                                      fault_context.r[21], fault_context.r[22],
++                                                      fault_context.r[24], fault_context.r[25],
++                                                      fault_context.sp);
++#endif
+ #if defined(__PROSPERO__)
+                     if (process && eden_ns2_dump_recent_svc) {
+                         eden_ns2_dump_recent_svc(process->GetProcessId(),
+diff --git a/encore-active/eden/src/core/hle/kernel/physical_core_standard.cpp b/encore-active/eden/src/core/hle/kernel/physical_core_standard.cpp
+index bb44ad3ef..456b93b22 100644
+--- a/encore-active/eden/src/core/hle/kernel/physical_core_standard.cpp
++++ b/encore-active/eden/src/core/hle/kernel/physical_core_standard.cpp
+@@ -4,6 +4,7 @@
+ #include "performance.h"
+ #include "core/hle/kernel/k_process.h"
+ #include "core/hle/kernel/guest_a64_callsite.h"
++#include "core/hle/kernel/guest_fault_dump.h"
+ #include "core/arm/debug.h"
+ #if defined(__PROSPERO__)
+ extern "C" void eden_ns2_dump_recent_svc(
+@@ -224,6 +225,12 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
+                         static_cast<unsigned long long>(fault_context.fp),
+                         static_cast<unsigned long long>(fault_context.lr),
+                         static_cast<unsigned long long>(fault_context.sp));
++#if defined(__PROSPERO__)
++                    Eden::GuestFaultDump::DumpObjects(process, fault_context.r[19],
++                                                      fault_context.r[21], fault_context.r[22],
++                                                      fault_context.r[24], fault_context.r[25],
++                                                      fault_context.sp);
++#endif
+ #if defined(__PROSPERO__)
+                     if (process && eden_ns2_dump_recent_svc) {
+                         eden_ns2_dump_recent_svc(process->GetProcessId(),
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_gpu.cpp b/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_gpu.cpp
+index 516e3b04b..ff44c3f1b 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_gpu.cpp
++++ b/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_gpu.cpp
+@@ -395,6 +395,12 @@ void nvhost_gpu::OnOpen(NvCore::SessionId session_id, DeviceFD fd) {
+ 
+ void nvhost_gpu::OnClose(DeviceFD fd) {
+     const std::scoped_lock lock{channel_mutex};
++#ifdef PS5_NATIVE
++    std::fprintf(stderr,
++                 "EDEN_NS2_GPU_CLOSE fd=%d sessions_before=%zu enabled=%u gpfifo=%u tsg_claim=%d\n",
++                 static_cast<int>(fd), sessions.size(), native_channel_enabled ? 1U : 0U,
++                 native_gpfifo_configured ? 1U : 0U, native_tsg_binding ? 1 : 0);
++#endif
+     {
+         const std::scoped_lock identity_lock{native_identity_mutex};
+         native_generations.erase(fd);
+@@ -448,8 +454,13 @@ bool nvhost_gpu::CanBindNativeTsgChannel(DeviceFD fd, NvCore::SessionId owner, D
+ bool nvhost_gpu::TryClaimNativeTsgChannel(DeviceFD fd, NvCore::SessionId owner, DeviceFD tsg_fd) {
+     const std::scoped_lock lock{channel_mutex};
+     const auto it = sessions.find(fd);
+-    if (it == sessions.end() || !channel_state)
++    if (it == sessions.end() || !channel_state) {
++#ifdef PS5_NATIVE
++        std::fprintf(stderr, "EDEN_NS2_TSG_CLAIM fd=%d tsg_fd=%d ok=0 reason=no_channel\n",
++                     static_cast<int>(fd), static_cast<int>(tsg_fd));
++#endif
+         return false;
++    }
+     const auto* channel = core.GetSession(it->second);
+     const auto* tsg = core.GetSession(owner);
+     if (!channel || !tsg || !channel->process ||
+@@ -458,9 +469,24 @@ bool nvhost_gpu::TryClaimNativeTsgChannel(DeviceFD fd, NvCore::SessionId owner,
+         (native_tsg_binding &&
+          (native_tsg_binding->channel_fd != fd ||
+           native_tsg_binding->session.id != owner.id ||
+-          native_tsg_binding->tsg_fd != tsg_fd)))
++          native_tsg_binding->tsg_fd != tsg_fd))) {
++#ifdef PS5_NATIVE
++        std::fprintf(stderr,
++                     "EDEN_NS2_TSG_CLAIM fd=%d tsg_fd=%d ok=0 reason=denied chan=%d tsg=%d "
++                     "same_proc=%d native=%d epoch=%d held=%d\n",
++                     static_cast<int>(fd), static_cast<int>(tsg_fd), channel ? 1 : 0,
++                     tsg ? 1 : 0, (channel && tsg && channel->process &&
++                                   channel->process == tsg->process) ? 1 : 0,
++                     UsesNativeAbi(fd) ? 1 : 0, NativeEpochCurrent(fd) ? 1 : 0,
++                     native_tsg_binding ? 1 : 0);
++#endif
+         return false;
++    }
+     native_tsg_binding = NativeTsgClaim{fd, owner, tsg_fd};
++#ifdef PS5_NATIVE
++    std::fprintf(stderr, "EDEN_NS2_TSG_CLAIM fd=%d tsg_fd=%d ok=1\n",
++                 static_cast<int>(fd), static_cast<int>(tsg_fd));
++#endif
+     return true;
+ }
+ 
+@@ -474,6 +500,10 @@ void nvhost_gpu::ReleaseNativeTsgChannel(DeviceFD fd, NvCore::SessionId owner, D
+         // Match the exact TSG claim before touching shared GPU channel state.
+         native_channel_enabled = false;
+         native_tsg_binding.reset();
++#ifdef PS5_NATIVE
++        std::fprintf(stderr, "EDEN_NS2_TSG_RELEASE fd=%d tsg_fd=%d matched=1\n",
++                     static_cast<int>(fd), static_cast<int>(tsg_fd));
++#endif
+     }
+ }
+ 
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/devices/nx2_stub_device.h b/encore-active/eden/src/core/hle/service/nvdrv/devices/nx2_stub_device.h
+index 28d4edae6..cd1814746 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/devices/nx2_stub_device.h
++++ b/encore-active/eden/src/core/hle/service/nvdrv/devices/nx2_stub_device.h
+@@ -3,6 +3,7 @@
+ #pragma once
+ #include <algorithm>
+ #include <array>
++#include <cstdio>
+ #include <functional>
+ #include <cstring>
+ #include <mutex>
+@@ -47,9 +48,25 @@ public:
+     }
+     void OnOpen(NvCore::SessionId session, DeviceFD fd) override {
+         tsg_owner = session;
++#ifdef PS5_NATIVE
++        std::fprintf(stderr, "EDEN_NS2_TSG_OPEN name=%s fd=%d\n", name.c_str(),
++                     static_cast<int>(fd));
++#endif
+         LOG_WARNING(Service_NVDRV, "(STUBBED) {} opened as fd {}", name, fd);
+     }
+-    void OnClose(DeviceFD) override {
++    void OnClose(DeviceFD fd) override {
++        (void)fd;
++#ifdef PS5_NATIVE
++        {
++            const std::scoped_lock trace_lock{tsg_mutex};
++            unsigned bound = 0;
++            for (const auto& member : tsg_bindings)
++                bound += member ? 1U : 0U;
++            std::fprintf(stderr,
++                         "EDEN_NS2_TSG_CLOSE name=%s fd=%d bound=%u enabled=%u\n",
++                         name.c_str(), static_cast<int>(fd), bound, tsg_enabled ? 1U : 0U);
++        }
++#endif
+         (void)SetTsgEnabled(false);
+         const std::scoped_lock lock{tsg_mutex};
+         if (tsg_owner && release_channel) {
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/nvdrv.cpp b/encore-active/eden/src/core/hle/service/nvdrv/nvdrv.cpp
+index 83718f87b..2ee885cb2 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/nvdrv.cpp
++++ b/encore-active/eden/src/core/hle/service/nvdrv/nvdrv.cpp
+@@ -55,11 +55,15 @@ void TraceNs2Ioctl(const char* dev, unsigned op, DeviceFD fd, Ioctl command,
+     if (n > 384 && !failure && (n & (n - 1)) != 0) return;
+     std::fprintf(stderr,
+                  "EDEN_NS2_NVD_IOCTL op=%u fd=%d dev=%s ioctl=%08X in=%zu inl=%zu out=%zu "
+-                 "result=%u in0=%08X,%08X,%08X,%08X out0=%08X,%08X,%08X,%08X count=%u\n",
++                 "result=%u in0=%08X,%08X,%08X,%08X in4=%08X,%08X,%08X,%08X "
++                 "out0=%08X,%08X,%08X,%08X out4=%08X,%08X,%08X,%08X count=%u\n",
+                  op, fd, dev, command.raw, input.size(), inline_size, output.size(),
+                  static_cast<unsigned>(result), TraceWord(input, 0), TraceWord(input, 4),
+-                 TraceWord(input, 8), TraceWord(input, 12), TraceWord(output, 0),
+-                 TraceWord(output, 4), TraceWord(output, 8), TraceWord(output, 12), n);
++                 TraceWord(input, 8), TraceWord(input, 12), TraceWord(input, 16),
++                 TraceWord(input, 20), TraceWord(input, 24), TraceWord(input, 28),
++                 TraceWord(output, 0), TraceWord(output, 4), TraceWord(output, 8),
++                 TraceWord(output, 12), TraceWord(output, 16), TraceWord(output, 20),
++                 TraceWord(output, 24), TraceWord(output, 28), n);
+ }
+ } // namespace
+ #endif
+@@ -438,6 +442,19 @@ NvResult Module::Close(DeviceFD fd) {
+         return NvResult::NotImplemented;
+     }
+ 
++#ifdef PS5_NATIVE
++    {
++        static std::atomic<unsigned> close_count{};
++        const unsigned n = close_count.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (n <= 96 || (n & (n - 1)) == 0) {
++            const auto name = trace_names.find(fd);
++            std::fprintf(stderr, "EDEN_NS2_NVD_CLOSE device=%s fd=%d count=%u\n",
++                         name != trace_names.end() ? name->second.c_str() : "?",
++                         static_cast<int>(fd), n);
++        }
++    }
++#endif
++
+     try {
+         itr->second->OnClose(fd);
+     } catch (...) {

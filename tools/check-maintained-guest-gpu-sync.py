@@ -2756,7 +2756,18 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             "fc3de28f326c971ccce388a49051a7cb5ff53385",
             "0bc6030e8fc8e2d92ea12085bbd24d9c854929f8",
             "0c8d079f93107b2ce1655ad4ce6350b236050413",
+            "290cdb77f0c965e529b11845faa27c3cba289c51",
         }:
+            if git_blob(actual_owner) == "290cdb77f0c965e529b11845faa27c3cba289c51":
+                # Diagnostic-only successor: the unreserved shim failure text
+                # now carries address/id/epoch/operation/control/shim/stride
+                # and still fails the channel on the same guards.
+                for token in ("Ampere SEM_EXECUTE: shim counter not reserved ",
+                              "address=0x%llx id=0x%x epoch=0x%llx operation=0x%x control=0x%x ",
+                              "shim=0x%llx stride=0x%x",
+                              "counters.GetNativeShimEpoch(*id) != epoch",
+                              "invalid or writable shim access"):
+                    assert token in actual_owner, token
             if git_blob(actual_owner) in {"0bc6030e8fc8e2d92ea12085bbd24d9c854929f8",
                                           "0c8d079f93107b2ce1655ad4ce6350b236050413"}:
                 for token in ("NativeShimContains(dma_pusher, address)",

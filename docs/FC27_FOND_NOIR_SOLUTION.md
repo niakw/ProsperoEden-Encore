@@ -66,6 +66,10 @@ bindless dynamiques**, pas le GPFIFO, pas la manette, pas la mémoire.
 
 ## Résultat console du 18/12 (pour mémoire)
 
+- Confirmation 19/12 (build #6109 `e2b7ccdba`) : fond noir non revenu, session
+  534 s, `gpu_completed=86528`, `result.tsv` PASS. Les saccades à 30 FPS et les
+  retards HUD/texte persistent ; voir l'entrée 19/12 du suivi F07.
+
 - FC27 : menu et match visibles, 3229 présentations, session propre
   `shortcut_return_to_menu` puis `core_shutdown` / `core_destroyed` PASS.
 - Les défauts NS2 simultanés (Pokopia, MKW, DKB) sont indépendants de ce

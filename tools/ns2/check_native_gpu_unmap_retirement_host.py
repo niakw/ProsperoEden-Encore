@@ -45,8 +45,10 @@ cpp=r"""
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <thread>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -206,8 +208,10 @@ int main() {
     HLERequestContext parked{};
     ledger.NormalUnmapGpuMemory4K(parked);
     assert(parked.reply[0]==Kernel::ResultBusy.raw);
+    // Bounded wait: the unmap handler retries retirement up to 20 times
+    // before reporting Busy to the guest.
     assert(ledger.m_mappings.Count()==1 && ledger.m_shared->owner->unmaps==0 &&
-           event.signals==0 && ledger.system.gpu.calls==1);
+           event.signals==0 && ledger.system.gpu.calls==20);
     ledger.system.gpu.retire_ok=true;
 #endif
     HLERequestContext accepted{};

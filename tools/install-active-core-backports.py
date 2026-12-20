@@ -96,6 +96,7 @@ A64_OWNER = "src/core/arm/dynarmic/arm_dynarmic_64.cpp"
 A32_ICACHE_PREDECESSOR_GIT_BLOB = "8e3a224f19ecf1723c1036241787cb76761b117b"
 A32_CPU6_GIT_BLOB = "16d5c80ad9dfcdaad32ceb4b4925af80a76c6b29"
 A64_CPU6_GIT_BLOB = "90ef34cf1ce04ea2a199622beb4ac0a8c89cb128"
+A64_STACK_GUARD_GIT_BLOB = "260ef359b23943087eaa8e2f3b2b39f9fadd572e"
 SM_SOURCE_OWNER = "src/core/hle/service/sm/sm.cpp"
 SM_MAINTAINED_SOURCE = ACTIVE / SM_SOURCE_OWNER
 # c75c5437 is the exact canonical predecessor with HOS23 session capacity
@@ -107,7 +108,8 @@ SM_HOS23_GIT_BLOB = "7dcef506262120194a8c62caff7dcf289156fc03"
 # HOS23/shutdown owner. Keep the exact predecessor independently sealed below.
 SM_PRE_BOOT_DEFERRAL_GIT_BLOB = "673840cb128aa164cd75e00ae1ca8cc00ea69132"
 SM_INITIAL_BOOT_DEFERRAL_GIT_BLOB = "6c2a94c7e09dbad41d87d2bea87d32295e49635d"
-SM_RUNTIME_GIT_BLOB = "0c79b961215e61558dea10057fc4c8cf051457ae"
+SM_RUNTIME_PRE_ACL_GIT_BLOB = "0c79b961215e61558dea10057fc4c8cf051457ae"
+SM_RUNTIME_GIT_BLOB = "26635ac3f3d583d4dc6fd13712abf8ff72702874"
 SM_SHUTDOWN_PREVIOUS_GIT_BLOB = "494ee50d2880a491b07c2b981193df1a686c696a"
 SM_FACTORY_RETIREMENT_GIT_BLOB = "34c7c85f1476a3ba819ad20b8a4f8150cca86e16"
 SM_SHUTDOWN_GIT_BLOB = "2ef914e3f1b24442e1fa0130d5f8175111e7d316"
@@ -153,6 +155,25 @@ def normalize_sm_factory_retirement(data: bytes) -> bytes:
     """Replay exact NS2-missing-service, HOS23 and NVDRV-last successors for provenance."""
     current_blob = git_blob_sha1(data)
     if current_blob == SM_RUNTIME_GIT_BLOB:
+        acl_result = b"constexpr Result ResultNotAllowed(ErrorModule::SM, 8);\n"
+        acl_guard = (
+            b"    // An application's access control lists bsd:u, not the system or admin socket services. The\n"
+            b"    // Switch 2 socket client tries bsd:s first and, given it, opens one session by default, so a\n"
+            b"    // Poll that waits holds up every other socket call of the game (Mario Kart World's gRPC).\n"
+            b"    const auto* const requester = ctx.GetThread().GetOwnerProcess();\n"
+            b"    if ((name == \"bsd:s\" || name == \"bsd:a\") && requester != nullptr &&\n"
+            b"        requester->IsApplication()) {\n"
+            b"        LOG_INFO(Service_SM, \"Refusing {} to the application, as its access control does\", name);\n"
+            b"        return ResultNotAllowed;\n"
+            b"    }\n\n"
+        )
+        if data.count(acl_result) != 1 or data.count(acl_guard) != 1:
+            raise RuntimeError("SM application ACL successor shape drift")
+        data = data.replace(acl_result, b"", 1).replace(acl_guard, b"", 1)
+        if git_blob_sha1(data) != SM_RUNTIME_PRE_ACL_GIT_BLOB:
+            raise RuntimeError("SM application ACL successor modified unrelated source")
+        current_blob = SM_RUNTIME_PRE_ACL_GIT_BLOB
+    if current_blob == SM_RUNTIME_PRE_ACL_GIT_BLOB:
         expanded = (
             b'        "acc:u0", "acc:u1", "appletOE", "appletAE", "fsp-srv", "hid",\n'
             b'        "apm", "apm:am", "apm:p", "apm:sys", "arp:r", "arp:w",\n'
@@ -351,7 +372,8 @@ def stage_selected_sm_source(destination: Path, *, check: bool) -> bool:
     if git_blob_sha1(current) not in (
             SM_SHIPPING_GIT_BLOB, SM_SHUTDOWN_PREVIOUS_GIT_BLOB,
             SM_FACTORY_RETIREMENT_GIT_BLOB, SM_SHUTDOWN_GIT_BLOB,
-            SM_HOS23_GIT_BLOB, SM_PRE_BOOT_DEFERRAL_GIT_BLOB):
+            SM_HOS23_GIT_BLOB, SM_PRE_BOOT_DEFERRAL_GIT_BLOB,
+            SM_RUNTIME_PRE_ACL_GIT_BLOB):
         raise RuntimeError(
             f"Refusing unknown staged SM source: current={git_blob_sha1(current)} "
             f"active={SM_HOS23_GIT_BLOB}"
@@ -428,10 +450,11 @@ def stage_source(destination: Path, expected: dict[str, tuple[bytes, bytes]], *,
                         raise RuntimeError("A32 CPU6/JIT successor shape drift")
             elif relative == A64_OWNER:
                 current_blob = git_blob_sha1(maintained_bytes)
-                if current_blob == A64_CPU6_GIT_BLOB:
+                if current_blob in (A64_CPU6_GIT_BLOB, A64_STACK_GUARD_GIT_BLOB):
                     # Complete reviewed CPU6/JIT successor merged by vendor
-                    # commit 5ddc3c41. Exact blob identity is the admission
-                    # authority; markers document the contracts it carries.
+                    # commit 5ddc3c41, plus the exact FC27 stack-guard
+                    # successor. Exact blob identity is the admission
+                    # authority; markers document the contracts they carry.
                     for marker in (
                         b"Core::Hardware::NUM_LEGACY_CPU_CORES",
                         b"std::countl_zero(Common::PageTable::ATTRIBUTE_MASK)",
@@ -441,6 +464,16 @@ def stage_source(destination: Path, expected: dict[str, tuple[bytes, bytes]], *,
                     ):
                         if maintained_bytes.count(marker) != 1:
                             raise RuntimeError("A64 CPU6/JIT successor shape drift")
+                    if current_blob == A64_STACK_GUARD_GIT_BLOB:
+                        for marker in (
+                            b'#include "core/arm/dynarmic/guest_stack_guard.h"',
+                            b"bool DynarmicCallbacks64::HandleGuestStackGuard(",
+                            b"Core::GuestStackGuard::MayTouchGuard(addr, size, sp)",
+                            b"EDEN_GUEST_STACK_GUARD",
+                            b"if (HandleGuestStackGuard(addr, size, type)) {",
+                        ):
+                            if maintained_bytes.count(marker) != 1:
+                                raise RuntimeError("A64 FC27 stack-guard successor shape drift")
                 else:
                     # N76 is a guarded, exact additive extension of the
                     # historical canonical A64 JIT source; keep accepting that

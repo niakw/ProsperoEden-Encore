@@ -112,13 +112,27 @@ active_mem=V/"encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_
 pinned_mem=V/"sources/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp"
 active_ctx=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
 pinned_ctx=V/"sources/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
-assert blob(active_mem)=="6e6994343df4a1e3930495f8fd575c4329bfa8c4"
+assert blob(active_mem)=="9bb9f714d13b16aaa71934cb4aeb948625076ca2"
 assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
 # Reconstruct the historical context exactly before checking its fixed blob.
 # Lichii #3471 adds an indexed-only dispatch selector, not any SSBO change.
 # This reversible delta is an additional strict admission check on the current
 # source and preserves the original historical blob and its expected hash.
 current_ctx = active_ctx.read_bytes()
+u16_guard = (
+    b"    const bool uses_global_u16 = std::ranges::any_of(program.blocks, [](const IR::Block* block) {\n"
+    b"        return std::ranges::any_of(block->Instructions(), [](const IR::Inst& inst) {\n"
+    b"            return inst.GetOpcode() == IR::Opcode::WriteGlobalU16;\n"
+    b"        });\n"
+    b"    });\n"
+    b"    if (uses_global_u16 && profile.support_int16 && profile.support_storage_buffer_16bit &&\n"
+    b"        profile.support_descriptor_aliasing) {\n"
+    b"        write_global_func_u16 =\n"
+    b"            define_write(&StorageDefinitions::U16, storage_types.U16.element, U16, sizeof(u16));\n"
+    b"    }\n"
+)
+assert current_ctx.count(u16_guard) == 1, "global U16 guard changed"
+current_ctx = current_ctx.replace(u16_guard, b"", 1)
 indexed_start = current_ctx.index(b"const auto make_store{")
 indexed_end = current_ctx.index(b"    if (info.loads_indexed_attributes) {", indexed_start)
 new_store = current_ctx[indexed_start:indexed_end]

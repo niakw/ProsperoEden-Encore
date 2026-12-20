@@ -15,7 +15,7 @@ jobs:
       - name: Check exact selected shared header and vendor test
         run: |
           test "$(git -C vendor rev-parse HEAD)" = "$(git rev-parse HEAD:vendor)"
-          test "$(git hash-object vendor/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h)" = "844a118358c874b0666aebda116c1d6a0c9a8ceb"
+          test "$(git hash-object vendor/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h)" = "aa812d67e2dd8a22926f5262f2957d02e3449f0d"
           python3 -B vendor/tests/ps5_spirv_scalar_constant_cache_host.py
           python3 -B vendor/tests/ps5_spirv_scalar_real_sirit_host.py
           test "$(git hash-object vendor/encore-active/eden/src/shader_recompiler/frontend/ir/breadth_first_search.h)" = "fa5e7572ef99bba3db17154c63f60dddba7a87c6"

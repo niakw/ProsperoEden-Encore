@@ -340,7 +340,11 @@ struct Module {
 __BUILDER__
     }
     DeviceFD Open(){auto it=builders.find("/dev/nvhost-gpu");
+    const std::string device_name="/dev/nvhost-gpu";
     NvCore::SessionId session_id=1;
+    const bool is_switch2_session=false;
+    std::map<DeviceFD,std::string> trace_names;
+    const auto trace_open=[](DeviceFD){};
     const DeviceFD fd = next_fd++;
 __ADMIT__
     return fd;

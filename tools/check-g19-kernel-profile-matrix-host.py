@@ -26,10 +26,48 @@ G19_SHUTDOWN_RECEIPTS = {
     )),
 }
 
+# Reviewed FC27 shutdown diagnostics on top of the historical G19 successor.
+# Reverse them byte-for-byte before applying the existing G19 oracle hunks.
+G19_NS2_TRACE_RECEIPTS = {
+    "kernel_standard.cpp": ("4d986c73f96bf3bcd6c6ae8f6ae0f9064c969884", "6ca8f7a848a2c39cba906374049b55badf418d46", (
+        ('#include <cstdio>\n', ''),
+        ('\n#ifdef PS5_NATIVE\nnamespace Service {\nvoid ReportNs2HleTrace(const char* phase);\n} // namespace Service\n#endif\n', ''),
+        ('#ifdef PS5_NATIVE\n        std::fprintf(stderr, "EDEN_SHUTDOWN_CLOSE_SERVICES phase=collect\\n");\n        Service::ReportNs2HleTrace("shutdown");\n#endif\n', ''),
+        ('#ifdef PS5_NATIVE\n        std::fprintf(stderr, "EDEN_SHUTDOWN_CLOSE_SERVICES phase=stop managers=%zu service_threads=%zu\\n",\n                     closing_managers.size(), service_threads.size());\n        for (unsigned i = 0; i < closing_managers.size(); ++i) {\n            std::fprintf(stderr, "EDEN_SHUTDOWN_STOP_MANAGER index=%u ptr=%p\\n", i,\n                         static_cast<void*>(closing_managers[i].get()));\n            closing_managers[i]->RequestStop();\n        }\n        for (unsigned i = 0; !closing_managers.empty(); ++i) {\n            std::fprintf(stderr, "EDEN_SHUTDOWN_DESTROY_MANAGER index=%u ptr=%p\\n", i,\n                         static_cast<void*>(closing_managers.front().get()));\n            closing_managers.erase(closing_managers.begin());\n            std::fprintf(stderr, "EDEN_SHUTDOWN_DESTROY_MANAGER_DONE index=%u\\n", i);\n        }\n#else\n', ''),
+        ('#endif\n        for (std::size_t i = 0; i < service_threads.size(); ++i) {\n            auto* thread = service_threads[i];\n', '        for (auto* thread : service_threads) {\n'),
+        ('#ifdef PS5_NATIVE\n            std::fprintf(stderr, "EDEN_SHUTDOWN_SERVICE_THREAD index=%zu ptr=%p\\n", i,\n                         static_cast<void*>(thread));\n#endif\n', ''),
+        ('#ifdef PS5_NATIVE\n            std::fprintf(stderr, "EDEN_SHUTDOWN_SERVICE_THREAD_DONE index=%zu\\n", i);\n#endif\n', ''),
+        ('#ifdef PS5_NATIVE\n        std::fprintf(stderr, "EDEN_SHUTDOWN_CLOSE_SERVICES phase=done\\n");\n#endif\n', ''),
+    )),
+    "kernel_dev.cpp": ("119bd6c9c29b8caa7f98be3ed13796c1398b70ec", "48c48318f2d6587bc8d7dc4ca7bbe9f73d107c6e", (
+        ('        std::fprintf(stderr, "EDEN_SHUTDOWN_CLOSE_SERVICES phase=enter\\n");\n', ''),
+        ('        std::fprintf(stderr, "EDEN_SHUTDOWN_CLOSE_SERVICES phase=stop managers=%zu threads=%zu lock_ms=%.1f\\n",\n                     eden_count, service_threads.size(), eden_lock_ms);\n', ''),
+        ('        size_t eden_manager_index = 0;\n', ''),
+        ('            std::fprintf(stderr, "EDEN_SHUTDOWN_STEP stop index=%zu name=%s\\n", eden_manager_index,\n                         eden_manager_index < closing_names.size() ? closing_names[eden_manager_index].c_str() : "?");\n', ''),
+        ('            const double ms = eden_ms(eden_one);\n            if (ms >= 20.0) {\n                std::fprintf(stderr, "EDEN_SHUTDOWN_STEP stop_done index=%zu ms=%.1f\\n",\n                             eden_manager_index, ms);\n            }\n            eden_stop_worst = std::max(eden_stop_worst, ms);\n            ++eden_manager_index;\n', '            eden_stop_worst = std::max(eden_stop_worst, eden_ms(eden_one));\n'),
+        ('            std::fprintf(stderr, "EDEN_SHUTDOWN_STEP destroy index=%zu name=%s\\n", i,\n                         i < closing_names.size() ? closing_names[i].c_str() : "?");\n', ''),
+        ('            const double ms = eden_ms(eden_one);\n            if (ms >= 20.0) {\n                std::fprintf(stderr, "EDEN_SHUTDOWN_MANAGER index=%zu name=%s ms=%.1f\\n", i,\n                             i < closing_names.size() ? closing_names[i].c_str() : "?", ms);\n            }\n            eden_worst = std::max(eden_worst, ms);\n', '            const double ms = eden_ms(eden_one);\n            eden_worst = std::max(eden_worst, ms);\n            if (ms >= 20.0) {\n                std::fprintf(stderr, "EDEN_SHUTDOWN_MANAGER index=%zu name=%s ms=%.1f\\n", i,\n                             i < closing_names.size() ? closing_names[i].c_str() : "?", ms);\n            }\n'),
+        ('        size_t eden_thread_index = 0;\n', ''),
+        ('            std::fprintf(stderr, "EDEN_SHUTDOWN_STEP wait_thread index=%zu ptr=%p\\n",\n                         eden_thread_index, static_cast<void*>(thread));\n', ''),
+        ('            const double ms = eden_ms(eden_one);\n            if (ms >= 20.0) {\n                std::fprintf(stderr, "EDEN_SHUTDOWN_STEP wait_thread_done index=%zu ms=%.1f\\n",\n                             eden_thread_index, ms);\n            }\n            thread->Close(system.Kernel());\n            eden_wait_worst = std::max(eden_wait_worst, ms);\n            ++eden_thread_index;\n', '            thread->Close(system.Kernel());\n            eden_wait_worst = std::max(eden_wait_worst, eden_ms(eden_one));\n'),
+    )),
+}
+
 def historical_kernel(path):
     source = path.read_text()
-    successor, predecessor, hunks = G19_SHUTDOWN_RECEIPTS[path.name]
     actual = git_blob(source)
+    trace = G19_NS2_TRACE_RECEIPTS.get(path.name)
+    if trace:
+        trace_successor, trace_predecessor, trace_hunks = trace
+        if actual == trace_successor:
+            for current, previous in trace_hunks:
+                assert source.count(current) == 1, (
+                    "G19 NS2 trace hunk drift", path.name)
+                source = source.replace(current, previous, 1)
+            assert git_blob(source) == trace_predecessor, (
+                "G19 NS2 trace predecessor drift", path.name)
+            actual = trace_predecessor
+    successor, predecessor, hunks = G19_SHUTDOWN_RECEIPTS[path.name]
     if actual == predecessor:
         return source
     assert actual == successor, ("Unreviewed G19 kernel source", path.name, actual)

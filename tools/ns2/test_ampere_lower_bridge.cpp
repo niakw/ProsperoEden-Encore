@@ -104,6 +104,31 @@ int main() {
     }
     std::puts("AMPERE_F2I_F16_U16_PASS h0=1 h1=1 ingress=1 invalid=1");
 
+    // EglantinePS5 0004 / current conversion modes: FTZ=0 truncating byte and
+    // 16-bit forms, rounding variants of the 16-bit form, the bit-8 signed
+    // half source, and the signed F16 saturation sequence.
+    for (const u32 control : {
+             0x0020e000U, 0x0020e100U, 0x0021e000U, 0x0021e100U, // byte U8/S8 FTZ 0/1
+             0x0020e800U, 0x0020e900U, 0x0021e800U, 0x0021e900U, // short U16 FTZ 0/1
+             0x00212800U, 0x00216800U, 0x0021a800U,              // small rounding
+             0x0010f000U, 0x0010f100U,                            // half FTZ/signed
+             0x00103100U, 0x00107100U,                            // signed F16 modes
+         }) {
+        const Instruction f2i{{0x001f7305U, 0x00000017U, control, 0x000fe200U}};
+        const auto lowered = LowerToMaxwell(std::array{f2i, shader_exit});
+        check(bool(lowered) && lowered.source_size == 2 * sizeof(Instruction),
+              "F2I conversion modifiers lower through native Maxwell frontend");
+        code.clear();
+        Emit(code, f2i.words[0], f2i.words[1], f2i.words[2], f2i.words[3]);
+        Emit(code, shader_exit.words[0], shader_exit.words[1],
+             shader_exit.words[2], shader_exit.words[3]);
+        const auto reviewed = LowerReviewedToMaxwell(code);
+        check(reviewed.Ready() && reviewed.consumed_native_bytes == code.size(),
+              "F2I conversion modifiers pass actual reviewed ISA ingress");
+    }
+    std::puts("AMPERE_F2I_MODES_PASS byte_ftz0=1 short_ftz0=1 small_round=1 "
+              "half_bit8=1 signed_half=1 reviewed=1");
+
     code.resize(1);
     check(LowerReviewedToMaxwell(code).status == LowerBridgeStatus::InvalidInput,
           "partial native instruction rejected before parsing");

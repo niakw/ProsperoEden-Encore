@@ -153,7 +153,11 @@ __REAL_SESSION__
 namespace VideoCommon {
 enum class CacheType{BufferCache};
 enum class QueryType{Payload};
-enum class QueryPropertiesFlags{IsAFence};
+enum class QueryPropertiesFlags{HasTimeout=1<<0,IsAFence=1<<1};
+constexpr QueryPropertiesFlags operator|(QueryPropertiesFlags a,QueryPropertiesFlags b){
+    return static_cast<QueryPropertiesFlags>(static_cast<std::uint32_t>(a)|
+                                              static_cast<std::uint32_t>(b));
+}
 }
 namespace Tegra {
 struct CommandHeader{u32 kind{},argument{};};

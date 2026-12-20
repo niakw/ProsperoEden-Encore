@@ -2757,7 +2757,16 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             "0bc6030e8fc8e2d92ea12085bbd24d9c854929f8",
             "0c8d079f93107b2ce1655ad4ce6350b236050413",
             "290cdb77f0c965e529b11845faa27c3cba289c51",
+            "bf20b64ecfb7f729db04afc39d276594d01b74b6",
         }:
+            if git_blob(actual_owner) == "bf20b64ecfb7f729db04afc39d276594d01b74b6":
+                # QMD V03_00 release formats: skip only an undecodable slot
+                # and retire four-word payload fences instead of failing the
+                # whole native worker (EglantinePS5 Orbitals #400).
+                for token in ("const bool four_words = (flags >> 30) == 0;",
+                              "VideoCommon::QueryPropertiesFlags::HasTimeout",
+                              'if (error == "unsupported QMD release format")'):
+                    assert token in actual_owner, token
             if git_blob(actual_owner) == "290cdb77f0c965e529b11845faa27c3cba289c51":
                 # Diagnostic-only successor: the unreserved shim failure text
                 # now carries address/id/epoch/operation/control/shim/stride

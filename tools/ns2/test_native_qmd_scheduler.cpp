@@ -29,6 +29,7 @@ static_assert(Tegra::NativeQmdDependencyAdd(
 using Q=Tegra::NativeQmdScheduler;
 using Address=Q::Address;
 using Descriptor=Q::Descriptor;
+using Word=Q::Word;
 struct Fixture {
     Q qmd;
     std::unordered_map<Address, Descriptor> descriptors;
@@ -203,6 +204,45 @@ int main() {
         };
         assert(!Tegra::NativeQmdReleaseTargetsMapped(qmd, throwing));
         assert(probes == 1);
+    }
+    // A four-word timestamped release requires the full 16-byte span; an
+    // undecodable slot is skipped instead of rejecting the whole dispatch.
+    {
+        Descriptor qmd = EmptyGrid();
+        qmd[24] = 0x4000;
+        qmd[25] = 1U << 23; // size 0 = four words with timestamp
+        SetRelease(qmd, 28, 0x5000, 8);
+        qmd[29] |= 1U << 29; // 64-bit payload: skipped, not preflighted
+        SetRelease(qmd, 52, 0x6000, 9);
+        unsigned checks{};
+        const auto mapped = [&](Address address, std::size_t bytes) {
+            ++checks;
+            if (address == 0x4000) return bytes == 16;
+            if (address == 0x6000) return bytes == 4;
+            return false;
+        };
+        assert(Tegra::NativeQmdReleaseTargetsMapped(qmd, mapped) && checks == 2);
+        qmd[25] = 1U << 23;
+        qmd[52] = 0x6001; // misaligned valid slot still rejects
+        checks = 0;
+        assert(!Tegra::NativeQmdReleaseTargetsMapped(qmd, mapped));
+    }
+    // Release format decoding matches upstream Eglantine: one-word unsigned
+    // or signed reductions, plus one-word and four-word releases; everything
+    // else is skipped at release time.
+    {
+        assert(Q::IsDecodableRelease((1U << 23) | (1U << 30)));
+        assert(Q::IsDecodableRelease((1U << 23)));
+        assert(Q::IsDecodableRelease((1U << 23) | (1U << 30) | (1U << 26)));
+        assert(Q::IsDecodableRelease((1U << 23) | (1U << 30) | (1U << 26) | (1U << 24)));
+        assert(Q::IsDecodableRelease((1U << 23) | (1U << 30) | (1U << 26) |
+                                     (2U << 20) | (1U << 27) | (1U << 28)));
+        assert(!Q::IsDecodableRelease((1U << 23) | (1U << 30) | (1U << 29)));
+        assert(!Q::IsDecodableRelease((1U << 23) | (2U << 30)));
+        assert(!Q::IsDecodableRelease((1U << 23) | (3U << 30)));
+        assert(!Q::IsDecodableRelease((1U << 23) | (1U << 26)));
+        assert(!Q::IsDecodableRelease((1U << 23) | (1U << 30) | (1U << 26) | (2U << 24)));
+        assert(!Q::IsDecodableRelease((1U << 23) | (1U << 30) | (1U << 26) | (3U << 24)));
     }
     // MKW native Compute hot path: side-effect-free register writes avoid
     // KeplerCompute::CallMethod. The special methods MUST still execute
@@ -517,7 +557,7 @@ int main() {
             assert(f.signal(address, 3) == "second dependent QMD unsupported");
             auto release = EmptyGrid();
             SetRelease(release, 24, 0x8900, 1);
-            release[25] |= 1U << 25;
+            release[25] |= 1U << 29; // 64-bit payload slot skipped, no release
             f.descriptors[address] = release;
             assert(f.signal(address, 3) == "unsupported QMD release format");
             f.descriptors.erase(address);
@@ -729,7 +769,7 @@ int main() {
     }
     {
         Fixture f;auto d=EmptyGrid();SetRelease(d,24,0x1234,2);
-        d[25]|=1u<<25; // unsupported release format
+        d[25]|=1u<<29; // 64-bit payload slot skipped, no release
         f.descriptors[0xb0000]=d;
         assert(f.signal(0xb0000,3)=="unsupported QMD release format");
         assert(f.released.empty());
@@ -792,6 +832,72 @@ int main() {
         assert(f.signal(lower,3).empty());
         assert(f.dispatched==1 && f.released.size()==2 &&
                std::get<0>(f.released[1])==0x3000);
+    }
+    // EglantinePS5 current main (Orbitals #400): an undecodable release slot
+    // is skipped; the shader, the other release slots and the dependent QMD
+    // still run.
+    {
+        Fixture f;
+        constexpr Address first = 0x1b19635400ULL;
+        constexpr Address second = 0x1b19635500ULL;
+        auto qmd = EmptyGrid();
+        qmd[12] = qmd[13] = qmd[14] = 1;
+        SetRelease(qmd, 24, 0x1b18871010ULL, 6);
+        SetRelease(qmd, 52, 0x1b18871020ULL, 7);
+        qmd[53] |= 1U << 29; // 64-bit payload: undecodable release slot
+        qmd[15] = static_cast<Word>(second >> 8);
+        qmd[16] = 1 | (1U << 1); // increment child once
+        auto child = EmptyGrid();
+        SetRelease(child, 24, 0x1b18871030ULL, 8);
+        f.descriptors[first] = qmd;
+        f.descriptors[second] = child;
+        unsigned skipped_calls{};
+        Address skipped_address{};
+        std::size_t skipped_slot{};
+        Word skipped_word{};
+        f.qmd.skipped_release = [&](Address address, std::size_t slot,
+                                    std::span<const Word, 4> words) {
+            ++skipped_calls;
+            skipped_address = address;
+            skipped_slot = slot;
+            skipped_word = words[1];
+        };
+        assert(f.signal(first, 3) == "unsupported QMD release format");
+        assert(f.dispatched == 1);
+        assert(f.released.size() == 2);
+        assert(std::get<0>(f.released[0]) == 0x1b18871010ULL);
+        assert(std::get<1>(f.released[0]) == 6);
+        assert(std::get<0>(f.released[1]) == 0x1b18871030ULL);
+        assert(std::get<1>(f.released[1]) == 8);
+        assert(skipped_calls == 1 && skipped_address == first &&
+               skipped_slot == 2 && skipped_word == qmd[53]);
+        // Retrying a completed QMD does not dispatch or skip-release again.
+        assert(f.signal(first, 2).empty());
+        assert(skipped_calls == 1 && f.released.size() == 2 && f.dispatched == 1);
+    }
+    // Timestamped four-word release plus signed MAX reduction with the
+    // non-blocking interrupt bit and an ordinary one-word release.
+    {
+        Fixture f;
+        constexpr Address address = 0x1d0000;
+        auto d = EmptyGrid();
+        d[24] = 0x1000;
+        d[25] = 1U << 23; // four-word release: payload + timestamp
+        d[26] = 1;
+        SetRelease(d, 28, 0x1010, 2);
+        d[29] = (1U << 30) | (1U << 27) | (1U << 26) | (1U << 24) |
+                (1U << 23) | (2U << 20); // signed MAX reduction, interrupt
+        d[30] = 2;
+        SetRelease(d, 52, 0x1020, 3);
+        f.descriptors[address] = d;
+        assert(f.signal(address, 3).empty());
+        assert(f.released.size() == 3);
+        assert(std::get<0>(f.released[0]) == 0x1000 &&
+               std::get<2>(f.released[0]) == d[25]);
+        assert(std::get<0>(f.released[1]) == 0x1010 &&
+               std::get<2>(f.released[1]) == d[29]);
+        assert(std::get<0>(f.released[2]) == 0x1020 &&
+               std::get<2>(f.released[2]) == d[53]);
     }
     return 0;
 }

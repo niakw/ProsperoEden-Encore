@@ -1,0 +1,26 @@
+diff --git a/encore-active/eden/src/core/hle/kernel/physical_core_dev.cpp b/encore-active/eden/src/core/hle/kernel/physical_core_dev.cpp
+index 441b7a3d0..cc6a4645b 100644
+--- a/encore-active/eden/src/core/hle/kernel/physical_core_dev.cpp
++++ b/encore-active/eden/src/core/hle/kernel/physical_core_dev.cpp
+@@ -263,7 +263,7 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
+                     // BLR/BR/RET or a stale JIT return. Decode ONLY LR - 4
+                     // on this existing fatal path: one checked 4-byte read,
+                     // no continuous tracing and no modification of guest PC.
+-                    if (process &&
++                    if (process && process->IsSwitch2() &&
+                         fault_context.pc < 0x1000 && fault_context.lr >= sizeof(u32) &&
+                         (fault_context.lr & 3U) == 0) {
+                         const u64 candidate = fault_context.lr - sizeof(u32);
+diff --git a/encore-active/eden/src/core/hle/kernel/physical_core_standard.cpp b/encore-active/eden/src/core/hle/kernel/physical_core_standard.cpp
+index 1b149aeec..a981853d1 100644
+--- a/encore-active/eden/src/core/hle/kernel/physical_core_standard.cpp
++++ b/encore-active/eden/src/core/hle/kernel/physical_core_standard.cpp
+@@ -263,7 +263,7 @@ void PhysicalCore::RunThread(KernelCore& kernel, Kernel::KThread* thread) {
+                     // BLR/BR/RET or a stale JIT return. Decode ONLY LR - 4
+                     // on this existing fatal path: one checked 4-byte read,
+                     // no continuous tracing and no modification of guest PC.
+-                    if (process &&
++                    if (process && process->IsSwitch2() &&
+                         fault_context.pc < 0x1000 && fault_context.lr >= sizeof(u32) &&
+                         (fault_context.lr & 3U) == 0) {
+                         const u64 candidate = fault_context.lr - sizeof(u32);

@@ -58,6 +58,11 @@ for method_name,support in (("UpdateAlphaToCoverageEnable","SupportsAlphaToCover
     assert "const GraphicsPipeline* const pipeline = prepared_pipeline;" in method
     assert method.index("#ifdef PS5_NATIVE") < method.index("const GraphicsPipeline* const pipeline = prepared_pipeline;") < method.index("#else")
     assert "pipeline->"+support+"()" in method
+    alpha_name=method_name[6:-6]
+    assert f"const bool written = state_tracker.Touch{method_name[6:]}();" in method
+    assert "prepared_pipeline == nullptr && !written" in method
+    assert f"if (!state_tracker.Change{alpha_name}(enable))" in method
+    assert method.index("const bool enable = pipeline != nullptr") < method.index(f"state_tracker.Change{alpha_name}(enable)") < method.index("scheduler.Record(")
 
 dmethod=fragment(raster, "void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* prepared_pipeline) {",
                  "\nvoid RasterizerVulkan::HandleTransformFeedback(")
@@ -292,7 +297,99 @@ with tempfile.TemporaryDirectory(prefix="fc27-f07-raw-vertex-") as td:
                     str(source), "-o", str(executable)]
             subprocess.run(args, check=True, capture_output=True, text=True)
             subprocess.run([str(executable)], check=True, capture_output=True, text=True)
-print("FC27_F07_RAW_BLIT_PIPELINE_INVALIDATION_PASS source_extracted=3 raw_blit_avoids_guest_shader=1 alpha_state_avoids_cold_shader=2 desktop_original=1 O0=1 O2=1")
+# Alpha-to-coverage/alpha-to-one depend on the bound pipeline as well as on
+# their shared guest register. Compile the ACTUAL state-tracker methods from
+# the active header and prove recorded-value comparison, pipeline-change
+# marking and command-buffer invalidation at O0/O2 with UBSan.
+tracker_header=(root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_state_tracker.h").read_text()
+tracker_cpp=(root/"vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_state_tracker.cpp").read_text()
+assert "#include <optional>" in tracker_header
+assert "tables[0][OFF(anti_alias_alpha_control)] = AlphaToCoverageEnable;" in tracker_cpp
+assert "tables[1][OFF(anti_alias_alpha_control)] = AlphaToOneEnable;" in tracker_cpp
+assert "setup(OFF(anti_alias_alpha_control.alpha_to_coverage)" not in tracker_cpp
+assert "setup(OFF(anti_alias_alpha_control.alpha_to_one)" not in tracker_cpp
+invalidate_state=tracker_cpp.split("void StateTracker::InvalidateState() {",1)[1].split("\n}",1)[0]
+assert "alpha_to_coverage.reset();" in invalidate_state
+assert "alpha_to_one.reset();" in invalidate_state
+def tracker_method(signature):
+    begin="    "+signature
+    assert tracker_header.count(begin)==1, signature
+    rest=tracker_header.split(begin,1)[1]
+    end="\n    }"
+    assert end in rest, signature
+    return begin+rest.split(end,1)[0]+end
+tracker_test = r"""
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <optional>
+namespace Dirty { enum : unsigned { AlphaToCoverageEnable, AlphaToOneEnable, Last }; }
+struct Flags {
+    std::array<bool, Dirty::Last> bits{};
+    bool operator[](std::size_t i) const noexcept { return bits[i]; }
+    bool& operator[](std::size_t i) noexcept { return bits[i]; }
+    void set() { bits.fill(true); }
+    Flags& operator|=(const Flags&) { return *this; }
+};
+struct Tracker {
+    static constexpr int INVALID_TOPOLOGY = -1;
+    Flags* flags{&default_flags};
+    Flags default_flags{};
+    Flags invalidation_flags{};
+    int current_topology{INVALID_TOPOLOGY};
+    bool stencil_reset{};
+    std::optional<bool> alpha_to_coverage;
+    std::optional<bool> alpha_to_one;
+""" + "\n".join([
+    tracker_method("void InvalidateCommandBufferState() {"),
+    tracker_method("bool ChangeAlphaToCoverage(bool enable) {"),
+    tracker_method("bool ChangeAlphaToOne(bool enable) {"),
+    tracker_method("void MarkChangedAlphaStates(bool dynamic_coverage, bool coverage, bool dynamic_one, bool one) {"),
+    tracker_method("static bool ChangeRecorded(std::optional<bool>& recorded, bool value) {"),
+]) + r"""
+};
+int main() {
+    Tracker t;
+    assert(t.ChangeAlphaToCoverage(false));
+    assert(t.ChangeAlphaToOne(false));
+    assert(!t.ChangeAlphaToCoverage(false));
+    assert(!t.ChangeAlphaToOne(false));
+    // A pipeline that writes colour 0 changes the answer without a register write.
+    assert(t.ChangeAlphaToCoverage(true));
+    assert(t.ChangeAlphaToOne(true));
+    assert(!t.ChangeAlphaToCoverage(true));
+    // Mark only the states whose computed value differs from the last record.
+    t.default_flags.bits.fill(false);
+    t.MarkChangedAlphaStates(true, false, true, true);
+    assert(t.default_flags[Dirty::AlphaToCoverageEnable]);
+    assert(!t.default_flags[Dirty::AlphaToOneEnable]);
+    t.default_flags.bits.fill(false);
+    t.MarkChangedAlphaStates(true, true, true, false);
+    assert(!t.default_flags[Dirty::AlphaToCoverageEnable]);
+    assert(t.default_flags[Dirty::AlphaToOneEnable]);
+    // Nothing is marked for a device that records the state statically.
+    t.default_flags.bits.fill(false);
+    t.MarkChangedAlphaStates(false, false, false, true);
+    assert(!t.default_flags[Dirty::AlphaToCoverageEnable]);
+    assert(!t.default_flags[Dirty::AlphaToOneEnable]);
+    // A new command buffer has nothing recorded, so the same value records again.
+    t.InvalidateCommandBufferState();
+    assert(t.ChangeAlphaToCoverage(true));
+    assert(t.ChangeAlphaToOne(false));
+    assert(!t.ChangeAlphaToCoverage(true));
+}
+"""
+with tempfile.TemporaryDirectory(prefix="fc27-alpha-state-") as td:
+    source = Path(td) / "alpha_state.cpp"
+    source.write_text(tracker_test)
+    for opt in ("-O0", "-O2"):
+        executable = Path(td) / ("alpha" + opt[2:])
+        subprocess.run(["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=undefined", "-fno-sanitize-recover=all", opt,
+                        str(source), "-o", str(executable)],
+                       check=True, capture_output=True, text=True)
+        subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+print("FC27_F07_RAW_BLIT_PIPELINE_INVALIDATION_PASS source_extracted=3 raw_blit_avoids_guest_shader=1 alpha_state_avoids_cold_shader=2 desktop_original=1 O0=1 O2=1 alpha_tracker=1")
 
 
 # GPU-46: framebuffer layers are bounded by the smallest Vulkan attachment,
@@ -505,10 +602,29 @@ assert "UpdateDynamicStates(pipeline);" in portable_rast
 assert "UpdateBlending(regs, prepared_pipeline);" in portable_dynamic
 assert "prepared_pipeline->HasDynamicVertexInput()" in portable_dynamic
 assert "pipeline_cache.CurrentGraphicsPipeline()" not in portable_dynamic
-for method in ("UpdateAlphaToCoverageEnable", "UpdateAlphaToOneEnable"):
+for source in (raster, portable_rast):
+    dynamic = fragment(source, "void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* prepared_pipeline) {",
+                       "\nvoid RasterizerVulkan::HandleTransformFeedback(")
+    assert "state_tracker.MarkChangedAlphaStates(" in dynamic
+    assert dynamic.index("state_tracker.MarkChangedAlphaStates(") < dynamic.index("UpdateAlphaToCoverageEnable(regs, prepared_pipeline);")
+    for token in (
+        "device.SupportsDynamicState3AlphaToCoverageEnable(),",
+        "prepared_pipeline->SupportsAlphaToCoverage() && alpha.alpha_to_coverage != 0,",
+        "device.SupportsDynamicState3AlphaToOneEnable(),",
+        "prepared_pipeline->SupportsAlphaToOne() && alpha.alpha_to_one != 0);",
+    ):
+        assert token in dynamic, token
+for method,support in (("UpdateAlphaToCoverageEnable","SupportsAlphaToCoverage"),
+                       ("UpdateAlphaToOneEnable","SupportsAlphaToOne")):
     assert f"{method}(regs, prepared_pipeline);" in portable_dynamic
-    assert "pipeline_cache.CurrentGraphicsPipeline()" not in portable_rast.split(
-        f"void RasterizerVulkan::{method}(",1)[1].split("\nvoid RasterizerVulkan::",1)[0]
+    portable_method=portable_rast.split(f"void RasterizerVulkan::{method}(",1)[1].split(
+        "\nvoid RasterizerVulkan::",1)[0]
+    assert "pipeline_cache.CurrentGraphicsPipeline()" not in portable_method
+    alpha_name=method[6:-6]
+    assert f"const bool written = state_tracker.Touch{method[6:]}();" in portable_method
+    assert "pipeline == nullptr && !written" in portable_method
+    assert f"if (!state_tracker.Change{alpha_name}(enable))" in portable_method
+    assert f"pipeline->{support}()" in portable_method
 pack_start="    for (size_t rt = 0; rt < Maxwell::NumRenderTargets; ++rt) {"
 pack_end="\n    }"
 def pack_owner(source):

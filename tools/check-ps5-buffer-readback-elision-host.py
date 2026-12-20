@@ -17,11 +17,42 @@ def extract(x):
  return x[x.index(begin):x.index(end,x.index(begin))]
 body=extract(raster)
 # Preserve the complete pre-fix BufferCache/TextureCache ABI byte-for-byte:
-# only the reviewed QueryCache addition may differ from the bridge owner.
-# Do not weaken the existing readback, texture, range or mutex assertions.
+# only the reviewed QueryCache addition and the reviewed FC27 lock-handoff
+# helper (namespace-scope, unused by the two extracted methods) may differ
+# from the bridge owner. Do not weaken the existing readback, texture, range
+# or mutex assertions.
 native_query_delta="    // The PS5 native Vulkan build selects this rasterizer instead of\n    // vk_rasterizer.cpp. TU104 MME_DMA_READ probes QueryCache-only dirty\n    // reports before retiring their host fences. Query coherence cannot\n    // depend on the texture accuracy preset or BufferCache ownership.\n    if (True(which & VideoCommon::CacheType::QueryCache) &&\n        query_cache.IsRegionGpuModified(addr, size)) {\n        return true;\n    }\n"
+fc27_spin_delta="""namespace {
+// FC27 buffer-cache lock hand-off. The paired guest cache locks are held for
+// about 6 us per draw (sampled pair_held), while a guest thread that blocks on
+// buffer_cache.mutex pays a sleep/wake round trip (about 30 us mean wait in
+// the 5 s windows of the 19/12 session). Spin for a short, bounded time so a
+// short hold completes without that round trip; the original blocking lock
+// stays the fallback. Detailed profiling returns false here so GuestCacheLock
+// keeps its own try_lock spin and contention accounting unchanged.
+bool TryLockGuestBufferCacheBriefly(std::recursive_mutex& mutex) {
+    if (::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed)) {
+        return false;
+    }
+#if defined(__x86_64__) || defined(__i386__)
+    constexpr unsigned kMaxPause = 256;
+    for (unsigned i = 0; i < kMaxPause; ++i) {
+        if (mutex.try_lock()) {
+            return true;
+        }
+        __builtin_ia32_pause();
+    }
+#else
+    (void)mutex;
+#endif
+    return false;
+}
+} // namespace
+
+"""
 assert body.count(native_query_delta)==1
-assert body.replace(native_query_delta, "")==extract(bridge) and body!=extract(pinned)
+assert body.count(fc27_spin_delta)==1
+assert body.replace(native_query_delta, "").replace(fc27_spin_delta, "")==extract(bridge) and body!=extract(pinned)
 assert body.index("query_cache.IsRegionGpuModified(addr, size)") < body.index(
     "if (!Settings::IsGPULevelHigh())")
 assert body.count("::Eden::BufferPages::NeverRegistered(addr, size)")==2
@@ -119,7 +150,7 @@ int main(){
  assert(!r.MustFlushRegion(70*p,p,query));
  assert(r.query_cache.probes==checks+1);
 }
-""".replace("__REAL__",body)
+""".replace("__REAL__",body.replace(fc27_spin_delta, ""))
 cxx=shutil.which("clang++-18") or shutil.which("clang++")
 assert cxx
 with tempfile.TemporaryDirectory(prefix="encore-buffer-readback-") as tmp:
@@ -147,7 +178,18 @@ bridge_method = get_read_method(bridge)
 # GuestCacheLock function invocations. Replay exactly those predecessors.
 assert read_method.count("::Eden::Performance::GuestCacheLock(texture_cache.mutex, true);")==1
 assert read_method.count("::Eden::Performance::GuestCacheLock(buffer_cache.mutex, false);")==1
-assert read_method + "\n" == "VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64 size) {\n    ::Eden::Performance::DiagnosticTimer guest_read_timer(::Eden::Performance::guest_cpu_read);\n    const VideoCore::RasterizerDownloadArea clean_area{\n        .start_address = Common::AlignDown(addr, Core::DEVICE_PAGESIZE),\n        .end_address = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE),\n        .preemtive = true,\n    };\n    // A clean/never-held texture page does not prove that a GPU-written\n    // storage buffer is current in guest memory. Query each cache independently:\n    // never-owned pages remain lock-free, and no two cache locks are nested.\n    std::optional<VideoCore::RasterizerDownloadArea> texture_area;\n    if (!::Eden::ImagePages::NeverHeld(addr, size)) {\n        ::Eden::Performance::GuestCacheLock(texture_cache.mutex, true);\n        std::lock_guard lock{texture_cache.mutex, std::adopt_lock};\n        texture_area = texture_cache.GetFlushArea(addr, size);\n    }\n    if (texture_area && !texture_area->preemtive) {\n        // The existing GPU sync flushes both cache domains.\n        return *texture_area;\n    }\n    auto area = texture_area.value_or(clean_area);\n    // Core::Memory caches the returned interval, not just the original\n    // scalar read. A preemptive texture can extend over other GPU-written\n    // buffers. Check EVERY byte the caller may subsequently read without\n    // re-entering GetFlushArea. Keep the original texture extent when clean.\n    const DAddr buffer_start = area.start_address;\n    const u64 buffer_size = area.end_address - buffer_start;\n    if (!::Eden::BufferPages::NeverRegistered(buffer_start, buffer_size)) {\n        ::Eden::Performance::GuestCacheLock(buffer_cache.mutex, false);\n        std::lock_guard lock{buffer_cache.mutex, std::adopt_lock};\n        if (buffer_cache.IsRegionGpuModified(buffer_start, buffer_size)) {\n            // Preserve the real GPU ownership and the existing ordered\n            // FlushRegion on the GPU worker. Do not certify stale siblings.\n            area.preemtive = false;\n        }\n    }\n    return area;\n}\n" or read_method == "VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64 size) {\n    ::Eden::Performance::DiagnosticTimer guest_read_timer(::Eden::Performance::guest_cpu_read);\n    const VideoCore::RasterizerDownloadArea clean_area{\n        .start_address = Common::AlignDown(addr, Core::DEVICE_PAGESIZE),\n        .end_address = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE),\n        .preemtive = true,\n    };\n    // A clean/never-held texture page does not prove that a GPU-written\n    // storage buffer is current in guest memory. Query each cache independently:\n    // never-owned pages remain lock-free, and no two cache locks are nested.\n    std::optional<VideoCore::RasterizerDownloadArea> texture_area;\n    if (!::Eden::ImagePages::NeverHeld(addr, size)) {\n        ::Eden::Performance::GuestCacheLock(texture_cache.mutex, true);\n        std::lock_guard lock{texture_cache.mutex, std::adopt_lock};\n        texture_area = texture_cache.GetFlushArea(addr, size);\n    }\n    if (texture_area && !texture_area->preemtive) {\n        // The existing GPU sync flushes both cache domains.\n        return *texture_area;\n    }\n    auto area = texture_area.value_or(clean_area);\n    // Core::Memory caches the returned interval, not just the original\n    // scalar read. A preemptive texture can extend over other GPU-written\n    // buffers. Check EVERY byte the caller may subsequently read without\n    // re-entering GetFlushArea. Keep the original texture extent when clean.\n    const DAddr buffer_start = area.start_address;\n    const u64 buffer_size = area.end_address - buffer_start;\n    if (!::Eden::BufferPages::NeverRegistered(buffer_start, buffer_size)) {\n        ::Eden::Performance::GuestCacheLock(buffer_cache.mutex, false);\n        std::lock_guard lock{buffer_cache.mutex, std::adopt_lock};\n        if (buffer_cache.IsRegionGpuModified(buffer_start, buffer_size)) {\n            // Preserve the real GPU ownership and the existing ordered\n            // FlushRegion on the GPU worker. Do not certify stale siblings.\n            area.preemtive = false;\n        }\n    }\n    return area;\n}\n"
+# FC27 adds a bounded try_lock hand-off around the buffer cache lock. Its
+# unreviewed predecessor is restored only for the byte-for-byte parity check;
+# the real method is still compiled below with a false-returning stub helper.
+spin_delta = ("        if (!TryLockGuestBufferCacheBriefly(buffer_cache.mutex)) {\n"
+              "            ::Eden::Performance::GuestCacheLock(buffer_cache.mutex, false);\n"
+              "        }\n")
+assert read_method.count(spin_delta)==1
+read_method_normalized = read_method.replace(
+    spin_delta,
+    "        ::Eden::Performance::GuestCacheLock(buffer_cache.mutex, false);\n",
+    1)
+assert read_method_normalized + "\n" == "VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64 size) {\n    ::Eden::Performance::DiagnosticTimer guest_read_timer(::Eden::Performance::guest_cpu_read);\n    const VideoCore::RasterizerDownloadArea clean_area{\n        .start_address = Common::AlignDown(addr, Core::DEVICE_PAGESIZE),\n        .end_address = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE),\n        .preemtive = true,\n    };\n    // A clean/never-held texture page does not prove that a GPU-written\n    // storage buffer is current in guest memory. Query each cache independently:\n    // never-owned pages remain lock-free, and no two cache locks are nested.\n    std::optional<VideoCore::RasterizerDownloadArea> texture_area;\n    if (!::Eden::ImagePages::NeverHeld(addr, size)) {\n        ::Eden::Performance::GuestCacheLock(texture_cache.mutex, true);\n        std::lock_guard lock{texture_cache.mutex, std::adopt_lock};\n        texture_area = texture_cache.GetFlushArea(addr, size);\n    }\n    if (texture_area && !texture_area->preemtive) {\n        // The existing GPU sync flushes both cache domains.\n        return *texture_area;\n    }\n    auto area = texture_area.value_or(clean_area);\n    // Core::Memory caches the returned interval, not just the original\n    // scalar read. A preemptive texture can extend over other GPU-written\n    // buffers. Check EVERY byte the caller may subsequently read without\n    // re-entering GetFlushArea. Keep the original texture extent when clean.\n    const DAddr buffer_start = area.start_address;\n    const u64 buffer_size = area.end_address - buffer_start;\n    if (!::Eden::BufferPages::NeverRegistered(buffer_start, buffer_size)) {\n        ::Eden::Performance::GuestCacheLock(buffer_cache.mutex, false);\n        std::lock_guard lock{buffer_cache.mutex, std::adopt_lock};\n        if (buffer_cache.IsRegionGpuModified(buffer_start, buffer_size)) {\n            // Preserve the real GPU ownership and the existing ordered\n            // FlushRegion on the GPU worker. Do not certify stale siblings.\n            area.preemtive = false;\n        }\n    }\n    return area;\n}\n" or read_method_normalized == "VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64 size) {\n    ::Eden::Performance::DiagnosticTimer guest_read_timer(::Eden::Performance::guest_cpu_read);\n    const VideoCore::RasterizerDownloadArea clean_area{\n        .start_address = Common::AlignDown(addr, Core::DEVICE_PAGESIZE),\n        .end_address = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE),\n        .preemtive = true,\n    };\n    // A clean/never-held texture page does not prove that a GPU-written\n    // storage buffer is current in guest memory. Query each cache independently:\n    // never-owned pages remain lock-free, and no two cache locks are nested.\n    std::optional<VideoCore::RasterizerDownloadArea> texture_area;\n    if (!::Eden::ImagePages::NeverHeld(addr, size)) {\n        ::Eden::Performance::GuestCacheLock(texture_cache.mutex, true);\n        std::lock_guard lock{texture_cache.mutex, std::adopt_lock};\n        texture_area = texture_cache.GetFlushArea(addr, size);\n    }\n    if (texture_area && !texture_area->preemtive) {\n        // The existing GPU sync flushes both cache domains.\n        return *texture_area;\n    }\n    auto area = texture_area.value_or(clean_area);\n    // Core::Memory caches the returned interval, not just the original\n    // scalar read. A preemptive texture can extend over other GPU-written\n    // buffers. Check EVERY byte the caller may subsequently read without\n    // re-entering GetFlushArea. Keep the original texture extent when clean.\n    const DAddr buffer_start = area.start_address;\n    const u64 buffer_size = area.end_address - buffer_start;\n    if (!::Eden::BufferPages::NeverRegistered(buffer_start, buffer_size)) {\n        ::Eden::Performance::GuestCacheLock(buffer_cache.mutex, false);\n        std::lock_guard lock{buffer_cache.mutex, std::adopt_lock};\n        if (buffer_cache.IsRegionGpuModified(buffer_start, buffer_size)) {\n            // Preserve the real GPU ownership and the existing ordered\n            // FlushRegion on the GPU worker. Do not certify stale siblings.\n            area.preemtive = false;\n        }\n    }\n    return area;\n}\n"
 prior_method="VideoCore::RasterizerDownloadArea RasterizerVulkan::GetFlushArea(DAddr addr, u64 size) {\n    ::Eden::Performance::DiagnosticTimer guest_read_timer(::Eden::Performance::guest_cpu_read);\n    const VideoCore::RasterizerDownloadArea clean_area{\n        .start_address = Common::AlignDown(addr, Core::DEVICE_PAGESIZE),\n        .end_address = Common::AlignUp(addr + size, Core::DEVICE_PAGESIZE),\n        .preemtive = true,\n    };\n    // A clean/never-held texture page does not prove that a GPU-written\n    // storage buffer is current in guest memory. Query each cache independently:\n    // never-owned pages remain lock-free, and no two cache locks are nested.\n    std::optional<VideoCore::RasterizerDownloadArea> texture_area;\n    if (!::Eden::ImagePages::NeverHeld(addr, size)) {\n        ::Eden::Performance::GuestCacheLock(texture_cache.mutex, true);\n        std::lock_guard lock{texture_cache.mutex, std::adopt_lock};\n        texture_area = texture_cache.GetFlushArea(addr, size);\n    }\n    if (texture_area && !texture_area->preemtive) {\n        // The existing GPU sync flushes both cache domains.\n        return *texture_area;\n    }\n    if (!::Eden::BufferPages::NeverRegistered(addr, size)) {\n        ::Eden::Performance::GuestCacheLock(buffer_cache.mutex, false);\n        std::lock_guard lock{buffer_cache.mutex, std::adopt_lock};\n        if (buffer_cache.IsRegionGpuModified(\n                clean_area.start_address, clean_area.end_address - clean_area.start_address)) {\n            // GPU::OnCPURead must not return early for buffer-only GPU writes.\n            // Keep any texture-covered extent, including its sibling bytes.\n            return VideoCore::RasterizerDownloadArea{\n                .start_address = texture_area\n                    ? (std::min)(texture_area->start_address, clean_area.start_address)\n                    : clean_area.start_address,\n                .end_address = texture_area\n                    ? (std::max)(texture_area->end_address, clean_area.end_address)\n                    : clean_area.end_address,\n                .preemtive = false,\n            };\n        }\n    }\n    return texture_area.value_or(clean_area);\n}\n".replace(
     "::Eden::Performance::GuestCacheLock(texture_cache.mutex, true);",
     "::Eden::Performance::GuestCacheLock texture_wait(texture_cache.mutex, true);",1
@@ -219,6 +261,8 @@ struct TextureCache {
         return simulated_area;
     }
 };
+template<class Mutex>
+bool TryLockGuestBufferCacheBriefly(Mutex&) { return false; }
 struct RasterizerVulkan {
     BufferCache buffer_cache;
     TextureCache texture_cache;

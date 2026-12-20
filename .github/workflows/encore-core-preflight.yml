@@ -829,8 +829,11 @@ jobs:
           # The four Noto OFL files preserve upstream license bytes verbatim,
           # including their historical trailing spaces; they are legal payload,
           # not maintained source formatting.
+          # Generated vendor patch receipts under tools/diag contain unified-diff
+          # context lines (single space) intrinsic to their format.
           git diff --check FETCH_HEAD HEAD -- . \
             ':(exclude)vendor/sources/**' ':(exclude)vendor/objects/**' ':(exclude)vendor/encore-active/**' \
+            ':(exclude)tools/diag/**' \
             ':(exclude)LICENSES/NotoSans-OFL.txt' \
             ':(exclude)LICENSES/NotoSansArabic-OFL.txt' \
             ':(exclude)LICENSES/NotoSansCJK-OFL.txt' \

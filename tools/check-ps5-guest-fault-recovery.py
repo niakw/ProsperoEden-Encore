@@ -57,5 +57,18 @@ for mode in ("standard", "dev"):
     assert prefetch.index("const auto& fault_context") < prefetch.index("GetPageTable().QueryInfo(")
     assert '#include "guest_fault.h"' in source
     assert '#include <cstdio>' in source
+    # FC27 fatal-path stack margin: SP against the bottom of the thread's
+    # Stack region. Kept outside the guarded LR-4 block and fatal-path only.
+    assert 'Eden::GuestFaultDump::DumpStackMargin(' in prefetch
+    assert 'sp_query ? static_cast<u32>(sp_info.m_state) : 0' in prefetch
+    assert prefetch.index('EDEN_GUEST_FAULT_SP_MAP') < prefetch.index('DumpStackMargin(')
+    assert prefetch.index('EDEN_GUEST_FAULT_LR_MAP') < prefetch.index('DumpStackMargin(')
+    assert prefetch.index('DumpStackMargin(') < prefetch.index('DumpStackScan(')
+    assert prefetch.index('DumpStackMargin(') < prefetch.index('if (process && process->IsSwitch2()')
+    fatal_header = (base / "vendor/encore-active/eden/src/core/hle/kernel/guest_fault_dump.h").read_text()
+    assert 'inline void DumpStackMargin(' in fatal_header
+    assert 'EDEN_GUEST_FAULT_STACK_MARGIN' in fatal_header
+    assert 'margin_bytes=%lld exhausted=%d found=%d' in fatal_header
+    assert 'Kernel::KMemoryState::Stack' in fatal_header
 print("PASS PS5 guest fault returns to library without automatic restart")
 print("CI is source evidence only; FC27 on-console GPU and launcher tests still required")

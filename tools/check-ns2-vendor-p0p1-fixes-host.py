@@ -1,0 +1,672 @@
+#!/usr/bin/env python3
+"""Host witnesses for the generic Lichii/Eglantine fixes selected in encore-active.
+
+Extracts the reviewed code from the active vendor tree and executes it with
+small host fixtures (O0/O2, UBSan where requested):
+
+- Lichii #3625: ReplaceUsesWith resolves Identity chains.
+- Lichii #3626 (with #3615): Maxwell SHF immediate bits, .HI and 64 clamp.
+- Eglantine #1281: constant-buffer image index is dynamically uniform.
+- Lichii #3616: SPIR-V laid-out arrays use a distinct signed length constant.
+- Lichii #3617: mesh Workgroup variables stay without explicit layout.
+- Eglantine #1281: wide storage fallbacks compute the word index once.
+
+This is a host-only source witness. It does not build PS5 code, run Vulkan or
+claim a console result.
+"""
+from collections import Counter
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "vendor/encore-active/eden/src"
+SHADER = SRC / "shader_recompiler"
+
+compiler = (shutil.which("clang++-18") or shutil.which("clang++") or
+            shutil.which("g++") or shutil.which("c++"))
+assert compiler, "a C++20 host compiler is required"
+
+
+def section(text: str, begin: str, end: str, label: str) -> str:
+    assert text.count(begin) == 1, (label, "begin", text.count(begin))
+    body = text.index(begin) + len(begin)
+    stop = text.find(end, body)
+    assert stop != -1, (label, "end")
+    return text[body:stop]
+
+
+def compile_and_run(name: str, source: str, options: tuple[str, ...] = ("-O0", "-O2")) -> None:
+    with tempfile.TemporaryDirectory(prefix=f"encore-{name}-") as scratch:
+        cpp = Path(scratch) / f"{name}.cpp"
+        cpp.write_text(source)
+        for opt in options:
+            exe = Path(scratch) / f"{name}-{opt[1:]}"
+            command = [compiler, "-std=c++20", opt, "-Wall", "-Wextra", "-Werror",
+                       "-fsanitize=undefined", "-fno-sanitize-recover=all",
+                       str(cpp), "-o", str(exe)]
+            built = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            assert built.returncode == 0, (name, opt, built.stderr[-6000:])
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            assert run.returncode == 0, (name, opt, run.stdout, run.stderr)
+            print(run.stdout.strip(), opt)
+
+
+# --- Lichii #3625: ReplaceUsesWith resolves Identity chains -----------------
+micro_path = SHADER / "frontend/ir/microinstruction.cpp"
+micro = micro_path.read_text()
+replace_body = section(micro,
+                       "void Inst::ReplaceUsesWith(Value replacement) {\n",
+                       "\n}\n", "ReplaceUsesWith")
+assert replace_body.index("while (replacement.IsIdentity())") < replace_body.index("Invalidate();")
+assert replace_body.index("while (replacement.IsIdentity())") < replace_body.index("ReplaceOpcode(Opcode::Identity);")
+identity_fixture = r'''
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdio>
+enum class Opcode { Other = 0, Identity = 1 };
+struct Inst;
+struct Value {
+    ::Inst* inst{};
+    bool immediate{};
+    bool IsImmediate() const { return immediate; }
+    bool IsIdentity() const;
+    ::Inst* Inst() const { return inst; }
+};
+struct Inst {
+    Opcode op{Opcode::Other};
+    std::array<Value, 1> args{};
+    int uses{};
+    void Invalidate() {}
+    void ReplaceOpcode(Opcode o) { op = o; }
+    void Use(const Value&) { ++uses; }
+    const Value& Arg(std::size_t i) const { return args[i]; }
+    void ReplaceUsesWith(Value replacement);
+};
+inline bool Value::IsIdentity() const { return inst != nullptr && inst->op == Opcode::Identity; }
+void Inst::ReplaceUsesWith(Value replacement) {
+__BODY__
+}
+int main() {
+    Inst start;
+    Inst inner{Opcode::Identity, {Value{&start, false}}};
+    Inst outer{Opcode::Identity, {Value{&inner, false}}};
+    Inst sum;
+    sum.ReplaceUsesWith(Value{&outer, false});
+    assert(sum.op == Opcode::Identity);
+    assert(sum.args[0].inst == &start);
+    assert(sum.uses == 1);
+    // An Identity replaced with itself resolves before it is made an Identity.
+    Inst identity{Opcode::Identity, {Value{&start, false}}};
+    identity.ReplaceUsesWith(Value{&identity, false});
+    assert(identity.args[0].inst == &start);
+    // A replaced instruction replaced with an Identity of itself terminates.
+    Inst sum2;
+    sum2.ReplaceUsesWith(Value{&start, false});
+    Inst id2{Opcode::Identity, {Value{&sum2, false}}};
+    sum2.ReplaceUsesWith(Value{&id2, false});
+    assert(sum2.args[0].inst == &start);
+    assert(id2.args[0].inst == &sum2);
+    std::puts("NS2_IDENTITY_CHAIN_HOST_PASS");
+}
+'''.replace("__BODY__", replace_body)
+compile_and_run("identity", identity_fixture)
+
+# --- Lichii #3626/#3615: Maxwell SHF ---------------------------------------
+shf_path = SHADER / "frontend/maxwell/translate/impl/integer_funnel_shift.cpp"
+shf_source = shf_path.read_text()
+shf_impl = "enum class MaxShift : u64 {" + section(
+    shf_source, "enum class MaxShift : u64 {", "\nvoid TranslatorVisitor::SHF_l_reg", "SHF")
+assert "BitField<48, 1, u64> high_result;" in shf_impl
+assert "BitField<49, 1, u64> x_mode;" in shf_impl
+assert "SHF.L with .HI" in shf_impl
+assert shf_source.count("ImmediateAmount(*this, insn)") == 2
+assert "GetImm20(insn)" not in shf_source
+shf_fixture = r'''
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+#include <type_traits>
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+using s32 = std::int32_t;
+using s64 = std::int64_t;
+struct LETag {};
+template <std::size_t Position, std::size_t Bits, typename T, typename EndianTag = LETag>
+struct BitField {
+    using Underlying = typename std::conditional_t<std::is_enum_v<T>, std::underlying_type<T>,
+                                                   std::enable_if<true, T>>::type;
+    using StorageType = std::make_unsigned_t<Underlying>;
+    StorageType storage{};
+    constexpr operator T() const {
+        return static_cast<T>((storage >> Position) & ((StorageType(1) << Bits) - 1));
+    }
+};
+struct NotImplementedException : std::exception {
+    template <typename... Args> explicit NotImplementedException(Args&&...) {}
+    const char* what() const noexcept override { return "not implemented"; }
+};
+namespace IR {
+enum class Reg : u32 {};
+struct Value {
+    bool immediate{};
+    u32 low{};
+    u32 high{};
+    bool IsImmediate() const { return immediate; }
+};
+struct U1 : Value { U1() = default; explicit U1(const Value& v) : Value(v) {} };
+struct U32 : Value {
+    U32() = default;
+    explicit U32(const Value& v) : Value(v) {}
+};
+struct U32x2 : Value { U32x2() = default; explicit U32x2(const Value& v) : Value(v) {} };
+struct U64 : Value { U64() = default; explicit U64(const Value& v) : Value(v) {} };
+struct IREmitter {
+    U32 Imm32(u32 v) { Value x; x.immediate = true; x.low = v; return U32(x); }
+    U32x2 CompositeConstruct(const U32& lo, const U32& hi) {
+        Value x; x.low = lo.low; x.high = hi.low; return U32x2(x);
+    }
+    U64 PackUint2x32(const U32x2& v) { Value x; x.low = v.low; x.high = v.high; return U64(x); }
+    Value UnpackUint2x32(const U64& v) { Value x; x.low = v.low; x.high = v.high; return x; }
+    U32 CompositeExtract(const Value& v, u32 index) {
+        Value x; x.low = index == 0 ? v.low : v.high; return U32(x);
+    }
+    U32 BitwiseAnd(const U32& a, const U32& b) { Value x; x.low = a.low & b.low; return U32(x); }
+    U32 ISub(const U32& a, const U32& b) { Value x; x.low = a.low - b.low; return U32(x); }
+    U32 UMin(const U32& a, const U32& b) {
+        Value x; x.low = a.low < b.low ? a.low : b.low; return U32(x);
+    }
+    U1 ILessThan(const U32& a, const U32& b, bool) {
+        Value x; x.low = a.low < b.low ? 1U : 0U; return U1(x);
+    }
+    Value Select(const U1& c, const Value& t, const Value& f) { return c.low != 0 ? t : f; }
+    U64 ShiftLeftLogical(const U64& a, const U32& s) {
+        u64 x = (u64(a.high) << 32) | a.low; u64 r = x << s.low;
+        Value v; v.low = u32(r); v.high = u32(r >> 32); return U64(v);
+    }
+    U64 ShiftRightLogical(const U64& a, const U32& s) {
+        u64 x = (u64(a.high) << 32) | a.low; u64 r = x >> s.low;
+        Value v; v.low = u32(r); v.high = u32(r >> 32); return U64(v);
+    }
+    U64 ShiftRightArithmetic(const U64& a, const U32& s) {
+        s64 x = static_cast<s64>((u64(a.high) << 32) | a.low); s64 r = x >> s.low;
+        Value v; v.low = u32(static_cast<u64>(r)); v.high = u32(static_cast<u64>(r) >> 32);
+        return U64(v);
+    }
+};
+} // namespace IR
+struct TranslatorVisitor {
+    IR::IREmitter ir;
+    IR::U32 regs[8]{};
+    unsigned written_reg{~0U};
+    IR::U32 written{};
+    IR::U32 X(IR::Reg r) const { return regs[static_cast<u32>(r) & 7U]; }
+    void X(IR::Reg r, const IR::U32& value) {
+        written_reg = static_cast<u32>(r) & 7U; written = value;
+    }
+};
+namespace Shader::Maxwell {
+namespace {
+__IMPL__
+static u32 Ref(u64 x, u32 amount, bool width32, bool right, bool is_signed, bool wrap,
+               bool high_word, bool immediate) {
+    const u32 max_shift = width32 ? 32U : 63U;
+    const u32 safe = wrap ? (amount & (max_shift - 1U)) : (amount < max_shift ? amount : max_shift);
+    u64 shifted{};
+    if (!right) {
+        shifted = x << safe;
+    } else if (is_signed) {
+        shifted = static_cast<u64>(static_cast<s64>(x) >> safe);
+    } else {
+        shifted = x >> safe;
+    }
+    u32 result = high_word ? u32(shifted >> 32) : u32(shifted);
+    if (!width32 && !wrap && !(right && is_signed) && !immediate && amount >= 64U) {
+        result = 0;
+    }
+    return result;
+}
+static u64 Insn(u32 amount, u32 lo_reg, u32 max_shift, u32 dest, u32 cc = 0,
+                u32 hi = 0, u32 x_mode = 0, u32 wrap = 0) {
+    u64 insn = 0;
+    insn |= u64(dest & 0xffU);
+    insn |= u64(lo_reg & 0xffU) << 8;
+    insn |= u64(amount & 0x3fU) << 20;
+    insn |= u64(max_shift & 3U) << 37;
+    insn |= u64(cc & 1U) << 47;
+    insn |= u64(hi & 1U) << 48;
+    insn |= u64(x_mode & 1U) << 49;
+    insn |= u64(wrap & 1U) << 50;
+    return insn;
+}
+static void ExpectThrows(TranslatorVisitor& v, u64 insn, const IR::U32& shift,
+                         const IR::U32& high, bool right) {
+    bool threw{};
+    try {
+        SHF(v, insn, shift, high, right);
+    } catch (const NotImplementedException&) {
+        threw = true;
+    }
+    assert(threw);
+}
+int run_tests() {
+    TranslatorVisitor v;
+    const u32 hi_word = 0x89abcdefU;
+    const u32 lo_word = 0x01234567U;
+    v.regs[1] = IR::IREmitter{}.Imm32(lo_word);
+    v.regs[1].immediate = false;
+    v.regs[2] = IR::IREmitter{}.Imm32(0U);
+    v.regs[2].immediate = false;
+    // Immediate amount is bits 20-25, not the GetImm20 mode overlap.
+    assert(ImmediateAmount(v, Insn(37, 1, 2, 3)).low == 37U);
+    assert(ImmediateAmount(v, Insn(0, 1, 0, 3)).low == 0U);
+    const u64 packed = (u64(hi_word) << 32) | lo_word;
+    struct Case {
+        u32 amount;
+        u32 max_shift;
+        bool right;
+        u32 hi_flag;
+        u32 wrap;
+        bool register_shift;
+    };
+    const Case cases[] = {
+        {20, 0, true, 0, 0, false},   // SHF.R.U32 immediate
+        {32, 0, false, 0, 0, false},  // SHF.L.U32 immediate 32
+        {37, 2, true, 0, 0, false},   // SHF.R.U64 immediate 37
+        {70, 2, false, 0, 0, true},   // SHF.L.U64 register >= 64
+        {64, 2, true, 0, 0, true},    // SHF.R.U64 register 64
+        {64, 3, true, 0, 0, true},    // SHF.R.S64 register 64 (sign)
+        {20, 3, true, 0, 0, true},    // SHF.R.S64 register 20
+        {37, 0, true, 0, 1, true},    // SHF.R.U32.W register
+        {20, 2, true, 1, 0, true},    // SHF.R.U64.HI register 20
+    };
+    for (const Case& c : cases) {
+        const bool width32 = c.max_shift == 0;
+        const bool is_signed = c.max_shift == 3;
+        if (c.register_shift) {
+            v.regs[2].low = c.amount;
+        }
+        const IR::U32 amount = c.register_shift ? v.regs[2] : v.ir.Imm32(c.amount);
+        TranslatorVisitor run;
+        run.regs[1] = v.regs[1];
+        run.regs[2] = v.regs[2];
+        const IR::U32 high = run.ir.Imm32(hi_word);
+        const u64 insn = Insn(c.amount, 1, c.max_shift, 3, 0, c.hi_flag, 0, c.wrap);
+        SHF(run, insn, amount, high, c.right);
+        const u32 expected = Ref(packed, c.amount, width32, c.right, is_signed,
+                                 c.wrap != 0, !c.right || c.hi_flag != 0,
+                                 !c.register_shift);
+        if (run.written.low != expected || run.written_reg != 3U) {
+            std::fprintf(stderr, "case amount=%u max=%u right=%d hi=%u wrap=%u reg=%d got=%08x want=%08x reg_out=%u\n",
+                         c.amount, c.max_shift, int(c.right), c.hi_flag, c.wrap,
+                         int(c.register_shift), run.written.low, expected, run.written_reg);
+        }
+        assert(run.written_reg == 3U);
+        assert(run.written.low == expected);
+    }
+    // Refused encodings.
+    ExpectThrows(v, Insn(4, 1, 0, 3, 0, 1, 0, 0), v.ir.Imm32(4), v.ir.Imm32(hi_word), false);
+    ExpectThrows(v, Insn(4, 1, 0, 3, 0, 0, 1, 0), v.ir.Imm32(4), v.ir.Imm32(hi_word), true);
+    ExpectThrows(v, Insn(4, 1, 1, 3, 0, 0, 0, 0), v.ir.Imm32(4), v.ir.Imm32(hi_word), true);
+    ExpectThrows(v, Insn(4, 1, 0, 3, 1, 0, 0, 0), v.ir.Imm32(4), v.ir.Imm32(hi_word), true);
+    // Register .S64 shift by 64 gives the sign word.
+    assert(Ref(packed, 64, false, true, true, false, false, false) == 0xffffffffU);
+    std::puts("NS2_MAXWELL_SHF_HOST_PASS");
+    return 0;
+}
+} // namespace Shader::Maxwell
+int main() { return Shader::Maxwell::run_tests(); }
+'''.replace("__IMPL__", shf_impl)
+compile_and_run("shf", shf_fixture)
+
+# --- Eglantine #1281: constant-buffer image index is dynamically uniform ----
+image_path = SHADER / "backend/spirv/emit_spirv_image.cpp"
+image = image_path.read_text()
+uniform_fn = section(image, "[[nodiscard]] bool IsProvablyDynamicallyUniform(",
+                     "\n[[nodiscard]] bool MarkNonUniform(", "IsProvablyDynamicallyUniform")
+assert uniform_fn.startswith("const IR::Value& value, int depth = 0) {\n")
+uniform_fn = "[[nodiscard]] bool IsProvablyDynamicallyUniform(" + uniform_fn
+mark = section(image, "[[nodiscard]] bool MarkNonUniform(", "\nclass ImageOperands", "MarkNonUniform")
+assert "const bool uniform_index" in mark
+assert mark.index("const bool uniform_index") < mark.index("IsNonUniformSupported")
+assert mark.index("if (uniform_index || !IsNonUniformSupported(ctx.profile, kind))") < mark.index("DecorateNonUniform(ctx, idx);")
+assert "NonUniformKind::UniformTexelBuffer" in mark and "NonUniformKind::StorageTexelBuffer" in mark
+assert "? index.IsImmediate()" in mark
+assert "IsProvablyDynamicallyUniform(index);" in mark
+uniform_fixture = r'''
+#include <cassert>
+#include <cstddef>
+#include <cstdio>
+#include <deque>
+#include <utility>
+#include <vector>
+namespace IR {
+enum class Opcode {
+    Other, GetCbufU32, GetCbufU32x2, IAdd32, ISub32, IMul32, ShiftLeftLogical32,
+    ShiftRightLogical32, ShiftRightArithmetic32, BitwiseAnd32, BitwiseOr32, BitwiseXor32,
+    BitFieldUExtract, BitFieldSExtract, BitFieldInsert, UMin32, UMax32, SMin32, SMax32,
+    CompositeExtractU32x2, CompositeExtractU32x3, CompositeExtractU32x4, LoadStorage32
+};
+struct Inst;
+struct Value {
+    const Inst* inst{};
+    bool immediate{};
+    bool IsImmediate() const { return immediate; }
+    const Inst* TryInstRecursive() const { return inst; }
+};
+struct Inst {
+    Opcode op{Opcode::Other};
+    std::vector<Value> args;
+    Opcode GetOpcode() const { return op; }
+    std::size_t NumArgs() const { return args.size(); }
+    Value Arg(std::size_t i) const { return args[i]; }
+};
+} // namespace IR
+namespace Shader::Backend::SPIRV {
+__IMPL__
+}
+struct Graph {
+    std::deque<IR::Inst> insts;
+    IR::Value Imm() const { IR::Value v; v.immediate = true; return v; }
+    IR::Value Make(IR::Opcode op, std::vector<IR::Value> args) {
+        insts.push_back(IR::Inst{op, std::move(args)});
+        IR::Value v; v.inst = &insts.back(); return v;
+    }
+    IR::Value Unary(IR::Opcode op, IR::Value a) { return Make(op, {a}); }
+};
+int main() {
+    using IR::Opcode;
+    using Shader::Backend::SPIRV::IsProvablyDynamicallyUniform;
+    Graph g;
+    const IR::Value imm = g.Imm();
+    assert(IsProvablyDynamicallyUniform(imm));
+    const IR::Value cbuf = g.Make(Opcode::GetCbufU32, {imm, imm});
+    assert(IsProvablyDynamicallyUniform(cbuf));
+    const IR::Value add = g.Make(Opcode::IAdd32, {cbuf, imm});
+    assert(IsProvablyDynamicallyUniform(add));
+    const IR::Value umin = g.Make(Opcode::UMin32, {add, g.Make(Opcode::IMul32, {cbuf, imm})});
+    assert(IsProvablyDynamicallyUniform(umin));
+    const IR::Value load = g.Make(Opcode::LoadStorage32, {imm, imm});
+    assert(!IsProvablyDynamicallyUniform(load));
+    assert(!IsProvablyDynamicallyUniform(g.Make(Opcode::IAdd32, {cbuf, load})));
+    // Seven IAdd32 levels reach the cbuf operands; eight exceed the depth guard.
+    IR::Value chain = cbuf;
+    for (int i = 0; i < 7; ++i) chain = g.Unary(Opcode::IAdd32, chain);
+    assert(IsProvablyDynamicallyUniform(chain));
+    chain = g.Unary(Opcode::IAdd32, chain);
+    assert(!IsProvablyDynamicallyUniform(chain));
+    std::puts("NS2_UNIFORM_IMAGE_INDEX_HOST_PASS");
+}
+'''.replace("__IMPL__", uniform_fn)
+compile_and_run("uniform-image", uniform_fixture)
+
+# --- Lichii #3616/#3617: SPIR-V laid-out arrays and mesh Workgroup layout ---
+context_path = SHADER / "backend/spirv/spirv_emit_context.cpp"
+context = context_path.read_text()
+header_path = SHADER / "backend/spirv/spirv_emit_context.h"
+header = header_path.read_text()
+assert "[[nodiscard]] Id TypeLaidOutArray(Id element_type, u32 length, u32 stride);" in header
+assert "::Common::unordered_map<u32, u32> laid_out_arrays;" in header
+assert "ctx.TypeLaidOutArray(type, 65536U / element_size, element_size)" in context
+assert "TypeLaidOutArray(element_type, num_elements, element_size)" in context
+assert context.count("= TypeLaidOutArray(U32[1],") == 2
+assert "const bool plain_workgroup_variables{stage == Stage::Mesh};" in context
+assert context.index("const bool plain_workgroup_variables{stage == Stage::Mesh};") < context.index(
+    "profile.support_explicit_workgroup_layout && !plain_workgroup_variables &&")
+laid_body = section(context, "Id EmitContext::TypeLaidOutArray(Id element_type, u32 length, u32 stride) {",
+                    "\n}\n", "TypeLaidOutArray")
+laid_fixture = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+#include <limits>
+#include <map>
+#include <utility>
+using u32 = std::uint32_t;
+using s32 = std::int32_t;
+using u64 = std::uint64_t;
+namespace spv { enum class Decoration { ArrayStride }; }
+struct LogicError : std::exception {
+    template <typename... Args> explicit LogicError(Args&&...) {}
+    const char* what() const noexcept override { return "logic error"; }
+};
+namespace Shader::Backend::SPIRV {
+struct Id { u32 value{}; };
+struct EmitContext {
+    std::map<u32, u32> laid_out_arrays;
+    std::map<std::pair<u32, u32>, u32> types;
+    u32 next_type{1};
+    int decorated{};
+    u32 last_decorated{};
+    u32 last_stride{};
+    Id SConst(s32 value) { return Id{0x80000000U | static_cast<u32>(value)}; }
+    Id ConstU32(u32 value) { return Id{value}; }
+    Id TypeArray(Id element, Id length) {
+        const auto key = std::make_pair(element.value, length.value);
+        const auto [it, inserted] = types.try_emplace(key, next_type);
+        if (inserted) ++next_type;
+        return Id{it->second};
+    }
+    void Decorate(Id type, spv::Decoration, u32 stride) {
+        ++decorated; last_decorated = type.value; last_stride = stride;
+    }
+    Id TypeLaidOutArray(Id element_type, u32 length, u32 stride);
+};
+Id EmitContext::TypeLaidOutArray(Id element_type, u32 length, u32 stride) {
+__BODY__
+}
+int run_tests() {
+    EmitContext ctx;
+    const Id first = ctx.TypeLaidOutArray(Id{7}, 4, 4);
+    assert(ctx.decorated == 1 && ctx.last_stride == 4U);
+    assert(first.value == ctx.TypeArray(Id{7}, ctx.SConst(4)).value);
+    assert(first.value != ctx.TypeArray(Id{7}, ctx.ConstU32(4)).value);
+    const Id second = ctx.TypeLaidOutArray(Id{7}, 4, 4);
+    assert(second.value == first.value && ctx.decorated == 1);
+    bool threw{};
+    try { (void)ctx.TypeLaidOutArray(Id{7}, 4, 8); } catch (const LogicError&) { threw = true; }
+    assert(threw);
+    threw = false;
+    try { (void)ctx.TypeLaidOutArray(Id{7}, 0x80000000U, 4); } catch (const LogicError&) { threw = true; }
+    assert(threw);
+    // A shared-memory word array as long as the rescaling words is a distinct type.
+    const Id rescaling = ctx.TypeLaidOutArray(Id{9}, 4, 4);
+    const Id shared = ctx.TypeLaidOutArray(Id{9}, 4, 4);
+    assert(rescaling.value == shared.value);
+    assert(shared.value != ctx.TypeArray(Id{9}, ctx.ConstU32(4)).value);
+    std::puts("NS2_SPIRV_LAID_OUT_ARRAY_HOST_PASS");
+    return 0;
+}
+} // namespace Shader::Backend::SPIRV
+int main() { return Shader::Backend::SPIRV::run_tests(); }
+'''.replace("__BODY__", laid_body)
+compile_and_run("laid-out-array", laid_fixture)
+
+# --- Eglantine #1281: wide storage fallback computes the word index once ----
+memory_path = SHADER / "backend/spirv/emit_spirv_memory.cpp"
+memory = memory_path.read_text()
+storage_index = "Id StorageIndex(EmitContext& ctx, const IR::Value& offset, size_t element_size,\n" + section(
+    memory, "Id StorageIndex(EmitContext& ctx, const IR::Value& offset, size_t element_size,\n",
+    "\nId StoragePointer(", "StorageIndex")
+def function(text: str, signature: str, label: str) -> str:
+    assert text.count(signature) == 1, (label, text.count(signature))
+    start = text.index(signature)
+    return text[start:text.index("\n}\n", start) + 3]
+
+
+wide_impl = "\n".join(function(memory, signature, signature) for signature in (
+    "static bool VectorViewIsExact(EmitContext& ctx, const IR::Value& offset, u32 size) {",
+    "static Id LoadStorage32At(EmitContext& ctx, const IR::Value& binding, Id word_index) {",
+    "static void WriteStorage32At(EmitContext& ctx, const IR::Value& binding, Id word_index, Id value) {",
+    "Id EmitLoadStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {",
+    "Id EmitLoadStorage128(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {",
+    "void EmitWriteStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,\n                        Id value) {",
+    "void EmitWriteStorage128(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,\n                         Id value) {",
+))
+assert "static Id LoadStorage32At" in wide_impl and "static void WriteStorage32At" in wide_impl
+assert wide_impl.count("const Id base{StorageIndex(ctx, offset, sizeof(u32))};") == 4
+assert wide_impl.count("else if (offset.IsImmediate())") == 4
+wide_fixture = r'''
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+#include <map>
+#include <string>
+#include <vector>
+using u32 = std::uint32_t;
+struct NotImplementedException : std::exception {
+    template <typename... Args> explicit NotImplementedException(Args&&...) {}
+    const char* what() const noexcept override { return "not implemented"; }
+};
+namespace Shader::IR {
+struct Value {
+    bool immediate{};
+    u32 imm{};
+    bool IsImmediate() const { return immediate; }
+    u32 U32() const { return imm; }
+};
+} // namespace Shader::IR
+namespace Shader::Backend::SPIRV {
+struct Id { u32 value{}; };
+struct Profile { bool support_descriptor_aliasing{}; u32 min_ssbo_alignment{}; };
+struct StorageTypeDefinition { Id array; Id element; };
+struct StorageTypeDefinitions {
+    StorageTypeDefinition U8, S8, U16, S16, U32, U64, F32, U32x2, U32x4;
+};
+struct StorageDefinitions {
+    Id U8, S8, U16, S16, U32, F32, U64, U32x2, U32x4;
+};
+struct EmitContext {
+    Profile profile;
+    StorageTypeDefinitions storage_types;
+    std::array<StorageDefinitions, 8> ssbos{};
+    Id u32_zero_value{};
+    u32 next_id{1};
+    std::map<std::string, int> counts;
+    std::vector<u32> scalar_load_offsets;
+    std::vector<u32> scalar_store_offsets;
+    struct Vec { Id operator[](std::size_t i) const { return Id{static_cast<u32>(i + 1)}; } };
+    Vec U32;
+    Id NewId() { return Id{next_id++}; }
+    Id Const(u32) { return NewId(); }
+    Id Def(const IR::Value&) { return NewId(); }
+    Id OpShiftRightLogical(Id, Id, Id) { ++counts["shift"]; return NewId(); }
+    Id OpIAdd(Id, Id, Id) { ++counts["iadd"]; return NewId(); }
+    Id OpAccessChain(Id, Id, Id, Id) { ++counts["access"]; return NewId(); }
+    Id OpLoad(Id, Id) { ++counts["load"]; return NewId(); }
+    void OpStore(Id, Id) { ++counts["store"]; }
+    template <typename... Args> Id OpCompositeConstruct(Id, const Args&...) {
+        ++counts["construct"]; return NewId();
+    }
+    Id OpCompositeExtract(Id, Id, u32) { ++counts["extract"]; return NewId(); }
+};
+Id LoadStorage(EmitContext& ctx, const IR::Value&, const IR::Value&, Id, const StorageTypeDefinition&,
+               std::size_t, Id StorageDefinitions::*, u32 = 0) {
+    ++ctx.counts["vector_load"]; return ctx.NewId();
+}
+Id LoadStorage32(EmitContext& ctx, const IR::Value&, const IR::Value&, u32 index_offset = 0) {
+    ++ctx.counts["scalar_load"]; ctx.scalar_load_offsets.push_back(index_offset);
+    return ctx.NewId();
+}
+void WriteStorage(EmitContext& ctx, const IR::Value&, const IR::Value&, Id, const StorageTypeDefinition&,
+                  std::size_t, Id StorageDefinitions::*, u32 = 0) {
+    ++ctx.counts["vector_store"];
+}
+void WriteStorage32(EmitContext& ctx, const IR::Value&, const IR::Value&, Id, u32 index_offset = 0) {
+    ++ctx.counts["scalar_store"]; ctx.scalar_store_offsets.push_back(index_offset);
+}
+__INDEX__
+__WIDE__
+int run_tests() {
+    const IR::Value binding{true, 0};
+    const IR::Value dynamic_offset{false, 64};
+    const IR::Value immediate_offset{true, 4};
+    auto fresh = [] {
+        EmitContext ctx;
+        ctx.profile.support_descriptor_aliasing = true;
+        ctx.profile.min_ssbo_alignment = 4;
+        return ctx;
+    };
+    {
+        EmitContext ctx = fresh();
+        (void)EmitLoadStorage64(ctx, binding, dynamic_offset);
+        assert(ctx.counts["shift"] == 1 && ctx.counts["iadd"] == 1);
+        assert(ctx.counts["load"] == 2 && ctx.counts["access"] == 2);
+        assert(ctx.counts["construct"] == 1 && ctx.counts["scalar_load"] == 0);
+    }
+    {
+        EmitContext ctx = fresh();
+        (void)EmitLoadStorage128(ctx, binding, dynamic_offset);
+        assert(ctx.counts["shift"] == 1 && ctx.counts["iadd"] == 3);
+        assert(ctx.counts["load"] == 4 && ctx.counts["access"] == 4);
+        assert(ctx.counts["construct"] == 1 && ctx.counts["scalar_load"] == 0);
+    }
+    {
+        EmitContext ctx = fresh();
+        EmitWriteStorage64(ctx, binding, dynamic_offset, Id{99});
+        assert(ctx.counts["shift"] == 1 && ctx.counts["iadd"] == 1);
+        assert(ctx.counts["extract"] == 2 && ctx.counts["store"] == 2);
+        assert(ctx.counts["scalar_store"] == 0);
+    }
+    {
+        EmitContext ctx = fresh();
+        EmitWriteStorage128(ctx, binding, dynamic_offset, Id{99});
+        assert(ctx.counts["shift"] == 1 && ctx.counts["iadd"] == 3);
+        assert(ctx.counts["extract"] == 4 && ctx.counts["store"] == 4);
+        assert(ctx.counts["scalar_store"] == 0);
+    }
+    {
+        EmitContext ctx = fresh();
+        (void)EmitLoadStorage64(ctx, binding, immediate_offset);
+        assert(ctx.counts["scalar_load"] == 2 && ctx.counts["shift"] == 0);
+        assert(ctx.counts["iadd"] == 0 && ctx.counts["vector_load"] == 0);
+        std::sort(ctx.scalar_load_offsets.begin(), ctx.scalar_load_offsets.end());
+        assert((ctx.scalar_load_offsets == std::vector<u32>{0, 1}));
+    }
+    {
+        EmitContext ctx = fresh();
+        EmitWriteStorage128(ctx, binding, immediate_offset, Id{99});
+        assert(ctx.counts["scalar_store"] == 4 && ctx.counts["shift"] == 0);
+        assert((ctx.scalar_store_offsets == std::vector<u32>{0, 1, 2, 3}));
+    }
+    {
+        EmitContext ctx = fresh();
+        ctx.profile.min_ssbo_alignment = 8;
+        (void)EmitLoadStorage64(ctx, binding, dynamic_offset);
+        assert(ctx.counts["vector_load"] == 1 && ctx.counts["shift"] == 0);
+        assert(ctx.counts["load"] == 0);
+    }
+    {
+        EmitContext ctx = fresh();
+        ctx.profile.min_ssbo_alignment = 16;
+        (void)EmitWriteStorage128(ctx, binding, dynamic_offset, Id{99});
+        assert(ctx.counts["vector_store"] == 1 && ctx.counts["shift"] == 0);
+        assert(ctx.counts["store"] == 0);
+    }
+    {
+        EmitContext ctx = fresh();
+        ctx.profile.support_descriptor_aliasing = false;
+        ctx.profile.min_ssbo_alignment = 16;
+        (void)EmitLoadStorage64(ctx, binding, dynamic_offset);
+        assert(ctx.counts["shift"] == 1 && ctx.counts["iadd"] == 1);
+        assert(ctx.counts["vector_load"] == 0);
+    }
+    std::puts("NS2_WIDE_STORAGE_INDEX_HOST_PASS");
+    return 0;
+}
+} // namespace Shader::Backend::SPIRV
+int main() { return Shader::Backend::SPIRV::run_tests(); }
+'''.replace("__INDEX__", storage_index).replace("__WIDE__", wide_impl)
+compile_and_run("wide-storage", wide_fixture)
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1")

@@ -112,7 +112,7 @@ active_mem=V/"encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_
 pinned_mem=V/"sources/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp"
 active_ctx=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
 pinned_ctx=V/"sources/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
-assert blob(active_mem)=="9bb9f714d13b16aaa71934cb4aeb948625076ca2"
+assert blob(active_mem)=="fd4036b9f48c7f7ed87e6f65005d8022d13427ec"
 assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
 # Reconstruct the historical context exactly before checking its fixed blob.
 # Lichii #3471 adds an indexed-only dispatch selector, not any SSBO change.
@@ -210,6 +210,47 @@ assert historical_blob(active_ctx, (
      b"      requires_coherent_global_memory{program.info.requires_coherent_global_memory},\n"
      b"      texture_rescaling_index{bindings.texture_scaling_index},",
      b"      stage{program.stage}, texture_rescaling_index{bindings.texture_scaling_index},"),
+    # Reverse the reviewed SPIR-V laid-out array and mesh Workgroup layout deltas
+    # (Lichii #3616/#3617) to keep the historical FC27 context blob intact.
+    (b"#include <bit>\n#include <climits>\n#include <limits>\n",
+     b"#include <bit>\n#include <climits>\n"),
+    (b"    const Id array_type{ctx.TypeLaidOutArray(type, 65536U / element_size, element_size)};\n",
+     b"    const Id array_type{ctx.TypeArray(type, ctx.Const(65536U / element_size))};\n"
+     b"    ctx.Decorate(array_type, spv::Decoration::ArrayStride, element_size);\n"),
+    (b"Id EmitContext::TypeLaidOutArray(Id element_type, u32 length, u32 stride) {\n"
+     b"    if (length > static_cast<u32>(std::numeric_limits<s32>::max())) {\n"
+     b"        throw LogicError(\"Laid out array of {} elements\", length);\n"
+     b"    }\n"
+     b"    const Id type{TypeArray(element_type, SConst(static_cast<s32>(length)))};\n"
+     b"    const auto [declared, inserted]{laid_out_arrays.try_emplace(type.value, stride)};\n"
+     b"    if (inserted) {\n"
+     b"        Decorate(type, spv::Decoration::ArrayStride, stride);\n"
+     b"    } else if (declared->second != stride) {\n"
+     b"        throw LogicError(\"Array of {} elements laid out with strides {} and {}\", length,\n"
+     b"                         declared->second, stride);\n"
+     b"    }\n"
+     b"    return type;\n"
+     b"}\n"
+     b"\n"
+     b"void EmitContext::DefineLocalMemory(const IR::Program& program) {",
+     b"void EmitContext::DefineLocalMemory(const IR::Program& program) {"),
+    (b"    // With WorkgroupMemoryExplicitLayoutKHR, either every Workgroup variable is a Block or none is.\n"
+     b"    // Mesh programs keep their output regions in plain Workgroup arrays (DefineMesh), so their\n"
+     b"    // shared memory must stay without layout as well.\n"
+     b"    const bool plain_workgroup_variables{stage == Stage::Mesh};\n"
+     b"    uses_explicit_workgroup_layout =\n"
+     b"        profile.support_explicit_workgroup_layout && !plain_workgroup_variables &&\n",
+     b"    uses_explicit_workgroup_layout =\n"
+     b"        profile.support_explicit_workgroup_layout &&\n"),
+    (b"        const Id array_type{TypeLaidOutArray(element_type, num_elements, element_size)};\n",
+     b"        const Id array_type{TypeArray(element_type, Const(num_elements))};\n"
+     b"        Decorate(array_type, spv::Decoration::ArrayStride, element_size);\n"),
+    (b"    rescaling_textures_type = TypeLaidOutArray(U32[1], 4u, 4u);\n",
+     b"    rescaling_textures_type = TypeArray(U32[1], Const(4u));\n"
+     b"    Decorate(rescaling_textures_type, spv::Decoration::ArrayStride, 4u);\n"),
+    (b"    rescaling_images_type = TypeLaidOutArray(U32[1], NUM_IMAGE_SCALING_WORDS, 4u);\n",
+     b"    rescaling_images_type = TypeArray(U32[1], Const(NUM_IMAGE_SCALING_WORDS));\n"
+     b"    Decorate(rescaling_images_type, spv::Decoration::ArrayStride, 4u);\n"),
 ), source=historical_ctx)=="f79a26724b750363917ea447f3c0e2748f9c96bd"
 assert blob(pinned_ctx)=="ef1f3f2ee83d3d44a571c03f19399dbe0697dd7e"
 
@@ -230,6 +271,13 @@ assert "return ctx.profile.min_ssbo_alignment >= size;" in mem_text
 assert mem_text.count("VectorViewIsExact(ctx, offset, sizeof(u32[2]))")==2
 assert mem_text.count("VectorViewIsExact(ctx, offset, sizeof(u32[4]))")==2
 assert "VectorViewIsExact" not in pinned_mem_text
+# Wide scalar storage fallbacks compute the word index once and add the word offset.
+assert "static Id LoadStorage32At" in mem_text
+assert "static void WriteStorage32At" in mem_text
+assert mem_text.count("const Id base{StorageIndex(ctx, offset, sizeof(u32))};")==4
+assert mem_text.count("else if (offset.IsImmediate())")==4
+assert mem_text.count("const Id word_idx{index == 0 ? base")==2
+assert "LoadStorage32At(ctx, binding, ctx.OpIAdd(ctx.U32[1], base, ctx.Const(1u)))" in mem_text
 
 ctx_text=active_ctx.read_text()
 pinned_ctx_text=pinned_ctx.read_text()

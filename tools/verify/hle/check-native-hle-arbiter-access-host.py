@@ -24,10 +24,22 @@ compiler = shutil.which("g++") or shutil.which("clang++")
 assert compiler
 
 def real_helpers(source):
-    start = "bool ReadFromUser(KernelCore& kernel, s32* out, KProcessAddress address) {"
-    stop = "class ThreadQueueImplForKAddressArbiter"
-    assert source.count(start) == source.count(stop) == 1
-    return start + source.split(start, 1)[1].split(stop, 1)[0].strip() + "\n"
+    helpers = []
+    for start in (
+        "bool ReadFromUser(KernelCore& kernel, s32* out, KProcessAddress address) {",
+        "bool DecrementIfLessThan(KernelCore& kernel, s32* out, KProcessAddress address, s32 value) {",
+        "bool UpdateIfEqual(KernelCore& kernel, s32* out, KProcessAddress address, s32 value,\n                   s32 new_value) {",
+    ):
+        assert source.count(start) == 1, "pinned arbiter helper drift"
+        body = source.index(start)
+        helpers.append(source[body:source.index("\n}\n", body) + 3])
+    return "\n".join(helpers)
+
+
+def wide_helper(source):
+    start = "bool ReadFromUser(KernelCore& kernel, s64* out, KProcessAddress address) {"
+    assert source.count(start) == 1
+    return start + source.split(start, 1)[1].split("\n}\n", 1)[0] + "\n}\n"
 
 prelude = r"""
 #include <cassert>
@@ -37,18 +49,25 @@ prelude = r"""
 using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using s32 = std::int32_t;
+using s64 = std::int64_t;
 namespace Kernel {
 using KProcessAddress = u64;
 struct Memory {
     s32 word{5};
+    u64 wide_word{0x1122334455667788ULL};
     int reads{};
     int writes{};
     bool IsValidVirtualAddressRange(KProcessAddress addr, u64 size) const {
-        return addr == 0x1000 && size == sizeof(s32);
+        return (addr == 0x1000 && size == sizeof(s32)) ||
+               (addr == 0x2000 && size == sizeof(s64));
     }
     u32 Read32(u64 addr) {
         ++reads;
         return IsValidVirtualAddressRange(addr, 4) ? static_cast<u32>(word) : 0;
+    }
+    u64 Read64(u64 addr) {
+        ++reads;
+        return IsValidVirtualAddressRange(addr, sizeof(s64)) ? wide_word : 0;
     }
     void Write32(u64 addr, u32 value) {
         ++writes;
@@ -113,6 +132,14 @@ int main() {
     assert(kernel.memory.writes == before_writes);
     assert(kernel.process.monitor.writes == before_exclusive);
     assert(out == 123);
+    s64 wide_out = 0;
+    assert(ReadFromUser(kernel, &wide_out, 0x2000));
+    assert(wide_out == static_cast<s64>(0x1122334455667788ULL));
+    const int reads_before_wide = kernel.memory.reads;
+    assert(!ReadFromUser(kernel, &wide_out, 0x3000));
+    assert(!ReadFromUser(kernel, &wide_out,
+                         static_cast<KProcessAddress>(~u64{0} - 3)));
+    assert(kernel.memory.reads == reads_before_wide);
 #else
     assert(ReadFromUser(kernel, &out, 0x3000));
     assert(out == 0);
@@ -170,9 +197,15 @@ assert "Result KAddressArbiter::WaitIfEqual(uint64_t addr, s64 value, s64 timeou
 wait64 = active.split(
     "Result KAddressArbiter::WaitIfEqual(uint64_t addr, s64 value, s64 timeout, bool is_64_bit)", 1
 )[1]
+wide = wide_helper(active)
 for required in (
+    "addr + sizeof(s64) < addr",
     "memory.IsValidVirtualAddressRange(addr, sizeof(s64))",
     "static_cast<s64>(memory.Read64(addr))",
+):
+    assert required in wide, ("Unified Wait64 read guard missing", required)
+for required in (
+    "ReadFromUser(system.Kernel(), std::addressof(user_value), addr)",
     "ReadFromUser(system.Kernel(), std::addressof(low_word), addr)",
     "if (value != user_value)",
 ):
@@ -184,7 +217,10 @@ with tempfile.TemporaryDirectory(prefix="encore-arbiter-access-") as td:
     temp = Path(td)
     for name, content, fixed in (("pinned", pinned, False), ("native", active, True)):
         cpp, exe = temp / f"{name}.cpp", temp / name
-        cpp.write_text(prelude + real_helpers(content) + postlude)
+        helpers = real_helpers(content)
+        if "s64* out, KProcessAddress address" in content:
+            helpers += wide_helper(content)
+        cpp.write_text(prelude + helpers + postlude)
         subprocess.run([compiler, "-std=c++20", "-O2", "-Wall", "-Wextra", "-Werror",
                         "-DEXPECT_FIXED=" + str(int(fixed)), str(cpp), "-o", str(exe)],
                        check=True, timeout=30)

@@ -709,6 +709,7 @@ jobs:
           python3 -B tools/check-maintained-maxwell-prmt.py
           python3 -B tools/check-maintained-sw-blitter.py
           python3 -B tools/check-maintained-scalar-emitters.py
+          python3 -B tools/check-ns2-vendor-p0p1-fixes-host.py
           python3 -B tools/check-maintained-block-range.py
           python3 -B tools/check-native-jit-block-range-rebase-host.py
           python3 -B tools/check-maintained-page-table-finalize.py

@@ -59,9 +59,13 @@ source=SOURCE.read_text()
 start=source.index('        s64 user_value{};')
 end=source.index('        // Check that the timeout is non-zero.',start)
 read_compare=source[start:end]
-assert 'GetCurrentMemory(system.Kernel())' in read_compare
-assert 'memory.IsValidVirtualAddressRange(addr, sizeof(s64))' in read_compare
-assert 'static_cast<s64>(memory.Read64(addr))' in read_compare
+start64=source.index('bool ReadFromUser(KernelCore& kernel, s64* out, KProcessAddress address) {')
+end64=source.index('\n}\n',start64)+3
+read64_helper=source[start64:end64]
+assert 'addr + sizeof(s64) < addr' in read64_helper
+assert 'memory.IsValidVirtualAddressRange(addr, sizeof(s64))' in read64_helper
+assert 'static_cast<s64>(memory.Read64(addr))' in read64_helper
+assert 'ReadFromUser(system.Kernel(), std::addressof(user_value), addr)' in read_compare
 assert 'ReadFromUser(system.Kernel(), std::addressof(low_word), addr)' in read_compare
 assert 'value != user_value' in read_compare
 svc_source=ARB_SVC.read_text()
@@ -167,6 +171,9 @@ static bool ReadFromUser(KernelCore& kernel,s32* output,u64 addr) {
     *output=static_cast<s32>(kernel.memory.Read32(addr));
     return true;
 }
+using KProcessAddress=u64;
+static u64 GetInteger(KProcessAddress addr) {return addr;}
+__REAL_READ64__
 struct Sleep { unsigned cancels{};void CancelSleep(){++cancels;} };
 struct Arbiter {
     System system;
@@ -201,6 +208,8 @@ int main() {
     assert(a.Compare(0x1000,exact+1,true)==ResultInvalidState);
     assert(a.Compare(0x1010,exact,true)==ResultInvalidCurrentMemory);
     assert(a.Compare(0x1010,static_cast<s64>(low),false)==ResultInvalidCurrentMemory);
+    // A 64-bit address whose range wraps must be rejected before any read.
+    assert(a.Compare(~u64{0}-3,exact,true)==ResultInvalidCurrentMemory);
     // The current 32-bit legacy path is sign-extended from a signed s32.
     const u64 all_ones=~u64{0};
     std::memcpy(a.system.kernel.memory.data.data()+8,&all_ones,8);
@@ -210,7 +219,7 @@ int main() {
     std::puts("P1_3_REAL_KERNEL_WAIT64_COMPARE_PASS");
 }
 '''
-unit=unit.replace('__VALID_ENUM__',valid_type).replace('__REAL_ALIGNMENT__',alignment).replace('__REAL_COMPARE__',read_compare)
+unit=unit.replace('__VALID_ENUM__',valid_type).replace('__REAL_ALIGNMENT__',alignment).replace('__REAL_COMPARE__',read_compare).replace('__REAL_READ64__',read64_helper)
 
 
 def main() -> None:

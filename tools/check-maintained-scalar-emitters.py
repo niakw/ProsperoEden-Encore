@@ -37,6 +37,16 @@ reviewed = {
             "    code.cmovz(eax, divisor); // SDIV32 by zero returns zero\n"
             "    code.jz(end, code.T_NEAR);",
         ),
+        (
+            "    if (is_cmp) {\n"
+            "        if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {\n"
+            "            const u32 op_arg = args[1].GetImmediateU32();\n"
+            "            code.cmp(result, op_arg);",
+            "    if (is_cmp) {\n"
+            "        // CMP r64, imm32 sign-extends the immediate. A 32-bit compare accepts any u32.\n"
+            "        if (bitsize == 64 ? args[1].FitsInImmediateS32() : args[1].FitsInImmediateU32()) {\n"
+            "            code.cmp(result, u32(args[1].GetImmediateU64()));",
+        ),
     ),
 }
 for filename,changes in (("emit_x64_vector.cpp",edits[0]),("emit_x64_data_processing.cpp",edits[1])):
@@ -57,4 +67,4 @@ for variant in ("standard", "checked"):
         oracle = (root / f"vendor/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/scalar-memory-{direction}.inc").read_text()
         assert oracle in compiled
 assert "set(memory_source" not in selector
-print("VENDOR_MAINTAINED_SCALAR_EMITTERS_PARITY_PASS: exact 3 edits, 2 compiled units")
+print("VENDOR_MAINTAINED_SCALAR_EMITTERS_PARITY_PASS: exact 4 edits, 2 compiled units")

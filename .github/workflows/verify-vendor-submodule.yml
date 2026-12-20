@@ -16,6 +16,7 @@ on:
       - 'tools/check-native-gpu-read-capture-host.py'
       - 'tools/check-maintained-maxwell-prmt.py'
       - 'tools/check-fc27-ssbo-engine-selection.py'
+      - 'tools/check-ns2-vendor-p0p1-fixes-host.py'
       - 'tools/check-active-cmake-source-boundary.py'
       - 'headless/CMakeLists.txt'
       - 'tools/check-ns1-image-atomic-spirv-host.py'
@@ -52,6 +53,7 @@ on:
       - 'tools/check-native-gpu-read-capture-host.py'
       - 'tools/check-maintained-maxwell-prmt.py'
       - 'tools/check-fc27-ssbo-engine-selection.py'
+      - 'tools/check-ns2-vendor-p0p1-fixes-host.py'
       - 'tools/check-active-cmake-source-boundary.py'
       - 'headless/CMakeLists.txt'
       - 'tools/check-ns1-image-atomic-spirv-host.py'
@@ -102,6 +104,7 @@ jobs:
         run: |
           python3 -B tools/check-maintained-maxwell-prmt.py
           python3 -B tools/check-fc27-ssbo-engine-selection.py
+          python3 -B tools/check-ns2-vendor-p0p1-fixes-host.py
           python3 -B tools/ns2/check_shared_ns2_spirv_compiler_host.py
       - name: Install bounded host-only SPIR-V validator
         run: |

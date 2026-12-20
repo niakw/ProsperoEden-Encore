@@ -13,7 +13,7 @@ constant=V/"sources/eden-cpm/sirit/v1.0.5/src/instructions/constant.cpp"
 header=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h"
 assert blob(stream)=="31c2680c2f2c6977e5368e4a28262d8db611e3f8"
 assert blob(constant)=="612049c4f8e54db3e95f43f49e8407158ab0b9ac"
-assert blob(header)=="aa812d67e2dd8a22926f5262f2957d02e3449f0d"
+assert blob(header)=="d1fb8289e7e736c66ca5060db8bc7b06c0ef8899"
 s=stream.read_text()
 c=constant.read_text()
 h=header.read_text()

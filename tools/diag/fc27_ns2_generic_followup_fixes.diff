@@ -1,0 +1,161 @@
+diff --git a/encore-active/eden/src/core/core_timing.cpp b/encore-active/eden/src/core/core_timing.cpp
+index 045a983ab4..e7bcd73c2c 100644
+--- a/encore-active/eden/src/core/core_timing.cpp
++++ b/encore-active/eden/src/core/core_timing.cpp
+@@ -43,6 +43,20 @@ private:
+     static thread_local const AdvancingClockScope* current;
+ };
+ thread_local const AdvancingClockScope* AdvancingClockScope::current = nullptr;
++
++// Only the host timer thread may skip a wake. It rechecks the queue after the callback.
++thread_local const CoreTiming* host_timer{};
++thread_local const EventType* firing_one_shot{};
++struct FiringOneShotScope {
++    explicit FiringOneShotScope(const EventType* event_type_) noexcept
++        : previous{firing_one_shot} {
++        firing_one_shot = event_type_;
++    }
++    ~FiringOneShotScope() {
++        firing_one_shot = previous;
++    }
++    const EventType* previous;
++};
+ } // namespace
+ 
+ constexpr s64 MAX_SLICE_LENGTH = 10000;
+@@ -99,6 +113,7 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
+             Common::SetCurrentThreadName("HostTiming");
+             Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
+             Common::SetCurrentThreadToPerformanceCores();
++            host_timer = this;
+             on_thread_init();
+             has_started = true;
+ 
+@@ -181,7 +196,9 @@ void CoreTiming::ScheduleEvent(std::chrono::nanoseconds ns_into_future,
+         (*h).handle = h;
+     }
+ 
+-    event.Set();
++    if (host_timer != this || !event_type || firing_one_shot != event_type.get()) {
++        event.Set();
++    }
+ }
+ 
+ void CoreTiming::ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
+@@ -286,8 +303,11 @@ std::optional<s64> CoreTiming::Advance() {
+ 
+                 basic_lock.unlock();
+ 
+-                event_type->callback(
+-                    evt_time, std::chrono::nanoseconds{GetGlobalTimeNs().count() - evt_time});
++                {
++                    const FiringOneShotScope firing{event_type.get()};
++                    event_type->callback(
++                        evt_time, std::chrono::nanoseconds{GetGlobalTimeNs().count() - evt_time});
++                }
+ 
+                 basic_lock.lock();
+             } else {
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_warp.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
+index 69e1b7ab58..334732c727 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_warp.cpp
+@@ -136,11 +136,18 @@ Id BroadcastLane(EmitContext& ctx, Id value, u32 lane) {
+ } // Anonymous namespace
+ 
+ Id EmitLaneId(EmitContext& ctx) {
++    if ((ctx.stage == Stage::Task || ctx.stage == Stage::Mesh) && StageSupportsSubgroups(ctx) &&
++        Sirit::ValidId(ctx.local_invocation_id)) {
++        const Id local_id_x{ctx.OpLoad(
++            ctx.U32[1],
++            ctx.OpAccessChain(ctx.input_u32, ctx.local_invocation_id, ctx.u32_zero_value))};
++        return GuestLane(ctx, local_id_x);
++    }
+     const Id id{GetThreadId(ctx)};
+     if (!ctx.profile.warp_size_potentially_larger_than_guest) {
+         return id;
+     }
+-    return ctx.OpBitwiseAnd(ctx.U32[1], id, ctx.Const(31U));
++    return GuestLane(ctx, id);
+ }
+ 
+ Id EmitVoteAll(EmitContext& ctx, Id pred) {
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index a68a93d2a8..379c4d095b 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -1823,7 +1823,8 @@ void EmitContext::DefineInputs(const IR::Program& program) {
+     if (info.uses_workgroup_id) {
+         workgroup_id = DefineInput(*this, U32[3], false, spv::BuiltIn::WorkgroupId);
+     }
+-    if (info.uses_local_invocation_id) {
++    if (info.uses_local_invocation_id ||
++        ((stage == Stage::Task || stage == Stage::Mesh) && info.uses_subgroup_invocation_id)) {
+         local_invocation_id = DefineInput(*this, U32[3], false, spv::BuiltIn::LocalInvocationId);
+     }
+     if (info.uses_invocation_id) {
+diff --git a/encore-active/eden/src/shader_recompiler/object_pool.h b/encore-active/eden/src/shader_recompiler/object_pool.h
+index 5d648b1592..2f4be38f4b 100644
+--- a/encore-active/eden/src/shader_recompiler/object_pool.h
++++ b/encore-active/eden/src/shader_recompiler/object_pool.h
+@@ -23,6 +23,12 @@ public:
+         return std::construct_at(Memory(), std::forward<Args>(args)...);
+     }
+ 
++    void Free() {
++        chunks.clear();
++        chunks.shrink_to_fit();
++        node = &chunks.emplace_back(new_chunk_size);
++    }
++
+     void ReleaseContents() {
+         if (chunks.empty()) {
+             return;
+@@ -75,8 +81,13 @@ private:
+             Release();
+         }
+ 
++        // Destroys the objects themselves: Storage's destructor is empty on purpose (the union
++        // also holds unused slots), so destroying the Storage elements would skip T's
++        // destructor and leak what the objects own (e.g. an IR::Inst's phi operand list).
+         void Release() {
+-            std::destroy_n(storage.get(), used_objects);
++            for (size_t index = 0; index < used_objects; ++index) {
++                std::destroy_at(&storage[index].object);
++            }
+             used_objects = 0;
+         }
+ 
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 135e0a3938..65d97896e3 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -1235,7 +1235,7 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
+         program.shared_memory_size = max_shared_memory;
+     }
+     Shader::Optimization::LimitSampledTextureArrays(program, host_info);
+-    const std::vector<u32> code{EmitSPIRV(profile, program)};
++    std::vector<u32> code{EmitSPIRV(profile, program)};
+     device.SaveShader(code);
+     vk::ShaderModule spv_module{BuildShader(device, code)};
+ 
+@@ -1260,10 +1260,18 @@ std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(
+         spv_module.SetObjectNameEXT(name.c_str());
+     }
+     Common::ThreadWorker* const thread_worker{build_in_parallel ? &workers : nullptr};
++    const Shader::Info info{std::move(program.info)};
++    if (!thread_worker) {
++        program = {};
++        code = std::vector<u32>{};
++        pools.flow_block.Free();
++        pools.block.Free();
++        pools.inst.Free();
++    }
+     return std::make_unique<ComputePipeline>(device, scheduler, vulkan_pipeline_cache, descriptor_pool,
+                                              guest_descriptor_queue, descriptor_buffer_ring,
+                                              thread_worker, statistics,
+-                                             &shader_notify, program.info, std::move(spv_module),
++                                             &shader_notify, info, std::move(spv_module),
+                                              key.unique_hash);
+ 
+ } catch (const Shader::Exception& exception) {

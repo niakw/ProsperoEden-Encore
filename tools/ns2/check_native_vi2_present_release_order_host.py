@@ -74,12 +74,21 @@ scope_start='struct AdvancingClockScope {'
 scope_end='thread_local const AdvancingClockScope* AdvancingClockScope::current = nullptr;'
 assert timing.count(scope_start)==timing.count(scope_end)==1
 scope=timing[timing.index(scope_start):timing.index(scope_end)+len(scope_end)]
+firing_start='struct FiringOneShotScope {'
+assert timing.count(firing_start)==1
+firing=timing[timing.index(firing_start):timing.index('};',timing.index(firing_start))+2]
+assert 'firing_one_shot = event_type_;' in firing
+assert 'firing_one_shot = previous;' in firing
+assert 'thread_local const EventType* firing_one_shot{};' in timing
 unschedule=timing.split('void CoreTiming::UnscheduleEvent(',1)[1].split(
     '\nstatic u64 GetNextTickCount(',1)[0]
 unschedule='void CoreTiming::UnscheduleEvent('+unschedule
 advance='std::optional<s64> CoreTiming::Advance() {'+timing.split(
     'std::optional<s64> CoreTiming::Advance() {',1)[1].split('void CoreTiming::Reset()',1)[0]
 assert 'const AdvancingClockScope advancing{this};' in advance
+assert advance.count('const FiringOneShotScope firing{event_type.get()};')==1
+assert (advance.index('const FiringOneShotScope firing{event_type.get()};') <
+        advance.index('event_type->callback('))
 
 cpp=r'''
 #include <algorithm>
@@ -153,6 +162,8 @@ struct EventType {
     unsigned sequence_number{};
     std::function<std::optional<std::chrono::nanoseconds>(s64,std::chrono::nanoseconds)> callback;
 };
+thread_local const EventType* firing_one_shot{};
+__FIRING_SCOPE__
 struct Event {s64 time;u64 fifo_order;std::weak_ptr<EventType> type;s64 reschedule_time;int handle;};
 struct Heap {
     using handle_type=int;
@@ -187,15 +198,20 @@ void TestExpired() {
     CoreTiming clock;
     unsigned called=0;
     auto live=std::make_shared<EventType>();
+    auto* live_ptr=live.get();
+    assert(firing_one_shot==nullptr);
     live->callback=[&](s64,std::chrono::nanoseconds)->std::optional<std::chrono::nanoseconds>{
+        assert(firing_one_shot==live_ptr);
         ++called;return std::nullopt;
     };
     auto gone=std::make_shared<EventType>();
     clock.event_queue.items={{1,1,gone,0,1},{2,2,gone,20,2},{3,3,live,0,3},{20,4,live,0,4}};
     gone.reset();
     assert(clock.Advance()==20 && called==1 && clock.event_queue.items.size()==1);
+    assert(firing_one_shot==nullptr);
     clock.now=20;
     assert(!clock.Advance() && called==2);
+    assert(firing_one_shot==nullptr);
 }
 void Test() {
     CoreTiming clock,other;
@@ -275,7 +291,7 @@ int main() {
         assert(session->released==1);
     }
 }
-'''.replace('__ARM__',arm).replace('__SCOPE__',scope).replace('__UNSCHEDULE__',unschedule).replace('__ADVANCE__',advance)
+'''.replace('__ARM__',arm).replace('__SCOPE__',scope).replace('__FIRING_SCOPE__',firing).replace('__UNSCHEDULE__',unschedule).replace('__ADVANCE__',advance)
 env=dict(os.environ)
 sdk=Path('/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk')
 if sdk.exists():env['SDKROOT']=str(sdk)

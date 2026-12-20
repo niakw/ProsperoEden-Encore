@@ -10,6 +10,9 @@ small host fixtures (O0/O2, UBSan where requested):
 - Lichii #3616: SPIR-V laid-out arrays use a distinct signed length constant.
 - Lichii #3617: mesh Workgroup variables stay without explicit layout.
 - Eglantine #1281: wide storage fallbacks compute the word index once.
+- Eglantine 12ae05c373: native Task/Mesh guest lane uses LocalInvocationId.x.
+- Eglantine #1281 patch 02: ObjectPool::Free and synchronous compute IR release.
+- Lichii pr3656: host timer one-shot rearm suppresses its own wake (adapted).
 
 This is a host-only source witness. It does not build PS5 code, run Vulkan or
 claim a console result.
@@ -669,4 +672,371 @@ int main() { return Shader::Backend::SPIRV::run_tests(); }
 '''.replace("__INDEX__", storage_index).replace("__WIDE__", wide_impl)
 compile_and_run("wide-storage", wide_fixture)
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1")
+# --- Eglantine 12ae05c373: native Task/Mesh guest lane uses LocalInvocationId.x ---
+warp_path = SHADER / "backend/spirv/emit_spirv_warp.cpp"
+warp = warp_path.read_text()
+assert ("    if (info.uses_local_invocation_id ||\n"
+        "        ((stage == Stage::Task || stage == Stage::Mesh) && "
+        "info.uses_subgroup_invocation_id)) {\n"
+        "        local_invocation_id = DefineInput(*this, U32[3], false, "
+        "spv::BuiltIn::LocalInvocationId);\n"
+        "    }\n") in context
+assert "Id mesh_cull_primitive{};" in header
+mesh_source = (SHADER / "backend/spirv/emit_spirv_mesh.cpp").read_text()
+assert "ctx.OpStore(ctx.OpAccessChain(output_bool, ctx.mesh_cull_primitive, primitive)," in mesh_source
+assert "out_of_bounds);" in mesh_source
+assert "ctx.OpSelect(ctx.U32[1], out_of_bounds, ctx.u32_zero_value, indices[element]);" in mesh_source
+stage_helpers = "\n".join(function(warp, signature, signature) for signature in (
+    "bool StageSupportsSubgroups(EmitContext& ctx) {",
+    "Id GetThreadId(EmitContext& ctx) {",
+    "Id GuestLane(EmitContext& ctx, Id index) {",
+    "Id EmitLaneId(EmitContext& ctx) {",
+))
+assert "Sirit::ValidId(ctx.local_invocation_id)" in stage_helpers
+assert stage_helpers.count("GuestLane(ctx,") == 2
+mesh_lane_fixture = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+using u32 = std::uint32_t;
+namespace Shader::Backend::SPIRV {
+struct Id { u32 value{}; };
+enum class Stage { Vertex, Fragment, Compute, Task, Mesh };
+struct Profile {
+    bool warp_size_potentially_larger_than_guest{};
+    bool support_subgroup_stage{};
+    bool SupportsSubgroupStage(Stage) const { return support_subgroup_stage; }
+};
+namespace Sirit {
+inline bool ValidId(const Id& id) { return id.value != 0; }
+}
+struct EmitContext {
+    Stage stage{};
+    Profile profile{};
+    Id input_u32{1};
+    Id local_invocation_id{};
+    Id subgroup_local_invocation_id{2};
+    Id u32_zero_value{0};
+    Id U32[4]{};
+    u32 local_x{};
+    u32 subgroup_lane{};
+    int loads{};
+    int accesses{};
+    int ands{};
+    int local_loads{};
+    int subgroup_loads{};
+    Id OpAccessChain(Id pointer_type, Id base, Id index) {
+        assert(pointer_type.value == input_u32.value);
+        assert(base.value == local_invocation_id.value);
+        assert(index.value == u32_zero_value.value);
+        ++accesses;
+        return Id{0x100};
+    }
+    Id OpLoad(Id result_type, Id pointer) {
+        assert(result_type.value == U32[1].value);
+        ++loads;
+        if (pointer.value == 0x100) {
+            ++local_loads;
+            return Id{local_x};
+        }
+        assert(pointer.value == subgroup_local_invocation_id.value);
+        ++subgroup_loads;
+        return Id{subgroup_lane};
+    }
+    Id OpBitwiseAnd(Id result_type, Id lhs, Id rhs) {
+        assert(result_type.value == U32[1].value);
+        ++ands;
+        return Id{lhs.value & rhs.value};
+    }
+    Id Const(u32 value) const { return Id{value}; }
+};
+__HELPERS__
+} // namespace Shader::Backend::SPIRV
+int main() {
+    using namespace Shader::Backend::SPIRV;
+    {
+        EmitContext ctx;
+        ctx.stage = Stage::Mesh;
+        ctx.profile.support_subgroup_stage = true;
+        ctx.local_invocation_id = Id{9};
+        ctx.local_x = 70;
+        ctx.subgroup_lane = 7;
+        const Id lane = EmitLaneId(ctx);
+        assert(lane.value == (70U & 31U));
+        assert(ctx.accesses == 1 && ctx.local_loads == 1 && ctx.loads == 1);
+        assert(ctx.subgroup_loads == 0 && ctx.ands == 1);
+    }
+    {
+        EmitContext ctx;
+        ctx.stage = Stage::Task;
+        ctx.profile.support_subgroup_stage = true;
+        ctx.local_invocation_id = Id{9};
+        ctx.local_x = 0x25;
+        ctx.subgroup_lane = 7;
+        const Id lane = EmitLaneId(ctx);
+        assert(lane.value == (0x25U & 31U));
+        assert(ctx.local_loads == 1 && ctx.subgroup_loads == 0 && ctx.ands == 1);
+    }
+    {
+        EmitContext ctx;
+        ctx.stage = Stage::Mesh;
+        ctx.profile.support_subgroup_stage = true;
+        ctx.local_invocation_id = Id{};
+        ctx.local_x = 70;
+        ctx.subgroup_lane = 7;
+        const Id lane = EmitLaneId(ctx);
+        assert(lane.value == 7);
+        assert(ctx.local_loads == 0 && ctx.subgroup_loads == 1 && ctx.accesses == 0);
+        assert(ctx.ands == 0);
+    }
+    {
+        EmitContext ctx;
+        ctx.stage = Stage::Mesh;
+        ctx.profile.support_subgroup_stage = false;
+        ctx.local_invocation_id = Id{9};
+        ctx.local_x = 70;
+        ctx.subgroup_lane = 7;
+        const Id lane = EmitLaneId(ctx);
+        assert(lane.value == 0);
+        assert(ctx.local_loads == 0 && ctx.subgroup_loads == 0 && ctx.accesses == 0);
+    }
+    {
+        EmitContext ctx;
+        ctx.stage = Stage::Compute;
+        ctx.profile.support_subgroup_stage = true;
+        ctx.local_invocation_id = Id{9};
+        ctx.local_x = 70;
+        ctx.subgroup_lane = 0x45;
+        ctx.profile.warp_size_potentially_larger_than_guest = true;
+        const Id lane = EmitLaneId(ctx);
+        assert(lane.value == (0x45U & 31U));
+        assert(ctx.local_loads == 0 && ctx.subgroup_loads == 1 && ctx.ands == 1);
+    }
+    {
+        EmitContext ctx;
+        ctx.stage = Stage::Fragment;
+        ctx.profile.support_subgroup_stage = true;
+        ctx.profile.warp_size_potentially_larger_than_guest = false;
+        ctx.subgroup_lane = 0x45;
+        const Id lane = EmitLaneId(ctx);
+        assert(lane.value == 0x45U);
+        assert(ctx.subgroup_loads == 1 && ctx.ands == 0);
+    }
+    std::puts("NS2_MESH_SUBGROUP_LANE_HOST_PASS");
+    return 0;
+}
+'''.replace("__HELPERS__", stage_helpers)
+compile_and_run("mesh-subgroup-lane", mesh_lane_fixture)
+
+# --- Eglantine #1281 patch 02: release compute translation IR before build ---
+object_pool_path = SHADER / "object_pool.h"
+object_pool_source = object_pool_path.read_text()
+assert "void Free() {" in object_pool_source
+assert "std::destroy_at(&storage[index].object);" in object_pool_source
+assert "std::destroy_n(storage.get(), used_objects);" not in object_pool_source
+free_body = section(object_pool_source, "void Free() {\n", "\n    }\n", "ObjectPool::Free")
+assert free_body.index("chunks.clear();") < free_body.index("chunks.shrink_to_fit();")
+assert free_body.index("chunks.shrink_to_fit();") < free_body.index(
+    "node = &chunks.emplace_back(new_chunk_size);")
+pool_fixture = r'''
+#include <cassert>
+#include <cstdio>
+#include <vector>
+#include "__HEADER__"
+struct Counted {
+    static inline int live = 0;
+    explicit Counted(int value_) : value{value_} { ++live; }
+    ~Counted() { --live; }
+    int value;
+};
+int main() {
+    Counted::live = 0;
+    {
+        Shader::ObjectPool<Counted> pool{4};
+        for (int index = 0; index < 10; ++index) {
+            assert(pool.Create(index)->value == index);
+        }
+        assert(Counted::live == 10);
+        pool.Free();
+        assert(Counted::live == 0);
+        Counted* first = pool.Create(100);
+        for (int index = 0; index < 8; ++index) {
+            (void)pool.Create(index);
+        }
+        assert(first->value == 100);
+        assert(Counted::live == 9);
+        pool.ReleaseContents();
+        assert(Counted::live == 0);
+        (void)pool.Create(7);
+        assert(Counted::live == 1);
+        pool.Free();
+        assert(Counted::live == 0);
+    }
+    assert(Counted::live == 0);
+    std::puts("NS2_OBJECT_POOL_FREE_HOST_PASS");
+    return 0;
+}
+'''.replace("__HEADER__", object_pool_path.as_posix())
+compile_and_run("object-pool", pool_fixture)
+
+vk_cache_path = SRC / "video_core/renderer_vulkan/vk_pipeline_cache.cpp"
+vk_cache = vk_cache_path.read_text()
+create_sig = ("std::unique_ptr<ComputePipeline> PipelineCache::CreateComputePipeline(\n"
+              "    ShaderPools& pools,")
+assert vk_cache.count(create_sig) == 1
+create_start = vk_cache.index(create_sig)
+create_stop = vk_cache.index("\n} catch (const Shader::Exception& exception) {", create_start)
+create_fn = vk_cache[create_start:create_stop]
+for required in (
+    "std::vector<u32> code{EmitSPIRV(profile, program)};",
+    "Common::ThreadWorker* const thread_worker{build_in_parallel ? &workers : nullptr};",
+    "const Shader::Info info{std::move(program.info)};",
+    "build_in_parallel ? &workers : nullptr",
+):
+    assert create_fn.count(required) == 1, required
+assert "const std::vector<u32> code{" not in create_fn
+release = section(create_fn, "if (!thread_worker) {\n", "\n    }\n", "compute release")
+for required in (
+    "program = {};",
+    "code = std::vector<u32>{};",
+    "pools.flow_block.Free();",
+    "pools.block.Free();",
+    "pools.inst.Free();",
+):
+    assert release.count(required) == 1, required
+    assert create_fn.count(required) == 1, required
+assert create_fn.index("const Shader::Info info{std::move(program.info)};") < create_fn.index(
+    "if (!thread_worker)")
+assert create_fn.index("pools.inst.Free();") < create_fn.index(
+    "return std::make_unique<ComputePipeline>(")
+return_call = create_fn[create_fn.index("return std::make_unique<ComputePipeline>("):]
+assert "&shader_notify, info, std::move(spv_module)" in return_call
+assert "program.info" not in return_call
+
+# --- Lichii pr3656: host timer one-shot rearm suppresses its own wake ---
+timing_path = SRC / "core/core_timing.cpp"
+timing = timing_path.read_text()
+assert timing.count("thread_local const CoreTiming* host_timer{};") == 1
+assert timing.count("thread_local const EventType* firing_one_shot{};") == 1
+assert timing.count("const FiringOneShotScope firing{event_type.get()};") == 1
+assert timing.count(
+    "if (host_timer != this || !event_type || firing_one_shot != event_type.get()) {") == 1
+assert timing.index("host_timer = this;") < timing.index("on_thread_init();")
+scope_start = timing.index("struct FiringOneShotScope {")
+scope_stop = timing.index("};", scope_start) + 2
+firing_scope = timing[scope_start:scope_stop]
+assert "firing_one_shot = event_type_;" in firing_scope
+assert "firing_one_shot = previous;" in firing_scope
+advance_start = timing.index("std::optional<s64> CoreTiming::Advance() {")
+advance_one_shot = timing.index("const FiringOneShotScope firing{event_type.get()};", advance_start)
+advance_callback = timing.index("event_type->callback(", advance_one_shot)
+assert advance_one_shot < advance_callback < timing.index("basic_lock.lock();", advance_one_shot)
+schedule_start = timing.index("void CoreTiming::ScheduleEvent(")
+schedule_stop = timing.index("void CoreTiming::ScheduleLoopingEvent(", schedule_start)
+schedule_event = timing[schedule_start:schedule_stop].rstrip()
+assert "if (host_timer != this || !event_type || firing_one_shot != event_type.get()) {" in schedule_event
+assert schedule_event.index("if (host_timer != this") < schedule_event.index("event.Set();")
+timer_fixture = r'''
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <utility>
+using s64 = std::int64_t;
+using u64 = std::uint64_t;
+struct EventType {};
+struct Event {
+    s64 time;
+    u64 fifo_order;
+    std::weak_ptr<EventType> type;
+    s64 reschedule_time;
+    int handle{};
+};
+struct Handle {
+    int id;
+    Event* event;
+    Event& operator*() const { return *event; }
+    operator int() const { return id; }
+};
+struct Heap {
+    using handle_type = int;
+    std::list<Event> items;
+    Handle emplace(Event event) {
+        items.push_back(event);
+        const int id = static_cast<int>(items.size());
+        items.back().handle = id;
+        return Handle{id, &items.back()};
+    }
+};
+struct MockEvent {
+    bool is_set{};
+    unsigned sets{};
+    void Set() { is_set = true; ++sets; }
+};
+struct CoreTiming;
+thread_local const CoreTiming* host_timer{};
+thread_local const EventType* firing_one_shot{};
+__FIRING_SCOPE__
+class CoreTiming {
+public:
+    using heap_t = Heap;
+    Heap event_queue;
+    u64 event_fifo_id{};
+    std::mutex basic_lock;
+    MockEvent event;
+    s64 now{100};
+    std::chrono::nanoseconds GetGlobalTimeNs() const { return std::chrono::nanoseconds{now}; }
+    void ScheduleEvent(std::chrono::nanoseconds ns_into_future,
+                       const std::shared_ptr<EventType>& event_type,
+                       bool absolute_time = false);
+};
+__SCHEDULE__
+int main() {
+    CoreTiming clock;
+    auto target = std::make_shared<EventType>();
+    auto other = std::make_shared<EventType>();
+    assert(firing_one_shot == nullptr);
+    clock.ScheduleEvent(std::chrono::nanoseconds{10}, target);
+    assert(clock.event.is_set && clock.event.sets == 1);
+    assert(clock.event_queue.items.size() == 1);
+    clock.event = {};
+    host_timer = &clock;
+    {
+        const FiringOneShotScope firing{target.get()};
+        assert(firing_one_shot == target.get());
+        clock.ScheduleEvent(std::chrono::nanoseconds{10}, target);
+        assert(!clock.event.is_set && clock.event.sets == 0);
+        clock.ScheduleEvent(std::chrono::nanoseconds{10}, other);
+        assert(clock.event.is_set && clock.event.sets == 1);
+        clock.event = {};
+        clock.ScheduleEvent(std::chrono::nanoseconds{10}, nullptr);
+        assert(clock.event.is_set && clock.event.sets == 1);
+        clock.event = {};
+        const FiringOneShotScope nested{other.get()};
+        assert(firing_one_shot == other.get());
+        clock.ScheduleEvent(std::chrono::nanoseconds{10}, target);
+        assert(clock.event.is_set && clock.event.sets == 1);
+    }
+    assert(firing_one_shot == nullptr);
+    clock.event = {};
+    clock.ScheduleEvent(std::chrono::nanoseconds{10}, target);
+    assert(clock.event.is_set && clock.event.sets == 1);
+    host_timer = nullptr;
+    clock.event = {};
+    {
+        const FiringOneShotScope firing{target.get()};
+        assert(firing_one_shot == target.get());
+        clock.ScheduleEvent(std::chrono::nanoseconds{10}, target);
+        assert(clock.event.is_set && clock.event.sets == 1);
+    }
+    assert(clock.event_queue.items.size() == 7);
+    std::puts("NS2_CORE_TIMING_ONE_SHOT_HOST_PASS");
+    return 0;
+}
+'''.replace("__FIRING_SCOPE__", firing_scope).replace("__SCHEDULE__", schedule_event)
+compile_and_run("core-timing-one-shot", timer_fixture)
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 one_shot_timer=1")

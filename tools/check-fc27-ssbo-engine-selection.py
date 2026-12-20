@@ -251,6 +251,15 @@ assert historical_blob(active_ctx, (
     (b"    rescaling_images_type = TypeLaidOutArray(U32[1], NUM_IMAGE_SCALING_WORDS, 4u);\n",
      b"    rescaling_images_type = TypeArray(U32[1], Const(NUM_IMAGE_SCALING_WORDS));\n"
      b"    Decorate(rescaling_images_type, spv::Decoration::ArrayStride, 4u);\n"),
+    # Reverse the reviewed mesh subgroup LocalInvocationId input delta
+    # (Eglantine 12ae05c373) to keep the historical FC27 context blob intact.
+    (b"    if (info.uses_local_invocation_id ||\n"
+     b"        ((stage == Stage::Task || stage == Stage::Mesh) && info.uses_subgroup_invocation_id)) {\n"
+     b"        local_invocation_id = DefineInput(*this, U32[3], false, spv::BuiltIn::LocalInvocationId);\n"
+     b"    }\n",
+     b"    if (info.uses_local_invocation_id) {\n"
+     b"        local_invocation_id = DefineInput(*this, U32[3], false, spv::BuiltIn::LocalInvocationId);\n"
+     b"    }\n"),
 ), source=historical_ctx)=="f79a26724b750363917ea447f3c0e2748f9c96bd"
 assert blob(pinned_ctx)=="ef1f3f2ee83d3d44a571c03f19399dbe0697dd7e"
 

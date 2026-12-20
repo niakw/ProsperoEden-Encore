@@ -1,0 +1,436 @@
+diff --git a/encore-active/eden/src/core/hle/kernel/k_address_arbiter.cpp b/encore-active/eden/src/core/hle/kernel/k_address_arbiter.cpp
+index 714a3b927a..4cca067f5c 100644
+--- a/encore-active/eden/src/core/hle/kernel/k_address_arbiter.cpp
++++ b/encore-active/eden/src/core/hle/kernel/k_address_arbiter.cpp
+@@ -34,6 +34,19 @@ bool ReadFromUser(KernelCore& kernel, s32* out, KProcessAddress address) {
+     return true;
+ }
+ 
++bool ReadFromUser(KernelCore& kernel, s64* out, KProcessAddress address) {
++    auto& memory = GetCurrentMemory(kernel);
++    const u64 addr = GetInteger(address);
++
++    // Reject ranges that wrap past the end of the address space; the range check accepts them.
++    if (addr + sizeof(s64) < addr || !memory.IsValidVirtualAddressRange(addr, sizeof(s64))) {
++        return false;
++    }
++
++    *out = static_cast<s64>(memory.Read64(addr));
++    return true;
++}
++
+ bool DecrementIfLessThan(KernelCore& kernel, s32* out, KProcessAddress address, s32 value) {
+     if (!GetCurrentMemory(kernel).IsValidVirtualAddressRange(address, sizeof(s32))) {
+         return false;
+@@ -335,9 +348,7 @@ Result KAddressArbiter::WaitIfEqual(uint64_t addr, s64 value, s64 timeout, bool
+             // A Switch 2 wait checks the complete 64-bit atomic word.
+             // Never read past the process mapping or silently truncate its
+             // high 32 bits, even when the low word happens to match.
+-            auto& memory = GetCurrentMemory(system.Kernel());
+-            readable = memory.IsValidVirtualAddressRange(addr, sizeof(s64));
+-            if (readable) user_value = static_cast<s64>(memory.Read64(addr));
++            readable = ReadFromUser(system.Kernel(), std::addressof(user_value), addr);
+         } else {
+             s32 low_word{};
+             readable = ReadFromUser(system.Kernel(), std::addressof(low_word), addr);
+diff --git a/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/emit_x64_data_processing.cpp b/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/emit_x64_data_processing.cpp
+index 93d44688fc..9c7bd4eee3 100644
+--- a/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/emit_x64_data_processing.cpp
++++ b/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/emit_x64_data_processing.cpp
+@@ -1035,9 +1035,9 @@ static void EmitSub(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, int bit
+     bool invert_output_carry = true;
+ 
+     if (is_cmp) {
+-        if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {
+-            const u32 op_arg = args[1].GetImmediateU32();
+-            code.cmp(result, op_arg);
++        // CMP r64, imm32 sign-extends the immediate. A 32-bit compare accepts any u32.
++        if (bitsize == 64 ? args[1].FitsInImmediateS32() : args[1].FitsInImmediateU32()) {
++            code.cmp(result, u32(args[1].GetImmediateU64()));
+         } else {
+             OpArg op_arg = ctx.reg_alloc.UseOpArg(code, args[1]);
+             op_arg.setBit(bitsize);
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+index 050c7f3a84..d5fa3f356a 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+@@ -48,12 +48,61 @@ void DecorateNonUniform(EmitContext& ctx, Id object) {
+     ctx.non_uniform_ids.insert(object.value);
+ }
+ 
++[[nodiscard]] bool IsProvablyDynamicallyUniform(const IR::Value& value, int depth = 0) {
++    if (value.IsImmediate()) {
++        return true;
++    }
++    if (depth >= 8) {
++        return false;
++    }
++    const IR::Inst* const inst = value.TryInstRecursive();
++    if (!inst) {
++        return false;
++    }
++    switch (inst->GetOpcode()) {
++    case IR::Opcode::GetCbufU32:
++    case IR::Opcode::GetCbufU32x2:
++    case IR::Opcode::IAdd32:
++    case IR::Opcode::ISub32:
++    case IR::Opcode::IMul32:
++    case IR::Opcode::ShiftLeftLogical32:
++    case IR::Opcode::ShiftRightLogical32:
++    case IR::Opcode::ShiftRightArithmetic32:
++    case IR::Opcode::BitwiseAnd32:
++    case IR::Opcode::BitwiseOr32:
++    case IR::Opcode::BitwiseXor32:
++    case IR::Opcode::BitFieldUExtract:
++    case IR::Opcode::BitFieldSExtract:
++    case IR::Opcode::BitFieldInsert:
++    case IR::Opcode::UMin32:
++    case IR::Opcode::UMax32:
++    case IR::Opcode::SMin32:
++    case IR::Opcode::SMax32:
++    case IR::Opcode::CompositeExtractU32x2:
++    case IR::Opcode::CompositeExtractU32x3:
++    case IR::Opcode::CompositeExtractU32x4: {
++        const size_t n = inst->NumArgs();
++        for (size_t i = 0; i < n; ++i) {
++            if (!IsProvablyDynamicallyUniform(inst->Arg(i), depth + 1)) {
++                return false;
++            }
++        }
++        return true;
++    }
++    default:
++        return false;
++    }
++}
++
+ [[nodiscard]] bool MarkNonUniform(EmitContext& ctx, Id idx, const IR::Value& index,
+                                   NonUniformKind kind) {
+-    if (index.IsImmediate()) {
++    const bool uniform_index = (kind == NonUniformKind::UniformTexelBuffer ||
++                                kind == NonUniformKind::StorageTexelBuffer)
++                                   ? index.IsImmediate()
++                                   : IsProvablyDynamicallyUniform(index);
++    if (uniform_index || !IsNonUniformSupported(ctx.profile, kind)) {
+         return false;
+     }
+-    // A variable guest resource index can differ between invocations.
+     // Never emit an undecorated OpAccessChain when the selected Vulkan
+     // device lacks this descriptor class's non-uniform indexing feature:
+     // the driver could then sample another guest texture silently.
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
+index 9bb9f714d1..fd4036b9f4 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
+@@ -231,13 +231,39 @@ static bool VectorViewIsExact(EmitContext& ctx, const IR::Value& offset, u32 siz
+     return ctx.profile.min_ssbo_alignment >= size;
+ }
+ 
++// Ported from https://github.com/zortos293/Lichii/commit/8ff6f228486bffa0d403e05dd47365e0b6a60da0
++static Id LoadStorage32At(EmitContext& ctx, const IR::Value& binding, Id word_index) {
++    if (!binding.IsImmediate()) {
++        throw NotImplementedException("Dynamic storage buffer indexing");
++    }
++    const Id ssbo{ctx.ssbos[binding.U32()].U32};
++    const Id pointer{ctx.OpAccessChain(ctx.storage_types.U32.element, ssbo, ctx.u32_zero_value,
++                                       word_index)};
++    return ctx.OpLoad(ctx.U32[1], pointer);
++}
++
++static void WriteStorage32At(EmitContext& ctx, const IR::Value& binding, Id word_index, Id value) {
++    if (!binding.IsImmediate()) {
++        throw NotImplementedException("Dynamic storage buffer indexing");
++    }
++    const Id ssbo{ctx.ssbos[binding.U32()].U32};
++    const Id pointer{ctx.OpAccessChain(ctx.storage_types.U32.element, ssbo, ctx.u32_zero_value,
++                                       word_index)};
++    ctx.OpStore(pointer, value);
++}
++
+ Id EmitLoadStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset) {
+     if (VectorViewIsExact(ctx, offset, sizeof(u32[2]))) {
+         return LoadStorage(ctx, binding, offset, ctx.U32[2], ctx.storage_types.U32x2,
+                            sizeof(u32[2]), &StorageDefinitions::U32x2);
+-    } else {
++    } else if (offset.IsImmediate()) {
+         return ctx.OpCompositeConstruct(ctx.U32[2], LoadStorage32(ctx, binding, offset, 0),
+                                         LoadStorage32(ctx, binding, offset, 1));
++    } else {
++        const Id base{StorageIndex(ctx, offset, sizeof(u32))};
++        const Id w0{LoadStorage32At(ctx, binding, base)};
++        const Id w1{LoadStorage32At(ctx, binding, ctx.OpIAdd(ctx.U32[1], base, ctx.Const(1u)))};
++        return ctx.OpCompositeConstruct(ctx.U32[2], w0, w1);
+     }
+ }
+ 
+@@ -245,11 +271,18 @@ Id EmitLoadStorage128(EmitContext& ctx, const IR::Value& binding, const IR::Valu
+     if (VectorViewIsExact(ctx, offset, sizeof(u32[4]))) {
+         return LoadStorage(ctx, binding, offset, ctx.U32[4], ctx.storage_types.U32x4,
+                            sizeof(u32[4]), &StorageDefinitions::U32x4);
+-    } else {
++    } else if (offset.IsImmediate()) {
+         return ctx.OpCompositeConstruct(ctx.U32[4], LoadStorage32(ctx, binding, offset, 0),
+                                         LoadStorage32(ctx, binding, offset, 1),
+                                         LoadStorage32(ctx, binding, offset, 2),
+                                         LoadStorage32(ctx, binding, offset, 3));
++    } else {
++        const Id base{StorageIndex(ctx, offset, sizeof(u32))};
++        const Id w0{LoadStorage32At(ctx, binding, base)};
++        const Id w1{LoadStorage32At(ctx, binding, ctx.OpIAdd(ctx.U32[1], base, ctx.Const(1u)))};
++        const Id w2{LoadStorage32At(ctx, binding, ctx.OpIAdd(ctx.U32[1], base, ctx.Const(2u)))};
++        const Id w3{LoadStorage32At(ctx, binding, ctx.OpIAdd(ctx.U32[1], base, ctx.Const(3u)))};
++        return ctx.OpCompositeConstruct(ctx.U32[4], w0, w1, w2, w3);
+     }
+ }
+ 
+@@ -307,11 +340,19 @@ void EmitWriteStorage64(EmitContext& ctx, const IR::Value& binding, const IR::Va
+     if (VectorViewIsExact(ctx, offset, sizeof(u32[2]))) {
+         WriteStorage(ctx, binding, offset, value, ctx.storage_types.U32x2, sizeof(u32[2]),
+                      &StorageDefinitions::U32x2);
+-    } else {
++    } else if (offset.IsImmediate()) {
+         for (u32 index = 0; index < 2; ++index) {
+             const Id element{ctx.OpCompositeExtract(ctx.U32[1], value, index)};
+             WriteStorage32(ctx, binding, offset, element, index);
+         }
++    } else {
++        const Id base{StorageIndex(ctx, offset, sizeof(u32))};
++        for (u32 index = 0; index < 2; ++index) {
++            const Id element{ctx.OpCompositeExtract(ctx.U32[1], value, index)};
++            const Id word_idx{index == 0 ? base
++                                         : ctx.OpIAdd(ctx.U32[1], base, ctx.Const(index))};
++            WriteStorage32At(ctx, binding, word_idx, element);
++        }
+     }
+ }
+ 
+@@ -320,11 +361,19 @@ void EmitWriteStorage128(EmitContext& ctx, const IR::Value& binding, const IR::V
+     if (VectorViewIsExact(ctx, offset, sizeof(u32[4]))) {
+         WriteStorage(ctx, binding, offset, value, ctx.storage_types.U32x4, sizeof(u32[4]),
+                      &StorageDefinitions::U32x4);
+-    } else {
++    } else if (offset.IsImmediate()) {
+         for (u32 index = 0; index < 4; ++index) {
+             const Id element{ctx.OpCompositeExtract(ctx.U32[1], value, index)};
+             WriteStorage32(ctx, binding, offset, element, index);
+         }
++    } else {
++        const Id base{StorageIndex(ctx, offset, sizeof(u32))};
++        for (u32 index = 0; index < 4; ++index) {
++            const Id element{ctx.OpCompositeExtract(ctx.U32[1], value, index)};
++            const Id word_idx{index == 0 ? base
++                                         : ctx.OpIAdd(ctx.U32[1], base, ctx.Const(index))};
++            WriteStorage32At(ctx, binding, word_idx, element);
++        }
+     }
+ }
+ 
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index b251076a02..a68a93d2a8 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -9,6 +9,7 @@
+ #include <array>
+ #include <bit>
+ #include <climits>
++#include <limits>
+ 
+ #include <boost/container/static_vector.hpp>
+ 
+@@ -298,8 +299,7 @@ void Name(EmitContext& ctx, Id object, std::string_view format_str, Args&&... ar
+ 
+ void DefineConstBuffers(EmitContext& ctx, const Info& info, Id UniformDefinitions::*member_type,
+                         u32 binding, Id type, char type_char, u32 element_size) {
+-    const Id array_type{ctx.TypeArray(type, ctx.Const(65536U / element_size))};
+-    ctx.Decorate(array_type, spv::Decoration::ArrayStride, element_size);
++    const Id array_type{ctx.TypeLaidOutArray(type, 65536U / element_size, element_size)};
+ 
+     const Id struct_type{ctx.TypeStruct(array_type)};
+     Name(ctx, struct_type, "{}_cbuf_block_{}{}", ctx.stage, type_char, element_size * CHAR_BIT);
+@@ -634,6 +634,21 @@ void EmitContext::DefineInterfaces(const IR::Program& program) {
+     DefineOutputs(program);
+ }
+ 
++Id EmitContext::TypeLaidOutArray(Id element_type, u32 length, u32 stride) {
++    if (length > static_cast<u32>(std::numeric_limits<s32>::max())) {
++        throw LogicError("Laid out array of {} elements", length);
++    }
++    const Id type{TypeArray(element_type, SConst(static_cast<s32>(length)))};
++    const auto [declared, inserted]{laid_out_arrays.try_emplace(type.value, stride)};
++    if (inserted) {
++        Decorate(type, spv::Decoration::ArrayStride, stride);
++    } else if (declared->second != stride) {
++        throw LogicError("Array of {} elements laid out with strides {} and {}", length,
++                         declared->second, stride);
++    }
++    return type;
++}
++
+ void EmitContext::DefineLocalMemory(const IR::Program& program) {
+     if (program.local_memory_size == 0) {
+         return;
+@@ -649,8 +664,12 @@ void EmitContext::DefineLocalMemory(const IR::Program& program) {
+ }
+ 
+ void EmitContext::DefineSharedMemory(const IR::Program& program) {
++    // With WorkgroupMemoryExplicitLayoutKHR, either every Workgroup variable is a Block or none is.
++    // Mesh programs keep their output regions in plain Workgroup arrays (DefineMesh), so their
++    // shared memory must stay without layout as well.
++    const bool plain_workgroup_variables{stage == Stage::Mesh};
+     uses_explicit_workgroup_layout =
+-        profile.support_explicit_workgroup_layout &&
++        profile.support_explicit_workgroup_layout && !plain_workgroup_variables &&
+         (!program.info.uses_int8 || profile.support_workgroup_layout_8bit_access) &&
+         (!program.info.uses_int16 || profile.support_workgroup_layout_16bit_access);
+     if (program.shared_memory_size == 0) {
+@@ -658,8 +677,7 @@ void EmitContext::DefineSharedMemory(const IR::Program& program) {
+     }
+     const auto make{[&](Id element_type, u32 element_size) {
+         const u32 num_elements{Common::DivCeil(program.shared_memory_size, element_size)};
+-        const Id array_type{TypeArray(element_type, Const(num_elements))};
+-        Decorate(array_type, spv::Decoration::ArrayStride, element_size);
++        const Id array_type{TypeLaidOutArray(element_type, num_elements, element_size)};
+ 
+         const Id struct_type{TypeStruct(array_type)};
+         MemberDecorate(struct_type, 0U, spv::Decoration::Offset, 0U);
+@@ -1310,13 +1328,11 @@ void EmitContext::DefineRescalingInputPushConstant() {
+     boost::container::static_vector<Id, 3> members{};
+     u32 member_index{0};
+ 
+-    rescaling_textures_type = TypeArray(U32[1], Const(4u));
+-    Decorate(rescaling_textures_type, spv::Decoration::ArrayStride, 4u);
++    rescaling_textures_type = TypeLaidOutArray(U32[1], 4u, 4u);
+     members.push_back(rescaling_textures_type);
+     rescaling_textures_member_index = member_index++;
+ 
+-    rescaling_images_type = TypeArray(U32[1], Const(NUM_IMAGE_SCALING_WORDS));
+-    Decorate(rescaling_images_type, spv::Decoration::ArrayStride, 4u);
++    rescaling_images_type = TypeLaidOutArray(U32[1], NUM_IMAGE_SCALING_WORDS, 4u);
+     members.push_back(rescaling_images_type);
+     rescaling_images_member_index = member_index++;
+ 
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+index aa812d67e2..d1fb8289e7 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -215,6 +215,16 @@ public:
+                                  SConst(element_4));
+     }
+ 
++    /// An array with an explicit ArrayStride, for a buffer, a push constant or explicitly laid out
++    /// workgroup memory. Sirit interns types, so an array declared with the same element type and
++    /// length constant is the same id, and the ArrayStride would reach every variable of that type,
++    /// including the Workgroup, TaskPayloadWorkgroupEXT, Private and Output arrays that must have
++    /// no layout (VUID-StandaloneSpirv-None-10684). Those declare their lengths as unsigned
++    /// constants; these take a signed one, which keeps the two kinds of array apart. A fixed-length
++    /// array with a layout must be declared here, or it can collide again. Asking for an array
++    /// already declared with another stride is a logic error.
++    [[nodiscard]] Id TypeLaidOutArray(Id element_type, u32 length, u32 stride);
++
+     Id Const(f32 value) {
+         return CachedConstant(f32_constants, F32[1], value);
+     }
+@@ -426,6 +436,9 @@ private:
+         return it->second;
+     }
+ 
++    /// The ArrayStride of each array TypeLaidOutArray has declared, which it decorates once
++    ::Common::unordered_map<u32, u32> laid_out_arrays;
++
+     // Keep integer and float namespaces distinct even when their 32-bit words
+     // match. bit_cast also preserves -0 and NaN payloads exactly.
+     ::Common::unordered_map<u32, Id> u32_constants;
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ir/microinstruction.cpp b/encore-active/eden/src/shader_recompiler/frontend/ir/microinstruction.cpp
+index f7cdb3f216..a61ad0fd35 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ir/microinstruction.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/ir/microinstruction.cpp
+@@ -369,6 +369,13 @@ void Inst::ClearArgs() {
+ }
+ 
+ void Inst::ReplaceUsesWith(Value replacement) {
++    // Point at what the replacement resolves to. Pointing at an Identity would chain them: a pass
++    // that folds each of a run of instructions into the previous one (ConstantPropagation on a
++    // select of selects whose conditions it folded) left a chain as long as the run, which every
++    // later IsImmediate, Resolve or InstRecursive walked again.
++    while (replacement.IsIdentity()) {
++        replacement = replacement.Inst()->Arg(0);
++    }
+     Invalidate();
+     ReplaceOpcode(Opcode::Identity);
+     if (!replacement.IsImmediate()) {
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/integer_funnel_shift.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/integer_funnel_shift.cpp
+index c2a0ee6f1c..50fecf46ad 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/integer_funnel_shift.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/integer_funnel_shift.cpp
+@@ -33,7 +33,8 @@ void SHF(TranslatorVisitor& v, u64 insn, const IR::U32& shift, const IR::U32& hi
+         BitField<8, 8, IR::Reg> lo_bits_reg;
+         BitField<37, 2, MaxShift> max_shift;
+         BitField<47, 1, u64> cc;
+-        BitField<48, 2, u64> x_mode;
++        BitField<48, 1, u64> high_result;
++        BitField<49, 1, u64> x_mode;
+         BitField<50, 1, u64> wrap;
+     } const shf{insn};
+ 
+@@ -43,6 +44,12 @@ void SHF(TranslatorVisitor& v, u64 insn, const IR::U32& shift, const IR::U32& hi
+     if (shf.x_mode != 0) {
+         throw NotImplementedException("SHF X Mode");
+     }
++    // .HI (bit 48) makes SHF.R keep the high word of the shifted hi:lo, as in Mesa NAK's SM<70
++    // fold, which its hardware tests exercise. NAK notes that SHF.L with .HI is an illegal
++    // encoding; SHF.L keeps the high word anyway.
++    if (shf.high_result != 0 && !right_shift) {
++        throw NotImplementedException("SHF.L with .HI");
++    }
+     if (shf.max_shift == MaxShift::Undefined) {
+         throw NotImplementedException("SHF Use of undefined MaxShift value");
+     }
+@@ -57,9 +64,29 @@ void SHF(TranslatorVisitor& v, u64 insn, const IR::U32& shift, const IR::U32& hi
+     const IR::U64 shifted_value{PackedShift(v.ir, packed_int, safe_shift, right_shift, is_signed)};
+     const IR::Value unpacked_value{v.ir.UnpackUint2x32(shifted_value)};
+ 
+-    const IR::U32 result{v.ir.CompositeExtract(unpacked_value, right_shift ? 0 : 1)};
++    const bool keeps_high_word{!right_shift || shf.high_result != 0};
++    IR::U32 result{v.ir.CompositeExtract(unpacked_value, keeps_high_word ? 1 : 0)};
++    // A register can hold an amount of 64 or more. Unwrapped .U64/.S64 treat it as 64: SHF.L and
++    // SHF.R.U64 then leave nothing, and SHF.R.S64 leaves the sign, which the shift by 63 above
++    // already gave. The shift itself never takes 64, since a 64-bit OpShift by 64 is undefined.
++    if (shf.max_shift != MaxShift::U32 && shf.wrap == 0 && !(right_shift && is_signed) &&
++        !shift.IsImmediate()) {
++        const IR::U1 below_width{v.ir.ILessThan(shift, v.ir.Imm32(64), false)};
++        const IR::U32 zero{v.ir.Imm32(0)};
++        result = IR::U32{v.ir.Select(below_width, result, zero)};
++    }
+     v.X(shf.dest_reg, result);
+ }
++
++// Same fix as nxemu (https://github.com/N3xoX1/nxemu/commit/77001c5be3).
++// SHF's immediate amount is bits 20-25: envytools decodes SHF.R by an immediate with U06_20, and
++// nvdisasm reads those bits alone (per nxemu). GetImm20 reads 19 bits from 20 with a sign at 56,
++// which takes in MaxShift from bits 37-38. Six bits cannot hold 64: an encoder other than ptxas
++// that set bit 26 for it would be read as 0 here. ptxas folds constant shifts; in nxemu's ptxas
++// output, SHF by a constant only takes amounts below 32, with bits 26-36 clear.
++IR::U32 ImmediateAmount(TranslatorVisitor& v, u64 insn) {
++    return v.ir.Imm32(static_cast<u32>((insn >> 20) & 0x3f));
++}
+ } // Anonymous namespace
+ 
+ void TranslatorVisitor::SHF_l_reg(u64 insn) {
+@@ -67,7 +94,7 @@ void TranslatorVisitor::SHF_l_reg(u64 insn) {
+ }
+ 
+ void TranslatorVisitor::SHF_l_imm(u64 insn) {
+-    SHF(*this, insn, GetImm20(insn), GetReg39(insn), false);
++    SHF(*this, insn, ImmediateAmount(*this, insn), GetReg39(insn), false);
+ }
+ 
+ void TranslatorVisitor::SHF_r_reg(u64 insn) {
+@@ -75,7 +102,7 @@ void TranslatorVisitor::SHF_r_reg(u64 insn) {
+ }
+ 
+ void TranslatorVisitor::SHF_r_imm(u64 insn) {
+-    SHF(*this, insn, GetImm20(insn), GetReg39(insn), true);
++    SHF(*this, insn, ImmediateAmount(*this, insn), GetReg39(insn), true);
+ }
+ 
+ } // namespace Shader::Maxwell

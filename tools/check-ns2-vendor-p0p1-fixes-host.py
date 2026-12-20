@@ -954,6 +954,8 @@ struct Event {
     std::weak_ptr<EventType> type;
     s64 reschedule_time;
     int handle{};
+    Event(s64 time_, u64 fifo_order_, const std::shared_ptr<EventType>& type_, s64 reschedule_time_)
+        : time{time_}, fifo_order{fifo_order_}, type{type_}, reschedule_time{reschedule_time_} {}
 };
 struct Handle {
     int id;
@@ -975,8 +977,9 @@ struct MockEvent {
     bool is_set{};
     unsigned sets{};
     void Set() { is_set = true; ++sets; }
+    void Reset() { is_set = false; sets = 0; }
 };
-struct CoreTiming;
+class CoreTiming;
 thread_local const CoreTiming* host_timer{};
 thread_local const EventType* firing_one_shot{};
 __FIRING_SCOPE__
@@ -1002,7 +1005,7 @@ int main() {
     clock.ScheduleEvent(std::chrono::nanoseconds{10}, target);
     assert(clock.event.is_set && clock.event.sets == 1);
     assert(clock.event_queue.items.size() == 1);
-    clock.event = {};
+    clock.event.Reset();
     host_timer = &clock;
     {
         const FiringOneShotScope firing{target.get()};
@@ -1011,21 +1014,21 @@ int main() {
         assert(!clock.event.is_set && clock.event.sets == 0);
         clock.ScheduleEvent(std::chrono::nanoseconds{10}, other);
         assert(clock.event.is_set && clock.event.sets == 1);
-        clock.event = {};
+        clock.event.Reset();
         clock.ScheduleEvent(std::chrono::nanoseconds{10}, nullptr);
         assert(clock.event.is_set && clock.event.sets == 1);
-        clock.event = {};
+        clock.event.Reset();
         const FiringOneShotScope nested{other.get()};
         assert(firing_one_shot == other.get());
         clock.ScheduleEvent(std::chrono::nanoseconds{10}, target);
         assert(clock.event.is_set && clock.event.sets == 1);
     }
     assert(firing_one_shot == nullptr);
-    clock.event = {};
+    clock.event.Reset();
     clock.ScheduleEvent(std::chrono::nanoseconds{10}, target);
     assert(clock.event.is_set && clock.event.sets == 1);
     host_timer = nullptr;
-    clock.event = {};
+    clock.event.Reset();
     {
         const FiringOneShotScope firing{target.get()};
         assert(firing_one_shot == target.get());

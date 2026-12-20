@@ -973,6 +973,18 @@ CTRL_HDR=V/"encore-active/eden/src/video_core/host1x/control.h"
 sync_blob=blob(SYNC_CPP)
 SYNC_SOURCE=SYNC_CPP.read_text()
 sync_receipt_source=SYNC_SOURCE
+if sync_blob=="da7b1305d445193c3d6a89b1975d4a13fd9153dd":
+    # Reverse only the reviewed PS5 shim-reservation diagnostic logs.
+    for newer,older in (
+        ("#include <cstdio>\n", ""),
+        ('#ifdef PS5_NATIVE\n            std::fprintf(stderr, "EDEN_NS2_SHIM_RESERVE id=0x%x source=display live=1\\n", id);\n#endif\n', ""),
+        ('#ifdef PS5_NATIVE\n        std::fprintf(stderr, "EDEN_NS2_SHIM_RESERVE id=0x%x source=display live=0\\n", id);\n#endif\n', ""),
+    ):
+        assert sync_receipt_source.count(newer)==1
+        sync_receipt_source=sync_receipt_source.replace(newer,older,1)
+    raw=sync_receipt_source.encode()
+    assert hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()=="586ea286871899a0162b734808e61a43f3dc59ca"
+    sync_blob="586ea286871899a0162b734808e61a43f3dc59ca"
 if sync_blob=="586ea286871899a0162b734808e61a43f3dc59ca":
     # Reverse only the reviewed virtual counter reservation change on audit bytes.
     for newer,older in [("            SetNativeShimReservation(id, true);\n",""),("    if (native_guest_actions[id].empty()) {\n        SetNativeShimReservation(id, false);\n        display_release_used[id - NativeDisplayReleaseBegin] = false;\n    }","    if (native_guest_actions[id].empty())\n        display_release_used[id - NativeDisplayReleaseBegin] = false;")]:

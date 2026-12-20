@@ -24,7 +24,7 @@ int main() {
     legacy[0x08]=0xa1; legacy[0x0c]=1; legacy[0x38]=1;
     legacy[0x44]=0x80; legacy[0x48]=40; legacy[0x50]=0x55;
     for (const auto [raw,size,sm,channel] :
-         {std::array<u32,4>{0xc0e04705,0xd0,0x808,0x1d},
+         {std::array<u32,4>{0xc0e04705,0xd0,0x808,0x20},
           std::array<u32,4>{0xc0e84705,0xd8,0x808,0x20}}) {
         std::array<u8, 0x110> input{},output{},inline_output{};
         input.fill(0xab);output.fill(0xcd);inline_output.fill(0xef);
@@ -62,25 +62,33 @@ int main() {
         assert(le32(output.data()+0x10+0x6c)==0xc7b5);
         assert((le64(output.data()+0x10+0x50)&((1ULL<<8)|(1ULL<<22)))==
                ((1ULL<<8)|(1ULL<<22)));
+        // SDK 0x84f390b0 copies reply+0x50 to adapter+0x168 and the bind
+        // gate 0x84f39c80 tests adapter+0x169 bit 0 = flags bit 8.
+        assert((inline_output[0x51]&1U)==1U);
         assert(le32(output.data()+0x10+0xb4)==64);
-        assert((le32(output.data()+0x10+0x70)&0xffffU)==(extended ? 0x1fU : 0x1cU));
-        assert((le32(output.data()+0x10+0x72)&0xffffU)==0xb);
+        // SDK 0x84f39da0 (after 0x84f390b0 maps reply+0x70 -> adapter+0x14c
+        // and reply+0x76 -> adapter+0x140) requires the GPU level >= 0x1f and
+        // the channel level >= 0x20 for the 0xD0 and 0xD8 replies alike.
+        assert((le32(output.data()+0x10+0x70)&0xffffU)==0x1fU);
+        assert((le32(output.data()+0x10+0x72)&0xffffU)==0xbU);
         assert((le32(output.data()+0x10+0x76)&0xffffU)==channel);
-        // OunceVK f5afcd27 native_channel_open checks these interface floors
-        // before any allocation ioctl. Preserve the older D0 contract.
+        assert(channel==0x20);
+        // OunceVK f5afcd27 native_channel_open and the MKW SDK bind gate
+        // both check these interface floors before allocation ioctls.
         const auto channel_admitted = [](const u8* q) {
             return (le32(q+0x70)&0xffffU)>=0x1f &&
                    (le32(q+0x72)&0xffffU)>=0xb &&
                    (le32(q+0x76)&0xffffU)>=0x20 &&
                    (le64(q+0x50)&(1ULL<<8))!=0;
         };
-        assert(channel_admitted(inline_output.data())==extended);
-        if (extended) {
+        assert(channel_admitted(inline_output.data()));
+        {
             auto old = inline_output;
-            old[0x70]=0x1c;
-            old[0x76]=0x1f;
+            old[0x70]=0x1e;
             assert(!channel_admitted(old.data()));
             old[0x70]=0x1f;
+            assert(channel_admitted(old.data()));
+            old[0x76]=0x1f;
             assert(!channel_admitted(old.data()));
             old[0x76]=0x20;
             assert(channel_admitted(old.data()));
@@ -92,8 +100,12 @@ int main() {
         assert(ApplyNativeGpuProfile(std::span<u8>(inline_output.data(),size),0x808));
         assert(le32(inline_output.data()+0x3c)==0x808);
         assert(le32(inline_output.data()+0x40)==(extended ? 0x806U : 0x808U));
-        assert(channel_admitted(inline_output.data())==extended);
-        assert((le32(inline_output.data()+0x76)&0xffffU)==(extended ? 0x20U : 0x1fU));
+        assert(channel_admitted(inline_output.data()));
+        assert((le32(inline_output.data()+0x76)&0xffffU)==0x20U);
+        auto profile_807 = inline_output;
+        assert(ApplyNativeGpuProfile(std::span<u8>(profile_807.data(),size),0x807));
+        assert((le32(profile_807.data()+0x76)&0xffffU)==0x1dU);
+        assert(!channel_admitted(profile_807.data()));
         // Truncated in/out/inline buffers: reject WITHOUT mutating outputs.
         for(int which=0;which<3;++which){
             output.fill(0xcd);inline_output.fill(0xef);

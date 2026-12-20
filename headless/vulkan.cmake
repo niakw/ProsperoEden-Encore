@@ -38,6 +38,31 @@ add_dependencies(video_core eden-native-masked-clear-spv)
 set_property(SOURCE "${PORT_BUILD_DIR}/blit_image.cpp"
     TARGET_DIRECTORY video_core APPEND PROPERTY OBJECT_DEPENDS
     "${EDEN_MASKED_CLEAR_HEADER}")
+# Lichii #3585: derive presentation strip coordinates from the rectangle axes.
+# The pinned host_shaders target still generates the original array-indexed
+# vertex shader, so compile the canonical Encore vertex shader into the same
+# higher-priority include directory as the masked-clear fragment.
+set(EDEN_PRESENT_VERT_SOURCE
+    "${EDEN_ACTIVE_EDEN_SRC}/video_core/host_shaders/vulkan_present.vert")
+set(EDEN_PRESENT_VERT_HEADER
+    "${PORT_BUILD_DIR}/include/video_core/host_shaders/vulkan_present_vert_spv.h")
+if(NOT EXISTS "${EDEN_PRESENT_VERT_SOURCE}")
+    message(FATAL_ERROR "Missing canonical Vulkan present vertex shader")
+endif()
+add_custom_command(
+    OUTPUT "${EDEN_PRESENT_VERT_HEADER}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory
+            "${PORT_BUILD_DIR}/include/video_core/host_shaders"
+    COMMAND "${EDEN_MASKED_CLEAR_GLSLANG}" -V --target-env spirv1.3
+            -DUseUniformBlock=1 --variable-name VULKAN_PRESENT_VERT_SPV
+            -o "${EDEN_PRESENT_VERT_HEADER}" "${EDEN_PRESENT_VERT_SOURCE}"
+    DEPENDS "${EDEN_PRESENT_VERT_SOURCE}"
+    VERBATIM)
+add_custom_target(eden-native-present-vert-spv DEPENDS "${EDEN_PRESENT_VERT_HEADER}")
+add_dependencies(video_core eden-native-present-vert-spv)
+set_property(SOURCE "${EDEN_PORT_DIR}/vulkan_window_adapt_r08.cpp"
+    TARGET_DIRECTORY video_core APPEND PROPERTY OBJECT_DEPENDS
+    "${EDEN_PRESENT_VERT_HEADER}")
 target_include_directories(video_core BEFORE PRIVATE "${PORT_BUILD_DIR}/include")
 
 # Stage canonical owners at the historical native build paths.  The build

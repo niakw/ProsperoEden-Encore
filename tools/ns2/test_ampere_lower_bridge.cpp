@@ -129,6 +129,105 @@ int main() {
     std::puts("AMPERE_F2I_MODES_PASS byte_ftz0=1 short_ftz0=1 small_round=1 "
               "half_bit8=1 signed_half=1 reviewed=1");
 
+    // Lichii #3376: I2F reads destination/source widths, sign, rounding and
+    // byte/half selector instead of matching one exact F32 word.
+    {
+        const Instruction i2f{{0x00287306U, 0x00000028U, 0x00100800U, 0x000fe200U}};
+        const auto half = LowerToMaxwell(std::array{i2f, shader_exit});
+        check(bool(half) && half.instructions.size() == 2 &&
+                  half.instructions[0] == 0x5cb8000002870528ULL,
+              "I2F.F16.U16 lowers to Maxwell's half-destination conversion");
+        auto upper = i2f;
+        upper.words[1] = 0x10000028U;
+        const auto high = LowerToMaxwell(std::array{upper, shader_exit});
+        check(bool(high) && !high.instructions.empty() &&
+                  high.instructions[0] == 0x5cb8040002870528ULL,
+              "I2F.F16.U16 selects the high half through Maxwell bits 41-42");
+    }
+    struct I2FFields {
+        u32 mode, source_word, float_format, int_format, is_signed, rounding, selector;
+    };
+    for (const auto fields : {
+             I2FFields{0x00000800U, 0x00000028U, 1, 0, 0, 0, 0},
+             I2FFields{0x00000c00U, 0x30000028U, 1, 0, 1, 0, 3},
+             I2FFields{0x00001000U, 0x00000028U, 2, 0, 0, 0, 0},
+             I2FFields{0x00100800U, 0x10000028U, 1, 1, 0, 0, 2},
+             I2FFields{0x00101400U, 0x00000028U, 2, 1, 1, 0, 0},
+             I2FFields{0x00200800U, 0x00000028U, 1, 2, 0, 0, 0},
+             I2FFields{0x00201400U, 0x00000028U, 2, 2, 1, 0, 0},
+             I2FFields{0x00209400U, 0x00000028U, 2, 2, 1, 2, 0},
+         }) {
+        const Instruction convert{{0x00287306U, fields.source_word, fields.mode, 0x000fe200U}};
+        const auto lowered = LowerToMaxwell(std::array{convert, shader_exit});
+        check(bool(lowered) && !lowered.instructions.empty(),
+              "I2F width/format/rounding fields lower through real frontend");
+        const u64 emitted = lowered.instructions.front();
+        check((emitted & 0xffU) == 40 && ((emitted >> 8) & 3U) == fields.float_format &&
+                  ((emitted >> 10) & 3U) == fields.int_format &&
+                  ((emitted >> 13) & 1U) == fields.is_signed &&
+                  ((emitted >> 20) & 0xffU) == 40 &&
+                  ((emitted >> 39) & 3U) == fields.rounding &&
+                  ((emitted >> 41) & 3U) == fields.selector,
+              "I2F keeps destination/source widths, sign, rounding and selector");
+        code.clear();
+        Emit(code, convert.words[0], convert.words[1], convert.words[2], convert.words[3]);
+        Emit(code, shader_exit.words[0], shader_exit.words[1], shader_exit.words[2],
+             shader_exit.words[3]);
+        const auto reviewed = LowerReviewedToMaxwell(code);
+        check(reviewed.Ready() && reviewed.consumed_native_bytes == code.size(),
+              "I2F width/format fields pass actual reviewed ISA ingress");
+    }
+    for (const Instruction invalid : {
+             Instruction{{0x00287306U, 0x00000028U, 0x00201800U, 0x000fe200U}},
+             Instruction{{0x00287306U, 0x00000028U, 0x00301000U, 0x000fe200U}},
+             Instruction{{0x00287306U, 0x00000028U, 0x0020d000U, 0x000fe200U}},
+             Instruction{{0x00287306U, 0x00000028U, 0x00208800U, 0x000fe200U}},
+             Instruction{{0x00287306U, 0x00000028U, 0x00104800U, 0x000fe200U}},
+             Instruction{{0x00287306U, 0x20000028U, 0x00100800U, 0x000fe200U}},
+             Instruction{{0x00287306U, 0x00000028U, 0x00110800U, 0x000fe200U}},
+             Instruction{{0x00287d06U, 0x00000028U, 0x00100800U, 0x000fe200U}},
+         }) {
+        check(!LowerToMaxwell(std::array{invalid, shader_exit}),
+              "I2F rejects unreviewed widths, formats, rounding and uniform bit");
+    }
+    std::puts("AMPERE_I2F_FIELDS_PASS f16=1 f32=1 signed=1 rounding=1 reviewed=1 invalid=1");
+
+    // Lichii #3526: SURED 0x59f accepts 2D-array dimension 4 with three
+    // coordinate registers while keeping the strict direct-descriptor mode.
+    for (const u32 dimension : {1U, 3U, 4U, 5U}) {
+        const Instruction sured{{0x0000759fU, (dimension << 29) | 0x8400U | 10U, 0x0010e000U, 0}};
+        const auto lowered = LowerToMaxwell(std::array{sured, shader_exit});
+        check(bool(lowered) && !lowered.instructions.empty() &&
+                  (((lowered.instructions.front() >> 33) & 7U) == dimension),
+              "SURED preserves buffer/2D/2D-array/3D target dimension");
+        code.clear();
+        Emit(code, sured.words[0], sured.words[1], sured.words[2], sured.words[3]);
+        Emit(code, shader_exit.words[0], shader_exit.words[1], shader_exit.words[2],
+             shader_exit.words[3]);
+        const auto reviewed = LowerReviewedToMaxwell(code);
+        check(reviewed.Ready() && reviewed.consumed_native_bytes == code.size(),
+              "SURED dimensions pass actual reviewed ISA ingress");
+    }
+    for (const u32 dimension : {0U, 2U, 6U, 7U}) {
+        const Instruction invalid_sured{
+            {0x0000759fU, (dimension << 29) | 0x8400U | 10U, 0x0010e000U, 0}};
+        check(!LowerToMaxwell(std::array{invalid_sured, shader_exit}),
+              "SURED rejects unsupported target dimensions");
+    }
+    {
+        const Instruction past_scratch{{(244U << 24) | 0x759fU, (4U << 29) | 0x8400U, 0x0010e000U, 0}};
+        check(!LowerToMaxwell(std::array{past_scratch, shader_exit}),
+              "SURED 2D array rejects a coordinate triple past the scratch limit");
+    }
+    {
+        const Instruction in_pressure{{
+            (10U << 24) | 0x759fU, (4U << 29) | 0x8400U | 10U, 0x0010e000U, 0}};
+        const auto pressure = PrepareRegisterPressure(in_pressure, 32U);
+        check(pressure.valid && pressure.prefix.empty() && pressure.suffix.empty(),
+              "SURED register-pressure planning tracks its coordinate registers");
+    }
+    std::puts("AMPERE_SURED_ARRAY_PASS dims=1,3,4,5 reviewed=1 invalid=1 pressure=1");
+
     code.resize(1);
     check(LowerReviewedToMaxwell(code).status == LowerBridgeStatus::InvalidInput,
           "partial native instruction rejected before parsing");

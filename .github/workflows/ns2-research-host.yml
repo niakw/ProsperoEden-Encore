@@ -600,6 +600,20 @@ jobs:
               -o "build-ns2-a64/ampere-lower-${cxx//+/}"
             "build-ns2-a64/ampere-lower-${cxx//+/}"
           done
+      - name: Compile and run bounded guest stack guard host probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build-ns2-a64
+          for cxx in clang++ g++; do
+            "$cxx" -std=c++20 -O1 -Wall -Wextra -Werror \
+              -fsanitize=undefined -fno-sanitize-recover=all \
+              -Ivendor/encore-active/eden/src \
+              tools/ns2/test_guest_stack_guard.cpp \
+              -o "build-ns2-a64/guest-stack-guard-${cxx//+/}"
+            UBSAN_OPTIONS=halt_on_error=1 \
+              "build-ns2-a64/guest-stack-guard-${cxx//+/}"
+          done
       - name: P2.4 native Ampere high-register spill and real load/store regressions
         shell: bash
         run: |

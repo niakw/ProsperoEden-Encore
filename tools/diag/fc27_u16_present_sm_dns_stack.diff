@@ -1,0 +1,360 @@
+diff --git a/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.cpp b/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.cpp
+index 90ef34c..260ef35 100644
+--- a/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.cpp
++++ b/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.cpp
+@@ -13,6 +13,7 @@
+ #include "core/arm/dynarmic/arm_dynarmic.h"
+ #include "core/arm/dynarmic/arm_dynarmic_64.h"
+ #include "core/arm/dynarmic/dynarmic_exclusive_monitor.h"
++#include "core/arm/dynarmic/guest_stack_guard.h"
+ #include "core/core_timing.h"
+ #ifdef EDEN_NS2_GUEST_COUNTER
+ #include "encore/guest_counter_policy.h"
+@@ -26,6 +27,7 @@ using namespace Common::Literals;
+ 
+ namespace {
+ std::atomic<u64> low_guest_write_sequence{0};
++std::atomic<u64> guest_stack_guard_sequence{0};
+ 
+ inline void ReportLowGuestWrite(u64 address, std::size_t bytes, u64 value,
+                                 u64 pc, u64 thread_id, std::size_t core) {
+@@ -235,7 +237,44 @@ u64 DynarmicCallbacks64::GetCNTPCT() {
+     return m_parent.m_system.CoreTiming().GetClockTicks();
+ }
+ 
++bool DynarmicCallbacks64::HandleGuestStackGuard(u64 addr, u64 size,
++                                                Kernel::DebugWatchpointType type) {
++    const u64 sp = m_parent.m_jit->GetSP();
++    if (!Core::GuestStackGuard::MayTouchGuard(addr, size, sp) ||
++        m_memory.IsValidVirtualAddressRange(addr, size)) {
++        return false;
++    }
++    const bool is_read = type == Kernel::DebugWatchpointType::Read;
++    const u64 sequence =
++        guest_stack_guard_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (sequence <= 64 || (sequence & (sequence - 1)) == 0) {
++        const auto& thread = Kernel::GetCurrentThread(m_parent.m_system.Kernel());
++        const u64 stack_top = thread.GetUserStackTop().GetValue();
++        const u64 pc = m_parent.m_jit->GetPC();
++        const u64 lr = m_parent.m_jit->GetRegister(30);
++        const u64 fp = m_parent.m_jit->GetRegister(29);
++        const u64 sp_from_top = stack_top >= sp ? stack_top - sp : 0;
++        const u64 addr_from_top = stack_top >= addr ? stack_top - addr : 0;
++        LOG_CRITICAL(Core_ARM,
++                     "EDEN_GUEST_STACK_GUARD seq={} access={} addr={:#x} bytes={} "
++                     "pc={:#x} lr={:#x} sp={:#x} fp={:#x} tid={} core={} switch2={} "
++                     "stack_top={:#x} sp_from_top={:#x} addr_from_top={:#x}",
++                     sequence, is_read ? "read" : "write", addr, size, pc, lr, sp, fp,
++                     thread.GetThreadId(), m_parent.m_core_index,
++                     m_process != nullptr && m_process->IsSwitch2() ? 1 : 0, stack_top,
++                     sp_from_top, addr_from_top);
++    }
++    if (m_process != nullptr && m_process->IsSwitch2()) {
++        m_parent.m_jit->HaltExecution(PrefetchAbort);
++        return true;
++    }
++    return false;
++}
++
+ bool DynarmicCallbacks64::CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWatchpointType type) {
++    if (HandleGuestStackGuard(addr, size, type)) {
++        return false;
++    }
+     if (!m_check_memory_access) {
+         return true;
+     }
+diff --git a/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.h b/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.h
+index 4c85709..f42d126 100644
+--- a/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.h
++++ b/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.h
+@@ -62,6 +62,7 @@ public:
+     u64 GetTicksRemaining() override;
+     u64 GetCNTPCT() override;
+     bool CheckMemoryAccess(u64 addr, u64 size, Kernel::DebugWatchpointType type);
++    bool HandleGuestStackGuard(u64 addr, u64 size, Kernel::DebugWatchpointType type);
+     void ReturnException(u64 pc, Dynarmic::HaltReason hr);
+ 
+     Dynarmic::CodePage cached_code_page;
+diff --git a/encore-active/eden/src/core/arm/dynarmic/guest_stack_guard.h b/encore-active/eden/src/core/arm/dynarmic/guest_stack_guard.h
+new file mode 100644
+index 0000000..1f6a731
+--- /dev/null
++++ b/encore-active/eden/src/core/arm/dynarmic/guest_stack_guard.h
+@@ -0,0 +1,32 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++
++namespace Core::GuestStackGuard {
++
++// A stack access can only touch the guard page when it is close to the
++// current guest SP. Keep this window bounded: normal heap/global accesses are
++// rejected with one comparison and never query the page table.
++inline constexpr std::uint64_t kWindow = 0x10000;
++
++inline bool MayTouchGuard(std::uint64_t address, std::size_t size,
++                          std::uint64_t stack_pointer) {
++    if (size == 0 || size > kWindow) {
++        return false;
++    }
++    const std::uint64_t end = address + size;
++    if (end < address) {
++        return false;
++    }
++    // Pre-index writeback can update SP before the memory callback, so accept
++    // a guard access on either side of SP within the same bounded window.
++    if (address < stack_pointer) {
++        return stack_pointer - address <= kWindow;
++    }
++    return address - stack_pointer <= kWindow;
++}
++
++} // namespace Core::GuestStackGuard
+diff --git a/encore-active/eden/src/core/hle/service/sm/sm.cpp b/encore-active/eden/src/core/hle/service/sm/sm.cpp
+index 0c79b96..26635ac 100644
+--- a/encore-active/eden/src/core/hle/service/sm/sm.cpp
++++ b/encore-active/eden/src/core/hle/service/sm/sm.cpp
+@@ -36,6 +36,7 @@ constexpr Result ResultInvalidClient(ErrorModule::SM, 2);
+ constexpr Result ResultAlreadyRegistered(ErrorModule::SM, 4);
+ constexpr Result ResultInvalidServiceName(ErrorModule::SM, 6);
+ constexpr Result ResultNotRegistered(ErrorModule::SM, 7);
++constexpr Result ResultNotAllowed(ErrorModule::SM, 8);
+ 
+ ServiceManager::ServiceManager(Kernel::KernelCore& kernel_) : kernel{kernel_} {
+     controller_interface = std::make_unique<Controller>(kernel.System());
+@@ -304,6 +305,16 @@ Result SM::GetServiceImpl(Kernel::KClientSession** out_client_session, HLEReques
+     IPC::RequestParser rp{ctx};
+     std::string name(PopServiceName(rp));
+ 
++    // An application's access control lists bsd:u, not the system or admin socket services. The
++    // Switch 2 socket client tries bsd:s first and, given it, opens one session by default, so a
++    // Poll that waits holds up every other socket call of the game (Mario Kart World's gRPC).
++    const auto* const requester = ctx.GetThread().GetOwnerProcess();
++    if ((name == "bsd:s" || name == "bsd:a") && requester != nullptr &&
++        requester->IsApplication()) {
++        LOG_INFO(Service_SM, "Refusing {} to the application, as its access control does", name);
++        return ResultNotAllowed;
++    }
++
+     // Find the named port.
+     Kernel::KClientPort* client_port{};
+     auto port_result = service_manager.GetServicePort(&client_port, name);
+diff --git a/encore-active/eden/src/core/hle/service/sockets/sfdnsres.cpp b/encore-active/eden/src/core/hle/service/sockets/sfdnsres.cpp
+index 0b3b822..9fc8c43 100644
+--- a/encore-active/eden/src/core/hle/service/sockets/sfdnsres.cpp
++++ b/encore-active/eden/src/core/hle/service/sockets/sfdnsres.cpp
+@@ -14,6 +14,7 @@
+ #include "common/swap.h"
+ #include "core/core.h"
+ #include "core/hle/service/ipc_helpers.h"
++#include "core/hle/kernel/k_thread.h"
+ #include "core/hle/service/sockets/sfdnsres.h"
+ #include "core/hle/service/sockets/encore_guest_network_policy.h"
+ #include "network_domain_rules.h"
+@@ -24,6 +25,26 @@
+ 
+ namespace Service::Sockets {
+ 
++namespace {
++std::atomic<u64> guest_dns_sequence{0};
++
++void LogGuestDnsEvent(std::string_view kind, const std::string& host, HLERequestContext& ctx) {
++    const u64 sequence = guest_dns_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (sequence > 64 && (sequence & (sequence - 1)) != 0) {
++        return;
++    }
++    auto& thread = ctx.GetThread();
++    const auto& context = thread.GetContext();
++    const u64 stack_top = thread.GetUserStackTop().GetValue();
++    const u64 sp_from_top = stack_top >= context.sp ? stack_top - context.sp : 0;
++    LOG_WARNING(Service,
++                "EDEN_GUEST_DNS seq={} kind={} host={} tid={} pc={:#x} lr={:#x} sp={:#x} "
++                "fp={:#x} stack_top={:#x} sp_from_top={:#x}",
++                sequence, kind, host.substr(0, 96), thread.GetThreadId(), context.pc, context.lr,
++                context.sp, context.fp, stack_top, sp_from_top);
++}
++} // namespace
++
+ SFDNSRES::SFDNSRES(Core::System& system_) : ServiceFramework{system_, "sfdnsres"} {
+     static const FunctionInfo functions[] = {
+         {0, &SFDNSRES::RejectUnsupportedResolverExtension, "SetDnsAddressesPrivateRequest"},
+@@ -166,10 +187,12 @@ static std::pair<u32, GetAddrInfoError> GetHostByNameRequestImpl(HLERequestConte
+ 
+     // No host DNS for emulated titles, regardless of destination. The
+     // launcher artwork uses Common::Net::MakeRequest, not this guest IPC.
++    if (Eden::Encore::kGuestNetworkOffline) LogGuestDnsEvent("offline", host, ctx);
+     if (Eden::Encore::kGuestNetworkOffline) return {0, GetAddrInfoError::NODATA};
+     const bool encore_denied = eden_network_host_blocked(host.c_str()) != 0;
+     eden_network_audit_event("guest", encore_denied ? "dns-denied" : "dns-allowed", host.c_str(), 0, encore_denied ? 1 : 0);
+-    if (encore_denied) return {0, GetAddrInfoError::NODATA};
++    if (encore_denied) LogGuestDnsEvent("blocked", host, ctx);
++    if (encore_denied) return {0, GetAddrInfoError::AGAIN};
+ 
+     auto res_v = Network::GetAddressInfo(host, /*service*/ std::nullopt);
+     if (eden_network_audit_active()) {
+@@ -180,9 +203,11 @@ static std::pair<u32, GetAddrInfoError> GetHostByNameRequestImpl(HLERequestConte
+         const std::vector<u8> data = SerializeAddrInfoAsHostEnt(*res, host);
+         const u32 data_size = u32(data.size());
+         ctx.WriteBuffer(data, 0);
++        LogGuestDnsEvent("resolved", host, ctx);
+         return {data_size, GetAddrInfoError::SUCCESS};
+     }
+     auto* err = std::get_if<Network::GetAddrInfoError>(&res_v);
++    LogGuestDnsEvent("error", host, ctx);
+     return {0, Translate(*err)};
+ }
+ 
+@@ -287,10 +312,12 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
+ 
+     // No host DNS for emulated titles, regardless of destination. The
+     // launcher artwork uses Common::Net::MakeRequest, not this guest IPC.
++    if (Eden::Encore::kGuestNetworkOffline) LogGuestDnsEvent("offline", host, ctx);
+     if (Eden::Encore::kGuestNetworkOffline) return {0, GetAddrInfoError::NODATA};
+     const bool encore_denied = eden_network_host_blocked(host.c_str()) != 0;
+     eden_network_audit_event("guest", encore_denied ? "dns-denied" : "dns-allowed", host.c_str(), 0, encore_denied ? 1 : 0);
+-    if (encore_denied) return {0, GetAddrInfoError::NODATA};
++    if (encore_denied) LogGuestDnsEvent("blocked", host, ctx);
++    if (encore_denied) return {0, GetAddrInfoError::AGAIN};
+ 
+     std::optional<std::string> service = std::nullopt;
+     if (ctx.CanReadBuffer(1)) {
+@@ -309,9 +336,11 @@ static std::pair<u32, GetAddrInfoError> GetAddrInfoRequestImpl(HLERequestContext
+         const std::vector<u8> data = SerializeAddrInfo(*res, host);
+         const u32 data_size = u32(data.size());
+         ctx.WriteBuffer(data, 0);
++        LogGuestDnsEvent("resolved", host, ctx);
+         return {data_size, GetAddrInfoError::SUCCESS};
+     }
+     auto* err = std::get_if<Network::GetAddrInfoError>(&res_v);
++    LogGuestDnsEvent("error", host, ctx);
+     return {0, Translate(*err)};
+ }
+ 
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
+index cd4babd..ed2283e 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
+@@ -107,7 +107,7 @@ Id EmitLoadGlobal64(EmitContext& ctx, Id address);
+ Id EmitLoadGlobal128(EmitContext& ctx, Id address);
+ void EmitWriteGlobalU8(EmitContext& ctx);
+ void EmitWriteGlobalS8(EmitContext& ctx);
+-void EmitWriteGlobalU16(EmitContext& ctx);
++void EmitWriteGlobalU16(EmitContext& ctx, Id address, Id value);
+ void EmitWriteGlobalS16(EmitContext& ctx);
+ void EmitWriteGlobal32(EmitContext& ctx, Id address, Id value);
+ void EmitWriteGlobal64(EmitContext& ctx, Id address, Id value);
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
+index 6e69943..9bb9f71 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
+@@ -126,8 +126,15 @@ void EmitWriteGlobalS8(EmitContext&) {
+     throw NotImplementedException("SPIR-V Instruction");
+ }
+ 
+-void EmitWriteGlobalU16(EmitContext&) {
+-    throw NotImplementedException("SPIR-V Instruction");
++void EmitWriteGlobalU16(EmitContext& ctx, Id address, Id value) {
++    if (!ctx.profile.support_int64) {
++        throw NotImplementedException("16-bit global store requires 64-bit addresses");
++    }
++    if (!Sirit::ValidId(ctx.write_global_func_u16)) {
++        throw NotImplementedException("No 16-bit storage buffer view for global store");
++    }
++    ctx.OpFunctionCall(ctx.void_id, ctx.write_global_func_u16, address,
++                       ctx.OpUConvert(ctx.U16, value));
+ }
+ 
+ void EmitWriteGlobalS16(EmitContext&) {
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index 3a966d8..b251076 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -1257,6 +1257,16 @@ void EmitContext::DefineGlobalMemoryFunctions(const IR::Program& program) {
+         define(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], sizeof(u32[2]));
+     std::tie(load_global_func_u32x4, write_global_func_u32x4) =
+         define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
++    const bool uses_global_u16 = std::ranges::any_of(program.blocks, [](const IR::Block* block) {
++        return std::ranges::any_of(block->Instructions(), [](const IR::Inst& inst) {
++            return inst.GetOpcode() == IR::Opcode::WriteGlobalU16;
++        });
++    });
++    if (uses_global_u16 && profile.support_int16 && profile.support_storage_buffer_16bit &&
++        profile.support_descriptor_aliasing) {
++        write_global_func_u16 =
++            define_write(&StorageDefinitions::U16, storage_types.U16.element, U16, sizeof(u16));
++    }
+     if (std::ranges::any_of(program.blocks, [](const IR::Block* block) {
+             return std::ranges::any_of(block->Instructions(), [](const IR::Inst& inst) {
+                 return inst.GetOpcode() == IR::Opcode::GlobalAtomicCompareExchange32;
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+index dabb6c8..aa812d6 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -351,6 +351,7 @@ public:
+     Id load_global_func_u32{};
+     Id load_global_func_u32x2{};
+     Id load_global_func_u32x4{};
++    Id write_global_func_u16{};
+     Id write_global_func_u32{};
+     Id write_global_func_u32x2{};
+     Id write_global_func_u32x4{};
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp
+index 4053c73..a644651 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp
+@@ -623,6 +623,7 @@ void VisitUsages(Info& info, IR::Inst& inst) {
+     case IR::Opcode::WriteStorageS8:
+         info.used_storage_buffer_types |= IR::Type::U8;
+         break;
++    case IR::Opcode::WriteGlobalU16:
+     case IR::Opcode::LoadStorageU16:
+     case IR::Opcode::LoadStorageS16:
+     case IR::Opcode::WriteStorageU16:
+diff --git a/encore-active/eden/src/video_core/host_shaders/vulkan_present.vert b/encore-active/eden/src/video_core/host_shaders/vulkan_present.vert
+index c0e6e85..58bd6cd 100644
+--- a/encore-active/eden/src/video_core/host_shaders/vulkan_present.vert
++++ b/encore-active/eden/src/video_core/host_shaders/vulkan_present.vert
+@@ -5,33 +5,16 @@
+ 
+ layout (location = 0) out vec2 frag_tex_coord;
+ 
+-struct ScreenRectVertex {
+-    vec2 position;
+-    vec2 tex_coord;
+-};
+-
+ layout (push_constant) uniform PushConstants {
+     mat4 modelview_matrix;
+-    ScreenRectVertex vertices[4];
++    vec4 top_left;
++    vec4 top_right;
++    vec4 bottom_left;
+ };
+ 
+-// Vulkan spec 15.8.1:
+-//   Any member of a push constant block that is declared as an
+-//   array must only be accessed with dynamically uniform indices.
+-ScreenRectVertex GetVertex(int index) {
+-    if (index < 1) {
+-        return vertices[0];
+-    } else if (index < 2) {
+-        return vertices[1];
+-    } else if (index < 3) {
+-        return vertices[2];
+-    } else {
+-        return vertices[3];
+-    }
+-}
+-
+ void main() {
+-    ScreenRectVertex vertex = GetVertex(gl_VertexIndex);
+-    gl_Position = modelview_matrix * vec4(vertex.position, 0.0, 1.0);
+-    frag_tex_coord = vertex.tex_coord;
++    vec2 xu = (gl_VertexIndex & 1) == 0 ? top_left.xz : top_right.xz;
++    vec2 yv = (gl_VertexIndex & 2) == 0 ? top_left.yw : bottom_left.yw;
++    gl_Position = modelview_matrix * vec4(xu.x, yv.x, 0.0, 1.0);
++    frag_tex_coord = vec2(xu.y, yv.y);
+ }

@@ -58,13 +58,13 @@ assert 'write_derived("${PORT_BUILD_DIR}/audited_guest_bsd.cpp"' not in cmake
 # with audit events reflecting the real decision.
 assert dns.count('if (Eden::Encore::kGuestNetworkOffline) return {0, GetAddrInfoError::NODATA};') == 2
 assert dns.count('const bool encore_denied = eden_network_host_blocked(host.c_str()) != 0;') == 2
-assert dns.count('if (encore_denied) return {0, GetAddrInfoError::NODATA};') == 2
+assert dns.count('if (encore_denied) return {0, GetAddrInfoError::AGAIN};') == 2
 assert dns.count('eden_network_audit_event("guest", encore_denied ? "dns-denied" : "dns-allowed"') == 2
 for marker in ('Network::GetAddressInfo(host, /*service*/ std::nullopt)',
                'Network::GetAddressInfo(host, service)'):
     at=dns.index(marker)
     preceding=dns[:at]
-    assert preceding.rfind('if (encore_denied) return {0, GetAddrInfoError::NODATA};') > preceding.rfind('const std::string host =')
+    assert preceding.rfind('if (encore_denied) return {0, GetAddrInfoError::AGAIN};') > preceding.rfind('const std::string host =')
 for event,guard in (
     ('connect','result == Errno::SUCCESS || result == Errno::ISCONN'),
     ('rx','eden_network_audit_active()'),

@@ -1,0 +1,248 @@
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+index 76befc6ff2..418309a5de 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer.cpp
+@@ -1521,6 +1521,16 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* prepared_pipe
+         UpdateLineRasterizationMode(regs);
+         UpdateLineStippleEnable(regs);
+         UpdateConservativeRasterizationMode(regs);
++        // A pipeline change alone raises no flag, but alpha-to-coverage and alpha-to-one depend on
++        // it: compare the value this draw would record before the state update can skip them.
++        if (prepared_pipeline != nullptr) {
++            const auto& alpha = regs.anti_alias_alpha_control;
++            state_tracker.MarkChangedAlphaStates(
++                device.SupportsDynamicState3AlphaToCoverageEnable(),
++                prepared_pipeline->SupportsAlphaToCoverage() && alpha.alpha_to_coverage != 0,
++                device.SupportsDynamicState3AlphaToOneEnable(),
++                prepared_pipeline->SupportsAlphaToOne() && alpha.alpha_to_one != 0);
++        }
+         UpdateAlphaToCoverageEnable(regs, prepared_pipeline);
+         UpdateAlphaToOneEnable(regs, prepared_pipeline);
+     }
+@@ -2076,14 +2086,19 @@ void RasterizerVulkan::UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& r
+ 
+ void RasterizerVulkan::UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                               const GraphicsPipeline* pipeline) {
+-    if (!state_tracker.TouchAlphaToCoverageEnable()) {
+-        return;
+-    }
+-    if (!device.SupportsDynamicState3AlphaToCoverageEnable()) {
++    // The value depends on the draw's pipeline as well as on the register, and is recorded only
++    // when it differs from the value last recorded. DrawTexture passes no pipeline: it only
++    // follows a register write, as before.
++    const bool written = state_tracker.TouchAlphaToCoverageEnable();
++    if (!device.SupportsDynamicState3AlphaToCoverageEnable() ||
++        (pipeline == nullptr && !written)) {
+         return;
+     }
+     const bool enable = pipeline != nullptr && pipeline->SupportsAlphaToCoverage() &&
+                         regs.anti_alias_alpha_control.alpha_to_coverage != 0;
++    if (!state_tracker.ChangeAlphaToCoverage(enable)) {
++        return;
++    }
+     scheduler.Record([enable](vk::CommandBuffer cmdbuf) {
+         cmdbuf.SetAlphaToCoverageEnableEXT(enable ? VK_TRUE : VK_FALSE);
+     });
+@@ -2091,7 +2106,9 @@ void RasterizerVulkan::UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Re
+ 
+ void RasterizerVulkan::UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                               const GraphicsPipeline* pipeline) {
+-    if (!state_tracker.TouchAlphaToOneEnable()) {
++    // As for alpha-to-coverage: compared with the value last recorded.
++    const bool written = state_tracker.TouchAlphaToOneEnable();
++    if (pipeline == nullptr && !written) {
+         return;
+     }
+     if (!device.SupportsDynamicState3AlphaToOneEnable()) {
+@@ -2104,6 +2121,9 @@ void RasterizerVulkan::UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& r
+     }
+     const bool enable = pipeline != nullptr && pipeline->SupportsAlphaToOne() &&
+                         regs.anti_alias_alpha_control.alpha_to_one != 0;
++    if (!state_tracker.ChangeAlphaToOne(enable)) {
++        return;
++    }
+     scheduler.Record([enable](vk::CommandBuffer cmdbuf) {
+         cmdbuf.SetAlphaToOneEnableEXT(enable ? VK_TRUE : VK_FALSE);
+     });
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_state_tracker.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_state_tracker.cpp
+index 0b132c97d6..f301d57aff 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_state_tracker.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_state_tracker.cpp
+@@ -150,8 +150,9 @@ void SetupDirtyStateEnable(Maxwell3D::DirtyState::Tables& tables) {
+     setup(OFF(logic_op.enable), LogicOpEnable);
+     setup(OFF(viewport_clip_control.geometry_clip), DepthClampEnable);
+     setup(OFF(line_stipple_enable), LineStippleEnable);
+-    setup(OFF(anti_alias_alpha_control.alpha_to_coverage), AlphaToCoverageEnable);
+-    setup(OFF(anti_alias_alpha_control.alpha_to_one), AlphaToOneEnable);
++    // Alpha-to-coverage and alpha-to-one are two bits of one register: a table entry each.
++    tables[0][OFF(anti_alias_alpha_control)] = AlphaToCoverageEnable;
++    tables[1][OFF(anti_alias_alpha_control)] = AlphaToOneEnable;
+ }
+ 
+ void SetupDirtyDepthCompareOp(Maxwell3D::DirtyState::Tables& tables) {
+@@ -265,6 +266,8 @@ void StateTracker::InvalidateState() {
+     flags->set();
+     current_topology = INVALID_TOPOLOGY;
+     stencil_reset = true;
++    alpha_to_coverage.reset();
++    alpha_to_one.reset();
+ }
+ 
+ StateTracker::StateTracker()
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_state_tracker.h b/encore-active/eden/src/video_core/renderer_vulkan/vk_state_tracker.h
+index 6b47ba4176..ea96b85aa8 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_state_tracker.h
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_state_tracker.h
+@@ -8,6 +8,7 @@
+ 
+ #include <cstddef>
+ #include <limits>
++#include <optional>
+ 
+ #include "common/common_types.h"
+ #include "video_core/dirty_flags.h"
+@@ -87,6 +88,8 @@ public:
+         (*flags) |= invalidation_flags;
+         current_topology = INVALID_TOPOLOGY;
+         stencil_reset = true;
++        alpha_to_coverage.reset();
++        alpha_to_one.reset();
+     }
+ 
+     void InvalidateViewports() {
+@@ -240,6 +243,29 @@ public:
+         return Exchange(Dirty::AlphaToOneEnable, false);
+     }
+ 
++    /// Alpha-to-coverage and alpha-to-one depend on the bound pipeline (whether its fragment shader
++    /// writes colour 0) as well as on their register. The value last recorded in the command
++    /// buffer is kept: Change* records a new one and returns whether it differs, and
++    /// MarkChangedAlphaStates raises their flags ahead of the draw's alpha-state update.
++    bool ChangeAlphaToCoverage(bool enable) {
++        return ChangeRecorded(alpha_to_coverage, enable);
++    }
++
++    bool ChangeAlphaToOne(bool enable) {
++        return ChangeRecorded(alpha_to_one, enable);
++    }
++
++    /// Raises the flag of each alpha state whose value for this draw (`coverage`, `one`) differs
++    /// from the one last recorded, for the states the device records as dynamic state.
++    void MarkChangedAlphaStates(bool dynamic_coverage, bool coverage, bool dynamic_one, bool one) {
++        if (dynamic_coverage && alpha_to_coverage != coverage) {
++            (*flags)[Dirty::AlphaToCoverageEnable] = true;
++        }
++        if (dynamic_one && alpha_to_one != one) {
++            (*flags)[Dirty::AlphaToOneEnable] = true;
++        }
++    }
++
+     bool TouchDepthCompareOp() {
+         return Exchange(Dirty::DepthCompareOp, false);
+     }
+@@ -295,6 +321,14 @@ public:
+ private:
+     static constexpr auto INVALID_TOPOLOGY = static_cast<Maxwell::PrimitiveTopology>(~0u);
+ 
++    static bool ChangeRecorded(std::optional<bool>& recorded, bool value) {
++        if (recorded == value) {
++            return false;
++        }
++        recorded = value;
++        return true;
++    }
++
+     bool Exchange(std::size_t id, bool new_value) const noexcept {
+         const bool is_dirty = (*flags)[id];
+         (*flags)[id] = new_value;
+@@ -315,6 +349,9 @@ private:
+     StencilProperties front{};
+     StencilProperties back{};
+     bool stencil_reset = false;
++    /// The values last recorded in this command buffer, none after it began
++    std::optional<bool> alpha_to_coverage;
++    std::optional<bool> alpha_to_one;
+ };
+ 
+ } // namespace Vulkan
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
+index 71994e9bf5..ed7206ebbe 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
+@@ -3607,6 +3607,16 @@ void RasterizerVulkan::UpdateDynamicStates(const GraphicsPipeline* prepared_pipe
+         UpdateLineRasterizationMode(regs);
+         UpdateLineStippleEnable(regs);
+         UpdateConservativeRasterizationMode(regs);
++        // A pipeline change alone raises no flag, but alpha-to-coverage and alpha-to-one depend on
++        // it: compare the value this draw would record before the state update can skip them.
++        if (prepared_pipeline != nullptr) {
++            const auto& alpha = regs.anti_alias_alpha_control;
++            state_tracker.MarkChangedAlphaStates(
++                device.SupportsDynamicState3AlphaToCoverageEnable(),
++                prepared_pipeline->SupportsAlphaToCoverage() && alpha.alpha_to_coverage != 0,
++                device.SupportsDynamicState3AlphaToOneEnable(),
++                prepared_pipeline->SupportsAlphaToOne() && alpha.alpha_to_one != 0);
++        }
+         UpdateAlphaToCoverageEnable(regs, prepared_pipeline);
+         UpdateAlphaToOneEnable(regs, prepared_pipeline);
+     }
+@@ -4171,10 +4181,12 @@ void RasterizerVulkan::UpdateDepthClampEnable(Tegra::Engines::Maxwell3D::Regs& r
+ 
+ void RasterizerVulkan::UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                                    const GraphicsPipeline* prepared_pipeline) {
+-    if (!state_tracker.TouchAlphaToCoverageEnable()) {
+-        return;
+-    }
+-    if (!device.SupportsDynamicState3AlphaToCoverageEnable()) {
++    // The value depends on the draw's pipeline as well as on the register, and is recorded only
++    // when it differs from the value last recorded. DrawTexture passes no pipeline: it only
++    // follows a register write, as before.
++    const bool written = state_tracker.TouchAlphaToCoverageEnable();
++    if (!device.SupportsDynamicState3AlphaToCoverageEnable() ||
++        (prepared_pipeline == nullptr && !written)) {
+         return;
+     }
+ #ifdef PS5_NATIVE
+@@ -4187,6 +4199,9 @@ void RasterizerVulkan::UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Re
+ #endif
+     const bool enable = pipeline != nullptr && pipeline->SupportsAlphaToCoverage() &&
+                         regs.anti_alias_alpha_control.alpha_to_coverage != 0;
++    if (!state_tracker.ChangeAlphaToCoverage(enable)) {
++        return;
++    }
+     scheduler.Record([enable](vk::CommandBuffer cmdbuf) {
+         cmdbuf.SetAlphaToCoverageEnableEXT(enable ? VK_TRUE : VK_FALSE);
+     });
+@@ -4194,7 +4209,9 @@ void RasterizerVulkan::UpdateAlphaToCoverageEnable(Tegra::Engines::Maxwell3D::Re
+ 
+ void RasterizerVulkan::UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& regs,
+                                               const GraphicsPipeline* prepared_pipeline) {
+-    if (!state_tracker.TouchAlphaToOneEnable()) {
++    // As for alpha-to-coverage: compared with the value last recorded.
++    const bool written = state_tracker.TouchAlphaToOneEnable();
++    if (prepared_pipeline == nullptr && !written) {
+         return;
+     }
+     if (!device.SupportsDynamicState3AlphaToOneEnable()) {
+@@ -4215,6 +4232,9 @@ void RasterizerVulkan::UpdateAlphaToOneEnable(Tegra::Engines::Maxwell3D::Regs& r
+ #endif
+     const bool enable = pipeline != nullptr && pipeline->SupportsAlphaToOne() &&
+                         regs.anti_alias_alpha_control.alpha_to_one != 0;
++    if (!state_tracker.ChangeAlphaToOne(enable)) {
++        return;
++    }
+     scheduler.Record([enable](vk::CommandBuffer cmdbuf) {
+         cmdbuf.SetAlphaToOneEnableEXT(enable ? VK_TRUE : VK_FALSE);
+     });
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index e29fc17a86..1d9677dab5 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -336,6 +336,7 @@ video_core/renderer_vulkan/vk_rasterizer.cpp
+ video_core/renderer_vulkan/vk_render_pass_cache.cpp
+ video_core/renderer_vulkan/vk_scheduler.cpp
+ video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
++video_core/renderer_vulkan/vk_state_tracker.cpp
+ video_core/renderer_vulkan/vk_swapchain.cpp
+ video_core/renderer_vulkan/vk_texture_cache.cpp
+ video_core/shader_environment.cpp

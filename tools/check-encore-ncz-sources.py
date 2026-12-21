@@ -187,6 +187,17 @@ for rel,sha,marker in pairs:
             assert hashlib.sha1(b"blob "+str(len(prior)).encode()+b"\0"+prior).hexdigest() == "f843e7f9c977b509368e71eb6356066c1a5e0c50"
         else:
             assert current_git == "f843e7f9c977b509368e71eb6356066c1a5e0c50"
+    if rel == "file_sys/submission_package.cpp":
+        # Reviewed lot27 delta: skip CNMT content records with an out-of-range type.
+        content_type_guard = ("            for (const auto& rec : cnmt.GetContentRecords()) {\n"
+                              "                if (rec.type >= ContentRecordType::Count) {\n"
+                              "                    continue;\n"
+                              "                }\n\n"
+                              "                const auto id_string = Common::HexToString(rec.nca_id, false);")
+        original_loop = ("            for (const auto& rec : cnmt.GetContentRecords()) {\n"
+                         "                const auto id_string = Common::HexToString(rec.nca_id, false);")
+        assert text.count(content_type_guard) == 1, ("Reviewed CNMT record type guard drift", rel)
+        text = text.replace(content_type_guard, original_loop, 1)
     assert text==expected,("unreviewed source change",rel)
     assert marker in text,rel
     print("NCZ_SOURCE_OWNER_PASS",rel)

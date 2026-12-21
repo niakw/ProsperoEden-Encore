@@ -1,0 +1,423 @@
+diff --git a/encore-active/eden/src/audio_core/renderer/behavior/info_updater.cpp b/encore-active/eden/src/audio_core/renderer/behavior/info_updater.cpp
+index 1d6b6f3e3..d362d2a16 100644
+--- a/encore-active/eden/src/audio_core/renderer/behavior/info_updater.cpp
++++ b/encore-active/eden/src/audio_core/renderer/behavior/info_updater.cpp
+@@ -192,7 +192,8 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
+         // and each one indexes a renderer array: the context holds its own voices and states,
+         // and voice_states above holds only MaxChannels entries. Reject an update that steps
+         // outside them instead of reading or writing out of bounds.
+-        if (in_param.id >= voice_count || in_param.channel_count > MaxChannels ||
++        if (in_param.id >= voice_count || in_param.channel_count == 0 ||
++            in_param.channel_count > MaxChannels ||
+             in_param.wave_buffer_index >= MaxWaveBuffers ||
+             in_param.wave_buffer_count > MaxWaveBuffers) {
+             LOG_ERROR(Service_Audio,
+diff --git a/encore-active/eden/src/core/file_sys/romfs.cpp b/encore-active/eden/src/core/file_sys/romfs.cpp
+index 51eb401e5..0e6abade0 100644
+--- a/encore-active/eden/src/core/file_sys/romfs.cpp
++++ b/encore-active/eden/src/core/file_sys/romfs.cpp
+@@ -83,12 +83,20 @@ std::optional<std::pair<EntryType, std::string>> GetEntry(const std::vector<u8>&
+     EntryType entry{};
+     std::memcpy(&entry, meta.data() + offset, sizeof(EntryType));
+     const size_t name_offset = offset + sizeof(EntryType);
+-    const size_t name_length = entry.name_length;
+-    if (name_length > meta.size() - name_offset) {
++    const size_t available = meta.size() - name_offset;
++    // Some writers encode an unnamed (root) entry with a 0xFFFFFFFF name
++    // length; the bytes that follow are zero padding, not a name.
++    const size_t name_length =
++        entry.name_length == 0xFFFFFFFFU ? available : entry.name_length;
++    if (name_length > available) {
+         return std::nullopt;
+     }
+-    return std::pair{entry, std::string(reinterpret_cast<const char*>(meta.data() + name_offset),
+-                                        name_length)};
++    std::string name(reinterpret_cast<const char*>(meta.data() + name_offset), name_length);
++    // Names are NUL-padded to a 4-byte boundary; padding is not part of the name.
++    while (!name.empty() && name.back() == '\0') {
++        name.pop_back();
++    }
++    return std::pair{entry, std::move(name)};
+ }
+ 
+ bool ProcessFiles(RomFSTraversalContext& ctx, u32 offset, VectorVfsDirectory& parent) {
+@@ -99,7 +107,7 @@ bool ProcessFiles(RomFSTraversalContext& ctx, u32 offset, VectorVfsDirectory& pa
+     }
+     while (offset != ROMFS_ENTRY_EMPTY) {
+         auto entry = GetEntry<FileEntry>(ctx.file_meta, ctx.file_seen, offset);
+-        if (!entry) {
++        if (!entry || !IsArchivePathComponent(entry->second)) {
+             return false;
+         }
+         const u64 relative = entry->first.offset;
+@@ -130,7 +138,8 @@ bool ProcessDirectories(RomFSTraversalContext& ctx, VectorVfsDirectory& root) {
+         }
+         while (offset != ROMFS_ENTRY_EMPTY) {
+             auto entry = GetEntry<DirectoryEntry>(ctx.directory_meta, ctx.directory_seen, offset);
+-            if (!entry) {
++            if (!entry || (offset == 0 ? !entry->second.empty()
++                                       : !IsArchivePathComponent(entry->second))) {
+                 return false;
+             }
+             auto current = std::make_shared<VectorVfsDirectory>(
+diff --git a/encore-active/eden/src/core/file_sys/vfs/vfs.cpp b/encore-active/eden/src/core/file_sys/vfs/vfs.cpp
+index 1ba194ad9..705975245 100644
+--- a/encore-active/eden/src/core/file_sys/vfs/vfs.cpp
++++ b/encore-active/eden/src/core/file_sys/vfs/vfs.cpp
+@@ -13,6 +13,12 @@
+ // Backport VFS/PFS0 guards from Lichii #947 (c1a61d4943); preserve pinned Eden.
+ namespace FileSys {
+ 
++bool IsArchivePathComponent(std::string_view name) {
++    return !name.empty() && name != "." && name != ".." &&
++           name.find_first_of("/\\:") == std::string_view::npos &&
++           name.find('\0') == std::string_view::npos;
++}
++
+ VfsFilesystem::VfsFilesystem(VirtualDir root_) : root(std::move(root_)) {}
+ 
+ VfsFilesystem::~VfsFilesystem() = default;
+@@ -106,6 +112,10 @@ VirtualDir VfsFilesystem::CreateDirectory(std::string_view path_, OpenMode perms
+     return root->CreateDirectoryRelative(path);
+ }
+ 
++VirtualDir VfsFilesystem::CreateExtractionDirectory(std::string_view, std::string_view) {
++    return nullptr;
++}
++
+ VirtualDir VfsFilesystem::CopyDirectory(std::string_view old_path_, std::string_view new_path_) {
+     const auto old_path = Common::FS::SanitizePath(old_path_);
+     const auto new_path = Common::FS::SanitizePath(new_path_);
+diff --git a/encore-active/eden/src/core/file_sys/vfs/vfs.h b/encore-active/eden/src/core/file_sys/vfs/vfs.h
+index c51d184c6..48b53aa7d 100644
+--- a/encore-active/eden/src/core/file_sys/vfs/vfs.h
++++ b/encore-active/eden/src/core/file_sys/vfs/vfs.h
+@@ -34,6 +34,9 @@ enum class VfsEntryType {
+     Directory,
+ };
+ 
++// An archive entry name must be a single component, independent of host separators.
++bool IsArchivePathComponent(std::string_view name);
++
+ // A class representing an abstract filesystem. A default implementation given the root VirtualDir
+ // is provided for convenience, but if the Vfs implementation has any additional state or
+ // functionality, they will need to override.
+@@ -73,6 +76,10 @@ public:
+     virtual VirtualDir OpenDirectory(std::string_view path, OpenMode perms);
+     // Creates a new, empty directory at path
+     virtual VirtualDir CreateDirectory(std::string_view path, OpenMode perms);
++    // Creates an extraction destination below a trusted base. CreateFile and CreateSubdirectory
++    // on the returned tree refuse existing redirects. The caller owns the output tree while copying.
++    virtual VirtualDir CreateExtractionDirectory(std::string_view base_path,
++                                                 std::string_view relative_path);
+     // Copies the directory from old_path to new_path, returning the new directory on success and
+     // nullptr on failure.
+     virtual VirtualDir CopyDirectory(std::string_view old_path, std::string_view new_path);
+diff --git a/encore-active/eden/src/core/file_sys/vfs/vfs_real.cpp b/encore-active/eden/src/core/file_sys/vfs/vfs_real.cpp
+index 740d34a18..1fe0611b5 100644
+--- a/encore-active/eden/src/core/file_sys/vfs/vfs_real.cpp
++++ b/encore-active/eden/src/core/file_sys/vfs/vfs_real.cpp
+@@ -57,6 +57,67 @@ bool IsWithinRoot(std::string_view root, std::string_view full_path) {
+     return full_path.size() == root.size() || full_path[root.size()] == '/' || full_path[root.size()] == '\\';
+ }
+ 
++bool IsExtractionComponent(std::string_view name) {
++    if (!IsArchivePathComponent(name)) {
++        return false;
++    }
++#ifdef _WIN32
++    if (name.back() == '.' || name.back() == ' ' ||
++        name.find_first_of("<>\"|?*") != std::string_view::npos ||
++        std::ranges::any_of(name, [](unsigned char c) { return c < 32; })) {
++        return false;
++    }
++
++    // DOS device names are reserved even with an extension.
++    std::string device{name.substr(0, name.find('.'))};
++    while (!device.empty() && device.back() == ' ') {
++        device.pop_back();
++    }
++    for (char& c : device) {
++        if (c >= 'a' && c <= 'z') {
++            c = static_cast<char>(c - 'a' + 'A');
++        }
++    }
++    if (device == "CON" || device == "PRN" || device == "AUX" || device == "NUL" ||
++        device == "CONIN$" || device == "CONOUT$") {
++        return false;
++    }
++    if (device.starts_with("COM") || device.starts_with("LPT")) {
++        const auto number = std::string_view{device}.substr(3);
++        if ((number.size() == 1 && number.front() >= '0' && number.front() <= '9') ||
++            number == "\xC2\xB9" || number == "\xC2\xB2" || number == "\xC2\xB3") {
++            return false;
++        }
++    }
++#endif
++    return true;
++}
++
++bool CanCreateExtractionEntry(std::string_view path, bool directory) {
++    namespace fs = std::filesystem;
++    const fs::path host_path{FS::ToU8String(path)};
++#ifdef _WIN32
++    // Reject every reparse tag, including junctions.
++    const auto attributes = GetFileAttributesW(host_path.c_str());
++    if (attributes == INVALID_FILE_ATTRIBUTES) {
++        return GetLastError() == ERROR_FILE_NOT_FOUND;
++    }
++    if (attributes & FILE_ATTRIBUTE_REPARSE_POINT) {
++        return false;
++    }
++#endif
++    std::error_code ec;
++    const auto status = fs::symlink_status(host_path, ec);
++    if (ec) {
++        return ec == std::errc::no_such_file_or_directory;
++    }
++    if (directory) {
++        return fs::is_directory(status);
++    }
++    // Truncating an existing hard link can also change a file outside the extraction tree.
++    return fs::is_regular_file(status) && fs::hard_link_count(host_path, ec) == 1 && !ec;
++}
++
+ constexpr FS::FileAccessMode ModeFlagsToFileAccessMode(OpenMode mode) {
+     switch (mode) {
+     case OpenMode::Read:
+@@ -210,6 +271,27 @@ VirtualDir RealVfsFilesystem::CreateDirectory(std::string_view path_, OpenMode p
+     return std::shared_ptr<RealVfsDirectory>(new RealVfsDirectory(*this, path, perms));
+ }
+ 
++VirtualDir RealVfsFilesystem::CreateExtractionDirectory(std::string_view base_path,
++                                                        std::string_view relative_path) {
++    if (relative_path.empty() || relative_path.front() == '/' || relative_path.front() == '\\') {
++        return nullptr;
++    }
++    const auto path = FS::SanitizePath(base_path, FS::DirectorySeparator::PlatformDefault);
++    const auto components = FS::SplitPathComponents(relative_path);
++    if (!std::ranges::all_of(components, IsExtractionComponent) || !FS::CreateDirs(path)) {
++        return nullptr;
++    }
++
++    VirtualDir dir{new RealVfsDirectory(*this, path, OpenMode::ReadWrite, true)};
++    for (const auto component : components) {
++        dir = dir->CreateSubdirectory(component);
++        if (!dir) {
++            return nullptr;
++        }
++    }
++    return dir;
++}
++
+ VirtualDir RealVfsFilesystem::CopyDirectory(std::string_view old_path_,
+                                             std::string_view new_path_) {
+     // Unused
+@@ -494,10 +576,10 @@ std::vector<VirtualDir> RealVfsDirectory::IterateEntries<RealVfsDirectory, VfsDi
+ }
+ 
+ RealVfsDirectory::RealVfsDirectory(RealVfsFilesystem& base_, const std::string& path_,
+-                                   OpenMode perms_)
++                                   OpenMode perms_, bool extraction_)
+     : base(base_), path(FS::RemoveTrailingSlash(path_)), parent_path(FS::GetParentPath(path)),
+-      path_components(FS::SplitPathComponentsCopy(path)), perms(perms_) {
+-    if (!FS::Exists(path) && True(perms & OpenMode::Write)) {
++      path_components(FS::SplitPathComponentsCopy(path)), perms(perms_), extraction(extraction_) {
++    if (!extraction && !FS::Exists(path) && True(perms & OpenMode::Write)) {
+         void(FS::CreateDirs(path));
+     }
+ }
+@@ -531,6 +613,9 @@ VirtualDir RealVfsDirectory::GetSubdirectory(std::string_view name) const {
+ }
+ 
+ VirtualFile RealVfsDirectory::CreateFileRelative(std::string_view relative_path) {
++    if (extraction) {
++        return CreateFile(relative_path);
++    }
+     const auto full_path = FS::SanitizePath(path + '/' + std::string(relative_path));
+     if (!FS::CreateParentDirs(full_path) || !IsWithinRoot(FS::SanitizePath(path), full_path)) {
+         return nullptr;
+@@ -539,6 +624,9 @@ VirtualFile RealVfsDirectory::CreateFileRelative(std::string_view relative_path)
+ }
+ 
+ VirtualDir RealVfsDirectory::CreateDirectoryRelative(std::string_view relative_path) {
++    if (extraction) {
++        return CreateSubdirectory(relative_path);
++    }
+     const auto full_path = FS::SanitizePath(path + '/' + std::string(relative_path));
+     return base.CreateDirectory(full_path, perms);
+ }
+@@ -601,12 +689,32 @@ VirtualDir RealVfsDirectory::GetParentDirectory() const {
+ 
+ VirtualDir RealVfsDirectory::CreateSubdirectory(std::string_view name) {
+     const std::string subdir_path = (path + '/').append(name);
+-    return base.CreateDirectory(subdir_path, perms);
++    if (!extraction) {
++        return base.CreateDirectory(subdir_path, perms);
++    }
++    if (!IsExtractionComponent(name)) {
++        return nullptr;
++    }
++    const auto normalized = FS::SanitizePath(subdir_path, FS::DirectorySeparator::PlatformDefault);
++    if (!CanCreateExtractionEntry(normalized, true) || !FS::CreateDirs(normalized)) {
++        return nullptr;
++    }
++    return VirtualDir{new RealVfsDirectory(base, normalized, perms, true)};
+ }
+ 
+ VirtualFile RealVfsDirectory::CreateFile(std::string_view name) {
+     const std::string file_path = (path + '/').append(name);
+-    return base.CreateFile(file_path, perms);
++    if (!extraction) {
++        return base.CreateFile(file_path, perms);
++    }
++    if (!IsExtractionComponent(name)) {
++        return nullptr;
++    }
++    const auto normalized = FS::SanitizePath(file_path, FS::DirectorySeparator::PlatformDefault);
++    if (!CanCreateExtractionEntry(normalized, false)) {
++        return nullptr;
++    }
++    return base.CreateFile(normalized, perms);
+ }
+ 
+ bool RealVfsDirectory::DeleteSubdirectory(std::string_view name) {
+diff --git a/encore-active/eden/src/core/file_sys/vfs/vfs_real.h b/encore-active/eden/src/core/file_sys/vfs/vfs_real.h
+index 8ecdf19c5..d154e5064 100644
+--- a/encore-active/eden/src/core/file_sys/vfs/vfs_real.h
++++ b/encore-active/eden/src/core/file_sys/vfs/vfs_real.h
+@@ -50,6 +50,8 @@ public:
+     VirtualDir OpenDirectory(std::string_view path, OpenMode perms = OpenMode::Read) override;
+     VirtualDir CreateDirectory(std::string_view path,
+                                OpenMode perms = OpenMode::ReadWrite) override;
++    VirtualDir CreateExtractionDirectory(std::string_view base_path,
++                                         std::string_view relative_path) override;
+     VirtualDir CopyDirectory(std::string_view old_path, std::string_view new_path) override;
+     VirtualDir MoveDirectory(std::string_view old_path, std::string_view new_path) override;
+     bool DeleteDirectory(std::string_view path) override;
+@@ -148,7 +150,7 @@ public:
+ 
+ private:
+     RealVfsDirectory(RealVfsFilesystem& base, const std::string& path,
+-                     OpenMode perms = OpenMode::Read);
++                     OpenMode perms = OpenMode::Read, bool extraction = false);
+ 
+     template <typename T, typename R>
+     std::vector<std::shared_ptr<R>> IterateEntries() const;
+@@ -158,6 +160,7 @@ private:
+     std::string parent_path;
+     std::vector<std::string> path_components;
+     OpenMode perms;
++    bool extraction;
+ };
+ 
+ } // namespace FileSys
+diff --git a/encore-active/eden/src/core/hle/service/am/frontend/applet_software_keyboard.cpp b/encore-active/eden/src/core/hle/service/am/frontend/applet_software_keyboard.cpp
+index fe07d7291..67b44df28 100644
+--- a/encore-active/eden/src/core/hle/service/am/frontend/applet_software_keyboard.cpp
++++ b/encore-active/eden/src/core/hle/service/am/frontend/applet_software_keyboard.cpp
+@@ -9,6 +9,7 @@
+ #include "core/frontend/applets/software_keyboard.h"
+ #include "core/hle/service/am/am.h"
+ #include "core/hle/service/am/frontend/applet_software_keyboard.h"
++#include "core/hle/service/am/library_applet_storage.h"
+ #include "core/hle/service/am/service/storage.h"
+ 
+ namespace Service::AM::Frontend {
+@@ -251,14 +252,24 @@ void SoftwareKeyboard::InitializePartialForeground(LibraryAppletMode library_app
+ 
+     is_background = true;
+ 
+-    const auto swkbd_inline_initialize_arg_storage = PopInData();
+-    ASSERT(swkbd_inline_initialize_arg_storage != nullptr);
+-
+-    const auto& swkbd_inline_initialize_arg = swkbd_inline_initialize_arg_storage->GetData();
+-    ASSERT(swkbd_inline_initialize_arg.size() == sizeof(SwkbdInitializeArg));
+-
+-    std::memcpy(&swkbd_initialize_arg, swkbd_inline_initialize_arg.data(),
+-                swkbd_inline_initialize_arg.size());
++    const auto storage = PopInData();
++    const auto impl = storage ? storage->GetImpl() : nullptr;
++    constexpr s64 initialize_arg_size = sizeof(SwkbdInitializeArg);
++    if (!impl || impl->GetSize() != initialize_arg_size) {
++        status = ResultUnknown;
++    } else {
++        status = impl->Read(0, &swkbd_initialize_arg, initialize_arg_size);
++    }
++    if (status.IsError()) {
++        LOG_ERROR(Service_AM, "Invalid inline software keyboard initialization storage");
++        complete = true;
++        if (const auto applet_ = applet.lock()) {
++            std::scoped_lock lk{applet_->lock};
++            applet_->terminate_result = status;
++        }
++        Exit();
++        return;
++    }
+ 
+     if (swkbd_initialize_arg.library_applet_mode_flag) {
+         ASSERT(library_applet_mode == LibraryAppletMode::PartialForeground);
+diff --git a/encore-active/eden/src/core/hle/service/am/frontend/applet_web_browser.cpp b/encore-active/eden/src/core/hle/service/am/frontend/applet_web_browser.cpp
+index e278d9c73..8c3b907fe 100644
+--- a/encore-active/eden/src/core/hle/service/am/frontend/applet_web_browser.cpp
++++ b/encore-active/eden/src/core/hle/service/am/frontend/applet_web_browser.cpp
+@@ -374,11 +374,22 @@ void WebBrowser::ExtractOfflineRomFS() {
+               Common::FS::PathToUTF8String(offline_cache_dir));
+ 
+     const auto extracted_romfs_dir = FileSys::ExtractRomFS(offline_romfs);
++    if (!extracted_romfs_dir) {
++        return;
++    }
+ 
+-    const auto temp_dir = system.GetFilesystem()->CreateDirectory(
+-        Common::FS::PathToUTF8String(offline_cache_dir), FileSys::OpenMode::ReadWrite);
+-
+-    FileSys::VfsRawCopyD(extracted_romfs_dir, temp_dir);
++    const auto& cache = Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir);
++    const auto temp_dir = system.GetFilesystem()->CreateExtractionDirectory(
++        Common::FS::PathToUTF8String(cache),
++        Common::FS::PathToUTF8String(offline_cache_dir.lexically_relative(cache)));
++
++    if (!FileSys::VfsRawCopyD(extracted_romfs_dir, temp_dir)) {
++        LOG_ERROR(Service_AM, "Failed to extract offline RomFS");
++        // Leave no partial cache behind: later opens would treat the copied
++        // document as a complete extraction and skip copying the rest.
++        system.GetFilesystem()->DeleteDirectory(
++            Common::FS::PathToUTF8String(offline_cache_dir));
++    }
+ }
+ 
+ void WebBrowser::WebBrowserExit(WebExitReason exit_reason, std::string last_url) {
+diff --git a/encore-active/eden/src/video_core/dma_pusher.cpp b/encore-active/eden/src/video_core/dma_pusher.cpp
+index ac85a416a..5844017fe 100644
+--- a/encore-active/eden/src/video_core/dma_pusher.cpp
++++ b/encore-active/eden/src/video_core/dma_pusher.cpp
+@@ -12,6 +12,7 @@
+ #include "common/settings.h"
+ #include "core/core.h"
+ #include "video_core/dma_pusher.h"
++#include "video_core/engines/fermi_2d.h"
+ #include "video_core/engines/kepler_compute.h"
+ #include "video_core/engines/kepler_memory.h"
+ #include "video_core/engines/maxwell_3d.h"
+@@ -37,6 +38,8 @@ constexpr u32 ComputeInline = 0x6D;
+         return method < Engines::KeplerCompute::Regs::NUM_REGS;
+     case Engines::EngineTypes::KeplerMemory:
+         return method < Engines::KeplerMemory::Regs::NUM_REGS;
++    case Engines::EngineTypes::Fermi2D:
++        return method < Engines::Fermi2D::Regs::NUM_REGS;
+     default:
+         return true;
+     }
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index bd4fa3ead..d541a3637 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -113,6 +113,7 @@ core/hle/kernel/svc/svc_thread.cpp
+ core/hle/service/acc/acc.cpp
+ core/hle/service/am/applet_data_broker.cpp
+ core/hle/service/am/display_layer_manager.cpp
++core/hle/service/am/frontend/applet_software_keyboard.cpp
+ core/hle/service/am/frontend/applet_web_browser.cpp
+ core/hle/service/am/frontend/applets.cpp
+ core/hle/service/am/service/all_system_applet_proxies_service.cpp

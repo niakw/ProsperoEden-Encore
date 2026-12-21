@@ -2866,7 +2866,8 @@ assert "input_common/drivers/virtual_amiibo.cpp" in overrides
 
 # --- Lichii #3247/#3248/#3249/#3251/#3252/#3253/#3254/#3255/#3257: bounded audio renderer ids and sections ---
 info_updater_source = (SRC / "audio_core/renderer/behavior/info_updater.cpp").read_text()
-assert "if (in_param.id >= voice_count || in_param.channel_count > MaxChannels ||" in info_updater_source
+assert "if (in_param.id >= voice_count || in_param.channel_count == 0 ||" in info_updater_source
+assert "in_param.channel_count > MaxChannels ||" in info_updater_source
 assert "in_param.channel_resource_ids[channel] >= voice_context.GetStateCount()" in info_updater_source
 assert "params.mix_id < 0 || params.mix_id >= mix_context.GetCount()" in info_updater_source
 assert "params.dest_mix_id != UnusedMixId &&\n                (params.dest_mix_id < 0 ||" in info_updater_source
@@ -3167,6 +3168,47 @@ for required in ("audio_core/renderer/command/data_source/decode.cpp",
                  "audio_core/renderer/voice/voice_info.cpp"):
     assert required in overrides
 
+# --- Lot29 (#3551/#3555/#3561/#3563): inline keyboard, Fermi2D range, voice channels and RomFS names ---
+lot29_swkbd = (SRC / "core/hle/service/am/frontend/applet_software_keyboard.cpp").read_text()
+assert '#include "core/hle/service/am/library_applet_storage.h"' in lot29_swkbd
+assert "const auto storage = PopInData();" in lot29_swkbd
+assert "if (!impl || impl->GetSize() != initialize_arg_size) {" in lot29_swkbd
+assert "status = impl->Read(0, &swkbd_initialize_arg, initialize_arg_size);" in lot29_swkbd
+assert "Invalid inline software keyboard initialization storage" in lot29_swkbd
+assert "applet_->terminate_result = status;" in lot29_swkbd
+lot29_dma = (SRC / "video_core/dma_pusher.cpp").read_text()
+assert '#include "video_core/engines/fermi_2d.h"' in lot29_dma
+assert "case Engines::EngineTypes::Fermi2D:" in lot29_dma
+assert "return method < Engines::Fermi2D::Regs::NUM_REGS;" in lot29_dma
+assert "in_param.channel_count == 0 ||" in info_updater_source
+lot29_romfs = (SRC / "core/file_sys/romfs.cpp").read_text()
+assert "entry.name_length == 0xFFFFFFFFU ? available : entry.name_length;" in lot29_romfs
+assert "!IsArchivePathComponent(entry->second)" in lot29_romfs
+assert "offset == 0 ? !entry->second.empty()" in lot29_romfs
+lot29_vfs_h = (SRC / "core/file_sys/vfs/vfs.h").read_text()
+lot29_vfs = (SRC / "core/file_sys/vfs/vfs.cpp").read_text()
+assert "bool IsArchivePathComponent(std::string_view name);" in lot29_vfs_h
+assert "virtual VirtualDir CreateExtractionDirectory(std::string_view base_path," in lot29_vfs_h
+assert "bool IsArchivePathComponent(std::string_view name) {" in lot29_vfs
+assert "VirtualDir VfsFilesystem::CreateExtractionDirectory(std::string_view, std::string_view) {" in lot29_vfs
+lot29_vfs_real_h = (SRC / "core/file_sys/vfs/vfs_real.h").read_text()
+lot29_vfs_real = (SRC / "core/file_sys/vfs/vfs_real.cpp").read_text()
+assert "OpenMode perms = OpenMode::Read, bool extraction = false);" in lot29_vfs_real_h
+assert "bool extraction;" in lot29_vfs_real_h
+assert "bool IsExtractionComponent(std::string_view name) {" in lot29_vfs_real
+assert "bool CanCreateExtractionEntry(std::string_view path, bool directory) {" in lot29_vfs_real
+assert "VirtualDir RealVfsFilesystem::CreateExtractionDirectory(std::string_view base_path," in lot29_vfs_real
+assert "if (!IsExtractionComponent(name)) {" in lot29_vfs_real
+lot29_browser = (SRC / "core/hle/service/am/frontend/applet_web_browser.cpp").read_text()
+assert "const auto temp_dir = system.GetFilesystem()->CreateExtractionDirectory(" in lot29_browser
+assert "offline_cache_dir.lexically_relative(cache)" in lot29_browser
+assert "Failed to extract offline RomFS" in lot29_browser
+for required in ("core/hle/service/am/frontend/applet_software_keyboard.cpp",
+                 "video_core/dma_pusher.cpp", "core/file_sys/romfs.cpp",
+                 "core/file_sys/vfs/vfs.cpp", "core/file_sys/vfs/vfs_real.cpp",
+                 "core/hle/service/am/frontend/applet_web_browser.cpp"):
+    assert required in overrides
+
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1")

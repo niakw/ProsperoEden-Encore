@@ -3443,10 +3443,48 @@ assert lot35_irs.count("R_UNLESS(t_mem, Kernel::ResultInvalidHandle);") == 2
 for required in ("core/hle/service/hid/hidbus.cpp",
                  "core/hle/service/psc/time/time_zone.cpp"):
     assert required in overrides
+lot36_sf_path = (SRC / "core/file_sys/fssrv/fssrv_sf_path.h").read_text()
+assert "static constexpr bool IsTerminated(const Path& path) {" in lot36_sf_path
+assert "return path.str[sizeof(path.str) - 1] == '\\x00';" in lot36_sf_path
+lot36_fs = (SRC / "core/hle/service/filesystem/fsp/fs_i_filesystem.cpp").read_text()
+assert lot36_fs.count("R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);") == 11
+assert lot36_fs.count("R_UNLESS(FileSys::Sf::Path::IsTerminated(*old_path), FileSys::ResultTooLongPath);") == 2
+assert lot36_fs.count("R_UNLESS(FileSys::Sf::Path::IsTerminated(*new_path), FileSys::ResultTooLongPath);") == 2
+assert (lot36_fs.index("Result IFileSystem::CreateFile") <
+        lot36_fs.index("R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);") <
+        lot36_fs.index("backend->CreateFile"))
+lot36_nifm = (SRC / "core/hle/service/nifm/nifm.cpp").read_text()
+assert "constexpr std::size_t uuid_offset = 8;" in lot36_nifm
+assert "if (!ctx.CanReadBuffer(0) || ctx.GetReadBufferSize() < uuid_offset + sizeof(u128)) {" in lot36_nifm
+assert "const auto buffer = ctx.ReadBuffer(0);" in lot36_nifm
+assert "ASSERT_MSG(ctx.GetReadBufferSize() == 0x17c" not in lot36_nifm
+lot36_mm = (SRC / "video_core/memory_manager.h").read_text()
+assert "bool IsRangeWithinGPUAddressSpace(GPUVAddr gpu_addr, std::size_t size) const {" in lot36_mm
+assert "return IsWithinGPUAddressRange(gpu_addr) && size <= address_space_size - gpu_addr;" in lot36_mm
+lot36_dec = (SRC / "video_core/host1x/codecs/decoder.cpp").read_text()
+assert "const auto packet_data = ComposeFrame();\n    if (packet_data.empty()) {" in lot36_dec
+lot36_h264 = (SRC / "video_core/host1x/codecs/h264.cpp").read_text()
+assert '#include "common/logging.h"' in lot36_h264
+assert (lot36_h264.index("IsRangeWithinGPUAddressSpace(regs.frame_bitstream_offset.Address(),") <
+        lot36_h264.index("const auto& params = current_context.h264_parameter_set;"))
+lot36_vp8 = (SRC / "video_core/host1x/codecs/vp8.cpp").read_text()
+assert '#include "common/logging.h"' in lot36_vp8
+assert (lot36_vp8.index("const u64 bitstream_offset = regs.frame_bitstream_offset.Address();") <
+        lot36_vp8.index("frame_scratch.resize(header_size + bitstream_size);"))
+lot36_vp9 = (SRC / "video_core/host1x/codecs/vp9.cpp").read_text()
+assert '#include "common/logging.h"' in lot36_vp9
+assert "if (!host1x.gmmu_manager.IsRangeWithinGPUAddressSpace(regs.frame_bitstream_offset.Address()," in lot36_vp9
+assert "if (next_frame_occupied) {" in lot36_vp9
+assert "if (bitstream.empty()) {\n        return {};\n    }" in lot36_vp9
+lot36_vp9h = (SRC / "video_core/host1x/codecs/vp9.h").read_text()
+assert "bool next_frame_occupied{};" in lot36_vp9h
+for required in ("video_core/host1x/codecs/decoder.cpp",
+                 "video_core/host1x/codecs/vp8.cpp"):
+    assert required in overrides
 for required in ("common/android/applets/software_keyboard.cpp",
                  "core/hle/service/am/frontend/applet_software_keyboard.cpp"):
     assert required in overrides
 
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1")

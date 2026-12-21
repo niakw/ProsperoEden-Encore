@@ -1,0 +1,331 @@
+diff --git a/encore-active/eden/src/core/file_sys/fssrv/fssrv_sf_path.h b/encore-active/eden/src/core/file_sys/fssrv/fssrv_sf_path.h
+index a0c0b2dac..bcf020853 100644
+--- a/encore-active/eden/src/core/file_sys/fssrv/fssrv_sf_path.h
++++ b/encore-active/eden/src/core/file_sys/fssrv/fssrv_sf_path.h
+@@ -21,6 +21,11 @@ struct Path {
+         return path;
+     }
+ 
++    // The guest fills the whole array, so its last byte may not be a terminator.
++    static constexpr bool IsTerminated(const Path& path) {
++        return path.str[sizeof(path.str) - 1] == '\x00';
++    }
++
+     static constexpr size_t GetPathLength(const Path& path) {
+         size_t len = 0;
+         for (size_t i = 0; i < sizeof(path) - 1 && path.str[i] != '\x00'; i++) {
+diff --git a/encore-active/eden/src/core/hle/service/filesystem/fsp/fs_i_filesystem.cpp b/encore-active/eden/src/core/hle/service/filesystem/fsp/fs_i_filesystem.cpp
+index f1bf25af4..fd32906e4 100644
+--- a/encore-active/eden/src/core/hle/service/filesystem/fsp/fs_i_filesystem.cpp
++++ b/encore-active/eden/src/core/hle/service/filesystem/fsp/fs_i_filesystem.cpp
+@@ -47,6 +47,7 @@ IFileSystem::IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGe
+ 
+ Result IFileSystem::CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path,
+                                s32 option, s64 size) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. file={}, option={:#x}, size={:#08x}", path->str, option, size);
+     R_UNLESS(!read_only, FileSys::ResultWriteNotPermitted);
+ 
+@@ -54,6 +55,7 @@ Result IFileSystem::CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_H
+ }
+ 
+ Result IFileSystem::DeleteFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. file={}", path->str);
+     R_UNLESS(!read_only, FileSys::ResultWriteNotPermitted);
+ 
+@@ -62,6 +64,7 @@ Result IFileSystem::DeleteFile(const InLargeData<FileSys::Sf::Path, BufferAttr_H
+ 
+ Result IFileSystem::CreateDirectory(
+     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
+     R_UNLESS(!read_only, FileSys::ResultWriteNotPermitted);
+ 
+@@ -70,6 +73,7 @@ Result IFileSystem::CreateDirectory(
+ 
+ Result IFileSystem::DeleteDirectory(
+     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
+     R_UNLESS(!read_only, FileSys::ResultWriteNotPermitted);
+ 
+@@ -78,6 +82,7 @@ Result IFileSystem::DeleteDirectory(
+ 
+ Result IFileSystem::DeleteDirectoryRecursively(
+     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
+     R_UNLESS(!read_only, FileSys::ResultWriteNotPermitted);
+ 
+@@ -86,6 +91,7 @@ Result IFileSystem::DeleteDirectoryRecursively(
+ 
+ Result IFileSystem::CleanDirectoryRecursively(
+     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. Directory: {}", path->str);
+     R_UNLESS(!read_only, FileSys::ResultWriteNotPermitted);
+ 
+@@ -95,6 +101,8 @@ Result IFileSystem::CleanDirectoryRecursively(
+ Result IFileSystem::RenameFile(
+     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> old_path,
+     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> new_path) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*old_path), FileSys::ResultTooLongPath);
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*new_path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. file '{}' to file '{}'", old_path->str, new_path->str);
+     R_UNLESS(!read_only, FileSys::ResultWriteNotPermitted);
+ 
+@@ -104,6 +112,8 @@ Result IFileSystem::RenameFile(
+ Result IFileSystem::RenameDirectory(
+     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> old_path,
+     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> new_path) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*old_path), FileSys::ResultTooLongPath);
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*new_path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. directory '{}' to directory '{}'", old_path->str, new_path->str);
+     R_UNLESS(!read_only, FileSys::ResultWriteNotPermitted);
+ 
+@@ -113,6 +123,7 @@ Result IFileSystem::RenameDirectory(
+ Result IFileSystem::OpenFile(OutInterface<IFile> out_interface,
+                              const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path,
+                              u32 mode) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. file={}, mode={}", path->str, mode);
+ 
+     const auto open_mode = static_cast<FileSys::OpenMode>(mode);
+@@ -134,6 +145,7 @@ Result IFileSystem::OpenFile(OutInterface<IFile> out_interface,
+ Result IFileSystem::OpenDirectory(OutInterface<IDirectory> out_interface,
+                                   const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path,
+                                   u32 mode) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. directory={}, mode={}", path->str, mode);
+ 
+     FileSys::VirtualDir vfs_dir{};
+@@ -150,6 +162,7 @@ Result IFileSystem::OpenDirectory(OutInterface<IDirectory> out_interface,
+ 
+ Result IFileSystem::GetEntryType(
+     Out<u32> out_type, const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called. file={}", path->str);
+ 
+     FileSys::DirectoryEntryType vfs_entry_type{};
+@@ -219,6 +232,7 @@ Result IFileSystem::GetTotalSpaceSize(
+ Result IFileSystem::GetFileTimeStampRaw(
+     Out<FileSys::FileTimeStampRaw> out_timestamp,
+     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "(Partial Implementation) called. file={}", path->str);
+ 
+     FileSys::FileTimeStampRaw vfs_timestamp{};
+@@ -234,6 +248,7 @@ Result IFileSystem::QueryEntry(
+     const InBuffer<BufferAttr_HipcMapAlias | BufferAttr_HipcMapTransferAllowsNonSecure> in_buffer,
+     FileSys::Fsa::QueryId query_id,
+     const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path) {
++    R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
+     LOG_DEBUG(Service_FS, "called, query_id={}, path={}, in={}, out={}",
+               static_cast<u32>(query_id), path->str, in_buffer.size(), out_buffer.size());
+ 
+diff --git a/encore-active/eden/src/core/hle/service/nifm/nifm.cpp b/encore-active/eden/src/core/hle/service/nifm/nifm.cpp
+index 382b83dcc..83ef952a0 100644
+--- a/encore-active/eden/src/core/hle/service/nifm/nifm.cpp
++++ b/encore-active/eden/src/core/hle/service/nifm/nifm.cpp
+@@ -1283,10 +1283,17 @@ void IGeneralService::GetCurrentIpAddress(HLERequestContext& ctx) {
+ void IGeneralService::CreateTemporaryNetworkProfile(HLERequestContext& ctx) {
+     LOG_DEBUG(Service_NIFM, "called");
+ 
+-    ASSERT_MSG(ctx.GetReadBufferSize() == 0x17c, "SfNetworkProfileData is not the correct size");
++    // The uuid sits at offset 8 in the request buffer; a short buffer would read
++    // out of bounds and leak past-the-end bytes back to the guest.
++    constexpr std::size_t uuid_offset = 8;
++    if (!ctx.CanReadBuffer(0) || ctx.GetReadBufferSize() < uuid_offset + sizeof(u128)) {
++        IPC::ResponseBuilder{ctx, 2}.Push(ResultInvalidInput);
++        return;
++    }
++
+     u128 uuid{};
+-    auto buffer = ctx.ReadBuffer();
+-    std::memcpy(&uuid, buffer.data() + 8, sizeof(u128));
++    const auto buffer = ctx.ReadBuffer(0);
++    std::memcpy(&uuid, buffer.data() + uuid_offset, sizeof(u128));
+ 
+     IPC::ResponseBuilder rb{ctx, 6, 0, 1};
+ 
+diff --git a/encore-active/eden/src/video_core/host1x/codecs/decoder.cpp b/encore-active/eden/src/video_core/host1x/codecs/decoder.cpp
+index 1d6d3e8af..16538366d 100644
+--- a/encore-active/eden/src/video_core/host1x/codecs/decoder.cpp
++++ b/encore-active/eden/src/video_core/host1x/codecs/decoder.cpp
+@@ -34,6 +34,11 @@ void Decoder::Decode() {
+     }
+ 
+     const auto packet_data = ComposeFrame();
++    if (packet_data.empty()) {
++        // The codecs drop frames whose guest sizes do not check out; a zero-length packet
++        // would flush the decoder.
++        return;
++    }
+     FFmpeg::FrameOffsets offsets{};
+     offsets.hidden = vp9_hidden_frame;
+     offsets.interlaced = IsInterlaced();
+diff --git a/encore-active/eden/src/video_core/host1x/codecs/h264.cpp b/encore-active/eden/src/video_core/host1x/codecs/h264.cpp
+index 5b0c46432..d25212ab5 100644
+--- a/encore-active/eden/src/video_core/host1x/codecs/h264.cpp
++++ b/encore-active/eden/src/video_core/host1x/codecs/h264.cpp
+@@ -7,6 +7,7 @@
+ #include <array>
+ #include <bit>
+ 
++#include "common/logging.h"
+ #include "common/scratch_buffer.h"
+ #include "common/settings.h"
+ #include "video_core/host1x/codecs/h264.h"
+@@ -62,6 +63,15 @@ bool H264::IsInterlaced() {
+ 
+ std::span<const u8> H264::ComposeFrame() {
+     host1x.gmmu_manager.ReadBlock(regs.picture_info_offset.Address(), &current_context, sizeof(H264DecoderContext));
++
++    if (!host1x.gmmu_manager.IsRangeWithinGPUAddressSpace(regs.frame_bitstream_offset.Address(),
++                                                          current_context.stream_len)) {
++        // The length is the guest's: past the address space the read would serve zeros.
++        LOG_ERROR(HW_GPU, "H264 bitstream of {} bytes at {:#x} is outside the GPU address space",
++                  current_context.stream_len, regs.frame_bitstream_offset.Address());
++        return {};
++    }
++
+     const auto& params = current_context.h264_parameter_set;
+     SetFrameDimensions(static_cast<s32>(params.pic_width_in_mbs) * 16,
+                        static_cast<s32>(params.frame_height_in_mbs) * 16);
+diff --git a/encore-active/eden/src/video_core/host1x/codecs/vp8.cpp b/encore-active/eden/src/video_core/host1x/codecs/vp8.cpp
+index 33d781816..cb3a397bf 100644
+--- a/encore-active/eden/src/video_core/host1x/codecs/vp8.cpp
++++ b/encore-active/eden/src/video_core/host1x/codecs/vp8.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <vector>
+ 
++#include "common/logging.h"
+ #include "video_core/host1x/codecs/vp8.h"
+ #include "video_core/host1x/host1x.h"
+ #include "video_core/memory_manager.h"
+@@ -40,6 +41,13 @@ std::span<const u8> VP8::ComposeFrame() {
+     const bool is_key_frame = current_context.key_frame == 1u;
+     const auto bitstream_size = size_t(current_context.vld_buffer_size);
+     const size_t header_size = is_key_frame ? 10u : 3u;
++    const u64 bitstream_offset = regs.frame_bitstream_offset.Address();
++    if (!host1x.gmmu_manager.IsRangeWithinGPUAddressSpace(bitstream_offset, bitstream_size)) {
++        // The size is the guest's: past the address space the read would serve zeros.
++        LOG_ERROR(HW_GPU, "VP8 bitstream of {} bytes at {:#x} is outside the GPU address space",
++                  bitstream_size, bitstream_offset);
++        return {};
++    }
+     frame_scratch.resize(header_size + bitstream_size);
+ 
+     // Based on page 30 of the VP8 specification.
+@@ -66,7 +74,6 @@ std::span<const u8> VP8::ComposeFrame() {
+         frame_scratch[9] = u8(((current_context.frame_height >> 8) & 0x3f));
+     }
+ 
+-    const u64 bitstream_offset = regs.frame_bitstream_offset.Address();
+     host1x.gmmu_manager.ReadBlock(bitstream_offset, frame_scratch.data() + header_size, bitstream_size);
+     return frame_scratch;
+ }
+diff --git a/encore-active/eden/src/video_core/host1x/codecs/vp9.cpp b/encore-active/eden/src/video_core/host1x/codecs/vp9.cpp
+index 21975cfda..6d5ae369e 100644
+--- a/encore-active/eden/src/video_core/host1x/codecs/vp9.cpp
++++ b/encore-active/eden/src/video_core/host1x/codecs/vp9.cpp
+@@ -10,6 +10,7 @@
+ 
+ #include "common/alignment.h"
+ #include "common/assert.h"
++#include "common/logging.h"
+ #include "video_core/host1x/codecs/vp9.h"
+ #include "video_core/host1x/host1x.h"
+ #include "video_core/memory_manager.h"
+@@ -436,10 +437,20 @@ Vp9FrameContainer VP9::GetCurrentFrame() {
+     {
+         // gpu.SyncGuestHost(); epic, why?
+         current_frame.info = GetVp9PictureInfo();
+-        current_frame.bit_stream.resize(current_frame.info.bitstream_size);
+-        host1x.gmmu_manager.ReadBlock(regs.frame_bitstream_offset.Address(), current_frame.bit_stream.data(), current_frame.info.bitstream_size);
++        if (!host1x.gmmu_manager.IsRangeWithinGPUAddressSpace(regs.frame_bitstream_offset.Address(),
++                                                              current_frame.info.bitstream_size)) {
++            // The size is the guest's: past the address space the read would serve zeros.
++            // Rotate the submission through the queue with an empty payload rather than
++            // returning early, so the pending frame keeps its pairing with this
++            // submission's registers; the empty slot is dropped when it comes due.
++            LOG_ERROR(HW_GPU, "VP9 bitstream of {} bytes at {:#x} is outside the GPU address space",
++                      current_frame.info.bitstream_size, regs.frame_bitstream_offset.Address());
++        } else {
++            current_frame.bit_stream.resize(current_frame.info.bitstream_size);
++            host1x.gmmu_manager.ReadBlock(regs.frame_bitstream_offset.Address(), current_frame.bit_stream.data(), current_frame.info.bitstream_size);
++        }
+     }
+-    if (!next_frame.bit_stream.empty()) {
++    if (next_frame_occupied) {
+         Vp9FrameContainer temp{
+             .info = current_frame.info,
+             .bit_stream = std::move(current_frame.bit_stream),
+@@ -451,6 +462,9 @@ Vp9FrameContainer VP9::GetCurrentFrame() {
+     } else {
+         next_frame.info = current_frame.info;
+         next_frame.bit_stream = current_frame.bit_stream;
++        // A rejected submission occupies a slot too: without this, the next valid
++        // frame would take the first-call branch again and be emitted twice.
++        next_frame_occupied = true;
+     }
+     return current_frame;
+ }
+@@ -854,6 +868,9 @@ std::span<const u8> VP9::ComposeFrame() {
+         SetFrameDimensions(current_frame_info.frame_size.width, current_frame_info.frame_size.height);
+         bitstream = std::move(curr_frame.bit_stream);
+     }
++    if (bitstream.empty()) {
++        return {};
++    }
+     // The uncompressed header routine sets PrevProb parameters needed for the compressed header
+     auto uncomp_writer = ComposeUncompressedHeader();
+     std::vector<u8> compressed_header = ComposeCompressedHeader();
+diff --git a/encore-active/eden/src/video_core/host1x/codecs/vp9.h b/encore-active/eden/src/video_core/host1x/codecs/vp9.h
+index f0265669b..c5706490a 100644
+--- a/encore-active/eden/src/video_core/host1x/codecs/vp9.h
++++ b/encore-active/eden/src/video_core/host1x/codecs/vp9.h
+@@ -200,6 +200,9 @@ private:
+ 
+     Common::ScratchBuffer<u8> frame_scratch;
+     Vp9FrameContainer next_frame{};
++    // A queued submission occupies its lookahead slot even when its payload was
++    // rejected and left empty; the first-call branch keys on this, not on the payload.
++    bool next_frame_occupied{};
+     std::array<Vp9EntropyProbs, 4> frame_ctxs{};
+     bool swap_ref_indices{};
+ 
+diff --git a/encore-active/eden/src/video_core/memory_manager.h b/encore-active/eden/src/video_core/memory_manager.h
+index c3cedeba9..cb7802ae3 100644
+--- a/encore-active/eden/src/video_core/memory_manager.h
++++ b/encore-active/eden/src/video_core/memory_manager.h
+@@ -171,6 +171,13 @@ public:
+         return gpu_addr < address_space_size;
+     }
+ 
++    /// True when `size` bytes starting at `gpu_addr` lie inside the GPU address space. Block
++    /// reads past it serve zeros, so callers sizing a buffer by a guest value can refuse the
++    /// read instead of allocating for data that cannot exist.
++    bool IsRangeWithinGPUAddressSpace(GPUVAddr gpu_addr, std::size_t size) const {
++        return IsWithinGPUAddressRange(gpu_addr) && size <= address_space_size - gpu_addr;
++    }
++
+     PTEKind GetPageKind(GPUVAddr gpu_addr) const;
+ 
+     size_t GetMemoryLayoutSize(GPUVAddr gpu_addr,
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index d4aaa0025..2d615e8b5 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -377,7 +377,9 @@ video_core/engines/puller.cpp
+ video_core/engines/sw_blitter/blitter.cpp
+ video_core/gpu.cpp
+ video_core/gpu_thread.cpp
++video_core/host1x/codecs/decoder.cpp
+ video_core/host1x/codecs/h264.cpp
++video_core/host1x/codecs/vp8.cpp
+ video_core/host1x/codecs/vp9.cpp
+ video_core/host1x/control.cpp
+ video_core/host1x/ffmpeg.cpp

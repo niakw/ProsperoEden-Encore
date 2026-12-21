@@ -12,6 +12,46 @@ edits=json.loads(r'''[[["    // TODO: DefineValue directly on Argument for index
 reviewed = {
     "emit_x64_vector.cpp": (
         (
+            "    const u8 index = args[1].GetImmediateU8();\n"
+            "    auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);\n\n"
+            "    if (code.HasHostFeature(HostFeature::SSE41)) {\n"
+            "        const Xbyak::Reg32 source_elem = ctx.reg_alloc.UseGpr(code, args[2]).cvt32();",
+            "    const u8 index = args[1].GetImmediateU8();\n"
+            "    if (code.HasHostFeature(HostFeature::AVX) && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc)) {\n"
+            "        auto const vec = ctx.reg_alloc.UseXmm(code, args[0]);\n"
+            "        auto const elem = ctx.reg_alloc.UseXmm(code, args[2]);\n"
+            "        auto const result = ctx.reg_alloc.ScratchXmm(code);\n"
+            "        code.vinsertps(result, vec, elem, u8(index << 4));\n"
+            "        ctx.reg_alloc.DefineValue(code, inst, result);\n"
+            "        return;\n"
+            "    }\n"
+            "    auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);\n\n"
+            "    if (code.HasHostFeature(HostFeature::SSE41)) {\n"
+            "        const Xbyak::Reg32 source_elem = ctx.reg_alloc.UseGpr(code, args[2]).cvt32();",
+        ),
+        (
+            "    const u8 index = args[1].GetImmediateU8();\n"
+            "    auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);\n\n"
+            "    if (code.HasHostFeature(HostFeature::SSE41)) {\n"
+            "        const Xbyak::Reg64 source_elem = ctx.reg_alloc.UseGpr(code, args[2]);",
+            "    const u8 index = args[1].GetImmediateU8();\n"
+            "    if (code.HasHostFeature(HostFeature::AVX) && !args[2].IsImmediate() && args[2].IsInXmm(ctx.reg_alloc)) {\n"
+            "        auto const vec = ctx.reg_alloc.UseXmm(code, args[0]);\n"
+            "        auto const elem = ctx.reg_alloc.UseXmm(code, args[2]);\n"
+            "        auto const result = ctx.reg_alloc.ScratchXmm(code);\n"
+            "        if (index == 0) {\n"
+            "            code.vmovsd(result, vec, elem);\n"
+            "        } else {\n"
+            "            code.vpunpcklqdq(result, vec, elem);\n"
+            "        }\n"
+            "        ctx.reg_alloc.DefineValue(code, inst, result);\n"
+            "        return;\n"
+            "    }\n"
+            "    auto const source_vector = ctx.reg_alloc.UseScratchXmm(code, args[0]);\n\n"
+            "    if (code.HasHostFeature(HostFeature::SSE41)) {\n"
+            "        const Xbyak::Reg64 source_elem = ctx.reg_alloc.UseGpr(code, args[2]);",
+        ),
+        (
             "        /*1*/ code.vpxor(tmp1, tmp1, tmp1);",
             "        // AVX-512 VPACKUSDW consumes low 128-bit halves; restore lanes 4-7.\n"
             "        /*3*/ code.vextracti128(tmp1, tmp0.cvt256(), 1);",
@@ -28,6 +68,50 @@ reviewed = {
         ),
     ),
     "emit_x64_data_processing.cpp": (
+        (
+            "    if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {\n"
+            "        const u64 op_arg = args[1].GetImmediateU64();",
+            "    if (bitsize == 64 && carry_in.IsImmediate() && !carry_in.GetImmediateU1() &&\n"
+            "        args[1].FitsInImmediateS32()) {\n"
+            "        code.add(result, static_cast<u32>(args[1].GetImmediateS32()));\n"
+            "    } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {\n"
+            "        const u64 op_arg = args[1].GetImmediateU64();",
+        ),
+        (
+            "        } else {\n"
+            "            OpArg op_arg = ctx.reg_alloc.UseOpArg(code, args[1]);\n"
+            "            op_arg.setBit(bitsize);\n"
+            "            code.cmp(result, *op_arg);\n"
+            "        }\n"
+            "    } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {",
+            "        } else {\n"
+            "            OpArg op_arg = ctx.reg_alloc.UseOpArg(code, args[1]);\n"
+            "            op_arg.setBit(bitsize);\n"
+            "            code.cmp(result, *op_arg);\n"
+            "        }\n"
+            "    } else if (bitsize == 64 && carry_in.IsImmediate() && carry_in.GetImmediateU1() &&\n"
+            "               args[1].FitsInImmediateS32()) {\n"
+            "        code.sub(result, static_cast<u32>(args[1].GetImmediateS32()));\n"
+            "    } else if (args[1].IsImmediate() && args[1].GetType() == IR::Type::U32) {",
+        ),
+        (
+            "    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);\n\n"
+            "    if (args[1].FitsInImmediateS32()) {\n"
+            "        const u32 op_arg = u32(args[1].GetImmediateS32());\n\n"
+            "        code.and_(result, op_arg);",
+            "    const Xbyak::Reg64 result = ctx.reg_alloc.UseScratchGpr(code, args[0]);\n\n"
+            "    if (args[1].FitsInImmediateU32()) {\n"
+            "        // A 32-bit write clears the high half, just like AND with a zero-extended mask.\n"
+            "        const u32 mask = args[1].GetImmediateU32();\n"
+            "        if (mask == 0xffffffffU) {\n"
+            "            code.mov(result.cvt32(), result.cvt32());\n"
+            "        } else {\n"
+            "            code.and_(result.cvt32(), mask);\n"
+            "        }\n"
+            "    } else if (args[1].FitsInImmediateS32()) {\n"
+            "        const u32 op_arg = u32(args[1].GetImmediateS32());\n\n"
+            "        code.and_(result, op_arg);",
+        ),
         (
             "    Xbyak::Label end, ok;\n"
             "    code.test(divisor, divisor);\n"

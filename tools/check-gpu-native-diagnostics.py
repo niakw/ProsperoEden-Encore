@@ -139,8 +139,29 @@ brx_cbuf_new = '''    if (brx_table->cbuf_index >= 18) {
             brx_table->cbuf_index);
     }
 '''
+cfg_limit_old='''    : env{env_}, block_pool{block_pool_}, program_start{start_address}, exits_to_dispatcher{
+                                                                            exits_to_dispatcher_} {
+'''
+cfg_limit_new='''    : env{env_}, block_pool{block_pool_}, program_start{start_address},
+      program_size_limit{env_.ProgramSizeLimit()}, exits_to_dispatcher{exits_to_dispatcher_} {
+'''
+cfg_bound_old='''CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
+    const Instruction inst{env.ReadInstruction(pc.Offset())};
+'''
+cfg_bound_new='''CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
+    // A program with no reachable exit would otherwise be analyzed on through memory without
+    // bound. The subtraction wraps for an address before the start, which is rejected too.
+    if (pc.Offset() - program_start.Offset() >= program_size_limit) {
+        throw RuntimeError("Program analysis reached {:#x}, outside {:#x} bytes from its start "
+                           "{:#x}",
+                           pc.Offset(), program_size_limit, program_start.Offset());
+    }
+    const Instruction inst{env.ReadInstruction(pc.Offset())};
+'''
+assert pinned_control.count(cfg_limit_old)==1 and pinned_control.count(cfg_bound_old)==1
 assert native_control.count(brx_cbuf_new) == 1
-assert native_control.replace(brx_cbuf_new, "", 1).replace(pret_flow_new,pret_flow_old,1)==pinned_control
+assert native_control.count(cfg_limit_new)==1 and native_control.count(cfg_bound_new)==1
+assert native_control.replace(brx_cbuf_new, "", 1).replace(pret_flow_new,pret_flow_old,1).replace(cfg_limit_new,cfg_limit_old,1).replace(cfg_bound_new,cfg_bound_old,1)==pinned_control
 pret_old=extract_method(pinned_prmt,"PRET")
 pret_new=extract_method(prmt,"PRET")
 assert "ThrowNotImplemented(Opcode::PRET);" in pret_old

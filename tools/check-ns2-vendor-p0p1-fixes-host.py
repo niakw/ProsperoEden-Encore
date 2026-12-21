@@ -2265,6 +2265,18 @@ rsqrt_source = (SRC / "dynarmic/src/dynarmic/common/fp/op/FPRSqrtEstimate.cpp").
 assert "const u64 index = significand >> (exponent & 1);" in rsqrt_source
 assert "dynarmic/src/dynarmic/common/fp/op/FPRecipEstimate.cpp" in overrides
 assert "dynarmic/src/dynarmic/common/fp/op/FPRSqrtEstimate.cpp" in overrides
+
+# --- Lichii #3688/#3696: AVX vector min/max and D-write GetQ reuse ---
+assert "static void EmitAVXVectorMinMax(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst)" in vector_fp_source
+assert "FCODE(vmaxp)(result, a, b);" in vector_fp_source
+assert "FCODE(vminp)(reverse, b, a);" in vector_fp_source
+assert "EmitAVXVectorMinMax<fsize, is_max>(code, ctx, inst);" in vector_fp_source
+assert "code.HasHostFeature(HostFeature::AVX) &&" in vector_fp_source
+assert "!ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)" in vector_fp_source
+opt_pass_source = (SRC / "dynarmic/src/dynarmic/ir/opt_passes.cpp").read_text()
+assert "info.tracking_type == TrackingType::D && tracking_type == TrackingType::Q &&" in opt_pass_source
+assert "info.register_value.GetInstRecursive()->GetOpcode() == IR::Opcode::VectorZeroUpper" in opt_pass_source
+assert "get_inst->ReplaceUsesWith(info.register_value);" in opt_pass_source
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1")

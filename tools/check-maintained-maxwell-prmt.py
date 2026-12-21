@@ -191,10 +191,33 @@ brx_cbuf_bound='''    if (brx_table->cbuf_index >= 18) {
             brx_table->cbuf_index);
     }
 '''
+cfg_limit_old='''    : env{env_}, block_pool{block_pool_}, program_start{start_address}, exits_to_dispatcher{
+                                                                            exits_to_dispatcher_} {
+'''
+cfg_limit_new='''    : env{env_}, block_pool{block_pool_}, program_start{start_address},
+      program_size_limit{env_.ProgramSizeLimit()}, exits_to_dispatcher{exits_to_dispatcher_} {
+'''
+cfg_bound_old='''CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
+    const Instruction inst{env.ReadInstruction(pc.Offset())};
+'''
+cfg_bound_new='''CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
+    // A program with no reachable exit would otherwise be analyzed on through memory without
+    // bound. The subtraction wraps for an address before the start, which is rejected too.
+    if (pc.Offset() - program_start.Offset() >= program_size_limit) {
+        throw RuntimeError("Program analysis reached {:#x}, outside {:#x} bytes from its start "
+                           "{:#x}",
+                           pc.Offset(), program_size_limit, program_start.Offset());
+    }
+    const Instruction inst{env.ReadInstruction(pc.Offset())};
+'''
 assert control_pristine.count(pret_flow_old)==1
+assert control_pristine.count(cfg_limit_old)==1
+assert control_pristine.count(cfg_bound_old)==1
 assert control_actual.count(pret_flow_new)==1
 assert control_actual.count(brx_cbuf_bound)==1
-assert control_actual.replace(brx_cbuf_bound,'',1).replace(pret_flow_new,pret_flow_old,1)==control_pristine
+assert control_actual.count(cfg_limit_new)==1
+assert control_actual.count(cfg_bound_new)==1
+assert control_actual.replace(brx_cbuf_bound,'',1).replace(pret_flow_new,pret_flow_old,1).replace(cfg_limit_new,cfg_limit_old,1).replace(cfg_bound_new,cfg_bound_old,1)==control_pristine
 # The shipping Fermi2D owner never samples diagnostics. Reintroducing
 # the helper there produces -Wunused-function on native Clang; only the
 # optional experiment needs the bounded logging helper.

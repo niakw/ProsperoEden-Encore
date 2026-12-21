@@ -2326,10 +2326,14 @@ network_expected = network_expected.replace(old_write, network_interrupt)
 network_expected = network_expected.replace(old_read,
     "ssize_t ret = recv(interrupt_pipe_fd[0], &value, sizeof(value), MSG_DONTWAIT);")
 network_expected = "#include <cstdio>\\n#include <stdexcept>\\n".replace("\\n", "\n") + network_expected
+network_eagain_old = "    if (err == Errno::AGAIN || err == Errno::TIMEDOUT || err == Errno::INPROGRESS) {\n        // These happen during normal operation, so only log them at debug level.\n        LOG_DEBUG(Network, \"Socket operation error: {}\", Common::NativeErrorToString(e));\n        return err;\n    }"
+network_eagain_new = "    if (err == Errno::AGAIN) {\n        return err;\n    }\n    if (err == Errno::TIMEDOUT || err == Errno::INPROGRESS) {\n        LOG_DEBUG(Network, \"Socket operation error: {}\", Common::NativeErrorToString(e));\n        return err;\n    }"
+assert network_expected.count(network_eagain_old) == 1
+network_expected = network_expected.replace(network_eagain_old, network_eagain_new)
 assert (active / "eden/src/core/internal_network/network.cpp").read_text() == network_expected
 assert 'list(APPEND core_sources "${EDEN_NATIVE_NETWORK_SOURCE}")' in c
 assert 'write_derived("${PORT_BUILD_DIR}/network.cpp"' not in c
-print("MAINTAINED_NETWORK_SOURCE_PARITY_PASS transformations=5")
+print("MAINTAINED_NETWORK_SOURCE_PARITY_PASS transformations=6")
 
 
 gpu_injection_blobs = {

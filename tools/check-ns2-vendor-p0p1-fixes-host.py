@@ -11,7 +11,10 @@ small host fixtures (O0/O2, UBSan where requested):
 - Lichii #3617: mesh Workgroup variables stay without explicit layout.
 - Eglantine #1281: wide storage fallbacks compute the word index once.
 - Eglantine 12ae05c373: native Task/Mesh guest lane uses LocalInvocationId.x.
-- Eglantine #1281 patch 02: ObjectPool::Free and synchronous compute IR release.
+- Eglantine #1281 patch 02: ObjectPool::Free and synchronous compute IR release,
+  including the PS5-native vk_pipeline_cache_cost.cpp owner.
+- Eglantine #1280 patch 09: EAGAIN socket polls return without logging.
+- Eglantine #1282 patch 10: samples flush-list reuse and scheduled host resets.
 - Lichii pr3656: host timer one-shot rearm suppresses its own wake (adapted).
 
 This is a host-only source witness. It does not build PS5 code, run Vulkan or
@@ -913,6 +916,357 @@ return_call = create_fn[create_fn.index("return std::make_unique<ComputePipeline
 assert "&shader_notify, info, std::move(spv_module)" in return_call
 assert "program.info" not in return_call
 
+# PS5 native compiles vk_pipeline_cache_cost.cpp instead of vk_pipeline_cache.cpp.
+# It must keep the same synchronous compute IR/ObjectPool release contract.
+cost_cache_path = SRC / "video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp"
+cost_cache = cost_cache_path.read_text()
+assert cost_cache.count(create_sig) == 1
+cost_start = cost_cache.index(create_sig)
+cost_stop = cost_cache.index("\n} catch (const Shader::Exception& exception) {", cost_start)
+cost_fn = cost_cache[cost_start:cost_stop]
+for required in (
+    "std::vector<u32> code{([&] {",
+    "Common::ThreadWorker* const thread_worker{build_in_parallel ? &workers : nullptr};",
+    "const Shader::Info info{std::move(program.info)};",
+):
+    assert cost_fn.count(required) == 1, required
+assert "const std::vector<u32> code{" not in cost_fn
+cost_release = section(cost_fn, "if (!thread_worker) {\n", "\n    }\n", "native compute release")
+for required in (
+    "program = {};",
+    "code = std::vector<u32>{};",
+    "pools.flow_block.Free();",
+    "pools.block.Free();",
+    "pools.inst.Free();",
+):
+    assert cost_release.count(required) == 1, required
+    assert cost_fn.count(required) == 1, required
+assert cost_fn.index("const Shader::Info info{std::move(program.info)};") < cost_fn.index(
+    "if (!thread_worker)")
+ps5_marker = cost_fn.index("#ifdef PS5_NATIVE", cost_fn.index("pools.inst.Free();"))
+assert cost_fn.index("pools.inst.Free();") < ps5_marker
+ps5_branch = cost_fn[ps5_marker:cost_fn.index("#else", ps5_marker)]
+desktop_branch = cost_fn[cost_fn.index("#else", ps5_marker):cost_fn.index("#endif", ps5_marker)]
+for branch in (ps5_branch, desktop_branch):
+    assert "&shader_notify, info, std::move(spv_module)" in branch
+    assert "program.info" not in branch
+assert "result->SetDiagnosticCacheKeyHash(key.Hash());" in ps5_branch
+
+# --- Eglantine #1280 patch 09: EAGAIN polls return without logging ----------
+network_path = SRC / "core/internal_network/network.cpp"
+network = network_path.read_text()
+network_fn = function(
+    network, "Errno GetAndLogLastError(CallType call_type = CallType::Other) {",
+    "GetAndLogLastError")
+assert "if (err == Errno::AGAIN) {\n        return err;\n    }" in network_fn
+assert "if (err == Errno::TIMEDOUT || err == Errno::INPROGRESS) {" in network_fn
+assert "Errno::AGAIN ||" not in network_fn
+assert network_fn.index("if (err == Errno::AGAIN)") < network_fn.index("LOG_DEBUG")
+assert network_fn.index("LOG_DEBUG") < network_fn.index("LOG_ERROR")
+network_fixture = r'''
+#include <cassert>
+#include <cerrno>
+#include <cstdio>
+enum class CallType { Send, Other };
+enum class Errno { AGAIN, TIMEDOUT, INPROGRESS, OTHER };
+struct Common {
+    static const char* NativeErrorToString(int) { return "error"; }
+};
+int debug_logs = 0;
+int error_logs = 0;
+#define LOG_DEBUG(...) (++debug_logs)
+#define LOG_ERROR(...) (++error_logs)
+Errno TranslateNativeError(int e, CallType) {
+    if (e == EAGAIN) return Errno::AGAIN;
+    if (e == ETIMEDOUT) return Errno::TIMEDOUT;
+    if (e == EINPROGRESS) return Errno::INPROGRESS;
+    return Errno::OTHER;
+}
+__FUNCTION__
+int main() {
+    auto check = [](int native, Errno expected, int debug, int error) {
+        errno = native;
+        assert(GetAndLogLastError() == expected);
+        assert(debug_logs == debug && error_logs == error);
+    };
+    check(EAGAIN, Errno::AGAIN, 0, 0);
+    check(ETIMEDOUT, Errno::TIMEDOUT, 1, 0);
+    check(EINPROGRESS, Errno::INPROGRESS, 2, 0);
+    check(EINVAL, Errno::OTHER, 2, 1);
+    std::puts("NS2_NETWORK_EAGAIN_HOST_PASS");
+    return 0;
+}
+'''.replace("__FUNCTION__", network_fn)
+compile_and_run("network-eagain", network_fixture)
+
+# --- Eglantine #1282 patch 10: query flush reuse and scheduled resets -------
+for query_label, query_name in (("portable", "vk_query_cache.cpp"),
+                                ("native", "vulkan_query_cache.cpp")):
+    query_path = SRC / "video_core/renderer_vulkan" / query_name
+    query = query_path.read_text()
+    bank_start = query.index("class SamplesQueryBank")
+    streamer_start = query.index("class SamplesStreamer", bank_start)
+    streamer_stop = query.index("class TFBQueryBank", streamer_start)
+    sample_bank = query[bank_start:streamer_start]
+    samples_streamer = query[streamer_start:streamer_stop]
+    reset = section(sample_bank, "    void Reset() override {\n", "\n    void AddReference",
+                    f"{query_label} query reset")
+    assert ("        if (device.IsHostQueryResetSupported()) {\n"
+            "            scheduler.Record([dev = &device.GetLogical(), pool = *query_pool](vk::CommandBuffer) {\n"
+            "                dev->ResetQueryPool(pool, 0, BANK_SIZE);\n"
+            "            });\n"
+            "        } else {") in reset
+    assert "dev.ResetQueryPool(*query_pool, 0, BANK_SIZE);" not in reset
+    assert "scheduler.RequestOutsideRenderPassOperationContext();" in reset
+    push = section(samples_streamer, "    void PushUnsyncedQueries() override {\n",
+                   "\n    void PopUnsyncedQueries", f"{query_label} query push")
+    assert "pending_flush_sets.emplace_back(std::move(pending_flush_queries));" in push
+    assert ("            if (!spare_flush_queries.empty()) {\n"
+            "                pending_flush_queries = std::move(spare_flush_queries.back());\n"
+            "                spare_flush_queries.pop_back();\n"
+            "            } else {\n"
+            "                pending_flush_queries = {};\n"
+            "            }") in push
+    pop = section(samples_streamer, "    void PopUnsyncedQueries() override {\n",
+                  "\n\nprivate:", f"{query_label} query pop")
+    assert pop.count("            query->flags |= VideoCommon::QueryFlagBits::IsFinalValueSynced;") == 1
+    assert pop.count("        current_flush_queries.clear();") == 1
+    after_clear = pop[pop.index("        current_flush_queries.clear();"):]
+    assert after_clear.index("std::scoped_lock lk(flush_guard);") < after_clear.index(
+        "spare_flush_queries.push_back")
+    assert ("        if (spare_flush_queries.size() < MaxSpareFlushQueries) {\n"
+            "            spare_flush_queries.push_back(std::move(current_flush_queries));\n"
+            "        }") in after_clear
+    assert query.count("    static constexpr size_t MaxSpareFlushQueries = 16;\n") == 1
+    assert query.count("    std::vector<std::vector<size_t>> spare_flush_queries;\n") == 1
+
+native_query_path = SRC / "video_core/renderer_vulkan/vulkan_query_cache.cpp"
+native_query = native_query_path.read_text()
+native_bank_start = native_query.index("class SamplesQueryBank")
+native_streamer_start = native_query.index("class SamplesStreamer", native_bank_start)
+native_streamer_stop = native_query.index("class TFBQueryBank", native_streamer_start)
+native_bank = native_query[native_bank_start:native_streamer_start]
+native_streamer = native_query[native_streamer_start:native_streamer_stop]
+reset_start = native_bank.index("    void Reset() override {")
+reset_stop = native_bank.index("\n    void AddReference", reset_start)
+reset_method = native_bank[reset_start:reset_stop]
+assert reset_method.count(" override") == 1
+reset_method = reset_method.replace(" override", "")
+push_start = native_streamer.index("    void PushUnsyncedQueries() override {")
+pop_start = native_streamer.index("    void PopUnsyncedQueries() override {", push_start)
+pop_stop = native_streamer.index("\n\nprivate:", pop_start)
+query_methods = native_streamer[push_start:pop_stop]
+assert query_methods.count(" override") == 2
+query_methods = query_methods.replace(" override", "")
+query_reset_fixture = r'''
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+using size_t = std::size_t;
+using u64 = std::uint64_t;
+using VkQueryPool = std::uint64_t;
+#define ASSERT(x) assert(x)
+int base_resets = 0;
+int scheduled_device_resets = 0;
+int unscheduled_device_resets = 0;
+int command_resets = 0;
+bool recording = false;
+VkQueryPool last_pool = 0;
+size_t last_start = 999;
+size_t last_count = 0;
+namespace vk {
+struct CommandBuffer {
+    void ResetQueryPool(VkQueryPool pool, size_t start, size_t count) const {
+        ++command_resets;
+        last_pool = pool; last_start = start; last_count = count;
+    }
+};
+}
+namespace VideoCommon {
+struct BankBase {
+    size_t references = 0;
+    void Reset() { ++base_resets; }
+};
+}
+struct LogicalDevice {
+    void ResetQueryPool(VkQueryPool pool, size_t start, size_t count) const {
+        if (recording) { ++scheduled_device_resets; } else { ++unscheduled_device_resets; }
+        last_pool = pool; last_start = start; last_count = count;
+    }
+};
+struct Device {
+    bool host_reset = true;
+    LogicalDevice logical;
+    bool IsHostQueryResetSupported() const { return host_reset; }
+    const LogicalDevice& GetLogical() const { return logical; }
+};
+struct Scheduler {
+    int records = 0;
+    int outside_requests = 0;
+    template <typename Func> void Record(Func&& func) {
+        ++records;
+        recording = true;
+        func(vk::CommandBuffer{});
+        recording = false;
+    }
+    void RequestOutsideRenderPassOperationContext() { ++outside_requests; }
+};
+struct QueryPoolHandle {
+    VkQueryPool handle = 9001;
+    VkQueryPool operator*() const { return handle; }
+};
+class SamplesQueryBank : public VideoCommon::BankBase {
+public:
+    static constexpr size_t BANK_SIZE = 256;
+    explicit SamplesQueryBank(const Device& device_, Scheduler& scheduler_)
+        : device{device_}, scheduler{scheduler_} {}
+    const Device& device;
+    Scheduler& scheduler;
+    QueryPoolHandle query_pool;
+    std::array<u64, BANK_SIZE> host_results{};
+    size_t next_bank = 5;
+__RESET_METHOD__
+};
+int main() {
+    Device device;
+    Scheduler scheduler;
+    SamplesQueryBank bank{device, scheduler};
+    bank.host_results.fill(9ULL);
+    bank.Reset();
+    assert(base_resets == 1);
+    assert(scheduler.records == 1 && scheduler.outside_requests == 0);
+    assert(scheduled_device_resets == 1 && unscheduled_device_resets == 0);
+    assert(command_resets == 0);
+    assert(last_pool == 9001 && last_start == 0 && last_count == 256);
+    assert(bank.next_bank == 0 && bank.host_results[0] == 0);
+    device.host_reset = false;
+    scheduled_device_resets = command_resets = 0;
+    scheduler.records = scheduler.outside_requests = 0;
+    last_pool = 0; last_start = 999; last_count = 0;
+    bank.next_bank = 7;
+    bank.Reset();
+    assert(base_resets == 2);
+    assert(scheduler.records == 1 && scheduler.outside_requests == 1);
+    assert(scheduled_device_resets == 0 && unscheduled_device_resets == 0);
+    assert(command_resets == 1);
+    assert(last_pool == 9001 && last_start == 0 && last_count == 256);
+    assert(bank.next_bank == 0);
+    std::puts("NS2_QUERY_BANK_RESET_HOST_PASS");
+    return 0;
+}
+'''.replace("__RESET_METHOD__", reset_method)
+compile_and_run("query-bank-reset", query_reset_fixture)
+query_flush_fixture = r'''
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <deque>
+#include <mutex>
+#include <utility>
+#include <vector>
+using size_t = std::size_t;
+using u64 = std::uint64_t;
+namespace VideoCommon {
+enum QueryFlagBits : unsigned { IsFinalValueSynced = 1 };
+struct HostQueryBase {
+    size_t size_slots = 2;
+    size_t start_bank_id = 0;
+    size_t size_banks = 1;
+    size_t start_slot = 0;
+    u64 value = 0;
+    unsigned flags = 0;
+};
+}
+struct SamplesQueryBank {
+    std::array<u64, 2> results{3, 4};
+    void Sync(size_t, size_t) {}
+    const std::array<u64, 2>& GetResults() const { return results; }
+};
+struct Bank { void Close() {} };
+struct Streamer {
+    Bank* current_bank = nullptr;
+    SamplesQueryBank bank{};
+    std::vector<VideoCommon::HostQueryBase> queries;
+    int pauses = 0;
+    void PauseCounter() { ++pauses; }
+    VideoCommon::HostQueryBase* GetQuery(size_t index) { return &queries.at(index); }
+    template <bool Flush, typename Func>
+    void ApplyBanksWideOp(const std::vector<size_t>& list, Func&& func) {
+        (void)Flush;
+        for (const size_t index : list) {
+            func(&bank, queries.at(index).start_slot, queries.at(index).size_slots);
+        }
+    }
+    template <typename Func>
+    void ApplyBankOp(const VideoCommon::HostQueryBase* query, Func&& func) {
+        func(&bank, query->start_slot, query->size_slots);
+    }
+__QUERY_METHODS__
+    std::vector<size_t> pending_flush_queries;
+    std::deque<std::vector<size_t>> pending_flush_sets;
+    static constexpr size_t MaxSpareFlushQueries = 16;
+    std::vector<std::vector<size_t>> spare_flush_queries;
+    std::mutex flush_guard;
+};
+int main() {
+    Streamer s;
+    Bank bank;
+    s.current_bank = &bank;
+    s.queries.resize(64);
+    s.pending_flush_queries = {0, 1};
+    s.pending_flush_queries.reserve(64);
+    const size_t* first_data = s.pending_flush_queries.data();
+    const size_t first_capacity = s.pending_flush_queries.capacity();
+    s.PushUnsyncedQueries();
+    assert(s.pending_flush_queries.empty());
+    assert(s.pending_flush_sets.size() == 1);
+    assert(s.pending_flush_sets.front().data() == first_data);
+    assert(s.pending_flush_sets.front().size() == 2);
+    s.PopUnsyncedQueries();
+    assert(s.pending_flush_sets.empty());
+    assert(s.spare_flush_queries.size() == 1);
+    assert(s.spare_flush_queries.back().empty());
+    assert(s.spare_flush_queries.back().data() == first_data);
+    assert(s.spare_flush_queries.back().capacity() == first_capacity);
+    assert(s.queries[0].value == 7 && s.queries[1].value == 7);
+    assert(s.queries[0].flags == VideoCommon::IsFinalValueSynced);
+    assert(s.queries[1].flags == VideoCommon::IsFinalValueSynced);
+    s.pending_flush_queries = {2, 3};
+    s.PushUnsyncedQueries();
+    assert(s.pending_flush_queries.empty());
+    assert(s.pending_flush_queries.data() == first_data);
+    assert(s.pending_flush_queries.capacity() == first_capacity);
+    s.PopUnsyncedQueries();
+    assert(s.queries[2].value == 7 && s.queries[3].value == 7);
+    s.spare_flush_queries.clear();
+    for (size_t i = 4; i < 28; ++i) {
+        s.pending_flush_queries.push_back(i);
+        s.PushUnsyncedQueries();
+    }
+    assert(s.pending_flush_sets.size() == 24);
+    for (int i = 0; i < 24; ++i) {
+        s.PopUnsyncedQueries();
+    }
+    assert(s.pending_flush_sets.empty());
+    assert(s.spare_flush_queries.size() == 16);
+    for (const auto& spare : s.spare_flush_queries) {
+        assert(spare.empty());
+    }
+    for (size_t i = 4; i < 28; ++i) {
+        assert(s.queries[i].value == 7);
+        assert(s.queries[i].flags == VideoCommon::IsFinalValueSynced);
+    }
+    assert(s.pauses == 26);
+    std::puts("NS2_QUERY_FLUSH_REUSE_HOST_PASS");
+    return 0;
+}
+'''.replace("__QUERY_METHODS__", query_methods)
+compile_and_run("query-flush-reuse", query_flush_fixture)
+
 # --- Lichii pr3656: host timer one-shot rearm suppresses its own wake ---
 timing_path = SRC / "core/core_timing.cpp"
 timing = timing_path.read_text()
@@ -1042,4 +1396,4 @@ int main() {
 '''.replace("__FIRING_SCOPE__", firing_scope).replace("__SCHEDULE__", schedule_event)
 compile_and_run("core-timing-one-shot", timer_fixture)
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 one_shot_timer=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1")

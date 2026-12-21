@@ -49,6 +49,65 @@ def query_blob(source: str) -> str:
 def strip_reviewed_samples_ranges(source: str) -> str:
     """Reverse only the exact multi-window successor for historical TFB oracles."""
     digest = query_blob(source)
+    if digest == "b9c0956ee26aaeb4122fbba853dbb14c4d7baebe":
+        # Exact reviewed samples flush-list reuse and scheduled host-reset
+        # delta. Strip only this byte-identical change before the historical
+        # whole-file oracle; any other runtime change still fails closed.
+        for newer, earlier in (
+            ("        if (device.IsHostQueryResetSupported()) {\n"
+             "            scheduler.Record([dev = &device.GetLogical(), pool = *query_pool](vk::CommandBuffer) {\n"
+             "                dev->ResetQueryPool(pool, 0, BANK_SIZE);\n"
+             "            });\n"
+             "        } else {",
+             "        if (device.IsHostQueryResetSupported()) {\n"
+             "            const auto& dev = device.GetLogical();\n"
+             "            dev.ResetQueryPool(*query_pool, 0, BANK_SIZE);\n"
+             "        } else {"),
+            ("        {\n"
+             "            std::scoped_lock lk(flush_guard);\n"
+             "            pending_flush_sets.emplace_back(std::move(pending_flush_queries));\n"
+             "            if (!spare_flush_queries.empty()) {\n"
+             "                pending_flush_queries = std::move(spare_flush_queries.back());\n"
+             "                spare_flush_queries.pop_back();\n"
+             "            } else {\n"
+             "                pending_flush_queries = {};\n"
+             "            }\n"
+             "        }",
+             "        {\n"
+             "            std::scoped_lock lk(flush_guard);\n"
+             "            pending_flush_sets.emplace_back(std::move(pending_flush_queries));\n"
+             "        }"),
+            ("            query->flags |= VideoCommon::QueryFlagBits::IsFinalValueSynced;\n"
+             "        }\n"
+             "        current_flush_queries.clear();\n"
+             "        std::scoped_lock lk(flush_guard);\n"
+             "        if (spare_flush_queries.size() < MaxSpareFlushQueries) {\n"
+             "            spare_flush_queries.push_back(std::move(current_flush_queries));\n"
+             "        }\n"
+             "    }\n"
+             "\n"
+             "private:",
+             "            query->flags |= VideoCommon::QueryFlagBits::IsFinalValueSynced;\n"
+             "        }\n"
+             "    }\n"
+             "\n"
+             "private:"),
+            ("    std::vector<size_t> pending_flush_queries;\n"
+             "    std::deque<std::vector<size_t>> pending_flush_sets;\n"
+             "    static constexpr size_t MaxSpareFlushQueries = 16;\n"
+             "    std::vector<std::vector<size_t>> spare_flush_queries;\n"
+             "\n"
+             "    // State Machine",
+             "    std::vector<size_t> pending_flush_queries;\n"
+             "    std::deque<std::vector<size_t>> pending_flush_sets;\n"
+             "\n"
+             "    // State Machine"),
+        ):
+            assert source.count(newer) == 1, "query flush reuse inverse drift"
+            source = source.replace(newer, earlier, 1)
+        assert query_blob(source) == "acce29e100e17cbfc54fd12ef8e5516af659196d", (
+            "query flush reuse predecessor drift", query_blob(source))
+        digest = query_blob(source)
     if digest == "acce29e100e17cbfc54fd12ef8e5516af659196d":
         # Exact reviewed QueryCache RangeSet template-instantiation include.
         # Strip only this byte-identical addition before the historical

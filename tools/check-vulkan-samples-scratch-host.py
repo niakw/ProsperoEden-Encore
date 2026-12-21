@@ -20,6 +20,9 @@ assert query_blob(source) in {
     # The only added bytes are the reviewed RangeSet template-instantiation include;
     # strip_reviewed_samples_ranges still requires the exact historical blob.
     'acce29e100e17cbfc54fd12ef8e5516af659196d',
+    # Reviewed flush-list reuse and scheduled host query-pool reset delta;
+    # strip_reviewed_samples_ranges reverses it to the same historical oracle.
+    'b9c0956ee26aaeb4122fbba853dbb14c4d7baebe',
 }
 assert query_blob(strip_reviewed_samples_ranges(source))=='d6774e83bcbc75b67d296c31ac291d16cfe0c147'
 # Compare the current range resolver and current metadata producer with

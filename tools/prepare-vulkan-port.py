@@ -1141,6 +1141,12 @@ void PresentManager::CopyToSwapchain(Frame* frame) {'''),
 # Development A/B switches for device features (headless/dev_vulkan.h, dev-settings).
 adapt('src/video_core/vulkan_common/vulkan_device.cpp', 'vulkan_device.cpp', [
     ('#include <algorithm>', '#include <algorithm>\n#include <cstdio>\n#include "dev_vulkan.h"\n#include "performance.h"\n#include "vulkan_pool_capacity.h"'),
+    ('#include "video_core/vulkan_common/nsight_aftermath_tracker.h"',
+     '#include "video_core/vulkan_common/amd_legacy_gcn.h"\n#include "video_core/vulkan_common/nsight_aftermath_tracker.h"'),
+    ('        has_broken_descriptor_aliasing = true;\n        LOG_WARNING(Render_Vulkan, "Qualcomm drivers have broken descriptor aliasing.");',
+     '        has_broken_descriptor_aliasing = true;\n        LOG_WARNING(Render_Vulkan, "Qualcomm drivers have broken descriptor aliasing.");\n        if (extensions.push_descriptor &&\n            properties.properties.driverVersion == VK_MAKE_VERSION(512, 676, 53)) {\n            LOG_WARNING(Render_Vulkan,\n                        "Disabling push descriptors on Qualcomm 512.676.53 to avoid heap corruption");\n            RemoveExtension(extensions.push_descriptor, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);\n        }'),
+    ('    sets_per_pool = 64;\n    if (is_amd_driver) {\n        // AMD drivers need a higher amount of Sets per Pool in certain circumstances like in XC2.',
+     '    sets_per_pool = 64;\n    is_amd_legacy_gcn =\n        IsAmdLegacyGcnDevice(is_amd_driver, is_amd, properties.properties.vendorID,\n                             properties.properties.deviceID, features.shader_float16_int8.shaderFloat16);\n    if (is_amd_driver) {\n        // AMD drivers need a higher amount of Sets per Pool in certain circumstances like in XC2.'),
     # "Memory in use" for the texture and buffer caches: on the console, the budget less what is
     # left of the pool the CPU shares with the GPU (performance.h, graphics_memory_free).
     ('u64 Device::GetDeviceMemoryUsage() const {\n',
@@ -7772,3 +7778,15 @@ apply_reviewed_delta(
     "            if (desc.has_secondary &&\n                (desc.secondary_cbuf_index >= cbufs.size() ||\n                 ((qmd.const_buffer_enable_mask >> desc.secondary_cbuf_index) & 1U) == 0)) {\n                return false;\n            }",
     "            if (desc.has_secondary &&\n                (desc.secondary_cbuf_index >= cbufs.size() ||\n                 ((qmd.const_buffer_enable_mask >> desc.secondary_cbuf_index) & 1U) == 0)) {\n                return false;\n            }\n            // The Kepler handle walker uses a u32 index shift/CBUF sum.\n            // Check the final element before publishing any descriptor\n            // queue entries, including dynamically indexed secondary words.\n            const u64 last_index_offset = u64{desc.count - 1} << desc.size_shift;\n            if (last_index_offset > u64{~u32{0}} - desc.cbuf_offset ||\n                (desc.has_secondary && desc.secondary_is_dynamic &&\n                 last_index_offset > u64{~u32{0}} - desc.secondary_cbuf_offset)) {\n                return false;\n            }",
     "P0 handle-array last element offset cannot wrap CBUF word index compute")
+
+apply_reviewed_delta("vk_pipeline_cache_cost.cpp",
+    '#include "video_core/vulkan_common/vulkan_device.h"\n',
+    '#include "video_core/vulkan_common/amd_legacy_gcn.h"\n#include "video_core/vulkan_common/vulkan_device.h"\n',
+    "Eglantine 1272 AMD legacy GCN header")
+apply_reviewed_delta("vk_pipeline_cache_cost.cpp",
+    '      workers(device.HasBrokenParallelShaderCompiling() ? 1ULL : GetTotalPipelineWorkers(),\n'
+    '              "VkPipelineBuilder", {}, Common::ThreadPlacement::Background),',
+    '      workers(DriverPipelineWorkerCount(device.HasBrokenParallelShaderCompiling(),\n'
+    '                                        device.IsAmdLegacyGcn(), GetTotalPipelineWorkers()),\n'
+    '              "VkPipelineBuilder", {}, Common::ThreadPlacement::Background),',
+    "Eglantine 1272 legacy AMD pipeline worker cap")

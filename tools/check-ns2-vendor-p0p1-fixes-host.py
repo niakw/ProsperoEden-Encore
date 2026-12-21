@@ -1535,4 +1535,64 @@ int main() {
 '''.replace("__QUEUE_HEADER__", queue_body)
 compile_and_run("playback-queue-limit", queue_fixture)
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1")
+# --- Eglantine #1272 and Lichii #3638: AMD GCN / Qualcomm driver fixes -------
+gcn_header = (SRC / "video_core/vulkan_common/amd_legacy_gcn.h").read_text()
+device_header = (SRC / "video_core/vulkan_common/vulkan_device.h").read_text()
+device_source = (SRC / "video_core/vulkan_common/vulkan_device.cpp").read_text()
+cache_source = (SRC / "video_core/renderer_vulkan/vk_pipeline_cache.cpp").read_text()
+cost_source = (SRC / "video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp").read_text()
+assert "constexpr bool IsAmdLegacyGcnDevice(" in gcn_header
+assert "constexpr size_t DriverPipelineWorkerCount(" in gcn_header
+assert "size_t{2}" in gcn_header
+assert "#include \"video_core/vulkan_common/amd_legacy_gcn.h\"" in device_source
+assert "is_amd_legacy_gcn =\n        IsAmdLegacyGcnDevice(is_amd_driver, is_amd," in device_source
+assert "properties.properties.vendorID,\n                             properties.properties.deviceID, features.shader_float16_int8.shaderFloat16);" in device_source
+assert "properties.properties.driverVersion == VK_MAKE_VERSION(512, 676, 53)" in device_source
+assert "RemoveExtension(extensions.push_descriptor, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);" in device_source
+assert "bool IsAmdLegacyGcn() const {" in device_header
+assert "bool is_amd_legacy_gcn{};" in device_header
+for label, source in (("cache", cache_source), ("cost", cost_source)):
+    assert "#include \"video_core/vulkan_common/amd_legacy_gcn.h\"" in source, label
+    assert "DriverPipelineWorkerCount(device.HasBrokenParallelShaderCompiling(),\n" in source, label
+    assert "device.IsAmdLegacyGcn(), GetTotalPipelineWorkers())" in source, label
+    assert "HasBrokenParallelShaderCompiling() ? 1ULL : GetTotalPipelineWorkers()" not in source, label
+assert "video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp" in (
+    ROOT / "vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text().splitlines()
+gcn_body = gcn_header.replace('#include "common/common_types.h"\n', '').replace('#pragma once\n', '')
+gcn_fixture = r'''
+#include <algorithm>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+using u32 = std::uint32_t;
+using size_t = std::size_t;
+__GCN_HEADER__
+int main() {
+    using Vulkan::DriverPipelineWorkerCount;
+    using Vulkan::IsAmdLegacyGcnDevice;
+    constexpr u32 AmdVendor = 0x1002;
+    constexpr u32 NvidiaVendor = 0x10DE;
+    assert(IsAmdLegacyGcnDevice(true, true, AmdVendor, 0x67DF, true));
+    assert(IsAmdLegacyGcnDevice(true, true, AmdVendor, 0x67C0, true));
+    assert(IsAmdLegacyGcnDevice(true, true, AmdVendor, 0x699F, true));
+    assert(IsAmdLegacyGcnDevice(true, true, AmdVendor, 0x6FDF, true));
+    assert(!IsAmdLegacyGcnDevice(true, true, AmdVendor, 0x67BF, true));
+    assert(!IsAmdLegacyGcnDevice(true, true, AmdVendor, 0x69A0, true));
+    assert(IsAmdLegacyGcnDevice(true, true, AmdVendor, 0x731F, false));
+    assert(!IsAmdLegacyGcnDevice(true, true, AmdVendor, 0x73BF, true));
+    assert(!IsAmdLegacyGcnDevice(false, true, AmdVendor, 0x67DF, false));
+    assert(!IsAmdLegacyGcnDevice(true, false, NvidiaVendor, 0x67DF, false));
+    assert(!IsAmdLegacyGcnDevice(true, false, AmdVendor, 0x2882, true));
+    assert(DriverPipelineWorkerCount(false, false, 15) == 15);
+    assert(DriverPipelineWorkerCount(false, true, 15) == 2);
+    assert(DriverPipelineWorkerCount(false, true, 1) == 1);
+    assert(DriverPipelineWorkerCount(true, false, 15) == 1);
+    assert(DriverPipelineWorkerCount(true, true, 15) == 1);
+    std::puts("NS2_AMD_LEGACY_GCN_HOST_PASS");
+    return 0;
+}
+'''.replace("__GCN_HEADER__", gcn_body)
+compile_and_run("amd-legacy-gcn", gcn_fixture)
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1")

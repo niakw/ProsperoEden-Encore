@@ -1,0 +1,141 @@
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 65d97896e3..d016e5f767 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -44,6 +44,7 @@
+ #include "video_core/shader_environment.h"
+ #include "video_core/shader_notify.h"
+ #include "video_core/surface.h"
++#include "video_core/vulkan_common/amd_legacy_gcn.h"
+ #include "video_core/vulkan_common/vulkan_device.h"
+ #include "video_core/vulkan_common/vulkan_wrapper.h"
+ #include "video_core/gpu_logging/gpu_logging.h"
+@@ -370,7 +371,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
+       texture_cache{texture_cache_}, shader_notify{shader_notify_},
+       use_asynchronous_shaders{Settings::values.use_asynchronous_shaders.GetValue()},
+       use_vulkan_pipeline_cache{Settings::values.use_vulkan_driver_pipeline_cache.GetValue()},
+-      workers(device.HasBrokenParallelShaderCompiling() ? 1ULL : GetTotalPipelineWorkers(),
++      workers(DriverPipelineWorkerCount(device.HasBrokenParallelShaderCompiling(),
++                                        device.IsAmdLegacyGcn(), GetTotalPipelineWorkers()),
+               "VkPipelineBuilder", {}, Common::ThreadPlacement::Background),
+       serialization_thread(1, "VkPipelineSerialization", {},
+                            Common::ThreadPlacement::Background) {
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp
+index 2060a7a9cd..a56cbc09bd 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp
+@@ -78,6 +78,7 @@
+ #include "video_core/shader_environment.h"
+ #include "video_core/shader_notify.h"
+ #include "video_core/surface.h"
++#include "video_core/vulkan_common/amd_legacy_gcn.h"
+ #include "video_core/vulkan_common/vulkan_device.h"
+ #include "video_core/vulkan_common/vulkan_wrapper.h"
+ #ifdef PS5_NATIVE
+@@ -638,7 +639,8 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
+ #ifdef PS5_NATIVE
+       shader_translation_workers(2, "VkShaderTranslate"),
+ #endif
+-      workers(device.HasBrokenParallelShaderCompiling() ? 1ULL : GetTotalPipelineWorkers(),
++      workers(DriverPipelineWorkerCount(device.HasBrokenParallelShaderCompiling(),
++                                        device.IsAmdLegacyGcn(), GetTotalPipelineWorkers()),
+               "VkPipelineBuilder", {}, Common::ThreadPlacement::Background),
+       serialization_thread(1, "VkPipelineSerialization", {},
+                            Common::ThreadPlacement::Background) {
+diff --git a/encore-active/eden/src/video_core/vulkan_common/amd_legacy_gcn.h b/encore-active/eden/src/video_core/vulkan_common/amd_legacy_gcn.h
+new file mode 100644
+index 0000000000..c259abf494
+--- /dev/null
++++ b/encore-active/eden/src/video_core/vulkan_common/amd_legacy_gcn.h
+@@ -0,0 +1,33 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Ported from Eglantine #1272 (Lichii #2311 / 118a52ab51):
++// cap legacy AMD GCN pipeline workers at two.
++
++#pragma once
++
++#include <algorithm>
++#include <cstddef>
++
++#include "common/common_types.h"
++
++namespace Vulkan {
++
++constexpr bool IsAmdLegacyGcnDevice(bool is_amd_driver, bool is_amd, u32 vendor_id,
++                                    u32 device_id, bool shader_float16) noexcept {
++    const bool is_polaris = vendor_id == 0x1002 &&
++                            ((device_id >= 0x67C0 && device_id <= 0x67FF) ||
++                             (device_id >= 0x6980 && device_id <= 0x699F) || device_id == 0x6FDF);
++    const bool gcn4_or_older = is_amd && !shader_float16;
++    return is_amd_driver && (is_polaris || gcn4_or_older);
++}
++
++constexpr size_t DriverPipelineWorkerCount(bool broken_parallel_compiling, bool legacy_gcn,
++                                           size_t total_workers) noexcept {
++    if (broken_parallel_compiling) {
++        return 1ULL;
++    }
++    return legacy_gcn ? (std::min)(total_workers, size_t{2}) : total_workers;
++}
++
++} // namespace Vulkan
+diff --git a/encore-active/eden/src/video_core/vulkan_common/vulkan_device.cpp b/encore-active/eden/src/video_core/vulkan_common/vulkan_device.cpp
+index 6b20fde2da..1f15e77dcf 100644
+--- a/encore-active/eden/src/video_core/vulkan_common/vulkan_device.cpp
++++ b/encore-active/eden/src/video_core/vulkan_common/vulkan_device.cpp
+@@ -29,6 +29,7 @@
+ #include <ranges>
+ #include "common/settings.h"
+ #include "common/settings_enums.h"
++#include "video_core/vulkan_common/amd_legacy_gcn.h"
+ #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
+ #include "video_core/vulkan_common/vma.h"
+ #include "video_core/vulkan_common/vulkan_device.h"
+@@ -528,6 +529,12 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR
+         LOG_WARNING(Render_Vulkan, "Qualcomm drivers require scaled vertex format emulation.");
+         has_broken_descriptor_aliasing = true;
+         LOG_WARNING(Render_Vulkan, "Qualcomm drivers have broken descriptor aliasing.");
++        if (extensions.push_descriptor &&
++            properties.properties.driverVersion == VK_MAKE_VERSION(512, 676, 53)) {
++            LOG_WARNING(Render_Vulkan,
++                        "Disabling push descriptors on Qualcomm 512.676.53 to avoid heap corruption");
++            RemoveExtension(extensions.push_descriptor, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
++        }
+         LOG_WARNING(Render_Vulkan, "Qualcomm drivers have broken color write enable.");
+         RemoveExtensionFeature(extensions.color_write_enable, features.color_write_enable,
+                                VK_EXT_COLOR_WRITE_ENABLE_EXTENSION_NAME);
+@@ -614,6 +621,9 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR
+     sets_per_pool = 64;
+     // Classify the hardware before driver-specific shader FP16 workarounds.
+     // EglantinePS5 preserves sampler min/max on newer AMD GPUs this way.
++    is_amd_legacy_gcn =
++        IsAmdLegacyGcnDevice(is_amd_driver, is_amd, properties.properties.vendorID,
++                             properties.properties.deviceID, features.shader_float16_int8.shaderFloat16);
+     const bool amd_gcn4_or_older = is_amd && !features.shader_float16_int8.shaderFloat16;
+     if (is_amd_driver) {
+         // AMD drivers need a higher amount of Sets per Pool in certain circumstances like in XC2.
+diff --git a/encore-active/eden/src/video_core/vulkan_common/vulkan_device.h b/encore-active/eden/src/video_core/vulkan_common/vulkan_device.h
+index 94417ee05a..659e2a5578 100644
+--- a/encore-active/eden/src/video_core/vulkan_common/vulkan_device.h
++++ b/encore-active/eden/src/video_core/vulkan_common/vulkan_device.h
+@@ -996,6 +996,10 @@ FN_MAX_LIMIT_LIST
+         return has_broken_cube_compatibility;
+     }
+ 
++    bool IsAmdLegacyGcn() const {
++        return is_amd_legacy_gcn;
++    }
++
+     /// Returns true if parallel shader compiling has issues with the current driver.
+     bool HasBrokenParallelShaderCompiling() const {
+         return has_broken_parallel_compiling;
+@@ -1284,6 +1288,7 @@ private:
+     bool has_broken_cube_compatibility{};      ///< Has broken cube compatibility bit
+     bool has_broken_descriptor_aliasing{};     ///< Miscompiles descriptors aliased on one binding
+     bool has_broken_parallel_compiling{};      ///< Has broken parallel shader compiling.
++    bool is_amd_legacy_gcn{};                  ///< AMD GCN4 or older on the AMD driver.
+     bool has_renderdoc{};                      ///< Has RenderDoc attached
+     bool has_nsight_graphics{};                ///< Has Nsight Graphics attached
+     bool has_radeon_gpu_profiler{};            ///< Has Radeon GPU Profiler attached.

@@ -167,11 +167,22 @@ def git_blob_text(source):
 
 dma_receipt=dma_owner.read_text()
 
+# Lot29 (#3555): Fermi2D method-range admission extends the current owner.
+# Reverse only this reviewed delta in the AUDIT COPY before the historical
+# GPFIFO receipt chain below; the actual TU is still compiled further down.
+for lot29_current, lot29_predecessor in (
+    ('#include "video_core/engines/fermi_2d.h"\n', ''),
+    ('    case Engines::EngineTypes::Fermi2D:\n'
+     '        return method < Engines::Fermi2D::Regs::NUM_REGS;\n', ''),
+):
+    assert dma_receipt.count(lot29_current) == 1
+    dma_receipt = dma_receipt.replace(lot29_current, lot29_predecessor, 1)
+assert git_blob_text(dma_receipt) == 'ac85a416ae9dd8cbe7cc641316bba2f6dc7979cf'
+
 # The 17 Dec GPFIFO correction changes the live command freshness owner
 # for a GPU-produced semaphore. The old exact source receipt must still be
 # checked: invert ONLY the reviewed successor delta in the AUDIT COPY,
 # preserving every historical hash, assertion and production source path.
-assert git_blob_text(dma_owner.read_text()) == 'ac85a416ae9dd8cbe7cc641316bba2f6dc7979cf'
 for current, predecessor in (
     ("                // An acquire can release after CPU OR GPU wrote new commands.\n                // Re-enter at the next word, preserving the consumed prefix,\n                // and fetch the unread suffix coherently from guest memory.", "                // An acquire inside this snapshot was satisfied by CPU or\n                // unknown provenance. Re-enter the same entry at the exact\n                // next word and fetch the remainder coherently from memory."),
     ("            // All words through the semaphore were consumed, but nothing\n            // following it. A pending acquire parks the channel; a release\n            // from ANY producer restarts the unread suffix from live memory.", "            // All words through the semaphore were consumed, but nothing\n            // following it. A pending acquire parks the channel; an immediate\n            // CPU/unknown release simply restarts this entry from live memory."),

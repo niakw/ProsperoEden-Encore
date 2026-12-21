@@ -1,0 +1,226 @@
+diff --git a/encore-active/eden/src/audio_core/renderer/command/data_source/decode.cpp b/encore-active/eden/src/audio_core/renderer/command/data_source/decode.cpp
+index 12d81b6e6..3f1704b64 100644
+--- a/encore-active/eden/src/audio_core/renderer/command/data_source/decode.cpp
++++ b/encore-active/eden/src/audio_core/renderer/command/data_source/decode.cpp
+@@ -223,6 +223,19 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
+         consumed++;
+     };
+     auto& voice_state{*args.voice_state};
++    if (args.sample_format == SampleFormat::Adpcm) {
++        if (args.data_size != sizeof(AdpcmCoefficients)) {
++            return;
++        }
++        for (u32 i = 0; i < MaxWaveBuffers && i < args.wave_buffers.size(); ++i) {
++            const auto& wavebuffer = args.wave_buffers[i];
++            if (voice_state.wave_buffer_valid[i] && wavebuffer.context != 0 &&
++                wavebuffer.context_size != sizeof(VoiceState::AdpcmContext)) {
++                return;
++            }
++        }
++    }
++
+     auto remaining_sample_count{args.sample_count};
+     auto fraction{voice_state.fraction};
+ 
+@@ -293,10 +306,8 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
+ 
+             auto& wavebuffer = args.wave_buffers[wavebuffer_index];
+             if (offset == 0 && args.sample_format == SampleFormat::Adpcm && wavebuffer.context != 0) {
+-                // context_size comes from the guest, adpcm_context is a small host struct.
+                 memory.ReadBlockUnsafe(wavebuffer.context, &voice_state.adpcm_context,
+-                                       std::min<u64>(wavebuffer.context_size,
+-                                                     sizeof(voice_state.adpcm_context)));
++                                       sizeof(voice_state.adpcm_context));
+             }
+ 
+             auto start_offset{wavebuffer.start_offset};
+@@ -338,10 +349,8 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
+ 
+             case SampleFormat::Adpcm: {
+                 decode_arg.adpcm_context = &voice_state.adpcm_context;
+-                // data_size is the guest's src_data_size, coefficients is a fixed 32 byte array.
+-                memory.ReadBlockUnsafe(args.data_address, &decode_arg.coefficients,
+-                                       std::min<u64>(args.data_size,
+-                                                     sizeof(decode_arg.coefficients)));
++                memory.ReadBlockUnsafe(args.data_address, decode_arg.coefficients.data(),
++                                       sizeof(decode_arg.coefficients));
+                 samples_decoded = DecodeAdpcm( memory, {&temp_buffer[temp_buffer_pos], TempBufferSize - temp_buffer_pos}, decode_arg);
+             } break;
+ 
+diff --git a/encore-active/eden/src/audio_core/renderer/command/data_source/decode.h b/encore-active/eden/src/audio_core/renderer/command/data_source/decode.h
+index 5f52f32f0..33051cf71 100644
+--- a/encore-active/eden/src/audio_core/renderer/command/data_source/decode.h
++++ b/encore-active/eden/src/audio_core/renderer/command/data_source/decode.h
+@@ -41,7 +41,7 @@ struct DecodeArg {
+     u32 start_offset;
+     u32 end_offset;
+     s8 channel_count;
+-    std::array<s16, 16> coefficients;
++    AdpcmCoefficients coefficients;
+     VoiceState::AdpcmContext* adpcm_context;
+     s8 target_channel;
+     u32 offset;
+diff --git a/encore-active/eden/src/audio_core/renderer/voice/voice_info.cpp b/encore-active/eden/src/audio_core/renderer/voice/voice_info.cpp
+index a773079e2..108efabef 100644
+--- a/encore-active/eden/src/audio_core/renderer/voice/voice_info.cpp
++++ b/encore-active/eden/src/audio_core/renderer/voice/voice_info.cpp
+@@ -104,7 +104,12 @@ void VoiceInfo::UpdateParameters(BehaviorInfo::ErrorInfo& error_info, const InPa
+         voice_dropped = false;
+     }
+ 
+-    if (ShouldUpdateParameters(params)) {
++    if (sample_format == SampleFormat::Adpcm && params.src_data_size != sizeof(AdpcmCoefficients)) {
++        data_address.Setup(0, 0);
++        data_unmapped = true;
++        error_info.error_code = Service::Audio::ResultInvalidUpdateInfo;
++        error_info.address = params.src_data_address;
++    } else if (ShouldUpdateParameters(params)) {
+         data_unmapped = !pool_mapper.TryAttachBuffer(error_info, data_address,
+                                                      params.src_data_address, params.src_data_size);
+     } else {
+@@ -244,6 +249,15 @@ void VoiceInfo::UpdateWaveBuffer(std::span<BehaviorInfo::ErrorInfo> error_info,
+         return;
+     }
+ 
++    const bool has_adpcm_context = sample_format_ == SampleFormat::Adpcm &&
++                                   behavior.IsAdpcmLoopContextBugFixed() &&
++                                   wave_buffer_internal.context_address != 0;
++    if (has_adpcm_context && wave_buffer_internal.context_size != sizeof(VoiceState::AdpcmContext)) {
++        error_info[1].error_code = Service::Audio::ResultInvalidUpdateInfo;
++        error_info[1].address = wave_buffer_internal.context_address;
++        return;
++    }
++
+     wave_buffer.start_offset = wave_buffer_internal.start_offset;
+     wave_buffer.end_offset = wave_buffer_internal.end_offset;
+     wave_buffer.loop = wave_buffer_internal.loop;
+@@ -257,8 +271,7 @@ void VoiceInfo::UpdateWaveBuffer(std::span<BehaviorInfo::ErrorInfo> error_info,
+         !pool_mapper.TryAttachBuffer(error_info[0], wave_buffer.buffer_address,
+                                      wave_buffer_internal.address, wave_buffer_internal.size);
+ 
+-    if (sample_format_ == SampleFormat::Adpcm && behavior.IsAdpcmLoopContextBugFixed() &&
+-        wave_buffer_internal.context_address != 0) {
++    if (has_adpcm_context) {
+         buffer_unmapped = !pool_mapper.TryAttachBuffer(error_info[1], wave_buffer.context_address,
+                                                        wave_buffer_internal.context_address,
+                                                        wave_buffer_internal.context_size) ||
+diff --git a/encore-active/eden/src/audio_core/renderer/voice/voice_state.h b/encore-active/eden/src/audio_core/renderer/voice/voice_state.h
+index c7aee167b..56bdc0f6a 100644
+--- a/encore-active/eden/src/audio_core/renderer/voice/voice_state.h
++++ b/encore-active/eden/src/audio_core/renderer/voice/voice_state.h
+@@ -10,6 +10,9 @@
+ #include "common/fixed_point.h"
+ 
+ namespace AudioCore::Renderer {
++
++using AdpcmCoefficients = std::array<s16, 16>;
++
+ /**
+  * Holds a state for a voice. One is kept host-side, and one is used by the AudioRenderer,
+  * host-side is updated on the next iteration.
+diff --git a/encore-active/eden/src/core/hle/service/ssl/cert_store.cpp b/encore-active/eden/src/core/hle/service/ssl/cert_store.cpp
+index b321e5d32..e8c507c60 100644
+--- a/encore-active/eden/src/core/hle/service/ssl/cert_store.cpp
++++ b/encore-active/eden/src/core/hle/service/ssl/cert_store.cpp
+@@ -1,6 +1,10 @@
+ // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <cstring>
++#include <limits>
++#include <span>
++
+ #include "common/alignment.h"
+ #include "core/core.h"
+ #include "core/file_sys/content_archive.h"
+@@ -104,8 +108,10 @@ Result CertStore::GetCertificates(u32* out_num_entries, std::span<u8> out_data,
+     std::vector<BuiltInCertificateInfo> cert_infos;
+     std::vector<u8> der_datas;
+ 
+-    const u32 der_data_offset = (*out_num_entries + 1) * sizeof(BuiltInCertificateInfo);
+-    u32 cur_der_offset = der_data_offset;
++    // The size check includes every header and the terminator.
++    const size_t der_data_offset =
++        (static_cast<size_t>(*out_num_entries) + 1) * sizeof(BuiltInCertificateInfo);
++    size_t cur_der_offset = der_data_offset;
+ 
+     // Fill output.
+     this->ForEachCertificate(certificate_ids, [&](auto& entry) {
+@@ -119,7 +125,7 @@ Result CertStore::GetCertificates(u32* out_num_entries, std::span<u8> out_data,
+ 
+         cert_infos.push_back(cert_info);
+         der_datas.insert(der_datas.end(), cur_der_data.begin(), cur_der_data.end());
+-        cur_der_offset += static_cast<u32>(cur_der_data.size());
++        cur_der_offset += cur_der_data.size();
+     });
+ 
+     // Append terminator entry.
+@@ -130,26 +136,46 @@ Result CertStore::GetCertificates(u32* out_num_entries, std::span<u8> out_data,
+         .der_offset = 0,
+     });
+ 
+-    // Write to output span.
+-    std::memcpy(out_data.data(), cert_infos.data(),
+-                cert_infos.size() * sizeof(BuiltInCertificateInfo));
+-    std::memcpy(out_data.data() + der_data_offset, der_datas.data(), der_datas.size());
++    const auto headers = std::as_bytes(std::span{cert_infos});
++    R_UNLESS(headers.size() == der_data_offset && headers.size() <= out_data.size(), ResultUnknown);
++    R_UNLESS(der_datas.size() <= out_data.size() - headers.size(), ResultUnknown);
++
++    std::memcpy(out_data.data(), headers.data(), headers.size());
++    if (!der_datas.empty()) {
++        std::memcpy(out_data.data() + der_data_offset, der_datas.data(), der_datas.size());
++    }
+ 
+     R_SUCCEED();
+ }
+ 
+ Result CertStore::GetCertificateBufSize(u32* out_size, u32* out_num_entries,
+                                         std::span<const CaCertificateId> certificate_ids) {
+-    // Output size is at least the size of the terminator entry.
+-    *out_size = sizeof(BuiltInCertificateInfo);
+-    *out_num_entries = 0;
++    constexpr size_t MaxSize = std::numeric_limits<u32>::max();
++    constexpr size_t HeaderSize = sizeof(BuiltInCertificateInfo);
++    constexpr size_t DerAlignment = 4;
++    size_t size = HeaderSize; // Terminator.
++    size_t num_entries = 0;
++    bool fits = true;
+ 
+     this->ForEachCertificate(certificate_ids, [&](auto& entry) {
+-        *out_size += sizeof(BuiltInCertificateInfo);
+-        *out_size += Common::AlignUp(static_cast<u32>(entry.second.der_data.size()), 4);
+-        (*out_num_entries)++;
++        if (!fits) {
++            return;
++        }
++        const size_t remaining = MaxSize - size;
++        const size_t der_size = entry.second.der_data.size();
++        if (remaining < HeaderSize ||
++            der_size > Common::AlignDown(remaining - HeaderSize, DerAlignment)) {
++            fits = false;
++            return;
++        }
++        size += HeaderSize + Common::AlignUp(der_size, DerAlignment);
++        ++num_entries;
+     });
+ 
++    R_UNLESS(fits, ResultUnknown);
++    *out_size = static_cast<u32>(size);
++    // Each counted entry consumes a header within the checked size.
++    *out_num_entries = static_cast<u32>(num_entries);
+     R_SUCCEED();
+ }
+ 
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 6cfc0ad6b..bd4fa3ead 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -225,6 +225,7 @@ core/hle/service/sm/sm_controller.cpp
+ core/hle/service/sockets/bsd.cpp
+ core/hle/service/sockets/sfdnsres.cpp
+ core/hle/service/sockets/sockets.cpp
++core/hle/service/ssl/cert_store.cpp
+ core/hle/service/ssl/ssl.cpp
+ core/hle/service/ssl/ssl_backend_openssl.cpp
+ core/hle/service/usb/usb.cpp

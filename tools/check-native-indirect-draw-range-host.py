@@ -331,7 +331,11 @@ guard_pair = pair[pair.index("    if (parameters.empty()"):pair.index("    maxwe
 guard_shader = shader[shader.index("    if (parameters.size() < 5)"):shader.index("    maxwell3d.RefreshParameters();")]
 guard_clear = clear_cb[clear_cb.index("    if (parameters.size() < 3)"):clear_cb.index("    maxwell3d.RefreshParameters();")]
 assert pair.index("if (parameters.empty()") < pair.index("shadow_scratch[42 + index]")
-assert shader.index("bind_group_id >= Maxwell3D::Regs::MaxShaderStage") < shader.index("regs.pipelines[index & 0xF]")
+guard_shader_index = shader.index("index >= regs.pipelines.size()")
+assert guard_shader_index < shader.index("bind_group_id >= Maxwell3D::Regs::MaxShaderStage")
+assert shader.index("bind_group_id >= Maxwell3D::Regs::MaxShaderStage") < shader.index("return;", guard_shader_index)
+assert shader.index("bind_group_id >= Maxwell3D::Regs::MaxShaderStage") < shader.index("regs.pipelines[index].offset = parameters[2];")
+assert "regs.pipelines[index & 0xF]" not in shader
 assert clear_cb.index("clear_words > base_size / sizeof(u32)") < clear_cb.index("ProcessCBMultiData(")
 for name, check in (
     ("HLE_C713C83D8F63CCF3", "parameters.empty()"),
@@ -386,7 +390,7 @@ int main() {
     assert(CanBindShader(a,graphics));
     a[0]=5; assert(CanBindShader(a,graphics));
     a[0]=6; assert(!CanBindShader(a,graphics));
-    a[0]=16; assert(CanBindShader(a,graphics));
+    a[0]=16; assert(!CanBindShader(a,graphics));
     a[0]=222; assert(!CanBindShader(a,graphics));
     a[0]=0;a[3]=4; assert(CanBindShader(a,graphics));
     a[3]=5; assert(!CanBindShader(a,graphics));

@@ -1,0 +1,300 @@
+diff --git a/encore-active/eden/src/audio_core/renderer/command/command_buffer.cpp b/encore-active/eden/src/audio_core/renderer/command/command_buffer.cpp
+index c5f927b737..395d67b834 100644
+--- a/encore-active/eden/src/audio_core/renderer/command/command_buffer.cpp
++++ b/encore-active/eden/src/audio_core/renderer/command/command_buffer.cpp
+@@ -370,13 +370,24 @@ void CommandBuffer::GenerateDepopPrepareCommand(const s32 node_id, const VoiceSt
+ 
+     cmd.enabled = was_playing;
+ 
++    // The depop buffer holds one entry per mix buffer, and inputs are s16.
++    // A mix buffer offset outside the depop buffer or the s16 range is marked
++    // with -1; the command skips it when it runs instead of writing out of
++    // bounds. This can be reached when the summed buffer counts of the
++    // in-use mixes exceed the depop buffer's entry count.
++    const auto depop_entries{static_cast<s64>(buffer.size())};
++    s32 index{buffer_offset};
+     for (u32 i = 0; i < MaxMixBuffers; i++) {
+-        cmd.inputs[i] = buffer_offset++;
++        const bool in_range{index >= 0 && index < depop_entries &&
++                            index <= (std::numeric_limits<s16>::max)()};
++        cmd.inputs[i] = in_range ? static_cast<s16>(index) : s16{-1};
++        index++;
+     }
+ 
+     cmd.previous_samples = memory_pool->Translate(CpuAddr(voice_state.previous_samples.data()),
+                                                   MaxMixBuffers * sizeof(s32));
+-    cmd.buffer_count = buffer_count;
++    cmd.buffer_count = buffer_count < 0 ? 0 : std::min(static_cast<u32>(buffer_count),
++                                                       static_cast<u32>(MaxMixBuffers));
+     cmd.depop_buffer = memory_pool->Translate(CpuAddr(buffer.data()), buffer.size_bytes());
+ 
+     GenerateEnd<DepopPrepareCommand>(cmd);
+diff --git a/encore-active/eden/src/audio_core/renderer/command/mix/depop_prepare.cpp b/encore-active/eden/src/audio_core/renderer/command/mix/depop_prepare.cpp
+index 2faf4681a9..9a7ac4c800 100644
+--- a/encore-active/eden/src/audio_core/renderer/command/mix/depop_prepare.cpp
++++ b/encore-active/eden/src/audio_core/renderer/command/mix/depop_prepare.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
++
+ #include "audio_core/adsp/apps/audio_renderer/command_list_processor.h"
+ #include "audio_core/renderer/command/mix/depop_prepare.h"
+ #include "audio_core/renderer/voice/voice_state.h"
+@@ -11,7 +13,8 @@ namespace AudioCore::Renderer {
+ void DepopPrepareCommand::Dump(
+     [[maybe_unused]] const AudioRenderer::CommandListProcessor& processor, std::string& string) {
+     string += fmt::format("DepopPrepareCommand\n\tinputs: ");
+-    for (u32 i = 0; i < buffer_count; i++) {
++    const auto count{std::min(buffer_count, static_cast<u32>(MaxMixBuffers))};
++    for (u32 i = 0; i < count; i++) {
+         string += fmt::format("{:02X}, ", inputs[i]);
+     }
+     string += "\n";
+@@ -21,8 +24,12 @@ void DepopPrepareCommand::Process(const AudioRenderer::CommandListProcessor& pro
+     auto samples{reinterpret_cast<s32*>(previous_samples)};
+     auto buffer{reinterpret_cast<s32*>(depop_buffer)};
+ 
+-    for (u32 i = 0; i < buffer_count; i++) {
+-        if (samples[i]) {
++    // inputs has MaxMixBuffers entries; never run past it. A negative input
++    // marks a mix buffer that lies outside the depop buffer (see
++    // CommandBuffer::GenerateDepopPrepareCommand) and is skipped.
++    const auto count{std::min(buffer_count, static_cast<u32>(MaxMixBuffers))};
++    for (u32 i = 0; i < count; i++) {
++        if (samples[i] && inputs[i] >= 0) {
+             buffer[inputs[i]] += samples[i];
+             samples[i] = 0;
+         }
+diff --git a/encore-active/eden/src/audio_core/renderer/command/resample/resample.cpp b/encore-active/eden/src/audio_core/renderer/command/resample/resample.cpp
+index c20b5aa4a8..7a92948a86 100644
+--- a/encore-active/eden/src/audio_core/renderer/command/resample/resample.cpp
++++ b/encore-active/eden/src/audio_core/renderer/command/resample/resample.cpp
+@@ -862,6 +862,14 @@ void Resample(std::span<s32> output, std::span<const s16> input,
+               Common::FixedPoint<49, 15>& fraction, const u32 samples_to_write,
+               const SrcQuality src_quality) {
+ 
++    // The voice's pitch is guest-controlled and unvalidated, so the ratio can
++    // be negative. A negative ratio moves the read index backwards: the u32
++    // cast of a negative floor wraps it to ~4G, and the next sample reads far
++    // out of bounds. Play nothing for such a voice.
++    if (sample_rate_ratio <= 0.0f) {
++        return;
++    }
++
+     switch (src_quality) {
+     case SrcQuality::Low:
+         ResampleLowQuality(output, input, sample_rate_ratio, fraction, samples_to_write);
+diff --git a/encore-active/eden/src/audio_core/renderer/performance/performance_manager.cpp b/encore-active/eden/src/audio_core/renderer/performance/performance_manager.cpp
+index ce736db712..83ed442335 100644
+--- a/encore-active/eden/src/audio_core/renderer/performance/performance_manager.cpp
++++ b/encore-active/eden/src/audio_core/renderer/performance/performance_manager.cpp
+@@ -269,7 +269,7 @@ bool PerformanceManagerImpl<
+     PerformanceDetailVersion1>::GetNextEntry(PerformanceEntryAddresses& addresses,
+                                              const PerformanceEntryType entry_type,
+                                              const s32 node_id) {
+-    if (!is_initialized) {
++    if (!is_initialized || entry_count >= entry_buffer.size()) {
+         return false;
+     }
+ 
+@@ -296,7 +296,7 @@ bool PerformanceManagerImpl<
+                                              const PerformanceDetailType detail_type,
+                                              const PerformanceEntryType entry_type,
+                                              const s32 node_id) {
+-    if (!is_initialized || detail_count > MaxDetailEntries) {
++    if (!is_initialized || detail_count >= max_detail_count) {
+         return false;
+     }
+ 
+@@ -522,7 +522,7 @@ bool PerformanceManagerImpl<
+     PerformanceDetailVersion2>::GetNextEntry(PerformanceEntryAddresses& addresses, u32** unk,
+                                              const PerformanceSysDetailType sys_detail_type,
+                                              const s32 node_id) {
+-    if (!is_initialized || detail_count > MaxDetailEntries) {
++    if (!is_initialized || detail_count >= max_detail_count) {
+         return false;
+     }
+ 
+@@ -552,7 +552,7 @@ bool PerformanceManagerImpl<
+     PerformanceDetailVersion2>::GetNextEntry(PerformanceEntryAddresses& addresses,
+                                              const PerformanceEntryType entry_type,
+                                              const s32 node_id) {
+-    if (!is_initialized) {
++    if (!is_initialized || entry_count >= entry_buffer.size()) {
+         return false;
+     }
+ 
+@@ -579,7 +579,7 @@ bool PerformanceManagerImpl<
+                                              const PerformanceDetailType detail_type,
+                                              const PerformanceEntryType entry_type,
+                                              const s32 node_id) {
+-    if (!is_initialized || detail_count > MaxDetailEntries) {
++    if (!is_initialized || detail_count >= max_detail_count) {
+         return false;
+     }
+ 
+diff --git a/encore-active/eden/src/common/range_map.h b/encore-active/eden/src/common/range_map.h
+index 1ea29897c9..bf1c5c6390 100644
+--- a/encore-active/eden/src/common/range_map.h
++++ b/encore-active/eden/src/common/range_map.h
+@@ -34,6 +34,9 @@ public:
+         if (new_address_end < 0) {
+             new_address_end = 0;
+         }
++        if (new_address_end <= new_address) {
++            return;
++        }
+         InternalMap(new_address, new_address_end, value);
+     }
+ 
+diff --git a/encore-active/eden/src/core/file_sys/ips_layer.cpp b/encore-active/eden/src/core/file_sys/ips_layer.cpp
+index 41e9f6f339..a53eb3dfaf 100644
+--- a/encore-active/eden/src/core/file_sys/ips_layer.cpp
++++ b/encore-active/eden/src/core/file_sys/ips_layer.cpp
+@@ -58,9 +58,14 @@ VirtualFile PatchIPS(const VirtualFile& in, const VirtualFile& ips) {
+             break;
+         }
+ 
+-        u32 real_offset = (type == IPSFileType::IPS32)
+-            ? ((temp[0] << 24) | (temp[1] << 16) | (temp[2] << 8) | temp[3])
+-            : ((temp[0] << 16) | (temp[1] << 8) | temp[2]);
++        // Promote before shifting: temp holds u8, and an int shift of 0x80+ by 24
++        // overflows the sign bit (UB) before the value ever reaches the u32.
++        const auto word = [](u32 a, u32 b, u32 c, u32 d) {
++            return (a << 24) | (b << 16) | (c << 8) | d;
++        };
++        const u32 real_offset = (type == IPSFileType::IPS32)
++            ? word(temp[0], temp[1], temp[2], temp[3])
++            : word(0, temp[0], temp[1], temp[2]);
+         if (real_offset > in_data.size()) {
+             return nullptr;
+         }
+diff --git a/encore-active/eden/src/core/hle/service/bcat/bcat_util.h b/encore-active/eden/src/core/hle/service/bcat/bcat_util.h
+index 699d27e676..fff28f4b08 100644
+--- a/encore-active/eden/src/core/hle/service/bcat/bcat_util.h
++++ b/encore-active/eden/src/core/hle/service/bcat/bcat_util.h
+@@ -6,8 +6,10 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
+ #include <cctype>
++#include <iterator>
+ 
+ #include "core/hle/service/bcat/bcat_result.h"
+ #include "core/hle/service/bcat/bcat_types.h"
+@@ -18,11 +20,15 @@ namespace Service::BCAT {
+ // char, can only contain numbers, letters, underscores and a hyphen if directory and a period if
+ // file.
+ constexpr Result VerifyNameValidInternal(std::array<char, 0x20> name, char match_char) {
+-    const auto null_chars = std::count(name.begin(), name.end(), 0);
+-    const auto bad_chars = std::count_if(name.begin(), name.end(), [match_char](char c) {
+-        return !std::isalnum(static_cast<u8>(c)) && c != '_' && c != match_char && c != '\0';
++    // Only the bytes before the first NUL are part of the name; games may leave stale bytes
++    // after the terminator.
++    const auto first_null = std::find(name.begin(), name.end(), '\0');
++    const bool has_terminator = first_null != name.end();
++    const auto length = static_cast<size_t>(std::distance(name.begin(), first_null));
++    const auto bad_chars = std::count_if(name.begin(), first_null, [match_char](char c) {
++        return !std::isalnum(static_cast<u8>(c)) && c != '_' && c != match_char;
+     });
+-    if (null_chars == 0x20 || null_chars == 0 || bad_chars != 0 || name[0x1F] != '\0') {
++    if (!has_terminator || length == 0 || bad_chars != 0) {
+         LOG_ERROR(Service_BCAT, "Name passed was invalid!");
+         return ResultInvalidArgument;
+     }
+diff --git a/encore-active/eden/src/core/hle/service/nfc/common/amiibo_crypto.cpp b/encore-active/eden/src/core/hle/service/nfc/common/amiibo_crypto.cpp
+index bca1ce0cb5..bd294914af 100644
+--- a/encore-active/eden/src/core/hle/service/nfc/common/amiibo_crypto.cpp
++++ b/encore-active/eden/src/core/hle/service/nfc/common/amiibo_crypto.cpp
+@@ -299,6 +299,15 @@ bool LoadKeys(InternalKey& locked_secret, InternalKey& unfixed_info) {
+         return false;
+     }
+ 
++    // GenerateInternalKey appends sizeof(magic_bytes) - magic_length bytes of the seed, then
++    // magic_length of the magic bytes: a larger magic_length underflows that size_t
++    // subtraction, and the giant copy overruns both the seed and the output vector.
++    if (unfixed_info.magic_length > sizeof(unfixed_info.magic_bytes) ||
++        locked_secret.magic_length > sizeof(locked_secret.magic_bytes)) {
++        LOG_ERROR(Service_NFP, "Malformed key file: magic_length is out of range");
++        return false;
++    }
++
+     return true;
+ }
+ 
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/internal_stage_buffer_entry_read.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/internal_stage_buffer_entry_read.cpp
+index 7d61bd5d20..876b5ffe14 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/internal_stage_buffer_entry_read.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/internal_stage_buffer_entry_read.cpp
+@@ -100,11 +100,19 @@ void TranslatorVisitor::ISBERD(u64 insn) {
+             index = ir.IAdd(index, skewBytes(ir, SZ::U32));
+         }
+ 
++        // The patch and primitive modes name a patch or an attribute by the immediate index; an
++        // index from a register (or skewed by the lane) has no such name, and nothing says what the
++        // read means then: it is refused, as ALD refuses an indirect patch read.
++        const Mode mode{isberd.mode.Value()};
++        if ((mode == Mode::Patch || mode == Mode::Prim) && !index.IsImmediate()) {
++            throw NotImplementedException("ISBERD {} read with a register or skewed index",
++                                          mode == Mode::Patch ? "patch" : "primitive");
++        }
+         IR::F32 float_index{};
+         switch (isberd.mode.Value()) {
+-        case Mode::Patch: float_index = ir.GetPatch(index.Patch());
++        case Mode::Patch: float_index = ir.GetPatch(IR::Patch{index.U32()});
+             break;
+-        case Mode::Prim:  float_index = ir.GetAttribute(index.Attribute());
++        case Mode::Prim:  float_index = ir.GetAttribute(IR::Attribute{index.U32()});
+             break;
+         case Mode::Attr:  float_index = ir.GetAttributeIndexed(index);
+             break;
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+index edc462a4c4..1689d23fd2 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+@@ -998,6 +998,19 @@ TextureCacheRuntime::TextureCacheRuntime(const Device& device_, Scheduler& sched
+                 view_formats[index_a].push_back(view_info.format);
+             }
+         }
++        // A transcoded or recompressed image is made without sRGB (MakeImageCreateInfo asks
++        // SurfaceFormat for no sRGB, which only the transcode paths read), its views with it.
++        // Where the view class has no linear twin of the sRGB format (ASTC 8x6 recompressed to
++        // BC3, the default without native ASTC; ETC2 or BC1-3 decoded to RGBA8), the list held
++        // the sRGB host format alone: no VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, and the image's own
++        // sRGB view broke VUID-VkImageViewCreateInfo-image-12397 (formerly 01762). The image's
++        // format goes in too. Native formats keep sRGB in the image format and add nothing.
++        const VkFormat image_vk_format =
++            MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, image_format).format;
++        if (std::ranges::find(view_formats[index_a], image_vk_format) ==
++            view_formats[index_a].end()) {
++            view_formats[index_a].push_back(image_vk_format);
++        }
+     }
+ 
+     if (Settings::values.gpu_unswizzle_enabled.GetValue()) {
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index e5da28fb1c..7fdde45e09 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -5,6 +5,9 @@ audio_core/opus/decoder.cpp
+ audio_core/opus/hardware_opus.cpp
+ audio_core/renderer/behavior/info_updater.cpp
+ audio_core/renderer/command/command_buffer.cpp
++audio_core/renderer/command/mix/depop_prepare.cpp
++audio_core/renderer/command/resample/resample.cpp
++audio_core/renderer/performance/performance_manager.cpp
+ audio_core/renderer/voice/voice_info.cpp
+ audio_core/sink/sink_details.cpp
+ audio_core/sink/sink_stream.cpp
+@@ -128,6 +131,7 @@ core/hle/service/ldn/system_local_communication_service.cpp
+ core/hle/service/ldr/ldr.cpp
+ core/hle/service/lm/lm.cpp
+ core/hle/service/mii/mii.cpp
++core/hle/service/nfc/common/amiibo_crypto.cpp
+ core/hle/service/nfp/nfp.cpp
+ core/hle/service/ngc/ngc.cpp
+ core/hle/service/nifm/nifm.cpp

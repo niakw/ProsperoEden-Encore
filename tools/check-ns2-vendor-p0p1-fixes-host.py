@@ -19,6 +19,15 @@ small host fixtures (O0/O2, UBSan where requested):
 - Eglantine #1272 and Lichii #3638: legacy AMD pipeline worker cap and
   Qualcomm 512.676.53 push-descriptor disable markers.
 - Lichii #2525: signed IADD overflow includes the negative boundary.
+- Lichii NCA verify: stalled reads wait boundedly and stay cancellable.
+- Lichii kernel core threads: main and idle threads close on shutdown.
+- Lichii dynarmic: negative FPToFixed values round before range checks.
+- Lichii IPSwitch: empty records are skipped before memcpy.
+- Eglantine logging: FormatLogMessage survives bad_alloc under noexcept.
+- Lichii audio/NFC/BCAT: bound depop, performance and resample inputs, key magic
+  length and name validation before the first NUL.
+- Lichii shader/file_sys/texture: refuse ISBERD register indices, promote IPS32
+  shifts in u32, skip empty RangeMap ranges and list transcoded image formats.
 
 This is a host-only source witness. It does not build PS5 code, run Vulkan or
 claim a console result.
@@ -1643,4 +1652,357 @@ int main() {
 '''
 compile_and_run("iadd-overflow-boundary", iadd_fixture)
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1")
+# --- Lichii NCA verify: bounded wait on stalled reads ------------------------
+nca_source = (SRC / "core/loader/nca.cpp").read_text()
+nca_header = (SRC / "core/loader/nca.h").read_text()
+assert "#include <thread>" in nca_source
+assert "struct VerifyReadPolicy {" in nca_header
+assert "ResultStatus ReadForVerification(" in nca_header
+assert "extern const VerifyReadPolicy DefaultVerifyReadPolicy;" in nca_header
+assert "const VerifyReadPolicy DefaultVerifyReadPolicy{" in nca_source
+assert "if (std::chrono::steady_clock::now() - last_data >= policy.stall_limit)" in nca_source
+assert "std::this_thread::sleep_for(policy.poll_interval);" in nca_source
+assert "if (progress && !progress(processed_size, total_size))" in nca_source
+assert "progress_callback, DefaultVerifyReadPolicy);" in nca_source
+assert "EVP_MD_CTX* ctx = EVP_MD_CTX_new();\n    if (!ctx)\n        return ResultStatus::ErrorIntegrityVerificationFailed;" in nca_source
+nca_start = nca_source.index("const VerifyReadPolicy DefaultVerifyReadPolicy{")
+nca_stop = nca_source.index("AppLoader_NCA::AppLoader_NCA(", nca_start)
+nca_body = nca_source[nca_start:nca_stop].rstrip()
+nca_fixture = r"""
+#include <algorithm>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <thread>
+#include <vector>
+using u8 = std::uint8_t;
+enum class ResultStatus { Success, ErrorIntegrityVerificationFailed };
+#define LOG_ERROR(...) ((void)0)
+namespace FileSys {
+class FakeFile {
+public:
+    FakeFile(std::vector<u8> contents, std::size_t stall_at_, std::size_t zero_reads_)
+        : data{std::move(contents)}, stall_at{stall_at_}, zero_reads{zero_reads_} {}
+    std::size_t GetSize() const { return data.size(); }
+    const std::string& GetName() const { return name; }
+    std::size_t Read(u8* out, std::size_t length, std::size_t offset) const {
+        ++read_calls;
+        if (offset >= stall_at && zero_reads != 0) {
+            if (zero_reads != ~std::size_t{0}) {
+                --zero_reads;
+            }
+            return 0;
+        }
+        const std::size_t limit = offset < stall_at ? stall_at - offset : data.size() - offset;
+        const std::size_t count = std::min({length, data.size() - offset, limit});
+        std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(offset), count, out);
+        return count;
+    }
+    mutable std::size_t read_calls{};
+private:
+    std::vector<u8> data;
+    std::string name{"stub.nca"};
+    std::size_t stall_at;
+    mutable std::size_t zero_reads;
+};
+using VirtualFile = std::shared_ptr<FakeFile>;
+} // namespace FileSys
+namespace Loader {
+struct VerifyReadPolicy {
+    std::chrono::milliseconds stall_limit;
+    std::chrono::milliseconds poll_interval;
+};
+__NCA_BODY__
+} // namespace Loader
+int main() {
+    std::vector<u8> data(300);
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i * 13 + 7);
+    std::vector<u8> buffer(64);
+    // Three empty reads, then data resumes.
+    {
+        auto file = std::make_shared<FileSys::FakeFile>(data, 200, 3);
+        std::vector<u8> got;
+        std::size_t progress = 0;
+        const auto result = Loader::ReadForVerification(
+            file, buffer,
+            [&got](std::span<const u8> chunk) { got.insert(got.end(), chunk.begin(), chunk.end()); return true; },
+            [&progress](std::size_t, std::size_t) { ++progress; return true; },
+            {.stall_limit = std::chrono::milliseconds{200}, .poll_interval = std::chrono::milliseconds{1}});
+        assert(result == ResultStatus::Success);
+        assert(got == data);
+        assert(progress >= 1);
+        assert(file->read_calls >= 8);
+    }
+    // A permanent stall fails within the bounded limit.
+    {
+        auto file = std::make_shared<FileSys::FakeFile>(data, 200, ~std::size_t{0});
+        std::vector<u8> got;
+        const auto begin = std::chrono::steady_clock::now();
+        const auto result = Loader::ReadForVerification(
+            file, buffer,
+            [&got](std::span<const u8> chunk) { got.insert(got.end(), chunk.begin(), chunk.end()); return true; },
+            [](std::size_t, std::size_t) { return true; },
+            {.stall_limit = std::chrono::milliseconds{30}, .poll_interval = std::chrono::milliseconds{2}});
+        const auto elapsed = std::chrono::steady_clock::now() - begin;
+        assert(result == ResultStatus::ErrorIntegrityVerificationFailed);
+        assert(got.size() == 200);
+        assert(elapsed >= std::chrono::milliseconds{25});
+        assert(elapsed < std::chrono::seconds{5});
+    }
+    // Cancel still works while waiting on an empty read.
+    {
+        auto file = std::make_shared<FileSys::FakeFile>(data, 200, ~std::size_t{0});
+        std::vector<u8> got;
+        const auto begin = std::chrono::steady_clock::now();
+        const auto result = Loader::ReadForVerification(
+            file, buffer,
+            [&got](std::span<const u8> chunk) { got.insert(got.end(), chunk.begin(), chunk.end()); return true; },
+            [](std::size_t done, std::size_t) { return done < 200; },
+            {.stall_limit = std::chrono::seconds{5}, .poll_interval = std::chrono::milliseconds{50}});
+        assert(result == ResultStatus::ErrorIntegrityVerificationFailed);
+        assert(got.size() == 200);
+        assert(std::chrono::steady_clock::now() - begin < std::chrono::seconds{1});
+        assert(file->read_calls >= 4);
+    }
+    // An empty progress function is allowed.
+    {
+        auto file = std::make_shared<FileSys::FakeFile>(data, 300, 0);
+        std::vector<u8> got;
+        const auto result = Loader::ReadForVerification(
+            file, buffer,
+            [&got](std::span<const u8> chunk) { got.insert(got.end(), chunk.begin(), chunk.end()); return true; },
+            {}, {.stall_limit = std::chrono::milliseconds{50}, .poll_interval = std::chrono::milliseconds{1}});
+        assert(result == ResultStatus::Success);
+        assert(got == data);
+    }
+    std::puts("NS2_NCA_VERIFY_STALL_HOST_PASS");
+    return 0;
+}
+""".replace("__NCA_BODY__", nca_body)
+compile_and_run("nca-verify-stall", nca_fixture)
+
+# --- Lichii kernel: close core main and idle threads at shutdown -------------
+kernel_source = (SRC / "core/hle/kernel/kernel.cpp").read_text()
+assert "for (auto* threads : {&shutdown_threads, &main_threads, &idle_threads})" in kernel_source
+assert "for (auto& scheduler : schedulers) {\n            scheduler.reset();" in kernel_source
+assert "std::array<KThread*, Core::Hardware::NUM_CPU_CORES> main_threads{};" in kernel_source
+assert "std::array<KThread*, Core::Hardware::NUM_CPU_CORES> idle_threads{};" in kernel_source
+assert "main_threads[i] = main_thread;" in kernel_source
+assert "idle_threads[i] = idle_thread;" in kernel_source
+assert "schedulers[core_id].reset();" not in kernel_source
+assert "AbortInitialization" not in kernel_source
+
+# --- Lichii dynarmic: negative FPToFixed rounding ----------------------------
+fp_source = (SRC / "dynarmic/src/dynarmic/common/fp/op/FPToFixed.cpp").read_text()
+assert "if (sign && unsigned_ && exponent >= 0) {" in fp_source
+assert "if (sign && unsigned_) {\n        FPProcessException(int_result == 0 ? FPExc::Inexact : FPExc::InvalidOp, fpcr, fpsr);" in fp_source
+assert "round_up && !sign ? Safe::LogicalShiftRight<u64>(1, exponent) : 0" in fp_source
+assert "round_up ? Safe::LogicalShiftRight<u64>(1, exponent) : 0" not in fp_source
+
+# --- Lichii IPSwitch: skip empty records before memcpy -----------------------
+ips_source = (SRC / "core/file_sys/ips_layer.cpp").read_text()
+empty_guard = "if (record.second.data.empty()) {\n                    continue;\n                }"
+assert empty_guard in ips_source
+assert ips_source.index(empty_guard) < ips_source.index("std::memcpy(in_data.data() + record.first")
+
+# --- Eglantine logging: noexcept formatter survives bad_alloc ----------------
+logging_source = (SRC / "common/logging.cpp").read_text()
+assert "#include <new>" in logging_source
+log_start = logging_source.index("std::string FormatLogMessage(const Entry& entry) noexcept {")
+log_stop = logging_source.index("\n}\n", log_start) + 3
+log_fn = logging_source[log_start:log_stop]
+assert "catch (const std::bad_alloc&)" in log_fn
+assert "fmt::format(" in log_fn
+log_fn = log_fn.replace("fmt::format(", "ProbeFormat(", 1)
+log_fixture = r"""
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <new>
+#include <string>
+struct Entry {
+    const char* filename;
+    std::chrono::microseconds timestamp{};
+    int log_class = 0;
+    int log_level = 0;
+    int line_num = 3;
+    const char* function = "unit";
+    const char* message = "message";
+};
+const char* GetLogClassName(int) { return "Core"; }
+const char* GetLevelName(int) { return "Warning"; }
+static bool force_oom = false;
+template <class... Args>
+std::string ProbeFormat(const char*, Args&&...) {
+    if (force_oom) throw std::bad_alloc{};
+    return "formatted";
+}
+__LOG_FN__
+int main() {
+    Entry e{"log.cpp"};
+    assert(FormatLogMessage(e) == "formatted");
+    force_oom = true;
+    assert(FormatLogMessage(e).empty());
+    force_oom = false;
+    e.filename = nullptr;
+    assert(FormatLogMessage(e).empty());
+    std::puts("NS2_LOGGING_FORMAT_OOM_HOST_PASS");
+    return 0;
+}
+""".replace("__LOG_FN__", log_fn)
+compile_and_run("logging-format-oom", log_fixture)
+
+# --- Override manifest includes the newly differing translation units --------
+overrides = (ROOT / "vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text().splitlines()
+for path in ("core/hle/kernel/kernel.cpp",
+             "dynarmic/src/dynarmic/common/fp/op/FPToFixed.cpp"):
+    assert path in overrides, path
+assert overrides == sorted(set(overrides))
+
+# --- Lichii BCAT: validate the name only before its first NUL ----------------
+bcat_source = (SRC / "core/hle/service/bcat/bcat_util.h").read_text()
+assert "#include <algorithm>" in bcat_source and "#include <iterator>" in bcat_source
+assert "const auto first_null = std::find(name.begin(), name.end(), '\\0');" in bcat_source
+assert "std::count_if(name.begin(), first_null" in bcat_source
+assert "if (!has_terminator || length == 0 || bad_chars != 0)" in bcat_source
+bcat_start = bcat_source.index("constexpr Result VerifyNameValidInternal(")
+bcat_stop = bcat_source.index("\n}\n", bcat_start) + 3
+bcat_fn = bcat_source[bcat_start:bcat_stop]
+bcat_fixture = r"""
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cctype>
+#include <cstdint>
+#include <cstdio>
+#include <iterator>
+using u8 = std::uint8_t;
+enum Result { ResultSuccess, ResultInvalidArgument };
+#define LOG_ERROR(...) ((void)0)
+__BCAT_FN__
+int main() {
+    std::array<char, 0x20> name{};
+    const char valid[] = "abc_def";
+    std::copy(std::begin(valid), std::end(valid), name.begin());
+    for (std::size_t i = std::size(valid); i < name.size(); ++i) name[i] = '@';
+    assert(VerifyNameValidInternal(name, '.') == ResultSuccess);
+    name[3] = '@';
+    assert(VerifyNameValidInternal(name, '.') == ResultInvalidArgument);
+    name.fill('A');
+    assert(VerifyNameValidInternal(name, '-') == ResultInvalidArgument);
+    name.fill('\0');
+    assert(VerifyNameValidInternal(name, '-') == ResultInvalidArgument);
+    name.fill('\0');
+    const char dir[] = "dir-name";
+    std::copy(std::begin(dir), std::end(dir), name.begin());
+    assert(VerifyNameValidInternal(name, '-') == ResultSuccess);
+    assert(VerifyNameValidInternal(name, '.') == ResultInvalidArgument);
+    std::puts("NS2_BCAT_NAME_NUL_HOST_PASS");
+    return 0;
+}
+""".replace("__BCAT_FN__", bcat_fn)
+compile_and_run("bcat-name-nul", bcat_fixture)
+
+# --- Lichii RangeMap: empty and inverted ranges are ignored -------------------
+range_map_source = (SRC / "common/range_map.h").read_text()
+assert "if (new_address_end <= new_address) {\n            return;\n        }" in range_map_source
+range_body = range_map_source.replace("#pragma once\n", "").replace(
+    '#include "common/common_types.h"\n', "")
+range_fixture = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <map>
+#include <type_traits>
+using u8 = std::uint8_t;
+using u64 = std::uint64_t;
+using s64 = std::int64_t;
+using size_t = std::size_t;
+__RANGE_HEADER__
+int main() {
+    Common::RangeMap<u64, int> map(0);
+    map.Map(0, 100, 1);
+    map.Map(50, 50, 2);
+    assert(map.GetValueAt(0) == 1);
+    assert(map.GetValueAt(50) == 1);
+    assert(map.GetValueAt(99) == 1);
+    assert(map.GetValueAt(100) == 0);
+    assert(map.GetContinuousSizeFrom(50) == 50);
+    map.Map(70, 60, 2);
+    assert(map.GetValueAt(65) == 1);
+    assert(map.GetContinuousSizeFrom(50) == 50);
+    map.Unmap(60, 60);
+    assert(map.GetValueAt(60) == 1);
+    assert(map.GetContinuousSizeFrom(50) == 50);
+    map.Unmap(60, 80);
+    assert(map.GetValueAt(59) == 1);
+    assert(map.GetValueAt(60) == 0);
+    assert(map.GetValueAt(79) == 0);
+    assert(map.GetValueAt(80) == 1);
+    assert(map.GetContinuousSizeFrom(0) == 60);
+    std::puts("NS2_RANGE_MAP_EMPTY_HOST_PASS");
+    return 0;
+}
+""".replace("__RANGE_HEADER__", range_body)
+compile_and_run("range-map-empty", range_fixture)
+
+# --- Lichii audio: DepopPrepare and performance bounds -----------------------
+depop_gen = (SRC / "audio_core/renderer/command/command_buffer.cpp").read_text()
+depop_cmd = (SRC / "audio_core/renderer/command/mix/depop_prepare.cpp").read_text()
+perf_source = (SRC / "audio_core/renderer/performance/performance_manager.cpp").read_text()
+assert "const auto depop_entries{static_cast<s64>(buffer.size())};" in depop_gen
+assert "index <= (std::numeric_limits<s16>::max)()" in depop_gen
+assert "cmd.inputs[i] = in_range ? static_cast<s16>(index) : s16{-1};" in depop_gen
+assert "cmd.buffer_count = buffer_count < 0 ? 0 : std::min(static_cast<u32>(buffer_count)," in depop_gen
+assert depop_cmd.count("const auto count{std::min(buffer_count, static_cast<u32>(MaxMixBuffers))};") >= 2
+assert "if (samples[i] && inputs[i] >= 0) {" in depop_cmd
+assert perf_source.count("if (!is_initialized || detail_count >= max_detail_count) {") >= 3
+assert perf_source.count("if (!is_initialized || entry_count >= entry_buffer.size()) {") >= 2
+assert "detail_count > MaxDetailEntries" not in perf_source
+
+# --- Lichii audio/NFC: negative resample ratio and key magic length ----------
+resample_source = (SRC / "audio_core/renderer/command/resample/resample.cpp").read_text()
+assert "if (sample_rate_ratio <= 0.0f) {\n        return;\n    }" in resample_source
+assert resample_source.index("if (sample_rate_ratio <= 0.0f)") < resample_source.index("switch (src_quality)")
+nfc_source = (SRC / "core/hle/service/nfc/common/amiibo_crypto.cpp").read_text()
+assert "if (unfixed_info.magic_length > sizeof(unfixed_info.magic_bytes) ||" in nfc_source
+assert "locked_secret.magic_length > sizeof(locked_secret.magic_bytes)) {" in nfc_source
+assert 'LOG_ERROR(Service_NFP, "Malformed key file: magic_length is out of range");' in nfc_source
+
+# --- Lichii shader: ISBERD patch/primitive reads require immediate index -----
+isberd_source = (SRC / "shader_recompiler/frontend/maxwell/translate/impl/internal_stage_buffer_entry_read.cpp").read_text()
+assert "if ((mode == Mode::Patch || mode == Mode::Prim) && !index.IsImmediate()) {" in isberd_source
+assert 'throw NotImplementedException("ISBERD {} read with a register or skewed index",' in isberd_source
+assert "case Mode::Patch: float_index = ir.GetPatch(IR::Patch{index.U32()});" in isberd_source
+assert "case Mode::Prim:  float_index = ir.GetAttribute(IR::Attribute{index.U32()});" in isberd_source
+assert "index.Patch()" not in isberd_source and "index.Attribute()" not in isberd_source
+
+# --- Lichii IPSwitch: IPS32 offset assembled in u32 --------------------------
+ips_source = (SRC / "core/file_sys/ips_layer.cpp").read_text()
+assert "const auto word = [](u32 a, u32 b, u32 c, u32 d) {\n            return (a << 24) | (b << 16) | (c << 8) | d;" in ips_source
+assert "? word(temp[0], temp[1], temp[2], temp[3])\n            : word(0, temp[0], temp[1], temp[2]);" in ips_source
+assert "(temp[0] << 24)" not in ips_source and "(temp[0] << 16)" not in ips_source
+
+# --- Lichii Vulkan: include the transcoded image's own format in its views ---
+tex_source = (SRC / "video_core/renderer_vulkan/vk_texture_cache.cpp").read_text()
+assert "const VkFormat image_vk_format =\n            MaxwellToVK::SurfaceFormat(device, FormatType::Optimal, false, image_format).format;" in tex_source
+assert "std::ranges::find(view_formats[index_a], image_vk_format) ==" in tex_source
+assert "view_formats[index_a].push_back(image_vk_format);" in tex_source
+
+# --- Override manifest includes the newly differing translation units --------
+overrides = (ROOT / "vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text().splitlines()
+for path in ("audio_core/renderer/command/mix/depop_prepare.cpp",
+             "audio_core/renderer/performance/performance_manager.cpp",
+             "audio_core/renderer/command/resample/resample.cpp",
+             "core/hle/service/nfc/common/amiibo_crypto.cpp"):
+    assert path in overrides, path
+assert overrides == sorted(set(overrides))
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1")

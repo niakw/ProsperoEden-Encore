@@ -1,0 +1,331 @@
+diff --git a/encore-active/eden/src/common/logging.cpp b/encore-active/eden/src/common/logging.cpp
+index d4da4758d7..a388784827 100644
+--- a/encore-active/eden/src/common/logging.cpp
++++ b/encore-active/eden/src/common/logging.cpp
+@@ -10,6 +10,7 @@
+ #include <chrono>
+ #include <climits>
+ #include <cstdlib>
++#include <new>
+ #include <regex>
+ #include <thread>
+ 
+@@ -88,11 +89,16 @@ const char* GetLevelName(Level log_level) {
+ // Some IDEs prefer <file>:<line> instead, so let's just do that :)
+ std::string FormatLogMessage(const Entry& entry) noexcept {
+     if (!entry.filename) return "";
+-    auto const time_seconds = uint32_t(entry.timestamp.count() / 1000000);
+-    auto const time_fractional = uint32_t(entry.timestamp.count() % 1000000);
+-    auto const class_name = GetLogClassName(entry.log_class);
+-    auto const level_name = GetLevelName(entry.log_level);
+-    return fmt::format("[{:4d}.{:06d}] {} <{}> {}:{}:{}: {}\n", time_seconds, time_fractional, class_name, level_name, entry.filename, entry.line_num, entry.function, entry.message);
++    try {
++        auto const time_seconds = uint32_t(entry.timestamp.count() / 1000000);
++        auto const time_fractional = uint32_t(entry.timestamp.count() % 1000000);
++        auto const class_name = GetLogClassName(entry.log_class);
++        auto const level_name = GetLevelName(entry.log_level);
++        return fmt::format("[{:4d}.{:06d}] {} <{}> {}:{}:{}: {}\n", time_seconds, time_fractional, class_name, level_name, entry.filename, entry.line_num, entry.function, entry.message);
++    } catch (const std::bad_alloc&) {
++        // This function is noexcept; an allocation failure must not end the emulator.
++        return {};
++    }
+ }
+ 
+ template <typename It>
+diff --git a/encore-active/eden/src/core/file_sys/ips_layer.cpp b/encore-active/eden/src/core/file_sys/ips_layer.cpp
+index 076f1b9379..41e9f6f339 100644
+--- a/encore-active/eden/src/core/file_sys/ips_layer.cpp
++++ b/encore-active/eden/src/core/file_sys/ips_layer.cpp
+@@ -322,6 +322,11 @@ VirtualFile IPSwitchCompiler::Apply(const VirtualFile& in) const {
+     for (const auto& patch : patches) {
+         if (patch.enabled) {
+             for (const auto& record : patch.records) {
++                // An empty record (a value of one digit, or '') writes nothing; its data() is
++                // null, which memcpy must not be given even for no bytes.
++                if (record.second.data.empty()) {
++                    continue;
++                }
+                 if (record.first < in_data.size()) {
+                     auto replace_size = record.second.data.size();
+                     if (record.first + replace_size > in_data.size())
+diff --git a/encore-active/eden/src/core/hle/kernel/kernel.cpp b/encore-active/eden/src/core/hle/kernel/kernel.cpp
+index 4f1d849209..a3495165b5 100644
+--- a/encore-active/eden/src/core/hle/kernel/kernel.cpp
++++ b/encore-active/eden/src/core/hle/kernel/kernel.cpp
+@@ -162,13 +162,20 @@ struct KernelCore::Impl {
+         CleanupObject(hidbus_shared_mem);
+         CleanupObject(system_resource_limit);
+ 
+-        for (u32 core_id = 0; core_id < Core::Hardware::NUM_CPU_CORES; core_id++) {
+-            if (shutdown_threads[core_id]) {
+-                shutdown_threads[core_id]->Close(kernel);
+-                shutdown_threads[core_id] = nullptr;
++        // The scheduler only points at its main and idle threads. Left open, they were freed with
++        // the slab heaps without being finalized, and each one's fiber (a 2 MiB stack) leaked: 8
++        // per kernel started. Every core's threads are closed before any scheduler goes: closing
++        // one takes the scheduler lock, whose release can update the schedulers of all cores.
++        for (auto* threads : {&shutdown_threads, &main_threads, &idle_threads}) {
++            for (auto*& thread : *threads) {
++                if (thread) {
++                    thread->Close(kernel);
++                    thread = nullptr;
++                }
+             }
+-
+-            schedulers[core_id].reset();
++        }
++        for (auto& scheduler : schedulers) {
++            scheduler.reset();
+         }
+ 
+         // Next host thead ID to use, 0-3 IDs represent core threads, >3 represent others
+@@ -221,11 +228,13 @@ struct KernelCore::Impl {
+             main_thread->SetCurrentCore(core);
+             ASSERT(Kernel::KThread::InitializeMainThread(system, main_thread, core).IsSuccess());
+             KThread::Register(system.Kernel(), main_thread);
++            main_threads[i] = main_thread;
+ 
+             auto* idle_thread{Kernel::KThread::Create(system.Kernel())};
+             idle_thread->SetCurrentCore(core);
+             ASSERT(Kernel::KThread::InitializeIdleThread(system, idle_thread, core).IsSuccess());
+             KThread::Register(system.Kernel(), idle_thread);
++            idle_threads[i] = idle_thread;
+ 
+             schedulers[i]->Initialize(system.Kernel(), main_thread, idle_thread, core);
+         }
+@@ -833,6 +842,8 @@ struct KernelCore::Impl {
+     std::optional<KMemoryLayout> memory_layout;
+ 
+     std::array<KThread*, Core::Hardware::NUM_CPU_CORES> shutdown_threads{};
++    std::array<KThread*, Core::Hardware::NUM_CPU_CORES> main_threads{};
++    std::array<KThread*, Core::Hardware::NUM_CPU_CORES> idle_threads{};
+     std::array<std::optional<Kernel::KScheduler>, Core::Hardware::NUM_CPU_CORES> schedulers{};
+ 
+     bool is_multicore{};
+diff --git a/encore-active/eden/src/core/loader/nca.cpp b/encore-active/eden/src/core/loader/nca.cpp
+index 40d1e88107..255b15bc29 100644
+--- a/encore-active/eden/src/core/loader/nca.cpp
++++ b/encore-active/eden/src/core/loader/nca.cpp
+@@ -4,6 +4,7 @@
+ // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <thread>
+ #include <utility>
+ #include <openssl/err.h>
+ #include <openssl/evp.h>
+@@ -36,6 +37,55 @@ static u32 CalculatePointerBufferSize(size_t heap_size) {
+     }
+ }
+ 
++// A read that returns nothing before the end is not always the end. The solid NCZ reader
++// (crypto/ncz_decompressor.cpp) returns nothing while it waits to decode again after a full disk
++// or a decoder memory budget held by other open readers, and resumes on a later read: its wait
++// doubles from SolidRetryDelayMin (250 ms) up to SolidRetryDelayMax (32 s). 75 s without a byte
++// gives such a reader two of its longest waits, and the decode after each, before the check
++// fails. A damaged reader or an I/O error returns nothing for good: before, the check asked again
++// forever, its progress standing still until the user cancelled.
++const VerifyReadPolicy DefaultVerifyReadPolicy{
++    .stall_limit = std::chrono::seconds{75},
++    .poll_interval = std::chrono::milliseconds{100},
++};
++
++ResultStatus ReadForVerification(const FileSys::VirtualFile& file, std::span<u8> buffer,
++                                 const std::function<bool(std::span<const u8>)>& consume,
++                                 const std::function<bool(size_t, size_t)>& progress,
++                                 const VerifyReadPolicy& policy) {
++    const size_t total_size = file->GetSize();
++    size_t processed_size = 0;
++    auto last_data = std::chrono::steady_clock::now();
++    while (processed_size < total_size) {
++        const size_t intended_read_size = (std::min)(buffer.size(), total_size - processed_size);
++        const size_t read_size = file->Read(buffer.data(), intended_read_size, processed_size);
++        if (read_size == 0) {
++            if (std::chrono::steady_clock::now() - last_data >= policy.stall_limit) {
++                LOG_ERROR(Loader, "{} returned no data at {} of {} bytes for {} s",
++                          file->GetName(), processed_size, total_size,
++                          std::chrono::duration_cast<std::chrono::seconds>(policy.stall_limit)
++                              .count());
++                return ResultStatus::ErrorIntegrityVerificationFailed;
++            }
++            // Cancel still works while waiting.
++            if (progress && !progress(processed_size, total_size)) {
++                return ResultStatus::ErrorIntegrityVerificationFailed;
++            }
++            std::this_thread::sleep_for(policy.poll_interval);
++            continue;
++        }
++        last_data = std::chrono::steady_clock::now();
++        if (!consume(buffer.first(read_size))) {
++            return ResultStatus::ErrorIntegrityVerificationFailed;
++        }
++        processed_size += read_size;
++        if (progress && !progress(processed_size, total_size)) {
++            return ResultStatus::ErrorIntegrityVerificationFailed;
++        }
++    }
++    return ResultStatus::Success;
++}
++
+ AppLoader_NCA::AppLoader_NCA(FileSys::VirtualFile file_, u64 update_only_program_id_)
+     : AppLoader(std::move(file_)),
+       nca(std::make_unique<FileSys::NCA>(file, nullptr, update_only_program_id_ != 0)),
+@@ -172,9 +222,10 @@ ResultStatus AppLoader_NCA::VerifyIntegrity(std::function<bool(size_t, size_t)>
+     std::vector<u8> buffer(4_MiB);
+ 
+     // Initialize sha256 verification context.
++    // Not ErrorNotInitialized: callers take every status but the failed one as verified.
+     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+     if (!ctx)
+-        return ResultStatus::ErrorNotInitialized;
++        return ResultStatus::ErrorIntegrityVerificationFailed;
+ 
+     // Ensure we maintain a clean state on exit.
+     SCOPE_EXIT {
+@@ -184,28 +235,15 @@ ResultStatus AppLoader_NCA::VerifyIntegrity(std::function<bool(size_t, size_t)>
+     if (!EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr))
+         return ResultStatus::ErrorIntegrityVerificationFailed;
+ 
+-    // Declare counters.
+-    const size_t total_size = file->GetSize();
+-    size_t processed_size = 0;
+-
+-    // Begin iterating the file.
+-    while (processed_size < total_size) {
+-        // Refill the buffer.
+-        const size_t intended_read_size = (std::min)(buffer.size(), total_size - processed_size);
+-        const size_t read_size = file->Read(buffer.data(), intended_read_size, processed_size);
+-
+-        // Update the hash function with the buffer contents.
+-        if (!EVP_DigestUpdate(ctx, buffer.data(), read_size)) {
+-            return ResultStatus::ErrorIntegrityVerificationFailed;
+-        }
+-
+-        // Update counters.
+-        processed_size += read_size;
+-
+-        // Call the progress function.
+-        if (!progress_callback(processed_size, total_size)) {
+-            return ResultStatus::ErrorIntegrityVerificationFailed;
+-        }
++    // Hash the file as it is read.
++    const auto result = ReadForVerification(
++        file, buffer,
++        [ctx](std::span<const u8> data) {
++            return EVP_DigestUpdate(ctx, data.data(), data.size()) == 1;
++        },
++        progress_callback, DefaultVerifyReadPolicy);
++    if (result != ResultStatus::Success) {
++        return result;
+     }
+ 
+     // Finalize context and compute the output hash.
+diff --git a/encore-active/eden/src/core/loader/nca.h b/encore-active/eden/src/core/loader/nca.h
+index 214481cebe..eadddc2eae 100644
+--- a/encore-active/eden/src/core/loader/nca.h
++++ b/encore-active/eden/src/core/loader/nca.h
+@@ -6,6 +6,10 @@
+ 
+ #pragma once
+ 
++#include <chrono>
++#include <functional>
++#include <span>
++
+ #include "common/common_types.h"
+ #include "core/loader/loader.h"
+ 
+@@ -23,6 +27,28 @@ namespace Loader {
+ 
+ class AppLoader_DeconstructedRomDirectory;
+ 
++/// How a verification read waits on a file that returns no data before its end.
++struct VerifyReadPolicy {
++    /// The check fails after this long without a byte.
++    std::chrono::milliseconds stall_limit;
++    /// The wait between tries meanwhile; the progress function is called after each.
++    std::chrono::milliseconds poll_interval;
++};
++
++/// The policy NCA verification uses (nca.cpp says why).
++extern const VerifyReadPolicy DefaultVerifyReadPolicy;
++
++/**
++ * Reads `file` from start to end in pieces of up to `buffer`'s size, handing each to `consume`,
++ * and calls `progress` (which may be empty) with the bytes read so far and the file's size. A read
++ * that returns nothing is tried again, as `policy` says, until data comes or the stall limit
++ * passes. Fails if `consume` or `progress` returns false, or the stall limit passes.
++ */
++ResultStatus ReadForVerification(const FileSys::VirtualFile& file, std::span<u8> buffer,
++                                 const std::function<bool(std::span<const u8>)>& consume,
++                                 const std::function<bool(size_t, size_t)>& progress,
++                                 const VerifyReadPolicy& policy);
++
+ /// Loads an NCA file
+ class AppLoader_NCA final : public AppLoader {
+ public:
+diff --git a/encore-active/eden/src/dynarmic/src/dynarmic/common/fp/op/FPToFixed.cpp b/encore-active/eden/src/dynarmic/src/dynarmic/common/fp/op/FPToFixed.cpp
+index 7c322050c3..915191caf4 100644
+--- a/encore-active/eden/src/dynarmic/src/dynarmic/common/fp/op/FPToFixed.cpp
++++ b/encore-active/eden/src/dynarmic/src/dynarmic/common/fp/op/FPToFixed.cpp
+@@ -40,14 +40,17 @@ u64 FPToFixed(size_t ibits, FPT op, size_t fbits, bool unsigned_, FPCR fpcr, Rou
+         return 0;
+     }
+ 
+-    if (sign && unsigned_) {
++    // value *= 2.0^fbits and reshift the decimal point back to bit zero.
++    int exponent = value.exponent + static_cast<int>(fbits) - normalized_point_position;
++
++    // A negative value this large (2^62 or more after scaling) is below the unsigned range whatever
++    // the rounding, and shifting it below would overflow. Smaller ones, from -1 down, are caught
++    // after rounding.
++    if (sign && unsigned_ && exponent >= 0) {
+         FPProcessException(FPExc::InvalidOp, fpcr, fpsr);
+         return 0;
+     }
+ 
+-    // value *= 2.0^fbits and reshift the decimal point back to bit zero.
+-    int exponent = value.exponent + static_cast<int>(fbits) - normalized_point_position;
+-
+     u64 int_result = sign ? Safe::Negate<u64>(value.mantissa) : static_cast<u64>(value.mantissa);
+     const ResidualError error = ResidualErrorOnRightShift(int_result, -exponent);
+     int_result = Safe::ArithmeticShiftLeft(int_result, exponent);
+@@ -77,8 +80,16 @@ u64 FPToFixed(size_t ibits, FPT op, size_t fbits, bool unsigned_, FPCR fpcr, Rou
+         int_result++;
+     }
+ 
+-    // Detect Overflow
+-    const int min_exponent_for_overflow = int(ibits) - int(mcl::bit::highest_set_bit(value.mantissa + (round_up ? Safe::LogicalShiftRight<u64>(1, exponent) : 0))) - (unsigned_ ? 0 : 1);
++    // As in Arm's FPToFixed, a negative value is out of the unsigned range only if it rounds
++    // below zero. One that rounds to zero gives 0 and is inexact, as it is not zero itself.
++    if (sign && unsigned_) {
++        FPProcessException(int_result == 0 ? FPExc::Inexact : FPExc::InvalidOp, fpcr, fpsr);
++        return 0;
++    }
++
++    // Detect Overflow. Rounding up adds to a positive value's magnitude, but takes from a negative
++    // one's: -2147483647.5 towards zero is -2147483647, which fits 32 bits.
++    const int min_exponent_for_overflow = int(ibits) - int(mcl::bit::highest_set_bit(value.mantissa + (round_up && !sign ? Safe::LogicalShiftRight<u64>(1, exponent) : 0))) - (unsigned_ ? 0 : 1);
+     if (exponent >= min_exponent_for_overflow) {
+         // Positive overflow
+         if (unsigned_ || !sign) {
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index aa335efe51..e5da28fb1c 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -61,6 +61,7 @@ core/hle/kernel/k_server_session.cpp
+ core/hle/kernel/k_shared_memory.cpp
+ core/hle/kernel/k_spin_lock.cpp
+ core/hle/kernel/k_thread.cpp
++core/hle/kernel/kernel.cpp
+ core/hle/kernel/svc.cpp
+ core/hle/kernel/svc/svc_address_arbiter.cpp
+ core/hle/kernel/svc/svc_cache.cpp
+@@ -214,6 +215,7 @@ dynarmic/src/dynarmic/backend/x64/emit_x64_sm4.cpp
+ dynarmic/src/dynarmic/backend/x64/emit_x64_vector.cpp
+ dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp
+ dynarmic/src/dynarmic/backend/x64/reg_alloc.cpp
++dynarmic/src/dynarmic/common/fp/op/FPToFixed.cpp
+ dynarmic/src/dynarmic/common/spin_lock_x64.cpp
+ dynarmic/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+ dynarmic/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp

@@ -28,6 +28,9 @@ small host fixtures (O0/O2, UBSan where requested):
   length and name validation before the first NUL.
 - Lichii shader/file_sys/texture: refuse ISBERD register indices, promote IPS32
   shifts in u32, skip empty RangeMap ranges and list transcoded image formats.
+- Lichii shader/file_sys: lower double conversions and immediates, read F2I doubles
+  from both cbuf words, bound cbuf banks and compressed-storage reads, stop SSBO
+  tracking at 1-bit values and emit the TCS invocation ID.
 
 This is a host-only source witness. It does not build PS5 code, run Vulkan or
 claim a console result.
@@ -1720,6 +1723,8 @@ struct VerifyReadPolicy {
 __NCA_BODY__
 } // namespace Loader
 int main() {
+    assert(Loader::DefaultVerifyReadPolicy.stall_limit == std::chrono::seconds{75});
+    assert(Loader::DefaultVerifyReadPolicy.poll_interval == std::chrono::milliseconds{100});
     std::vector<u8> data(300);
     for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<u8>(i * 13 + 7);
     std::vector<u8> buffer(64);
@@ -2005,4 +2010,60 @@ for path in ("audio_core/renderer/command/mix/depop_prepare.cpp",
     assert path in overrides, path
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1")
+# --- Lichii shader: double lowering, F2I cbuf and cbuf bank bounds -----------
+fp64_source = (SRC / "shader_recompiler/ir_opt/lower_fp64_to_fp32.cpp").read_text()
+assert "constexpr u32 ExponentBiasDifference = 1023 - 127;" in fp64_source
+assert "const IR::U1 underflows{ir.ILessThanEqual(exp, ir.Imm32(ExponentBiasDifference), false)};" in fp64_source
+assert "ir.IGreaterThanEqual(exp, ir.Imm32(ExponentBiasDifference + 0xff), false)" in fp64_source
+assert "const IR::U32 nan_mantissa{" in fp64_source
+assert "ir.Select(overflows, ir.Imm32(0xff), ir.ISub(exp, ir.Imm32(ExponentBiasDifference)))" in fp64_source
+assert "const IR::U1 is_zero_or_denormal{ir.IEqual(exp, ir.Imm32(0))};" in fp64_source
+assert "const IR::U32 kept_mantissa{ir.Select(is_zero_or_denormal, ir.Imm32(0), mantissa)};" in fp64_source
+assert "const IR::Opcode lowered{Replace(inst.GetOpcode())};" in fp64_source
+assert "if (value.IsImmediate() && value.Type() == IR::Type::F64) {" in fp64_source
+assert "inst.SetArg(arg, IR::Value{static_cast<f32>(value.F64())});" in fp64_source
+f2i_source = (SRC / "shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp").read_text()
+assert "case SrcFormat::F64:\n            return GetDoubleCbuf(insn);" in f2i_source
+assert "UnpackCbuf" not in f2i_source and "Unaligned F64 constant buffer offset" not in f2i_source
+cf_source = (SRC / "shader_recompiler/frontend/maxwell/control_flow.cpp").read_text()
+assert "if (brx_table->cbuf_index >= 18) {" in cf_source
+load_constant_source = (SRC / "shader_recompiler/frontend/maxwell/translate/impl/load_constant.cpp").read_text()
+assert "if (ldc.index >= 18) {" in load_constant_source
+constprop_source = (SRC / "shader_recompiler/ir_opt/constant_propagation_pass.cpp").read_text()
+assert "void CheckConstBufferBinding(const IR::Inst& inst) {" in constprop_source
+assert "if (binding.IsImmediate() && binding.U32() >= 18) {" in constprop_source
+for opcode in ("GetCbufU8", "GetCbufS8", "GetCbufU16", "GetCbufS16", "GetCbufU32x2"):
+    assert f"case IR::Opcode::{opcode}:" in constprop_source
+assert constprop_source.count("CheckConstBufferBinding(inst);") >= 2
+
+# --- Lichii SPIR-V: TCS invocation ID is always an input ---------------------
+spirv_context_source = (SRC / "shader_recompiler/backend/spirv/spirv_emit_context.cpp").read_text()
+assert "if (info.uses_invocation_id || stage == Stage::TessellationControl) {" in spirv_context_source
+
+# --- Lichii file_sys: bound compressed-storage reads and sizes ---------------
+compressed_source = (SRC / "core/file_sys/fssystem/fssystem_compressed_storage.h").read_text()
+assert "#include <limits>" in compressed_source
+assert "R_UNLESS(required_access_physical_size >= 0, ResultUnexpectedInCompressedStorageD);" in compressed_source
+assert "R_UNLESS(physical_size >= 0 ||" in compressed_source
+assert "!CompressionTypeUtility::IsDataStorageAccessRequired(" in compressed_source
+assert "read_size <= static_cast<s64>(std::numeric_limits<u32>::max())" in compressed_source
+assert "R_UNLESS(size_buffer_required <= cur_size," in compressed_source
+assert "ASSERT(size_buffer_required <= cur_size);" not in compressed_source
+assert "R_UNLESS(size_buffer_required ==" in compressed_source
+assert "ASSERT(size_buffer_required ==" not in compressed_source
+assert "copy_size <= pooled_buffer.size() - skip_size," in compressed_source
+
+# --- Lichii shader: SSBO tracking stops at 1-bit values ----------------------
+ssbo_source = (SRC / "shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp").read_text()
+assert "const auto stop_at_memory_or_bool = [](IR::Value operand) {" in ssbo_source
+assert "(IsGlobalMemory(*operand.InstRecursive()) || operand.Type() == IR::Type::U1)) {" in ssbo_source
+
+# --- Override manifest includes the newly differing translation units --------
+overrides = (ROOT / "vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text().splitlines()
+for path in ("shader_recompiler/ir_opt/lower_fp64_to_fp32.cpp",
+             "shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp",
+             "shader_recompiler/frontend/maxwell/translate/impl/load_constant.cpp"):
+    assert path in overrides, path
+assert overrides == sorted(set(overrides))
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1")

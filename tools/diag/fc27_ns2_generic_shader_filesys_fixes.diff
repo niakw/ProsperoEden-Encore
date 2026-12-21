@@ -1,0 +1,383 @@
+diff --git a/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h b/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
+index 97de0f0c9a..ff016cb3d1 100644
+--- a/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
++++ b/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include <limits>
+ #include <type_traits>
+ #include <cstddef>
+ #include "common/literals.h"
+@@ -319,6 +320,11 @@ private:
+                 // If there are no entries, we have nothing to do.
+                 R_SUCCEED_IF(entry_count == 0);
+ 
++                // The pending size is built from the entry table, which comes from the file: a
++                // negative one would be allocated as a size_t past vector::max_size. Refused
++                // before allocating; a valid table's is never negative.
++                R_UNLESS(required_access_physical_size >= 0, ResultUnexpectedInCompressedStorageD);
++
+                 // Get the remaining size in a convenient form.
+                 const size_t total_required_size = size_t(required_access_physical_size);
+ 
+@@ -514,6 +520,14 @@ private:
+                         physical_offset = entry.phys_offset;
+                         physical_size = entry.GetPhysicalSize();
+                     }
++                    // The entry's physical size is a signed field of the file. A negative one
++                    // passes the block size check below and leaves the pending read's size
++                    // negative, which no flush then catches (a flush needs a positive size). Only
++                    // an entry whose data is read counts it.
++                    R_UNLESS(physical_size >= 0 ||
++                                 !CompressionTypeUtility::IsDataStorageAccessRequired(
++                                     entry.compression_type),
++                             ResultUnexpectedInCompressedStorageD);
+ 
+                     // If we have a pending data storage operation, perform it if we have to.
+                     const s64 required_access_physical_end =
+@@ -567,6 +581,11 @@ private:
+                         if (entry.compression_type != CompressionType::None) {
+                             R_UNLESS(data_offset == 0, ResultInvalidOffset);
+                             R_UNLESS(virtual_data_size == read_size, ResultInvalidSize);
++                            // The entry's size is kept as a u32 below (Entries::virtual_size), and
++                            // the cache manager sizes its copy by the full size: a compressed entry
++                            // past that is not a valid one (a block is at most block_size_max).
++                            R_UNLESS(read_size <= static_cast<s64>(std::numeric_limits<u32>::max()),
++                                     ResultUnexpectedInCompressedStorageD);
+                             R_UNLESS(entry.GetPhysicalSize() <= static_cast<s64>(m_block_size_max),
+                                      ResultUnexpectedInCompressedStorageD);
+                         }
+@@ -823,8 +842,12 @@ private:
+ 
+                     // Perform reading by burst, or not.
+                     if (is_burst_reading) {
+-                        // Check that the access is valid for burst reading.
+-                        ASSERT(size_buffer_required <= cur_size);
++                        // Check that the access is valid for burst reading: the core reads this
++                        // much into the destination, which holds cur_size more bytes. The two
++                        // agree for a valid entry table; a malformed one (an entry's virtual size
++                        // past the u32 the core keeps it in) can make them differ.
++                        R_UNLESS(size_buffer_required <= cur_size,
++                                 ResultUnexpectedInCompressedStorageD);
+ 
+                         // Perform the read.
+                         Result rc = read_impl(cur_dst, size_buffer_required);
+@@ -849,9 +872,12 @@ private:
+                         // We're not burst reading, so we have some unaligned range.
+                         ASSERT(unaligned_range != nullptr);
+ 
+-                        // Check that the size is correct.
+-                        ASSERT(size_buffer_required ==
+-                               static_cast<size_t>(unaligned_range->virtual_size));
++                        // Check that the size is correct: the buffer below is the core's size,
++                        // the copy from it is sized by the range. They agree for a valid entry
++                        // table.
++                        R_UNLESS(size_buffer_required ==
++                                     static_cast<size_t>(unaligned_range->virtual_size),
++                                 ResultUnexpectedInCompressedStorageD);
+ 
+                         // Get a pooled buffer for our read.
+                         std::vector<char> pooled_buffer(size_buffer_required);
+@@ -865,6 +891,11 @@ private:
+                         const size_t skip_size = cur_offset - unaligned_range->virtual_offset;
+                         const size_t copy_size = std::min<size_t>(
+                             cur_size, unaligned_range->GetEndVirtualOffset() - cur_offset);
++                        // A backstop: with the block the range's size (checked above), the copy
++                        // always lies within it and this cannot fire.
++                        R_UNLESS(skip_size <= pooled_buffer.size() &&
++                                     copy_size <= pooled_buffer.size() - skip_size,
++                                 ResultUnexpectedInCompressedStorageD);
+                         std::memcpy(cur_dst, pooled_buffer.data() + skip_size, copy_size);
+ 
+                         // Advance.
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index 379c4d095b..45ce53a92f 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -1827,7 +1827,9 @@ void EmitContext::DefineInputs(const IR::Program& program) {
+         ((stage == Stage::Task || stage == Stage::Mesh) && info.uses_subgroup_invocation_id)) {
+         local_invocation_id = DefineInput(*this, U32[3], false, spv::BuiltIn::LocalInvocationId);
+     }
+-    if (info.uses_invocation_id) {
++    // A tessellation control program indexes its outputs by the invocation ID, also when it
++    // never reads the ID itself.
++    if (info.uses_invocation_id || stage == Stage::TessellationControl) {
+         invocation_id = DefineInput(*this, U32[1], false, spv::BuiltIn::InvocationId);
+     }
+     if (info.uses_invocation_info &&
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp
+index ea26c7464a..09d4172591 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp
+@@ -446,6 +446,11 @@ CFG::AnalysisState CFG::AnalyzeBRX(Block* block, Location pc, Instruction inst,
+         TrackIndirectBranchTable(env, pc, program_start);
+         throw NotImplementedException("Failed to track indirect branch");
+     }
++    if (brx_table->cbuf_index >= 18) {
++        throw NotImplementedException(
++            "Out of bounds constant buffer binding {} in an indirect branch",
++            brx_table->cbuf_index);
++    }
+     const IR::FlowTest flow_test{inst.branch.flow_test};
+     const Predicate pred{inst.Pred()};
+     if (flow_test != IR::FlowTest::T || pred != Predicate{true}) {
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp
+index c8c9e26248..7b6c085942 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp
+@@ -92,28 +92,6 @@ std::pair<f64, f64> ClampBounds(DestFormat format, bool is_signed) {
+     throw NotImplementedException("Invalid destination format {}", format);
+ }
+ 
+-IR::F64 UnpackCbuf(TranslatorVisitor& v, u64 insn) {
+-    union {
+-        u64 raw;
+-        BitField<20, 14, s64> offset;
+-        BitField<34, 5, u64> binding;
+-    } const cbuf{insn};
+-    if (cbuf.binding >= 18) {
+-        throw NotImplementedException("Out of bounds constant buffer binding {}", cbuf.binding);
+-    }
+-    if (cbuf.offset >= 0x4'000 || cbuf.offset < 0) {
+-        throw NotImplementedException("Out of bounds constant buffer offset {}", cbuf.offset * 4);
+-    }
+-    if (cbuf.offset % 2 != 0) {
+-        throw NotImplementedException("Unaligned F64 constant buffer offset {}", cbuf.offset * 4);
+-    }
+-    const IR::U32 binding{v.ir.Imm32(static_cast<u32>(cbuf.binding))};
+-    const IR::U32 byte_offset{v.ir.Imm32(static_cast<u32>(cbuf.offset) * 4 + 4)};
+-    const IR::U32 cbuf_data{v.ir.GetCbuf(binding, byte_offset)};
+-    const IR::Value vector{v.ir.CompositeConstruct(v.ir.Imm32(0U), cbuf_data)};
+-    return v.ir.PackDouble2x32(vector);
+-}
+-
+ void TranslateF2I(TranslatorVisitor& v, u64 insn, const IR::F16F32F64& src_a) {
+     // F2I is used to convert from a floating point value to an integer
+     const F2I f2i{insn};
+@@ -239,9 +217,8 @@ void TranslatorVisitor::F2I_cbuf(u64 insn) {
+             return IR::F16{ir.CompositeExtract(ir.UnpackFloat2x16(GetCbuf(insn)), f2i.half)};
+         case SrcFormat::F32:
+             return GetFloatCbuf(insn);
+-        case SrcFormat::F64: {
+-            return UnpackCbuf(*this, insn);
+-        }
++        case SrcFormat::F64:
++            return GetDoubleCbuf(insn);
+         default:
+             throw NotImplementedException("Invalid F2I source format {}", f2i.src_format.Value());
+         }
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/load_constant.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/load_constant.cpp
+index 7e12c089b4..e3b40d4671 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/load_constant.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/load_constant.cpp
+@@ -33,6 +33,12 @@ std::pair<IR::U32, IR::U32> Slot(IR::IREmitter& ir, Mode mode, const IR::U32& im
+ 
+ void TranslatorVisitor::LDC(u64 insn) {
+     const Encoding ldc{insn};
++    // The bank field has five bits, but a stage has 18 constant buffers. In the segmented mode the
++    // register adds to the bank, so a bank past the last is out of bounds in both modes.
++    if (ldc.index >= 18) {
++        throw NotImplementedException("Out of bounds constant buffer binding {}",
++                                      ldc.index.Value());
++    }
+     const IR::U32 imm_index{ir.Imm32(static_cast<u32>(ldc.index))};
+     const IR::U32 reg{X(ldc.src_reg)};
+     const IR::U32 imm{ir.Imm32(static_cast<s32>(ldc.offset))};
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/constant_propagation_pass.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/constant_propagation_pass.cpp
+index 778db5835f..7f9ba88611 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/constant_propagation_pass.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/constant_propagation_pass.cpp
+@@ -1121,6 +1121,16 @@ void FoldSMax32(IR::Block& block, IR::Inst& inst) {
+         }
+     }
+ }
++// A bank computed from a register (LDC's segmented mode adds the register's high half to the
++// encoded bank) becomes an immediate here. Every later pass and backend indexes arrays of 18
++// constant buffers with it, so a bank past the last is refused while it is folded.
++void CheckConstBufferBinding(const IR::Inst& inst) {
++    const IR::Value binding{inst.Arg(0)};
++    if (binding.IsImmediate() && binding.U32() >= 18) {
++        throw NotImplementedException("Out of bounds constant buffer binding {}", binding.U32());
++    }
++}
++
+ void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
+     switch (inst.GetOpcode()) {
+     case IR::Opcode::GetRegister:
+@@ -1294,8 +1304,16 @@ void ConstantPropagation(Environment& env, IR::Block& block, IR::Inst& inst) {
+                                     IR::Opcode::CompositeInsertF16x4);
+     case IR::Opcode::FSwizzleAdd:
+         return FoldFSwizzleAdd(block, inst);
++    case IR::Opcode::GetCbufU8:
++    case IR::Opcode::GetCbufS8:
++    case IR::Opcode::GetCbufU16:
++    case IR::Opcode::GetCbufS16:
++    case IR::Opcode::GetCbufU32x2:
++        CheckConstBufferBinding(inst);
++        break;
+     case IR::Opcode::GetCbufF32:
+     case IR::Opcode::GetCbufU32:
++        CheckConstBufferBinding(inst);
+         if (env.HasHLEMacroState()) {
+             FoldConstBuffer(env, block, inst);
+         }
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
+index 7c711e4939..8c2ac903e4 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
+@@ -383,15 +383,18 @@ std::optional<StorageBufferAddr> Track(
+     }};
+     // A value returned by a global memory operation can name a different
+     // storage buffer. Do not select the descriptor used to read that value.
+-    // The resolver is applied to the root and every operand, before the
++    // Nor follow a 1-bit value (a comparison, a select's condition): it decides
++    // which value the address takes, and a word it compares is no part of the
++    // address. The resolver is applied to the root and every operand, before the
+     // shared exhausted-subgraph cache, in both bias domains.
+-    const auto stop_at_memory = [](IR::Value operand) {
+-        if (!operand.IsImmediate() && IsGlobalMemory(*operand.InstRecursive())) {
++    const auto stop_at_memory_or_bool = [](IR::Value operand) {
++        if (!operand.IsImmediate() &&
++            (IsGlobalMemory(*operand.InstRecursive()) || operand.Type() == IR::Type::U1)) {
+             return IR::Value{};
+         }
+         return operand;
+     };
+-    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory);
++    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory_or_bool);
+ }
+ 
+ /// Collects the storage buffer used by a global memory instruction and the instruction itself
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/lower_fp64_to_fp32.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/lower_fp64_to_fp32.cpp
+index 9a05609857..de54335be4 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/lower_fp64_to_fp32.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/lower_fp64_to_fp32.cpp
+@@ -12,9 +12,11 @@
+ namespace Shader::Optimization {
+ namespace {
+ 
+-constexpr s32 F64ToF32Exp = +1023 - 127;
+-constexpr s32 F32ToF64Exp = +127 - 1023;
++// A double's exponent bias less a float's
++constexpr u32 ExponentBiasDifference = 1023 - 127;
+ 
++// Truncates the mantissa. A value beyond the largest float becomes an infinity, and one below the
++// smallest normal float (a double denormal included) a zero, keeping the sign; a NaN stays a NaN.
+ IR::F32 PackedF64ToF32(IR::IREmitter& ir, const IR::Value& packed) {
+     const IR::U32 lo{ir.CompositeExtract(packed, 0)};
+     const IR::U32 hi{ir.CompositeExtract(packed, 1)};
+@@ -24,31 +26,45 @@ IR::F32 PackedF64ToF32(IR::IREmitter& ir, const IR::Value& packed) {
+     const IR::U32 mantissa_lo{ir.BitFieldExtract(lo, ir.Imm32(29), ir.Imm32(3))};
+     const IR::U32 mantissa{
+         ir.BitwiseOr(ir.ShiftLeftLogical(mantissa_hi, ir.Imm32(3)), mantissa_lo)};
+-    const IR::U32 exp_if_subnorm{
+-        ir.Select(ir.IEqual(exp, ir.Imm32(0)), ir.Imm32(0), ir.IAdd(exp, ir.Imm32(F64ToF32Exp)))};
+-    const IR::U32 exp_if_infnan{
+-        ir.Select(ir.IEqual(exp, ir.Imm32(0x7ff)), ir.Imm32(0xff), exp_if_subnorm)};
++    const IR::U1 is_infnan{ir.IEqual(exp, ir.Imm32(0x7ff))};
++    // Below the smallest normal float's exponent, and from beyond the largest's (infinities and
++    // NaNs included)
++    const IR::U1 underflows{ir.ILessThanEqual(exp, ir.Imm32(ExponentBiasDifference), false)};
++    const IR::U1 overflows{
++        ir.IGreaterThanEqual(exp, ir.Imm32(ExponentBiasDifference + 0xff), false)};
++    // A NaN whose payload is only in the bits a float drops is still a NaN
++    const IR::U1 has_payload{ir.INotEqual(ir.BitwiseOr(mantissa_hi, lo), ir.Imm32(0))};
++    const IR::U32 nan_mantissa{
++        ir.Select(has_payload, ir.BitwiseOr(mantissa, ir.Imm32(0x400000)), ir.Imm32(0))};
++    const IR::U32 out_exp{ir.Select(
++        underflows, ir.Imm32(0),
++        ir.Select(overflows, ir.Imm32(0xff), ir.ISub(exp, ir.Imm32(ExponentBiasDifference))))};
++    const IR::U32 out_mantissa{
++        ir.Select(is_infnan, nan_mantissa,
++                  ir.Select(ir.LogicalOr(underflows, overflows), ir.Imm32(0), mantissa))};
+     const IR::U32 result{
+         ir.BitwiseOr(ir.ShiftLeftLogical(sign, ir.Imm32(31)),
+-                     ir.BitwiseOr(ir.ShiftLeftLogical(exp_if_infnan, ir.Imm32(23)), mantissa))};
++                     ir.BitwiseOr(ir.ShiftLeftLogical(out_exp, ir.Imm32(23)), out_mantissa))};
+     return ir.BitCast<IR::F32>(result);
+ }
+ 
++// Every normal float is exact as a double. A float denormal becomes a zero, keeping the sign.
+ IR::Value F32ToPackedF64(IR::IREmitter& ir, const IR::Value& raw) {
+     const IR::U32 value{ir.BitCast<IR::U32>(IR::F32(raw))};
+     const IR::U32 sign{ir.BitFieldExtract(value, ir.Imm32(31), ir.Imm32(1))};
+     const IR::U32 exp{ir.BitFieldExtract(value, ir.Imm32(23), ir.Imm32(8))};
+     const IR::U32 mantissa{ir.BitFieldExtract(value, ir.Imm32(0), ir.Imm32(23))};
+-    const IR::U32 mantissa_hi{ir.BitFieldExtract(mantissa, ir.Imm32(3), ir.Imm32(20))};
+-    const IR::U32 mantissa_lo{ir.BitFieldExtract(mantissa, ir.Imm32(0), ir.Imm32(3))};
+-    const IR::U32 exp_if_subnorm{
+-        ir.Select(ir.IEqual(exp, ir.Imm32(0)), ir.Imm32(0), ir.IAdd(exp, ir.Imm32(F32ToF64Exp)))};
+-    const IR::U32 exp_if_infnan{
+-        ir.Select(ir.IEqual(exp, ir.Imm32(0xff)), ir.Imm32(0x7ff), exp_if_subnorm)};
++    const IR::U1 is_zero_or_denormal{ir.IEqual(exp, ir.Imm32(0))};
++    const IR::U32 kept_mantissa{ir.Select(is_zero_or_denormal, ir.Imm32(0), mantissa)};
++    const IR::U32 mantissa_hi{ir.BitFieldExtract(kept_mantissa, ir.Imm32(3), ir.Imm32(20))};
++    const IR::U32 mantissa_lo{ir.BitFieldExtract(kept_mantissa, ir.Imm32(0), ir.Imm32(3))};
++    const IR::U32 out_exp{ir.Select(is_zero_or_denormal, ir.Imm32(0),
++                                    ir.Select(ir.IEqual(exp, ir.Imm32(0xff)), ir.Imm32(0x7ff),
++                                              ir.IAdd(exp, ir.Imm32(ExponentBiasDifference))))};
+     const IR::U32 lo{ir.ShiftLeftLogical(mantissa_lo, ir.Imm32(29))};
+     const IR::U32 hi{
+         ir.BitwiseOr(ir.ShiftLeftLogical(sign, ir.Imm32(31)),
+-                     ir.BitwiseOr(ir.ShiftLeftLogical(exp_if_infnan, ir.Imm32(20)), mantissa_hi))};
++                     ir.BitwiseOr(ir.ShiftLeftLogical(out_exp, ir.Imm32(20)), mantissa_hi))};
+     return ir.CompositeConstruct(lo, hi);
+ }
+ 
+@@ -169,10 +185,24 @@ void Lower(IR::Block& block, IR::Inst& inst) {
+         inst.ReplaceUsesWith(F32ToPackedF64(ir, inst.Arg(0)));
+         break;
+     }
+-    default:
+-        inst.ReplaceOpcode(Replace(inst.GetOpcode()));
++    default: {
++        const IR::Opcode lowered{Replace(inst.GetOpcode())};
++        if (lowered == inst.GetOpcode()) {
++            break;
++        }
++        inst.ReplaceOpcode(lowered);
++        // The 32-bit instruction takes 32-bit immediates. A 64-bit one left in place (the double
++        // instructions' 20-bit immediates, F2F's added zero) reaches the backend as a constant of a
++        // type the module never declares.
++        for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
++            const IR::Value value{inst.Arg(arg)};
++            if (value.IsImmediate() && value.Type() == IR::Type::F64) {
++                inst.SetArg(arg, IR::Value{static_cast<f32>(value.F64())});
++            }
++        }
+         break;
+     }
++    }
+ }
+ 
+ } // Anonymous namespace
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 7fdde45e09..1a4fea91d2 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -271,6 +271,7 @@ shader_recompiler/frontend/maxwell/translate/impl/double_add.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/double_fused_multiply_add.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/double_multiply.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/floating_point_add.cpp
++shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/floating_point_fused_multiply_add.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/floating_point_min_max.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/floating_point_multi_function.cpp
+@@ -280,6 +281,7 @@ shader_recompiler/frontend/maxwell/translate/impl/integer_funnel_shift.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/integer_shift_left.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/integer_shift_right.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/internal_stage_buffer_entry_read.cpp
++shader_recompiler/frontend/maxwell/translate/impl/load_constant.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/load_store_attribute.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/load_store_local_shared.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/load_store_memory.cpp
+@@ -290,6 +292,7 @@ shader_recompiler/frontend/maxwell/translate_program.cpp
+ shader_recompiler/ir_opt/collect_shader_info_pass.cpp
+ shader_recompiler/ir_opt/constant_propagation_pass.cpp
+ shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
++shader_recompiler/ir_opt/lower_fp64_to_fp32.cpp
+ shader_recompiler/ir_opt/position_pass.cpp
+ shader_recompiler/ir_opt/ssa_rewrite_pass.cpp
+ shader_recompiler/ir_opt/texture_pass.cpp

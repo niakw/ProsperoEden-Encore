@@ -1564,7 +1564,10 @@ assert "size_t{2}" in gcn_header
 assert "#include \"video_core/vulkan_common/amd_legacy_gcn.h\"" in device_source
 assert "is_amd_legacy_gcn =\n        IsAmdLegacyGcnDevice(is_amd_driver, is_amd," in device_source
 assert "properties.properties.vendorID,\n                             properties.properties.deviceID, features.shader_float16_int8.shaderFloat16);" in device_source
-assert "properties.properties.driverVersion == VK_MAKE_VERSION(512, 676, 53)" in device_source
+# Lichii #3667 moved the driver decision into push_descriptor_policy.h.
+push_descriptor_policy = (SRC / "video_core/vulkan_common/push_descriptor_policy.h").read_text()
+assert "driver_version == VK_MAKE_VERSION(512, 676, 53)" in push_descriptor_policy
+assert "ShouldDisablePushDescriptors(driver_id, properties.properties.driverVersion)" in device_source
 assert "RemoveExtension(extensions.push_descriptor, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);" in device_source
 assert "bool IsAmdLegacyGcn() const {" in device_header
 assert "bool is_amd_legacy_gcn{};" in device_header
@@ -2235,4 +2238,33 @@ assert "env.track_misses.find(key) != env.track_misses.end()" in texture_pass_so
 assert "env.track_misses.insert(key);" in texture_pass_source
 assert texture_pass_source.count("env.track_misses.clear();") == 2
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1")
+# --- Lichii #3667: disable push descriptors on impacted Mesa ANV and Qualcomm ---
+push_policy_source = (SRC / "video_core/vulkan_common/push_descriptor_policy.h").read_text()
+assert "constexpr bool ShouldDisablePushDescriptors(VkDriverId driver_id, u32 driver_version)" in push_policy_source
+assert "driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY" in push_policy_source
+assert "driver_version == VK_MAKE_VERSION(512, 676, 53)" in push_policy_source
+assert "driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA" in push_policy_source
+assert "ShouldDisablePushDescriptors(driver_id, properties.properties.driverVersion)" in vulkan_source
+assert "Disabling push descriptors on Mesa ANV to avoid severe performance loss (#3618)" in vulkan_source
+
+# --- Lichii #3680/#3699/#3673/#3687/#3695/#3698: dynarmic x64 and FP fixes ---
+data_proc_source = (SRC / "dynarmic/src/dynarmic/backend/x64/emit_x64_data_processing.cpp").read_text()
+assert "code.add(result, static_cast<u32>(args[1].GetImmediateS32()));" in data_proc_source
+assert "code.sub(result, static_cast<u32>(args[1].GetImmediateS32()));" in data_proc_source
+assert "const u32 mask = args[1].GetImmediateU32();" in data_proc_source
+assert "code.mov(result.cvt32(), result.cvt32());" in data_proc_source
+vector_source = (SRC / "dynarmic/src/dynarmic/backend/x64/emit_x64_vector.cpp").read_text()
+assert "code.vinsertps(result, vec, elem, u8(index << 4));" in vector_source
+assert "code.vmovsd(result, vec, elem);" in vector_source
+vector_fp_source = (SRC / "dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp").read_text()
+assert "bool TryEmitVectorCompare(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, Compare compare)" in vector_fp_source
+assert "code.vcmpltps(result, b, a);" in vector_fp_source
+recip_source = (SRC / "dynarmic/src/dynarmic/common/fp/op/FPRecipEstimate.cpp").read_text()
+assert "const u64 index = 256 | ((op & Info::mantissa_mask) >> (width - 8));" in recip_source
+rsqrt_source = (SRC / "dynarmic/src/dynarmic/common/fp/op/FPRSqrtEstimate.cpp").read_text()
+assert "const u64 index = significand >> (exponent & 1);" in rsqrt_source
+assert "dynarmic/src/dynarmic/common/fp/op/FPRecipEstimate.cpp" in overrides
+assert "dynarmic/src/dynarmic/common/fp/op/FPRSqrtEstimate.cpp" in overrides
+assert overrides == sorted(set(overrides))
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1")

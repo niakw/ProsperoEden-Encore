@@ -2699,6 +2699,96 @@ int main() {
 }
 '''.replace("__CLASS__", emission_order_cls)
 compile_and_run("texture-emission-order", emission_order_fixture)
+
+# --- Lichii #3685: unread atomic float adds are summed over the subgroup first ---
+emit_spirv_source = (SHADER / "backend/spirv/emit_spirv.cpp").read_text()
+emit_atomic_source = (SHADER / "backend/spirv/emit_spirv_atomic.cpp").read_text()
+emit_instructions_h = (SHADER / "backend/spirv/emit_spirv_instructions.h").read_text()
+emit_context_source = (SHADER / "backend/spirv/spirv_emit_context.cpp").read_text()
+emit_context_h = (SHADER / "backend/spirv/spirv_emit_context.h").read_text()
+profile_h = (SHADER / "profile.h").read_text()
+pipeline_cache_source = (SRC / "video_core/renderer_vulkan/vk_pipeline_cache.cpp").read_text()
+assert "if (it->second == spv::Op::OpGroupNonUniformFAdd)" in emit_spirv_source
+assert "code[offset + 4] = static_cast<u32>(spv::GroupOperation::Reduce);" in emit_spirv_source
+assert "Id EmitStorageAtomicAddF32(EmitContext& ctx, IR::Inst* inst, const IR::Value& binding," in emit_instructions_h
+assert "Context& ctx, IR::Inst* inst, const IR::Value& binding" in emit_atomic_source
+assert "const bool subgroup{ctx.f32_add_subgroup.value != 0 && !inst->HasUses()};" in emit_atomic_source
+assert "subgroup ? ctx.f32_add_subgroup : ctx.f32_add_cas" in emit_atomic_source
+assert "Id SubgroupF32Add(EmitContext& ctx, Id cas_loop, Id array_pointer)" in emit_context_source
+assert "ctx.OpGroupNonUniformAllEqual(ctx.U1, scope, index)" in emit_context_source
+assert "ctx.OpGroupNonUniformShuffleXor(ctx.F32[1], scope, value, value)" in emit_context_source
+assert "ctx.opcode_rewrites.emplace_back(sum.value, spv::Op::OpGroupNonUniformFAdd);" in emit_context_source
+assert "ctx.OpGroupNonUniformBallotFindLSB(ctx.U32[1], scope, active)" in emit_context_source
+assert "ctx.OpLoad(ctx.U32[1], ctx.subgroup_local_invocation_id)" in emit_context_source
+assert "has_unread_storage_f32_add = std::ranges::any_of" in emit_context_source
+assert "inst.GetOpcode() == IR::Opcode::StorageAtomicAddF32 && !inst.HasUses()" in emit_context_source
+assert "profile.SupportsSubgroupStage(stage) && profile.support_vote" in emit_context_source
+assert "AddCapability(spv::Capability::GroupNonUniformArithmetic);" in emit_context_source
+assert "f32_add_subgroup = SubgroupF32Add(*this, f32_add_cas, storage_types.U32.array);" in emit_context_source
+assert "Id f32_add_subgroup{};" in emit_context_h
+assert "bool has_unread_storage_f32_add{};" in emit_context_h
+assert "bool support_subgroup_ballot{};" in profile_h
+assert "bool support_subgroup_arithmetic{};" in profile_h
+assert "device.IsSubgroupFeatureSupported(VK_SUBGROUP_FEATURE_BALLOT_BIT)" in pipeline_cache_source
+assert "device.IsSubgroupFeatureSupported(VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)" in pipeline_cache_source
+assert 'std::getenv("EDEN_NX2_NO_SUBGROUP_FADD") == nullptr' in pipeline_cache_source
+for name in ("shader_recompiler/backend/spirv/emit_spirv.cpp",
+             "shader_recompiler/backend/spirv/emit_spirv_atomic.cpp",
+             "shader_recompiler/backend/spirv/spirv_emit_context.cpp",
+             "video_core/renderer_vulkan/vk_pipeline_cache.cpp"):
+    assert name in overrides, name
+assert overrides == sorted(set(overrides))
+rewrite_opcodes_fn = "void RewriteOpcodes(std::vector<u32>& code, std::span<const std::pair<u32, spv::Op>> rewrites) {" + section(
+    emit_spirv_source,
+    "void RewriteOpcodes(std::vector<u32>& code, std::span<const std::pair<u32, spv::Op>> rewrites) {",
+    "\n}\n", "RewriteOpcodes") + "\n}\n"
+subgroup_fadd_fixture = r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <span>
+#include <utility>
+#include <vector>
+using u32 = std::uint32_t;
+namespace spv {
+enum class Op : u32 {
+    OpNop = 0,
+    OpGroupNonUniformShuffleXor = 0xffff,
+    OpGroupNonUniformQuadBroadcast = 0xfffe,
+    OpGroupNonUniformFAdd = 0x1234,
+};
+enum class GroupOperation : u32 { Reduce = 0, InclusiveScan = 1 };
+}
+__REWRITE_OPCODES__
+int main() {
+    auto make = [](u32 result_id, spv::Op op, u32 value, u32 mask) {
+        return std::vector<u32>{0x07230203u, 0, 0, 0, 0,
+                                (6u << 16) | static_cast<u32>(op),
+                                1u, result_id, 3u, value, mask};
+    };
+    const std::pair<u32, spv::Op> rewrite{7u, spv::Op::OpGroupNonUniformFAdd};
+    auto code = make(7u, spv::Op::OpGroupNonUniformShuffleXor, 9u, 11u);
+    RewriteOpcodes(code, std::span(&rewrite, 1));
+    assert((code[5] & 0xffffu) == static_cast<u32>(spv::Op::OpGroupNonUniformFAdd));
+    assert((code[5] >> 16) == 6u);
+    assert(code[6] == 1u && code[7] == 7u && code[8] == 3u);
+    assert(code[9] == static_cast<u32>(spv::GroupOperation::Reduce));
+    assert(code[10] == 11u);
+    auto other = make(8u, spv::Op::OpGroupNonUniformShuffleXor, 9u, 11u);
+    const auto other_before = other;
+    RewriteOpcodes(other, std::span(&rewrite, 1));
+    assert(other == other_before);
+    const std::pair<u32, spv::Op> broadcast{7u, spv::Op::OpNop};
+    auto quad = make(7u, spv::Op::OpGroupNonUniformQuadBroadcast, 9u, 11u);
+    RewriteOpcodes(quad, std::span(&broadcast, 1));
+    assert((quad[5] & 0xffffu) == static_cast<u32>(spv::Op::OpNop));
+    assert(quad[9] == 9u);
+    RewriteOpcodes(quad, std::span<const std::pair<u32, spv::Op>>());
+    std::puts("NS2_SUBGROUP_FADD_HOST_PASS");
+}
+""".replace("__REWRITE_OPCODES__", rewrite_opcodes_fn)
+compile_and_run("subgroup-fadd", subgroup_fadd_fixture)
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1")

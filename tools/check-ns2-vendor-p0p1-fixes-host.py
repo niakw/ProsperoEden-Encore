@@ -2128,4 +2128,55 @@ for path in ("dynarmic/src/dynarmic/frontend/A64/translate/impl/floating_point_c
     assert path in overrides, path
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1")
+# --- Lichii #3311: indirect storage reads stop at refused or short entries ---
+indirect_source = (SRC / "core/file_sys/fssystem/fssystem_indirect_storage.cpp").read_text()
+indirect_header = (SRC / "core/file_sys/fssystem/fssystem_indirect_storage.h").read_text()
+assert "constexpr s64 MissingOriginalReadAllowance = s64{64} << 20;" in indirect_source
+assert "if (read < static_cast<size_t>(cur_size)) {" in indirect_source
+assert "short_span_end = cur_offset + cur_size;" in indirect_source
+assert "if (delivered) {\n        return *delivered;\n    }" in indirect_source
+assert "if (R_FAILED(result)) {\n        return static_cast<size_t>(reached - static_cast<s64>(offset));\n    }" in indirect_source
+assert "struct IndirectOperateOptions {" in indirect_header
+assert "s64* reached{};" in indirect_header
+assert "bool skip_missing_original{};" in indirect_header
+assert "s64 missing_original_allowance{(std::numeric_limits<s64>::max)()};" in indirect_header
+assert "bool* in_continuous_reading{};" in indirect_header
+
+# --- Lichii #2607: demote reordering keeps loop and non-standalone demotes ----
+demote_source = (SRC / "shader_recompiler/frontend/maxwell/structured_control_flow.cpp").read_text()
+assert "u32 loop_depth{};" in demote_source
+assert "if (branch_depth <= 1 && loop_depth == 0)" in demote_source
+assert "alone_in_selection" in demote_source
+assert "ends_before_epilogue" in demote_source
+
+# --- Lichii #3568: header system inputs stay in stages that own them -------
+header_source = (SRC / "shader_recompiler/ir_opt/collect_shader_info_pass.cpp").read_text()
+assert "const auto stage_has_input{[stage](IR::Attribute attribute) {" in header_source
+assert "const auto set_system_input{" in header_source
+assert "return false; // fragment inputs, and fragment programs returned above" in header_source
+assert "return stage == Stage::TessellationEval;" in header_source
+assert "set_system_input(IR::Attribute::Layer, header.vtg.imap_systemb.rt_array_index != 0);" in header_source
+assert "set_system_input(IR::Attribute::VertexId, header.vtg.vertex_id != 0);" in header_source
+
+# --- Lichii #3569: tessellation control built-in outputs are per vertex ---
+glsl_ctx_source = (SRC / "shader_recompiler/backend/glsl/emit_glsl_context_get_set.cpp").read_text()
+assert "ctx.stage == Stage::TessellationControl ? \"gl_out[gl_InvocationID].\" : \"\"};" in glsl_ctx_source
+assert 'ctx.Add("{}gl_Position.{}={};", per_vertex, swizzle, value);' in glsl_ctx_source
+assert 'ctx.Add("{}gl_PointSize={};", per_vertex, value);' in glsl_ctx_source
+glsl_source = (SRC / "shader_recompiler/backend/glsl/glsl_emit_context.cpp").read_text()
+assert "void SetupTessellationControlOutPerVertex(EmitContext& ctx, std::string& header) {" in glsl_source
+assert "header += \"}gl_out[];\";" in glsl_source
+assert "const bool mirror{ctx.stage == Stage::TessellationEval};" in glsl_source
+spirv_set_source = (SRC / "shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp").read_text()
+assert "return OutputAccessChain(ctx, ctx.output_f32, ctx.output_point_size);" in spirv_set_source
+spirv_source = (SRC / "shader_recompiler/backend/spirv/spirv_emit_context.cpp").read_text()
+assert "const std::vector<Id> copies(*invocations, *initializer);" in spirv_source
+assert "initializer = ctx.ConstantComposite(type, copies);" in spirv_source
+translate_source = (SRC / "shader_recompiler/frontend/maxwell/translate_program.cpp").read_text()
+assert "void RemoveTessellationControlRasterOutputs(IR::Program& program) {" in translate_source
+assert "RemoveTessellationControlRasterOutputs(program);" in translate_source
+assert "shader_recompiler/frontend/maxwell/translate_program.cpp" in overrides
+assert "core/file_sys/fssystem/fssystem_indirect_storage.cpp" in overrides
+assert overrides == sorted(set(overrides))
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1")

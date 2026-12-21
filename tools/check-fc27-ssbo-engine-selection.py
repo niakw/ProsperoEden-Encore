@@ -245,8 +245,20 @@ assert historical_blob(active_ctx, (
      b"      stage{program.stage}, texture_rescaling_index{bindings.texture_scaling_index},"),
     # Reverse the reviewed SPIR-V laid-out array and mesh Workgroup layout deltas
     # (Lichii #3616/#3617) to keep the historical FC27 context blob intact.
-    (b"#include <bit>\n#include <climits>\n#include <limits>\n",
+    (b"#include <bit>\n#include <climits>\n#include <limits>\n#include <vector>\n",
      b"#include <bit>\n#include <climits>\n"),
+    # Reverse the reviewed TCS output per-vertex delta (Lichii #3569).
+    (b"    if (invocations && ctx.stage == Stage::TessellationControl) {\n"
+     b"        type = ctx.TypeArray(type, ctx.Const(*invocations));\n"
+     b"        if (initializer) {\n"
+     b"            // One copy of the initializer for each output vertex\n"
+     b"            const std::vector<Id> copies(*invocations, *initializer);\n"
+     b"            initializer = ctx.ConstantComposite(type, copies);\n"
+     b"        }\n"
+     b"    }\n",
+     b"    if (invocations && ctx.stage == Stage::TessellationControl) {\n"
+     b"        type = ctx.TypeArray(type, ctx.Const(*invocations));\n"
+     b"    }\n"),
     (b"    const Id array_type{ctx.TypeLaidOutArray(type, 65536U / element_size, element_size)};\n",
      b"    const Id array_type{ctx.TypeArray(type, ctx.Const(65536U / element_size))};\n"
      b"    ctx.Decorate(array_type, spv::Decoration::ArrayStride, element_size);\n"),

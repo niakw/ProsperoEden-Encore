@@ -1,0 +1,138 @@
+diff --git a/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.cpp b/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.cpp
+index 45a69eca0..528c30e55 100644
+--- a/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.cpp
++++ b/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.cpp
+@@ -46,14 +46,18 @@ void AudioRenderer::Stop() {
+         return;
+     }
+ 
+-    mailbox.Send(Direction::DSP, Message::Shutdown);
+-    if (mailbox.Receive(Direction::Host) != Message::Shutdown) {
+-        LOG_ERROR(Service_Audio, "Host Audio Renderer -- Failed to receive shutdown "
+-                                 "message response from ADSP!");
+-    }
++    // The thread's one exit is its stop token, which ends both its wait for a message and a
++    // render's wait for its stream to free queue space; a stream whose backend stopped asking for
++    // audio without an error never frees any, so waiting for a reply to a shutdown message hung.
+     main_thread.request_stop();
+     main_thread.join();
+ 
++    // A render the stop ended may have left its list part done, and the host may have set command
++    // buffers it never took: none of it may reach the next Start, whose systems and process may
++    // differ. The mailbox too: neither side reads what the other left.
++    command_buffers = {};
++    mailbox.Reset();
++
+     for (auto& stream : streams) {
+         if (stream) {
+             stream->Stop();
+@@ -69,8 +73,12 @@ void AudioRenderer::Signal() {
+     Send(Direction::DSP, Message::Render);
+ }
+ 
+-void AudioRenderer::Wait() {
+-    auto msg = Receive(Direction::Host);
++void AudioRenderer::Wait(std::stop_token stop_token) {
++    auto msg = mailbox.Receive(Direction::Host, stop_token);
++    if (stop_token.stop_requested()) {
++        // Stopping while the render may still be running: leave its command buffers to it.
++        return;
++    }
+     if (msg != Message::RenderResponse) {
+         LOG_ERROR(Service_Audio,
+                   "Did not receive the expected render response from the AudioRenderer! Expected "
+@@ -147,12 +155,11 @@ void AudioRenderer::Main(std::stop_token stop_token) {
+     constexpr u64 max_process_time{2'304'000ULL};
+ 
+     while (!stop_token.stop_requested()) {
+-        auto msg{mailbox.Receive(Direction::DSP)};
+-        switch (msg) {
+-        case Message::Shutdown:
+-            mailbox.Send(Direction::Host, Message::Shutdown);
++        auto msg{mailbox.Receive(Direction::DSP, stop_token)};
++        if (stop_token.stop_requested()) {
+             return;
+-
++        }
++        switch (msg) {
+         case Message::Render: {
+             if (system.IsShuttingDown()) {
+                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
+diff --git a/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.h b/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.h
+index 4e128187a..cced8a98a 100644
+--- a/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.h
++++ b/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.h
+@@ -69,7 +69,9 @@ public:
+     void Stop();
+ 
+     void Signal();
+-    void Wait();
++    /// Wait for the render Signal asked for. Returns early, leaving its command buffers alone,
++    /// once `stop_token` is stopped: a render can wait for its stream indefinitely.
++    void Wait(std::stop_token stop_token = {});
+ 
+     void Send(Direction dir, u32 message);
+     u32 Receive(Direction dir);
+diff --git a/encore-active/eden/src/audio_core/renderer/system_manager.cpp b/encore-active/eden/src/audio_core/renderer/system_manager.cpp
+index d2c924fdf..2682048d7 100644
+--- a/encore-active/eden/src/audio_core/renderer/system_manager.cpp
++++ b/encore-active/eden/src/audio_core/renderer/system_manager.cpp
+@@ -36,7 +36,8 @@ void SystemManager::InitializeUnsafe() {
+                         system->SendCommandToDsp();
+                 }
+                 audio_renderer.Signal();
+-                audio_renderer.Wait();
++                // A render can wait for its stream indefinitely: let Stop end this one.
++                audio_renderer.Wait(stop_token);
+             }
+         });
+     }
+diff --git a/encore-active/eden/src/audio_core/sink/sink_stream.cpp b/encore-active/eden/src/audio_core/sink/sink_stream.cpp
+index 8ecaf8250..0edb85d0a 100644
+--- a/encore-active/eden/src/audio_core/sink/sink_stream.cpp
++++ b/encore-active/eden/src/audio_core/sink/sink_stream.cpp
+@@ -267,6 +267,9 @@ void SinkStream::WaitFreeSpace(std::stop_token stop_token) {
+     release_cv.wait_for(lk, std::chrono::milliseconds(7), can_continue);
+ 
+     if (queued_buffers >= limit + QueueWaitExtraBlocks) {
++        if (!can_continue()) {
++            WaitingForSpace();
++        }
+         release_cv.wait(lk, stop_token, can_continue);
+     }
+ }
+diff --git a/encore-active/eden/src/audio_core/sink/sink_stream.h b/encore-active/eden/src/audio_core/sink/sink_stream.h
+index 68773159f..550f3e3f3 100644
+--- a/encore-active/eden/src/audio_core/sink/sink_stream.h
++++ b/encore-active/eden/src/audio_core/sink/sink_stream.h
+@@ -225,6 +225,13 @@ protected:
+      */
+     void SignalPause();
+ 
++    /**
++     * Called on the renderer's thread, with the stream's release lock held, as it starts to wait
++     * for queue space with no limit: until whatever plays the stream frees some, the stream is
++     * paused, or the renderer is stopped. For tests that need a renderer parked there.
++     */
++    virtual void WaitingForSpace() {}
++
+ protected:
+     /// Core system
+     Core::System& system;
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 2a29fd4a3..0f3ccfc9e 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -1,3 +1,4 @@
++audio_core/adsp/apps/audio_renderer/audio_renderer.cpp
+ audio_core/audio_core.cpp
+ audio_core/audio_render_manager.cpp
+ audio_core/device/device_session.cpp
+@@ -41,6 +42,7 @@ audio_core/renderer/sink/circular_buffer_sink_info.cpp
+ audio_core/renderer/sink/device_sink_info.cpp
+ audio_core/renderer/splitter/splitter_context.cpp
+ audio_core/renderer/system.cpp
++audio_core/renderer/system_manager.cpp
+ audio_core/renderer/voice/voice_context.cpp
+ audio_core/renderer/voice/voice_info.cpp
+ audio_core/sink/sink_details.cpp

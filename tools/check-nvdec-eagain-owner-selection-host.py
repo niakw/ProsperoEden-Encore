@@ -1002,6 +1002,33 @@ CTRL_HDR=V/"encore-active/eden/src/video_core/host1x/control.h"
 sync_blob=blob(SYNC_CPP)
 SYNC_SOURCE=SYNC_CPP.read_text()
 sync_receipt_source=SYNC_SOURCE
+if sync_blob=="174a66a43cb0e40c2c2dc96a66d1b4d27f21936b":
+    # Reverse only the reviewed invalid-syncpoint actions of lot25.
+    for newer,older in [
+        ('''SyncpointManager::ActionHandle SyncpointManager::RegisterWrappingGuestAction(
+    u32 id, u32 target, std::function<void()>&& action) {
+    if (id >= NUM_MAX_SYNCPOINTS) {
+        LOG_ERROR(HW_GPU, "Ignoring wrapping guest action on invalid syncpoint {:#x}", id);
+        action();
+        return {};
+    }''','''SyncpointManager::ActionHandle SyncpointManager::RegisterWrappingGuestAction(
+    u32 id, u32 target, std::function<void()>&& action) {
+    if (id >= NUM_MAX_SYNCPOINTS) return {};'''),
+        ('''SyncpointManager::ActionHandle SyncpointManager::RegisterNativeGuestAction(
+    u32 id, u64 target, bool wide, std::function<void()>&& action) {
+    if (id >= NativeSyncpointCount) {
+        LOG_ERROR(HW_GPU, "Ignoring native guest action on invalid syncpoint {:#x}", id);
+        action();
+        return {};
+    }''','''SyncpointManager::ActionHandle SyncpointManager::RegisterNativeGuestAction(
+    u32 id, u64 target, bool wide, std::function<void()>&& action) {
+    if (id >= NativeSyncpointCount) return {};'''),
+    ]:
+        assert sync_receipt_source.count(newer)==1
+        sync_receipt_source=sync_receipt_source.replace(newer,older,1)
+    raw=sync_receipt_source.encode()
+    assert hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()=="da7b1305d445193c3d6a89b1975d4a13fd9153dd"
+    sync_blob="da7b1305d445193c3d6a89b1975d4a13fd9153dd"
 if sync_blob=="da7b1305d445193c3d6a89b1975d4a13fd9153dd":
     # Reverse only the reviewed PS5 shim-reservation diagnostic logs.
     for newer,older in (
@@ -1182,6 +1209,70 @@ assert hashlib.sha1(b"blob "+str(len(_sync_prior)).encode()+bytes([0])+_sync_pri
 print("NS1_HOST1X_THROWING_ACTION_EXACT_REVERSE_PASS prior_blob=103ed91c running_cleanup=1")
 sync_hdr_blob=blob(SYNC_HDR)
 sync_receipt_header=SYNC_HDR.read_text()
+if sync_hdr_blob=="32c80a7d44f52f1a302dae3639c2d1b47f3b9b3a":
+    # Reverse only the reviewed invalid-syncpoint guards of lot25.
+    for newer,older in [
+        ('#include "common/intrusive_list.h"\n#include "common/logging.h"\n',
+         '#include "common/intrusive_list.h"\n'),
+        ('''    template <typename Func>
+    ActionHandle RegisterGuestAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
+            // An id outside the table can never be reached: run the action at once, as when the
+            // value was already met, so a caller waiting on it is not left hanging.
+            LOG_ERROR(HW_GPU, "Ignoring guest action on invalid syncpoint {:#x}", syncpoint_id);
+            action();
+            return {};
+        }
+        return RegisterAction(syncpoints_guest[syncpoint_id], guest_action_storage[syncpoint_id],
+                              expected_value, std::move(action));
+    }
+    template <typename Func>
+    ActionHandle RegisterHostAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
+            LOG_ERROR(HW_GPU, "Ignoring host action on invalid syncpoint {:#x}", syncpoint_id);
+            action();
+            return {};
+        }
+        return RegisterAction(syncpoints_host[syncpoint_id], host_action_storage[syncpoint_id],
+                              expected_value, std::move(action));
+    }''','''    template <typename Func>
+    ActionHandle RegisterGuestAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) return {};
+        return RegisterAction(syncpoints_guest[syncpoint_id], guest_action_storage[syncpoint_id],
+                              expected_value, std::move(action));
+    }
+    template <typename Func>
+    ActionHandle RegisterHostAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) return {};
+        return RegisterAction(syncpoints_host[syncpoint_id], host_action_storage[syncpoint_id],
+                              expected_value, std::move(action));
+    }'''),
+        ('''    bool IsReadyGuest(u32 syncpoint_id, u32 expected_value) const {
+        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
+            // Matches the callers that guard with `id < NUM_MAX_SYNCPOINTS` and proceed.
+            return true;
+        }
+        return syncpoints_guest[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
+    }
+    bool IsReadyHost(u32 syncpoint_id, u32 expected_value) const {
+        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
+            return true;
+        }
+        return syncpoints_host[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
+    }''','''    bool IsReadyGuest(u32 syncpoint_id, u32 expected_value) const {
+        return syncpoint_id < NUM_MAX_SYNCPOINTS &&
+               syncpoints_guest[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
+    }
+    bool IsReadyHost(u32 syncpoint_id, u32 expected_value) const {
+        return syncpoint_id < NUM_MAX_SYNCPOINTS &&
+               syncpoints_host[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
+    }'''),
+    ]:
+        assert sync_receipt_header.count(newer)==1
+        sync_receipt_header=sync_receipt_header.replace(newer,older,1)
+    raw=sync_receipt_header.encode()
+    assert hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()=="fc00854123056f784c0349cd599a464d957a9a80"
+    sync_hdr_blob="fc00854123056f784c0349cd599a464d957a9a80"
 if sync_hdr_blob=="fc00854123056f784c0349cd599a464d957a9a80":
     # Reverse only the reviewed virtual counter reservation change on audit bytes.
     for newer,older in [("    // Reservation epochs authenticate virtual semaphore reads, independently\n    // of the RAM-backed semaphore registry. Owners serialize reserve/free.\n    // Odd epochs are live; even epochs are unreserved. Counters never reset.\n    void SetNativeShimReservation(u32 id, bool live) noexcept {\n        if (id >= NativeSyncpointCount) return;\n        auto& epoch = native_shim_epochs[id];\n        const u64 old = epoch.load(std::memory_order_relaxed);\n        if (bool(old & 1U) != live)\n            epoch.store(old + 1, std::memory_order_release);\n    }\n    u64 GetNativeShimEpoch(u32 id) const noexcept {\n        return id < NativeSyncpointCount\n            ? native_shim_epochs[id].load(std::memory_order_acquire) : 0;\n    }\n    // A native GPU wait cannot consume the earlier producer-visible increment.\n    u32 GetNativeRetiredShimValue(u32 id) const {\n        return IsNativeDisplayReleaseId(id)\n            ? static_cast<u32>(GetNativeGuestSyncpointValue(id))\n            : GetHostSyncpointValue(id);\n    }\n",""),("    std::array<std::atomic<u64>, NativeSyncpointCount> native_shim_epochs{};\n","")]:

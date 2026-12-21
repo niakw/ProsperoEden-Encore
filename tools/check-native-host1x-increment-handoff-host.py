@@ -168,6 +168,30 @@ int main(){
     m.IncrementGuest(9);
   }
   assert(stress==256);
+
+  // Invalid syncpoint IDs read as zero, report readiness, and complete actions
+  // immediately without indexing any table. Deregisters and waits are no-ops.
+  SyncpointManager invalid;
+  unsigned invalid_actions{};
+  constexpr u32 bad = SyncpointManager::NUM_MAX_SYNCPOINTS;
+  assert(invalid.GetGuestSyncpointValue(bad)==0);
+  assert(invalid.GetHostSyncpointValue(bad)==0);
+  assert(invalid.IsReadyGuest(bad,1));
+  assert(invalid.IsReadyHost(bad,1));
+  assert(!invalid.RegisterGuestAction(bad,1,[&]{++invalid_actions;}));
+  assert(!invalid.RegisterHostAction(0x40000000u,1,[&]{++invalid_actions;}));
+  assert(!invalid.RegisterWrappingGuestAction(bad,1,[&]{++invalid_actions;}));
+  assert(!invalid.RegisterNativeGuestAction(SyncpointManager::NativeSyncpointCount,1,true,
+                                            [&]{++invalid_actions;}));
+  assert(invalid_actions==4);
+  invalid.DeregisterGuestAction(bad,12345);
+  invalid.DeregisterHostAction(0x40000000u,6789);
+  invalid.DeregisterWrappingGuestAction(bad,123);
+  invalid.DeregisterNativeGuestAction(SyncpointManager::NativeSyncpointCount,456);
+  invalid.WaitGuest(bad,1);
+  invalid.WaitHost(bad,1);
+  std::stop_source stopped;
+  invalid.WaitHost(bad,1,stopped.get_token());
 }
 """
 compiler=shutil.which("clang++-18") or shutil.which("clang++") or shutil.which("g++")

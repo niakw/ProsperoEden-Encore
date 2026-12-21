@@ -1,0 +1,105 @@
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.cpp b/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.cpp
+index 7661f1b78..ee96716a5 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.cpp
++++ b/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.cpp
+@@ -442,7 +442,9 @@ std::optional<NvMap::FreeInfo> NvMap::FreeHandleImpl(Handle::Id handle, bool int
+             .size = handle_description->size,
+             .was_uncached = handle_description->flags.map_uncached.Value() != 0,
+             .was_device_locked = handle_description->device_locked,
+-            .can_unlock = true,
++            // Only an allocated handle was ever locked into the device address space
++            // (IocAlloc now fails instead of falling through), so only it is unlocked.
++            .can_unlock = handle_description->allocated,
+         };
+     } else {
+         return std::nullopt;
+diff --git a/encore-active/eden/src/video_core/host1x/syncpoint_manager.cpp b/encore-active/eden/src/video_core/host1x/syncpoint_manager.cpp
+index da7b1305d..174a66a43 100644
+--- a/encore-active/eden/src/video_core/host1x/syncpoint_manager.cpp
++++ b/encore-active/eden/src/video_core/host1x/syncpoint_manager.cpp
+@@ -53,7 +53,11 @@ void SyncpointManager::DeregisterAction(std::list<RegisteredAction>& action_stor
+ 
+ SyncpointManager::ActionHandle SyncpointManager::RegisterWrappingGuestAction(
+     u32 id, u32 target, std::function<void()>&& action) {
+-    if (id >= NUM_MAX_SYNCPOINTS) return {};
++    if (id >= NUM_MAX_SYNCPOINTS) {
++        LOG_ERROR(HW_GPU, "Ignoring wrapping guest action on invalid syncpoint {:#x}", id);
++        action();
++        return {};
++    }
+     {
+         std::scoped_lock lk(guard);
+         const u32 current = syncpoints_guest[id].load(std::memory_order_relaxed);
+@@ -75,7 +79,11 @@ void SyncpointManager::DeregisterWrappingGuestAction(
+ 
+ SyncpointManager::ActionHandle SyncpointManager::RegisterNativeGuestAction(
+     u32 id, u64 target, bool wide, std::function<void()>&& action) {
+-    if (id >= NativeSyncpointCount) return {};
++    if (id >= NativeSyncpointCount) {
++        LOG_ERROR(HW_GPU, "Ignoring native guest action on invalid syncpoint {:#x}", id);
++        action();
++        return {};
++    }
+     {
+         std::scoped_lock lk(guard);
+         if (!IsNativeGuestActionReady(native_guest_counts[id].load(std::memory_order_relaxed),
+diff --git a/encore-active/eden/src/video_core/host1x/syncpoint_manager.h b/encore-active/eden/src/video_core/host1x/syncpoint_manager.h
+index fc0085412..32c80a7d4 100644
+--- a/encore-active/eden/src/video_core/host1x/syncpoint_manager.h
++++ b/encore-active/eden/src/video_core/host1x/syncpoint_manager.h
+@@ -14,6 +14,7 @@
+ #include <thread>
+ #include "common/common_types.h"
+ #include "common/intrusive_list.h"
++#include "common/logging.h"
+ 
+ namespace Tegra::Host1x {
+ class SyncpointManager {
+@@ -118,13 +119,23 @@ public:
+     using ActionHandle = u64;
+     template <typename Func>
+     ActionHandle RegisterGuestAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+-        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) return {};
++        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
++            // An id outside the table can never be reached: run the action at once, as when the
++            // value was already met, so a caller waiting on it is not left hanging.
++            LOG_ERROR(HW_GPU, "Ignoring guest action on invalid syncpoint {:#x}", syncpoint_id);
++            action();
++            return {};
++        }
+         return RegisterAction(syncpoints_guest[syncpoint_id], guest_action_storage[syncpoint_id],
+                               expected_value, std::move(action));
+     }
+     template <typename Func>
+     ActionHandle RegisterHostAction(u32 syncpoint_id, u32 expected_value, Func&& action) {
+-        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) return {};
++        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
++            LOG_ERROR(HW_GPU, "Ignoring host action on invalid syncpoint {:#x}", syncpoint_id);
++            action();
++            return {};
++        }
+         return RegisterAction(syncpoints_host[syncpoint_id], host_action_storage[syncpoint_id],
+                               expected_value, std::move(action));
+     }
+@@ -162,12 +173,17 @@ public:
+     // The original two-argument API retains its normal waiting behavior.
+     void WaitHost(u32 syncpoint_id, u32 expected_value, std::stop_token stop);
+     bool IsReadyGuest(u32 syncpoint_id, u32 expected_value) const {
+-        return syncpoint_id < NUM_MAX_SYNCPOINTS &&
+-               syncpoints_guest[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
++        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
++            // Matches the callers that guard with `id < NUM_MAX_SYNCPOINTS` and proceed.
++            return true;
++        }
++        return syncpoints_guest[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
+     }
+     bool IsReadyHost(u32 syncpoint_id, u32 expected_value) const {
+-        return syncpoint_id < NUM_MAX_SYNCPOINTS &&
+-               syncpoints_host[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
++        if (syncpoint_id >= NUM_MAX_SYNCPOINTS) {
++            return true;
++        }
++        return syncpoints_host[syncpoint_id].load(std::memory_order_acquire) >= expected_value;
+     }
+ private:
+     void Increment(std::atomic<u32>& syncpoint, std::condition_variable& wait_cv,

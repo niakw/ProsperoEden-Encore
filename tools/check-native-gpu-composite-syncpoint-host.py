@@ -70,9 +70,9 @@ assert "VideoCommon::GPUThread::IsWorkerThread()" in native_methods
 assert "sync.DeregisterGuestAction(action.syncpoint, action.handle)" in native_methods
 assert "using ActionHandle = u64;" in SYNC_HDR
 assert "static constexpr size_t NUM_MAX_SYNCPOINTS = 192;" in SYNC_HDR
-# The source-extracted NV display owner must never forward an impossible
-# Host1x fence to RegisterGuestAction: an invalid ID returns zero without
-# invoking the completion callback and strands the VI2 compositor.
+# The source-extracted NV display owner must reject an impossible Host1x
+# fence before RegisterGuestAction: the bad layer is dropped before it can
+# strand the VI2 compositor.
 assert "Tegra::Host1x::SyncpointManager::NUM_MAX_SYNCPOINTS" in nv_methods
 assert "num_fences > acquire.fences.size()" in nv_methods
 assert nv_methods.index("if (invalid_fence)") < nv_methods.index(
@@ -220,7 +220,11 @@ public:
     }
     template<typename Func>
     ActionHandle RegisterGuestAction(u32 id,u32 expected,Func&& action) {
-        if (id>=NUM_MAX_SYNCPOINTS) return {};
+        if (id>=NUM_MAX_SYNCPOINTS) {
+            LOG_ERROR(HW_GPU, "Ignoring guest action on invalid syncpoint {:#x}", id);
+            action();
+            return {};
+        }
         return RegisterAction(syncpoints_guest[id],guest_action_storage[id],
                               expected,std::move(action));
     }

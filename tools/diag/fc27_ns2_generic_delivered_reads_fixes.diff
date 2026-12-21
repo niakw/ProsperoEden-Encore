@@ -1,0 +1,250 @@
+diff --git a/encore-active/eden/src/core/file_sys/ips_layer.cpp b/encore-active/eden/src/core/file_sys/ips_layer.cpp
+index f6687abf25..076f1b9379 100644
+--- a/encore-active/eden/src/core/file_sys/ips_layer.cpp
++++ b/encore-active/eden/src/core/file_sys/ips_layer.cpp
+@@ -46,7 +46,7 @@ VirtualFile PatchIPS(const VirtualFile& in, const VirtualFile& ips) {
+     auto const type = IdentifyMagic(ips->ReadBytes(0x5));
+     if (type == IPSFileType::Error)
+         return nullptr;
+-    auto in_data = in->ReadAllBytes();
++    auto in_data = ReadDeliveredBytes(*in, in->GetSize());
+     if (in_data.empty())
+         return nullptr;
+ 
+diff --git a/encore-active/eden/src/core/file_sys/vfs/vfs.cpp b/encore-active/eden/src/core/file_sys/vfs/vfs.cpp
+index 7092603997..1ba194ad95 100644
+--- a/encore-active/eden/src/core/file_sys/vfs/vfs.cpp
++++ b/encore-active/eden/src/core/file_sys/vfs/vfs.cpp
+@@ -191,6 +191,28 @@ std::vector<u8> VfsFile::ReadAllBytes() const {
+     return ReadBytes(GetSize());
+ }
+ 
++std::vector<u8> ReadDeliveredBytes(const VfsFile& file, std::size_t size, std::size_t offset) {
++    const std::size_t file_size = file.GetSize();
++    if (offset >= file_size || size == 0) {
++        return {};
++    }
++    size = (std::min)(size, file_size - offset);
++    std::vector<u8> out;
++    std::size_t step = 0x10000;
++    while (out.size() < size) {
++        const std::size_t at = out.size();
++        const std::size_t want = (std::min)(step, size - at);
++        out.resize(at + want);
++        const std::size_t got = file.Read(out.data() + at, want, offset + at);
++        if (got < want) {
++            out.resize(at + got);
++            break;
++        }
++        step *= 2;
++    }
++    return out;
++}
++
+ bool VfsFile::WriteByte(u8 data, std::size_t offset) {
+     return Write(&data, 1, offset) == 1;
+ }
+diff --git a/encore-active/eden/src/core/file_sys/vfs/vfs.h b/encore-active/eden/src/core/file_sys/vfs/vfs.h
+index c3d73364bc..c51d184c6b 100644
+--- a/encore-active/eden/src/core/file_sys/vfs/vfs.h
++++ b/encore-active/eden/src/core/file_sys/vfs/vfs.h
+@@ -190,6 +190,9 @@ public:
+     virtual std::string GetFullPath() const;
+ };
+ 
++std::vector<u8> ReadDeliveredBytes(const VfsFile& file, std::size_t size,
++                                   std::size_t offset = 0);
++
+ // A class representing a directory in an abstract filesystem.
+ class VfsDirectory {
+ public:
+diff --git a/encore-active/eden/src/core/hle/service/ns/application_manager_interface.cpp b/encore-active/eden/src/core/hle/service/ns/application_manager_interface.cpp
+index 3355369b5f..22db6c3516 100644
+--- a/encore-active/eden/src/core/hle/service/ns/application_manager_interface.cpp
++++ b/encore-active/eden/src/core/hle/service/ns/application_manager_interface.cpp
+@@ -4,6 +4,7 @@
+ // SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include "common/settings.h"
+ #include "core/file_sys/common_funcs.h"
+ #include "core/file_sys/control_metadata.h"
+@@ -648,7 +649,8 @@ Result IApplicationManagerInterface::GetApplicationLogoData(
+         R_RETURN(ResultUnknown);
+     }
+ 
+-    const auto data = file->ReadAllBytes();
++    const auto data = FileSys::ReadDeliveredBytes(
++        *file, (std::min)(file->GetSize(), static_cast<size_t>(out_buffer.size()) + 1));
+     if (data.size() > out_buffer.size()) {
+         LOG_WARNING(Service_NS, "Logo buffer too small: have={}, need={}", out_buffer.size(),
+                     data.size());
+diff --git a/encore-active/eden/src/core/hle/service/ns/read_only_application_control_data_interface.cpp b/encore-active/eden/src/core/hle/service/ns/read_only_application_control_data_interface.cpp
+index 7bcd926fee..e51972afcc 100644
+--- a/encore-active/eden/src/core/hle/service/ns/read_only_application_control_data_interface.cpp
++++ b/encore-active/eden/src/core/hle/service/ns/read_only_application_control_data_interface.cpp
+@@ -5,6 +5,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <vector>
+ #include <optional>
+ #include <string>
+@@ -291,8 +292,7 @@ Result IReadOnlyApplicationControlDataInterface::GetApplicationControlData2(
+     if (control.second != nullptr) {
+         size_t full_size = control.second->GetSize();
+         if (full_size > 0) {
+-            final_icon_data.resize(full_size);
+-            control.second->Read(final_icon_data.data(), full_size);
++            final_icon_data = FileSys::ReadDeliveredBytes(*control.second, full_size);
+ 
+             if (flag1 == 1) {
+                 SanitizeJPEGImageSize(final_icon_data);
+@@ -327,37 +327,31 @@ void IReadOnlyApplicationControlDataInterface::ListApplicationIcon(HLERequestCon
+     auto t_mem_obj = ctx.GetObjectFromHandle<Kernel::KTransferMemory>(ctx.GetCopyHandle(0));
+     auto* t_mem = t_mem_obj.GetPointerUnsafe();
+     size_t out_length = 0;
+-    if (t_mem != nullptr && t_mem->GetOwner() != nullptr && app_count > 0) {
++    if (t_mem != nullptr && t_mem->GetOwner() != nullptr && app_count > 0 &&
++        t_mem->GetSize() / sizeof(u64) > app_count) {
+         auto& memory = t_mem->GetOwner()->GetMemory();
+         const auto t_mem_address = t_mem->GetSourceAddress();
+         // u64 - app count
+         memory.WriteBlock(t_mem_address + out_length, &app_count, sizeof(u64));
+-        out_length += sizeof(u64);
+-        ASSERT(out_length <= t_mem->GetSize());
++        out_length = (app_count + 1) * sizeof(u64);
+         // [list of u64] - size of icons
+         for (size_t i = 0; i < app_count; ++i) {
+-            const u64 app_id = app_ids_buffer[i];
+-            const FileSys::PatchManager pm{app_id, system.GetFileSystemController(), system.GetContentProvider()};
+-            if (const auto control = pm.GetControlMetadata(); control.second) {
+-                u64 full_size = control.second->GetSize();
+-                memory.WriteBlock(t_mem_address + out_length, &full_size, sizeof(u64));
+-            }
+-            out_length += sizeof(u64);
+-            ASSERT(out_length <= t_mem->GetSize());
+-        }
+-        // [list of raw icon data]
+-        for (size_t i = 0; i < app_count; ++i) {
+-            const u64 app_id = app_ids_buffer[i];
+-            const FileSys::PatchManager pm{app_id, system.GetFileSystemController(), system.GetContentProvider()};
+-            if (const auto control = pm.GetControlMetadata(); control.second) {
+-                if (auto const full_size = control.second->GetSize(); full_size > 0) {
+-                    std::vector<u8> full_icon_data(full_size);
+-                    control.second->Read(full_icon_data.data(), full_size, 0);
+-                    memory.WriteBlock(t_mem_address + out_length, full_icon_data.data(), full_size);
+-                    out_length += full_size;
+-                    ASSERT(out_length <= t_mem->GetSize());
++            u64 app_id{};
++            std::memcpy(&app_id, app_ids_buffer.data() + i * sizeof(app_id), sizeof(app_id));
++            const FileSys::PatchManager pm{app_id, system.GetFileSystemController(),
++                                           system.GetContentProvider()};
++            const auto control = pm.GetControlMetadata();
++            u64 icon_size{};
++            if (control.second != nullptr) {
++                const auto size = control.second->GetSize();
++                if (size > 0 && size <= t_mem->GetSize() - out_length) {
++                    const auto icon = FileSys::ReadDeliveredBytes(*control.second, size);
++                    icon_size = icon.size();
++                    memory.WriteBlock(t_mem_address + out_length, icon.data(), icon.size());
++                    out_length += icon.size();
+                 }
+             }
++            memory.WriteBlock(t_mem_address + (i + 1) * sizeof(u64), &icon_size, sizeof(icon_size));
+         }
+     }
+     auto async_value = std::make_shared<IAsyncValue>(system, 0, s32(out_length));
+@@ -440,8 +434,7 @@ Result IReadOnlyApplicationControlDataInterface::GetApplicationControlData3(OutB
+     if (control.second != nullptr) {
+         size_t full_size = control.second->GetSize();
+         if (full_size > 0) {
+-            final_icon_data.resize(full_size);
+-            control.second->Read(final_icon_data.data(), full_size);
++            final_icon_data = FileSys::ReadDeliveredBytes(*control.second, full_size);
+ 
+             if (flag1 == 1) {
+                 SanitizeJPEGImageSize(final_icon_data);
+diff --git a/encore-active/eden/src/core/loader/nca.cpp b/encore-active/eden/src/core/loader/nca.cpp
+index 5222fb4045..40d1e88107 100644
+--- a/encore-active/eden/src/core/loader/nca.cpp
++++ b/encore-active/eden/src/core/loader/nca.cpp
+@@ -17,6 +17,7 @@
+ #include "core/file_sys/patch_manager.h"
+ #include "core/file_sys/registered_cache.h"
+ #include "core/file_sys/romfs_factory.h"
++#include "core/file_sys/vfs/vfs.h"
+ #include "core/hle/kernel/k_process.h"
+ #include "core/hle/service/filesystem/filesystem.h"
+ #include "core/loader/deconstructed_rom_directory.h"
+@@ -98,7 +99,7 @@ AppLoader_NCA::LoadResult AppLoader_NCA::Load(Kernel::KProcess& process, Core::S
+     if (exefs) {
+         const auto npdm_file = exefs->GetFile("main.npdm");
+         if (npdm_file) {
+-            auto npdm_data = npdm_file->ReadAllBytes();
++            const auto npdm_data = FileSys::ReadDeliveredBytes(*npdm_file, 0x30);
+             if (npdm_data.size() >= 0x30) {
+                 heap_size = *reinterpret_cast<const u64*>(&npdm_data[0x28]);
+                 LOG_INFO(Loader, "Read heap size {:#x} bytes from main.npdm", heap_size);
+@@ -278,7 +279,7 @@ ResultStatus AppLoader_NCA::ReadBanner(std::vector<u8>& buffer) {
+     if (!asset) {
+         return ResultStatus::ErrorNoIcon;
+     }
+-    buffer = asset->ReadAllBytes();
++    buffer = FileSys::ReadDeliveredBytes(*asset, asset->GetSize());
+     return ResultStatus::Success;
+ }
+ 
+@@ -296,7 +297,7 @@ ResultStatus AppLoader_NCA::ReadLogo(std::vector<u8>& buffer) {
+     if (!asset) {
+         return ResultStatus::ErrorNoIcon;
+     }
+-    buffer = asset->ReadAllBytes();
++    buffer = FileSys::ReadDeliveredBytes(*asset, asset->GetSize());
+     return ResultStatus::Success;
+ }
+ 
+diff --git a/encore-active/eden/src/core/loader/nsp.cpp b/encore-active/eden/src/core/loader/nsp.cpp
+index 8c024da0f4..fbe76956c0 100644
+--- a/encore-active/eden/src/core/loader/nsp.cpp
++++ b/encore-active/eden/src/core/loader/nsp.cpp
+@@ -17,6 +17,7 @@
+ #include "core/file_sys/registered_cache.h"
+ #include "core/file_sys/romfs_factory.h"
+ #include "core/file_sys/submission_package.h"
++#include "core/file_sys/vfs/vfs.h"
+ #include "core/hle/kernel/k_process.h"
+ #include "core/hle/service/filesystem/filesystem.h"
+ #include "core/loader/deconstructed_rom_directory.h"
+@@ -237,7 +238,7 @@ ResultStatus AppLoader_NSP::ReadIcon(std::vector<u8>& buffer) {
+         return ResultStatus::ErrorNoControl;
+     }
+ 
+-    buffer = icon_file->ReadAllBytes();
++    buffer = FileSys::ReadDeliveredBytes(*icon_file, icon_file->GetSize());
+     return ResultStatus::Success;
+ }
+ 
+diff --git a/encore-active/eden/src/core/loader/xci.cpp b/encore-active/eden/src/core/loader/xci.cpp
+index 5abd77f2fe..da5d694f92 100644
+--- a/encore-active/eden/src/core/loader/xci.cpp
++++ b/encore-active/eden/src/core/loader/xci.cpp
+@@ -14,6 +14,7 @@
+ #include "core/file_sys/patch_manager.h"
+ #include "core/file_sys/registered_cache.h"
+ #include "core/file_sys/submission_package.h"
++#include "core/file_sys/vfs/vfs.h"
+ #include "core/hle/kernel/k_process.h"
+ #include "core/hle/service/filesystem/filesystem.h"
+ #include "core/loader/nca.h"
+@@ -195,7 +196,7 @@ ResultStatus AppLoader_XCI::ReadIcon(std::vector<u8>& buffer) {
+         return ResultStatus::ErrorNoControl;
+     }
+ 
+-    buffer = icon_file->ReadAllBytes();
++    buffer = FileSys::ReadDeliveredBytes(*icon_file, icon_file->GetSize());
+     return ResultStatus::Success;
+ }
+ 

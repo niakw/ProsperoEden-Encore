@@ -3032,6 +3032,71 @@ assert "std::vector<u8> decrypted_data(font_size - 8);" in lot23_font_source
 assert "std::vector<u8> decrypted_data(font_file->GetSize() - 8);" not in lot23_font_source
 assert "core/hle/service/am/frontend/applet_web_browser.cpp" in overrides
 
+# --- Lot24 (#3267): saturated texture cache size bounds ---
+lot24_util_source = (SRC / "video_core/texture_cache/util.cpp").read_text()
+assert "constexpr u64 SatAdd(u64 a, u64 b) {" in lot24_util_source
+assert "constexpr u64 SatMul(u64 a, u64 b) {" in lot24_util_source
+assert "constexpr u64 SatShl(u64 value, u32 shift) {" in lot24_util_source
+assert "bool IsImageSizeSupported(const ImageInfo& info) noexcept {" in lot24_util_source
+assert "constexpr u64 MaxImageBytes = std::numeric_limits<u32>::max();" in lot24_util_source
+assert "u64 CalculateGuestSizeInBytes(const ImageInfo& info) noexcept {" in lot24_util_source
+assert "u64 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {" in lot24_util_source
+assert "SatMul(SatMul(NumBlocksPerLayer(info, tile_size), u64(info.resources.layers))," in lot24_util_source
+assert "SatMul(SatMul(plane_dim, u64{mip_size.depth})," in lot24_util_source
+assert "const u64 layer_size = CalculateLevelBytes(level_sizes, num_levels);" in lot24_util_source
+assert "u64 MapSizeBytes(const ImageBase& image) {" in lot24_util_source
+assert "constexpr u64 ValidateLayerSize(PixelFormat format" in lot24_util_source
+lot24_util_h = (SRC / "video_core/texture_cache/util.h").read_text()
+assert "using LevelArray = std::array<u64, MAX_MIP_LEVELS>;" in lot24_util_h
+assert "bool IsImageSizeSupported(const ImageInfo& info) noexcept;" in lot24_util_h
+assert "u64 CalculateLayerStride(const ImageInfo& info) noexcept;" in lot24_util_h
+assert "boost::container::small_vector<u64, 16> CalculateSliceOffsets(const ImageInfo& info);" in lot24_util_h
+assert "u64 MapSizeBytes(const ImageBase& image);" in lot24_util_h
+lot24_image_base_h = (SRC / "video_core/texture_cache/image_base.h").read_text()
+assert "u64 guest_size_bytes = 0;" in lot24_image_base_h
+assert "u64 unswizzled_size_bytes = 0;" in lot24_image_base_h
+assert "u64 converted_size_bytes = 0;" in lot24_image_base_h
+assert "std::array<u64, MAX_MIP_LEVELS> mip_level_offsets{};" in lot24_image_base_h
+assert "boost::container::small_vector<u64, 16> slice_offsets;" in lot24_image_base_h
+lot24_image_info_source = (SRC / "video_core/texture_cache/image_info.cpp").read_text()
+assert "u32 SaturateLayerStride(u64 stride) {" in lot24_image_info_source
+assert "(std::min)(stride, u64{std::numeric_limits<u32>::max()})" in lot24_image_info_source
+lot24_texture_cache_h = (SRC / "video_core/texture_cache/texture_cache.h").read_text()
+lot24_insert_pos = lot24_texture_cache_h.index(
+    "ImageId TextureCache<P>::InsertImage(const ImageInfo& info, GPUVAddr gpu_addr,\n"
+    "                                     RelaxedOptions options) {\n"
+    "    if (!IsImageSizeSupported(info)) {")
+assert "Dropping image at {:#x}: type={} format={} {}x{}x{} levels={} layers={} " in lot24_texture_cache_h
+assert (lot24_texture_cache_h.index("if (!IsImageSizeSupported(info)) {", lot24_insert_pos) <
+        lot24_texture_cache_h.index(
+            "std::optional<DAddr> cpu_addr = gpu_memory->GpuToCpuAddress(gpu_addr);",
+            lot24_insert_pos))
+assert lot24_texture_cache_h.count("std::ranges::find(image.slice_offsets, relative)") == 2
+lot24_rasterizer_source = (SRC / "video_core/renderer_vulkan/vulkan_rasterizer.cpp").read_text()
+assert "const u64 bytes = VideoCommon::CalculateGuestSizeInBytes(info);" in lot24_rasterizer_source
+assert "const u64 guest_bytes =\n                            VideoCommon::CalculateGuestSizeInBytes(pinned_info);" in lot24_rasterizer_source
+assert "u64 guest_bytes{};" in lot24_rasterizer_source
+assert "bool Overlaps(u64 address, u64 bytes) const" in lot24_rasterizer_source
+assert "image_base, static_cast<u32>(bytes), [this](u64 address) {" in lot24_rasterizer_source
+lot24_deferred_source = (SRC / "video_core/renderer_vulkan/vk_rasterizer_deferred.cpp").read_text()
+assert "const u64 bytes = VideoCommon::CalculateGuestSizeInBytes(info);" in lot24_deferred_source
+assert "const u64 guest_bytes =\n                            VideoCommon::CalculateGuestSizeInBytes(pinned_info);" in lot24_deferred_source
+assert "image_base, static_cast<u32>(bytes), [this](u64 address) {" in lot24_deferred_source
+lot24_vk_texture_cache_h = (SRC / "video_core/renderer_vulkan/vk_texture_cache.h").read_text()
+assert "u64 buffer_size = 0;" in lot24_vk_texture_cache_h
+assert "return static_cast<u32>(buffer_size);" in lot24_vk_texture_cache_h
+lot24_gl_texture_cache_h = (SRC / "video_core/renderer_opengl/gl_texture_cache.h").read_text()
+assert "u64 buffer_size = 0;" in lot24_gl_texture_cache_h
+assert "return static_cast<u32>(buffer_size);" in lot24_gl_texture_cache_h
+lot24_compute_pipeline_h = (SRC / "video_core/renderer_vulkan/vk_compute_pipeline.h").read_text()
+assert lot24_compute_pipeline_h.count("u64 guest_bytes{};") == 2
+for required in (
+    "video_core/renderer_vulkan/vk_rasterizer_deferred.cpp",
+    "video_core/renderer_vulkan/vulkan_rasterizer.cpp",
+    "video_core/texture_cache/image_info.cpp",
+):
+    assert required in overrides
+
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1")

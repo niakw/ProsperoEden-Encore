@@ -3478,8 +3478,35 @@ assert "if (next_frame_occupied) {" in lot36_vp9
 assert "if (bitstream.empty()) {\n        return {};\n    }" in lot36_vp9
 lot36_vp9h = (SRC / "video_core/host1x/codecs/vp9.h").read_text()
 assert "bool next_frame_occupied{};" in lot36_vp9h
+lot37_controller = (SRC / "core/hle/service/am/frontend/applet_controller.cpp").read_text()
+assert lot37_controller.count("(std::min)(") == 5
+assert "(std::min)(private_arg.size(), sizeof(controller_private_arg))" in lot37_controller
+assert "(std::min)(user_arg.size(), sizeof(controller_user_arg_old))" in lot37_controller
+assert "(std::min)(user_arg.size(), sizeof(controller_user_arg_new))" in lot37_controller
+assert "(std::min)(update_arg.size(), sizeof(controller_update_arg))" in lot37_controller
+assert "(std::min)(remapping_arg.size(), sizeof(controller_key_remapping_arg))" in lot37_controller
+lot37_error = (SRC / "core/hle/service/am/frontend/applet_error.cpp").read_text()
+assert "variable = T{};" in lot37_error
+assert "(std::min)(data.size(), sizeof(T))" in lot37_error
+assert "(std::min)(data.size(), sizeof(ErrorAppletMode))" in lot37_error
+lot37_profile = (SRC / "core/hle/service/am/frontend/applet_profile_select.cpp").read_text()
+assert lot37_profile.count("(std::min)(user_config.size(),") == 2
+lot37_browser = (SRC / "core/hle/service/am/frontend/applet_web_browser.cpp").read_text()
+assert "(std::min)(data.size(), sizeof(T))" in lot37_browser
+assert "T value{};" in lot37_browser
+lot37_applets = (SRC / "core/hle/service/am/frontend/applets.cpp").read_text()
+assert "(std::min)(common_data.size(), sizeof(CommonArguments))" in lot37_applets
+lot37_fsp = (SRC / "core/hle/service/filesystem/fsp/fsp_srv.cpp").read_text()
+assert lot37_fsp.count("R_UNLESS(save_data_controller != nullptr, FileSys::ResultTargetNotFound);") == 25
+assert lot37_fsp.count("R_UNLESS(romfs_controller != nullptr, FileSys::ResultTargetNotFound);") == 17
+assert "R_TRY(RequireController(" not in lot37_fsp
+assert lot37_fsp.index("Result FSP_SRV::OpenSaveDataFileSystem(") < lot37_fsp.index("R_UNLESS(save_data_controller != nullptr, FileSys::ResultTargetNotFound);", lot37_fsp.index("Result FSP_SRV::OpenSaveDataFileSystem("))
 for required in ("video_core/host1x/codecs/decoder.cpp",
                  "video_core/host1x/codecs/vp8.cpp"):
+    assert required in overrides
+for required in ("core/hle/service/am/frontend/applet_controller.cpp",
+                 "core/hle/service/am/frontend/applet_error.cpp",
+                 "core/hle/service/am/frontend/applet_profile_select.cpp"):
     assert required in overrides
 for required in ("common/android/applets/software_keyboard.cpp",
                  "core/hle/service/am/frontend/applet_software_keyboard.cpp"):
@@ -3487,4 +3514,4 @@ for required in ("common/android/applets/software_keyboard.cpp",
 
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1")

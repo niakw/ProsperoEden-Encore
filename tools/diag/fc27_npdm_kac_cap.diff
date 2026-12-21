@@ -1,0 +1,39 @@
+diff --git a/encore-active/eden/src/core/file_sys/program_metadata.cpp b/encore-active/eden/src/core/file_sys/program_metadata.cpp
+index 47ead1cc4..3d2ac2ec2 100644
+--- a/encore-active/eden/src/core/file_sys/program_metadata.cpp
++++ b/encore-active/eden/src/core/file_sys/program_metadata.cpp
+@@ -135,7 +135,10 @@ Loader::ResultStatus ProgramMetadata::Load(VirtualFile file) {
+         return Loader::ResultStatus::ErrorBadFileAccessHeader;
+     }
+ 
++    // The capability region must also fit a real NPDM: a file can claim a size larger than the
++    // bytes it holds, so cap kac_size before resizing the descriptor vector.
+     if (aci_header.kac_size % sizeof(u32) != 0 ||
++        static_cast<std::size_t>(aci_header.kac_size) > MaxKernelCapabilityBytes ||
+         !contains(aci_header.kac_offset, aci_header.kac_size, aci_size)) {
+         return Loader::ResultStatus::ErrorBadKernelCapabilityDescriptors;
+     }
+diff --git a/encore-active/eden/src/core/file_sys/program_metadata.h b/encore-active/eden/src/core/file_sys/program_metadata.h
+index 3b10ccde7..17cc71479 100644
+--- a/encore-active/eden/src/core/file_sys/program_metadata.h
++++ b/encore-active/eden/src/core/file_sys/program_metadata.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <cstddef>
+ #include <vector>
+ 
+ #include "common/bit_field.h"
+@@ -49,6 +50,11 @@ class ProgramMetadata {
+ public:
+     using KernelCapabilityDescriptors = std::vector<u32>;
+ 
++    /// The most kernel capability bytes Load accepts. Atmosphere's loader reads a whole NPDM into
++    /// a 0x8000-byte buffer and refuses a larger one (stratosphere/loader/source/ldr_meta.cpp,
++    /// MetaCacheBufferSize), so no NPDM it loads holds more; real ones hold a few hundred bytes.
++    static constexpr std::size_t MaxKernelCapabilityBytes = 0x8000;
++
+     ProgramMetadata();
+     ~ProgramMetadata();
+ 

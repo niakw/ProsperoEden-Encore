@@ -1,0 +1,166 @@
+diff --git a/encore-active/eden/src/audio_core/sink/playback_queue_limit.h b/encore-active/eden/src/audio_core/sink/playback_queue_limit.h
+new file mode 100644
+index 0000000000..a5cdd23237
+--- /dev/null
++++ b/encore-active/eden/src/audio_core/sink/playback_queue_limit.h
+@@ -0,0 +1,63 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++// Ported from Eglantine #1302: size the render playback queue to observed
++// host callback demand.
++
++#pragma once
++
++#include <algorithm>
++#include <atomic>
++#include <cstddef>
++#include "common/common_types.h"
++
++namespace AudioCore::Sink {
++
++class RenderCallbackDemand {
++public:
++    static constexpr u32 HistoryCallbacks = 512;
++
++    void Observe(u64 frames) noexcept {
++        window_max = (std::max)(window_max, frames);
++        if (++window_callbacks == HistoryCallbacks) {
++            previous_max = window_max;
++            window_max = 0;
++            window_callbacks = 0;
++        }
++        const u64 request = (std::max)(window_max, previous_max);
++        if (request != request_frames.load(std::memory_order_relaxed)) {
++            request_frames.store(request, std::memory_order_relaxed);
++        }
++    }
++
++    [[nodiscard]] u64 RequestFrames() const noexcept {
++        return request_frames.load(std::memory_order_relaxed);
++    }
++
++private:
++    u64 window_max{};
++    u64 previous_max{};
++    u32 window_callbacks{};
++    std::atomic<u64> request_frames{};
++};
++
++[[nodiscard]] constexpr u32 ComputePlaybackQueueLimit(u64 request_frames, u32 target_frames,
++                                                      u32 device_channels,
++                                                      std::size_t ring_capacity_samples,
++                                                      u32 minimum_blocks,
++                                                      u32 extra_blocks) noexcept {
++    const u64 block_samples = static_cast<u64>(target_frames) * device_channels;
++    if (block_samples == 0) {
++        return 0;
++    }
++    const u64 ring_blocks = static_cast<u64>(ring_capacity_samples) / block_samples;
++    const u64 reserved_blocks = 1 + static_cast<u64>(extra_blocks);
++    const u64 usable_ring_blocks =
++        ring_blocks > reserved_blocks ? ring_blocks - reserved_blocks : 0;
++    const u64 request_blocks =
++        (request_frames + target_frames - 1) / target_frames + 1;
++    const u64 blocks = (std::max)(request_blocks, static_cast<u64>(minimum_blocks));
++    return static_cast<u32>((std::min)({blocks, usable_ring_blocks, u64{64}}));
++}
++
++} // namespace AudioCore::Sink
+diff --git a/encore-active/eden/src/audio_core/sink/sink_stream.cpp b/encore-active/eden/src/audio_core/sink/sink_stream.cpp
+index 6a0a715029..8ecaf82508 100644
+--- a/encore-active/eden/src/audio_core/sink/sink_stream.cpp
++++ b/encore-active/eden/src/audio_core/sink/sink_stream.cpp
+@@ -192,6 +192,10 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
+         return;
+     }
+ 
++    if (type == StreamType::Render) {
++        render_callback_demand.Observe(num_frames);
++    }
++
+     while (frames_written < num_frames) {
+         if (playing_buffer.consumed || playing_buffer.frames == 0) {
+             std::unique_lock lk{release_mutex};
+@@ -232,6 +236,16 @@ void SinkStream::ProcessAudioOutAndRender(std::span<s16> output_buffer, std::siz
+     }
+ }
+ 
++u32 SinkStream::GetQueueLimit() const {
++    return PlaybackQueueLimit(max_queue_size, QueueWaitExtraBlocks);
++}
++
++u32 SinkStream::PlaybackQueueLimit(u32 minimum_blocks, u32 extra_blocks) const {
++    return ComputePlaybackQueueLimit(render_callback_demand.RequestFrames(), TargetSampleCount,
++                                     device_channels, SampleBufferCapacity, minimum_blocks,
++                                     extra_blocks);
++}
++
+ u64 SinkStream::GetExpectedPlayedSampleCount() {
+     std::scoped_lock lk{sample_count_lock};
+     auto cur_time{system.CoreTiming().GetGlobalTimeNs()};
+@@ -243,15 +257,16 @@ u64 SinkStream::GetExpectedPlayedSampleCount() {
+ }
+ 
+ void SinkStream::WaitFreeSpace(std::stop_token stop_token) {
++    const u32 limit = PlaybackQueueLimit(max_queue_size, QueueWaitExtraBlocks);
+     std::unique_lock lk{release_mutex};
+ 
+-    auto can_continue = [this]() {
+-        return paused || queued_buffers < max_queue_size;
++    auto can_continue = [this, limit]() {
++        return paused || queued_buffers < limit;
+     };
+ 
+     release_cv.wait_for(lk, std::chrono::milliseconds(7), can_continue);
+ 
+-    if (queued_buffers > max_queue_size + 3) {
++    if (queued_buffers >= limit + QueueWaitExtraBlocks) {
+         release_cv.wait(lk, stop_token, can_continue);
+     }
+ }
+diff --git a/encore-active/eden/src/audio_core/sink/sink_stream.h b/encore-active/eden/src/audio_core/sink/sink_stream.h
+index acb7537dda..68773159f7 100644
+--- a/encore-active/eden/src/audio_core/sink/sink_stream.h
++++ b/encore-active/eden/src/audio_core/sink/sink_stream.h
+@@ -15,6 +15,7 @@
+ #include <vector>
+ 
+ #include "audio_core/common/common.h"
++#include "audio_core/sink/playback_queue_limit.h"
+ #include "common/bounded_threadsafe_queue.h"
+ #include "common/common_types.h"
+ #include "common/polyfill_thread.h"
+@@ -160,6 +161,8 @@ public:
+         return queued_buffers.load();
+     }
+ 
++    [[nodiscard]] u32 GetQueueLimit() const;
++
+     /**
+      * Set the maximum buffer queue size.
+      */
+@@ -237,8 +240,14 @@ protected:
+     std::string name{};
+ 
+ private:
++    static constexpr u32 BufferQueueCapacity = 0x10000;
++    static constexpr std::size_t SampleBufferCapacity = 0x10000;
++    static constexpr u32 QueueWaitExtraBlocks = 4;
++
++    [[nodiscard]] u32 PlaybackQueueLimit(u32 minimum_blocks, u32 extra_blocks) const;
++
+     /// Ring buffer of the samples waiting to be played or consumed
+-    Common::RingBuffer<s16, 0x10000> samples_buffer;
++    Common::RingBuffer<s16, SampleBufferCapacity> samples_buffer;
+     /// Audio buffers queued and waiting to play
+     Common::SPSCQueue<SinkBuffer, 0x10000> queue;
+     /// The currently-playing audio buffer
+@@ -247,6 +256,7 @@ private:
+     std::array<s16, MaxChannels> last_frame{};
+     /// Number of buffers waiting to be played
+     std::atomic<u32> queued_buffers{};
++    RenderCallbackDemand render_callback_demand;
+     /// The ring size for audio out buffers (usually 4, rarely 2 or 8)
+     u32 max_queue_size{};
+     /// Locks access to sample count tracking info

@@ -58,11 +58,19 @@ rewrite_cases=(
     ("        samples_buffer.Push(new_samples);", "        if (system_channels == 1 && device_channels == 2) {\n            for (std::size_t i = 0; i < new_samples.size(); i += 2) new_samples[i + 1] = new_samples[i];\n        }\n        samples_buffer.Push(new_samples);"),
     ("    std::memcpy(last_frame.data(), &output_buffer[(frames_written - 1) * frame_size], frame_size_bytes);", ""),
     ("        samples_buffer.Pop(&output_buffer[frames_written * frame_size], frames_available * frame_size);", "        samples_buffer.Pop(&output_buffer[frames_written * frame_size], frames_available * frame_size);\n        if (frames_available) std::memcpy(last_frame.data(), &output_buffer[(frames_written + frames_available - 1) * frame_size], frame_size_bytes);"),
+    # Eglantine #1302: observe render callback demand and size the playback queue to it.
+    ("        return;\n    }\n\n    while (frames_written < num_frames) {", "        return;\n    }\n\n    if (type == StreamType::Render) {\n        render_callback_demand.Observe(num_frames);\n    }\n\n    while (frames_written < num_frames) {"),
+    ("u64 SinkStream::GetExpectedPlayedSampleCount() {\n", "u32 SinkStream::GetQueueLimit() const {\n    return PlaybackQueueLimit(max_queue_size, QueueWaitExtraBlocks);\n}\n\nu32 SinkStream::PlaybackQueueLimit(u32 minimum_blocks, u32 extra_blocks) const {\n    return ComputePlaybackQueueLimit(render_callback_demand.RequestFrames(), TargetSampleCount,\n                                     device_channels, SampleBufferCapacity, minimum_blocks,\n                                     extra_blocks);\n}\n\nu64 SinkStream::GetExpectedPlayedSampleCount() {\n"),
+    ("void SinkStream::WaitFreeSpace(std::stop_token stop_token) {\n    std::unique_lock lk{release_mutex};\n\n    auto can_continue = [this]() {\n        return paused || queued_buffers < max_queue_size;\n    };\n\n    release_cv.wait_for(lk, std::chrono::milliseconds(7), can_continue);\n\n    if (queued_buffers > max_queue_size + 3) {\n        release_cv.wait(lk, stop_token, can_continue);\n    }\n}", "void SinkStream::WaitFreeSpace(std::stop_token stop_token) {\n    const u32 limit = PlaybackQueueLimit(max_queue_size, QueueWaitExtraBlocks);\n    std::unique_lock lk{release_mutex};\n\n    auto can_continue = [this, limit]() {\n        return paused || queued_buffers < limit;\n    };\n\n    release_cv.wait_for(lk, std::chrono::milliseconds(7), can_continue);\n\n    if (queued_buffers >= limit + QueueWaitExtraBlocks) {\n        release_cv.wait(lk, stop_token, can_continue);\n    }\n}"),
 )
 for old,new in rewrite_cases:
     assert original.count(old)==1, ("pinned sink stream drift",old)
     original=original.replace(old,new)
 assert (active/"audio_core/sink/sink_stream.cpp").read_text() == '#include <stdexcept>\n'+original
+queue_limit = (active/"audio_core/sink/playback_queue_limit.h").read_text()
+assert "class RenderCallbackDemand {" in queue_limit
+assert "ComputePlaybackQueueLimit(" in queue_limit
+assert "common/common_types.h" in (active/"audio_core/sink/sink_stream.h").read_text()
 assert 'set(EDEN_MAINTAINED_SINK_STREAM' in cmake
 assert 'if(NOT EXISTS "${EDEN_MAINTAINED_SINK_STREAM}")' in cmake
 

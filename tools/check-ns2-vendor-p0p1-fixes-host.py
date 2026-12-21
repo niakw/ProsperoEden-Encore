@@ -1474,4 +1474,65 @@ int main() {
 '''
 compile_and_run("ipc-cmd-buf-zero", hle_fixture)
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1")
+# --- Eglantine #1302: size the render queue to host callback demand --------
+queue_header = (SRC / "audio_core/sink/playback_queue_limit.h").read_text()
+sink_header = (SRC / "audio_core/sink/sink_stream.h").read_text()
+sink_source = (SRC / "audio_core/sink/sink_stream.cpp").read_text()
+assert "class RenderCallbackDemand {" in queue_header
+assert "static constexpr u32 HistoryCallbacks = 512;" in queue_header
+assert "constexpr u32 ComputePlaybackQueueLimit(" in queue_header
+assert "u64{64}" in queue_header
+assert "static constexpr std::size_t SampleBufferCapacity = 0x10000;" in sink_header
+assert "static constexpr u32 QueueWaitExtraBlocks = 4;" in sink_header
+assert "Common::RingBuffer<s16, SampleBufferCapacity> samples_buffer;" in sink_header
+assert "RenderCallbackDemand render_callback_demand;" in sink_header
+assert "[[nodiscard]] u32 GetQueueLimit() const;" in sink_header
+assert "if (type == StreamType::Render) {\n        render_callback_demand.Observe(num_frames);\n    }" in sink_source
+assert "const u32 limit = PlaybackQueueLimit(max_queue_size, QueueWaitExtraBlocks);" in sink_source
+assert "return paused || queued_buffers < limit;" in sink_source
+assert "if (queued_buffers >= limit + QueueWaitExtraBlocks) {" in sink_source
+queue_body = queue_header.replace('#include "common/common_types.h"\n', "").replace('#pragma once\n', "")
+queue_fixture = r'''
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+__QUEUE_HEADER__
+int main() {
+    using namespace AudioCore::Sink;
+    constexpr u32 TargetSampleCount = 240;
+    RenderCallbackDemand demand;
+    assert(demand.RequestFrames() == 0);
+    demand.Observe(1024);
+    assert(demand.RequestFrames() == 1024);
+    for (u32 callback = 1; callback < RenderCallbackDemand::HistoryCallbacks; ++callback) {
+        demand.Observe(240);
+    }
+    assert(demand.RequestFrames() == 1024);
+    for (u32 callback = 0; callback < RenderCallbackDemand::HistoryCallbacks - 1; ++callback) {
+        demand.Observe(240);
+    }
+    assert(demand.RequestFrames() == 1024);
+    demand.Observe(240);
+    assert(demand.RequestFrames() == 240);
+    constexpr std::size_t RingCapacity = 0x10000;
+    assert(ComputePlaybackQueueLimit(0, TargetSampleCount, 2, RingCapacity, 4, 4) == 4);
+    assert(ComputePlaybackQueueLimit(240, TargetSampleCount, 2, RingCapacity, 4, 4) == 4);
+    assert(ComputePlaybackQueueLimit(1024, TargetSampleCount, 2, RingCapacity, 4, 4) == 6);
+    assert(ComputePlaybackQueueLimit(1920, TargetSampleCount, 2, RingCapacity, 4, 4) == 9);
+    assert(ComputePlaybackQueueLimit(100000, TargetSampleCount, 2, RingCapacity, 4, 4) == 64);
+    assert(ComputePlaybackQueueLimit(100000, TargetSampleCount, 6, RingCapacity, 4, 4) == 40);
+    assert(ComputePlaybackQueueLimit(100000, TargetSampleCount, 6, RingCapacity, 3, 0) == 44);
+    assert(ComputePlaybackQueueLimit(0, TargetSampleCount, 2, 0, 4, 4) == 0);
+    assert(ComputePlaybackQueueLimit(0, 0, 2, RingCapacity, 4, 4) == 0);
+    std::puts("NS2_PLAYBACK_QUEUE_LIMIT_HOST_PASS");
+    return 0;
+}
+'''.replace("__QUEUE_HEADER__", queue_body)
+compile_and_run("playback-queue-limit", queue_fixture)
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1")

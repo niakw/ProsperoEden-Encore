@@ -1,0 +1,62 @@
+diff --git a/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h b/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h
+index 4c42ea5c5..71f7a9c68 100644
+--- a/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h
++++ b/encore-active/eden/src/video_core/buffer_cache/buffer_cache_base.h
+@@ -68,6 +68,21 @@ constexpr u32 NUM_STAGES = 5;
+ 
+ static_assert(NUM_GRAPHICS_UNIFORM_BUFFERS <= 32, "fast bitmask must fit u32");
+ static_assert(NUM_STORAGE_BUFFERS <= 64, "storage-buffer bitmasks must fit u64");
++static_assert(NUM_TEXTURE_BUFFERS <= 32, "texture binding masks must fit u32");
++
++inline bool FitsGraphicsTextureBufferLimit(const Shader::Info& info) {
++    u32 remaining = NUM_TEXTURE_BUFFERS;
++    const auto fits = [&remaining](const auto& descriptors) {
++        for (const auto& desc : descriptors) {
++            if (desc.count > remaining) {
++                return false;
++            }
++            remaining -= desc.count;
++        }
++        return true;
++    };
++    return fits(info.texture_buffer_descriptors) && fits(info.image_buffer_descriptors);
++}
+ 
+ using UniformBufferSizes = std::array<std::array<u32, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES>;
+ using ComputeUniformBufferSizes = std::array<u32, NUM_COMPUTE_UNIFORM_BUFFERS>;
+diff --git a/encore-active/eden/src/video_core/renderer_opengl/gl_shader_cache.cpp b/encore-active/eden/src/video_core/renderer_opengl/gl_shader_cache.cpp
+index e80fc0fcd..9b085a25a 100644
+--- a/encore-active/eden/src/video_core/renderer_opengl/gl_shader_cache.cpp
++++ b/encore-active/eden/src/video_core/renderer_opengl/gl_shader_cache.cpp
+@@ -574,6 +574,13 @@ std::unique_ptr<GraphicsPipeline> ShaderCache::CreateGraphicsPipeline(
+ 
+         Shader::IR::Program& program{programs[index]};
+         const size_t stage_index{index - 1};
++        if (!VideoCommon::FitsGraphicsTextureBufferLimit(program.info)) {
++            LOG_WARNING(Render_OpenGL,
++                        "Skipping graphics pipeline {:016x}: stage {} exceeds {} texture and "
++                        "image buffer bindings",
++                        hash, stage_index, VideoCommon::NUM_TEXTURE_BUFFERS);
++            return nullptr;
++        }
+         infos[stage_index] = &program.info;
+ 
+         const auto runtime_info = MakeRuntimeInfo(key, program, previous_program, glasm_use_storage_buffers, use_glasm);
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+index 74b6a04dc..24c902696 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp
+@@ -1091,6 +1091,13 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::CreateGraphicsPipeline(
+ 
+         Shader::IR::Program& program{programs[index]};
+         const size_t stage_index{index - 1};
++        if (!VideoCommon::FitsGraphicsTextureBufferLimit(program.info)) {
++            LOG_WARNING(Render_Vulkan,
++                        "Skipping graphics pipeline {:016x}: stage {} exceeds {} texture and "
++                        "image buffer bindings",
++                        hash, stage_index, VideoCommon::NUM_TEXTURE_BUFFERS);
++            return nullptr;
++        }
+         infos[stage_index] = &program.info;
+ 
+         const auto runtime_info{MakeRuntimeInfo(programs, key, program, previous_stage, device)};

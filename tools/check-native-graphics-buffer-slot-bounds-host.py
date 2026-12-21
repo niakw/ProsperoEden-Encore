@@ -13,6 +13,21 @@ selected_base_hdr = (root / "vendor/encore-active/eden/src/video_core/buffer_cac
 assert "constexpr u32 NUM_STORAGE_BUFFERS = 16;" in base_hdr
 assert "constexpr u32 NUM_STORAGE_BUFFERS = static_cast<u32>(Shader::Info::MAX_SSBOS);" in selected_base_hdr
 assert 'static_assert(NUM_STORAGE_BUFFERS <= 64, "storage-buffer bitmasks must fit u64");' in selected_base_hdr
+assert 'static_assert(NUM_TEXTURE_BUFFERS <= 32, "texture binding masks must fit u32");' in selected_base_hdr
+assert "inline bool FitsGraphicsTextureBufferLimit(const Shader::Info& info) {" in selected_base_hdr
+selected_vk_cache = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.cpp").read_text()
+selected_gl_cache = (root / "vendor/encore-active/eden/src/video_core/renderer_opengl/gl_shader_cache.cpp").read_text()
+for cache_source, log_tag in ((selected_vk_cache, "Render_Vulkan"),
+                              (selected_gl_cache, "Render_OpenGL")):
+    guard = "if (!VideoCommon::FitsGraphicsTextureBufferLimit(program.info)) {"
+    assert cache_source.count(guard) == 1
+    guard_pos = cache_source.index(guard)
+    info_pos = cache_source.index("infos[stage_index] = &program.info;", guard_pos)
+    block = cache_source[guard_pos:info_pos]
+    assert f"LOG_WARNING({log_tag}," in block
+    assert '"Skipping graphics pipeline {:016x}: stage {} exceeds {} texture and "' in block
+    assert '"image buffer bindings",' in block
+    assert "hash, stage_index, VideoCommon::NUM_TEXTURE_BUFFERS);" in block
 selected_shader_info = (root / "vendor/encore-active/eden/src/shader_recompiler/shader_info.h").read_text()
 capacity = int(selected_shader_info.split("MAX_SSBOS{", 1)[1].split("}", 1)[0])
 assert capacity == 64

@@ -2277,6 +2277,143 @@ opt_pass_source = (SRC / "dynarmic/src/dynarmic/ir/opt_passes.cpp").read_text()
 assert "info.tracking_type == TrackingType::D && tracking_type == TrackingType::Q &&" in opt_pass_source
 assert "info.register_value.GetInstRecursive()->GetOpcode() == IR::Opcode::VectorZeroUpper" in opt_pass_source
 assert "get_inst->ReplaceUsesWith(info.register_value);" in opt_pass_source
+
+# --- Lichii #3542: bound recursive and exponential call inlining ---
+flow_path = SRC / "shader_recompiler/frontend/maxwell/structured_control_flow.cpp"
+flow_header_path = SRC / "shader_recompiler/frontend/maxwell/structured_control_flow.h"
+flow_source = flow_path.read_text()
+flow_header = flow_header_path.read_text()
+assert "CheckCalls(cfg);" in flow_source
+assert "g_structured_blocks += function.blocks.size();" in flow_source
+assert "static constexpr size_t MaxCallDepth{64};" in flow_source
+assert "static constexpr u64 MaxInlinedBlocks{u64{1} << 17};" in flow_source
+assert "StructuredBlocks LastStructuredBlocks()" in flow_source
+assert "struct StructuredBlocks {" in flow_header
+assert "[[nodiscard]] StructuredBlocks LastStructuredBlocks();" in flow_header
+flow_checks = section(flow_source, "    /// What inlining every call of a function puts in the tree.",
+                      "    void UpdateTreeUp(", "CheckCalls")
+flow_fixture = r'''
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+#include <ranges>
+#include <span>
+#include <vector>
+using u64 = std::uint64_t;
+struct NotImplementedException : std::exception {
+    template <typename... Args> explicit NotImplementedException(Args&&...) {}
+    const char* what() const noexcept override { return "not implemented"; }
+};
+namespace Flow {
+enum class EndClass { Call, Exit };
+struct Location { u64 offset{}; u64 Offset() const { return offset; } };
+struct Block { EndClass end_class{}; std::size_t function_call{}; };
+struct Function { Location entrypoint{}; std::vector<Block> blocks; };
+struct CFG {
+    std::vector<Function> functions;
+    std::span<Function> Functions() { return functions; }
+};
+} // namespace Flow
+thread_local u64 g_checked_blocks{};
+thread_local u64 g_structured_blocks{};
+class GotoPass {
+public:
+__CHECKS__
+    static constexpr size_t MaxCallDepth{64};
+    static constexpr u64 MaxInlinedBlocks{u64{1} << 17};
+};
+int main() {
+    Flow::CFG cfg;
+    cfg.functions.resize(2);
+    cfg.functions[0].blocks.push_back({Flow::EndClass::Call, 1});
+    cfg.functions[1].blocks.push_back({Flow::EndClass::Exit, 0});
+    GotoPass pass;
+    pass.run(cfg);
+    assert(g_checked_blocks == 2);
+    // A direct self call is refused.
+    Flow::CFG recursive;
+    recursive.functions.resize(1);
+    recursive.functions[0].blocks.push_back({Flow::EndClass::Call, 0});
+    bool threw{};
+    try { pass.run(recursive); } catch (const NotImplementedException&) { threw = true; }
+    assert(threw);
+    // A call chain deeper than MaxCallDepth is refused before inlining.
+    Flow::CFG deep;
+    deep.functions.resize(66);
+    for (size_t i = 0; i < 65; ++i) {
+        deep.functions[i].blocks.push_back({Flow::EndClass::Call, i + 1});
+    }
+    deep.functions[65].blocks.push_back({Flow::EndClass::Exit, 0});
+    threw = false;
+    try { pass.run(deep); } catch (const NotImplementedException&) { threw = true; }
+    assert(threw);
+    // A short program whose calls multiply copies is refused by the block budget.
+    Flow::CFG exponential;
+    exponential.functions.resize(18);
+    for (size_t i = 0; i < 17; ++i) {
+        exponential.functions[i].blocks.push_back({Flow::EndClass::Call, i + 1});
+        exponential.functions[i].blocks.push_back({Flow::EndClass::Call, i + 1});
+    }
+    exponential.functions[17].blocks.push_back({Flow::EndClass::Exit, 0});
+    threw = false;
+    try { pass.run(exponential); } catch (const NotImplementedException&) { threw = true; }
+    assert(threw);
+    std::puts("NS2_STRUCTURED_INLINING_BOUNDS_HOST_PASS");
+    return 0;
+}
+'''.replace("__CHECKS__", flow_checks.replace("\n    ", "\n    "))
+flow_fixture = flow_fixture.replace("    void CheckCalls(Flow::CFG& cfg)",
+    "    void run(Flow::CFG& cfg) { g_checked_blocks = 0; g_structured_blocks = 0; CheckCalls(cfg); }\n    void CheckCalls(Flow::CFG& cfg)", 1)
+compile_and_run("structured-inline-bounds", flow_fixture)
+
+# --- Lichii #3461: declare SPIR-V image capabilities from declared types ---
+assert "bool NeedsExtendedFormats(spv::ImageFormat format)" in context
+assert "bool Is1D(TextureType type)" in context
+assert "AddCapability(spv::Capability::ImageBuffer);" in context
+assert context.count("AddCapability(spv::Capability::StorageImageExtendedFormats);") >= 2
+assert "AddCapability(spv::Capability::Sampled1D);" in context
+assert "AddCapability(spv::Capability::Image1D);" in context
+spirv_helpers = section(context, "bool NeedsExtendedFormats(spv::ImageFormat format) {\n",
+                        "\n}\n", "NeedsExtendedFormats")
+spirv_helpers = "bool NeedsExtendedFormats(spv::ImageFormat format) {\n" + spirv_helpers + "\n}\n"
+spirv_helpers += "bool Is1D(TextureType type) {" + section(
+    context, "bool Is1D(TextureType type) {\n", "\n}\n", "Is1D") + "\n}\n"
+spirv_caps_fixture = r'''
+#include <cassert>
+#include <cstdio>
+namespace spv {
+enum class ImageFormat {
+    Unknown, Rgba32f, Rgba16f, R32f, Rgba8, Rgba8Snorm, Rgba32i, Rgba16i, Rgba8i, R32i,
+    Rgba32ui, Rgba16ui, Rgba8ui, R32ui,
+    Rg32f, Rg16f, R11fG11fB10f, R16f, Rgba16, Rgb10A2, Rg16, Rg8, R16, R8,
+    Rgba16Snorm, Rg16Snorm, Rg8Snorm, R16Snorm, R8Snorm,
+    Rg32i, Rg16i, Rg8i, R16i, R8i, Rgb10a2ui, Rg32ui, Rg16ui, Rg8ui, R16ui, R8ui
+};
+} // namespace spv
+enum class TextureType {
+    Color1D, ColorArray1D, Color2D, ColorArray2D, Color3D, ColorCube, ColorArrayCube,
+    Buffer, Color2DRect
+};
+__HELPERS__
+int main() {
+    using spv::ImageFormat;
+    assert(NeedsExtendedFormats(ImageFormat::Rg32ui));
+    assert(NeedsExtendedFormats(ImageFormat::R8i));
+    assert(NeedsExtendedFormats(ImageFormat::R16ui));
+    assert(NeedsExtendedFormats(ImageFormat::Rg32i));
+    assert(!NeedsExtendedFormats(ImageFormat::Unknown));
+    assert(!NeedsExtendedFormats(ImageFormat::Rgba32f));
+    assert(!NeedsExtendedFormats(ImageFormat::R32ui));
+    assert(Is1D(TextureType::Color1D));
+    assert(Is1D(TextureType::ColorArray1D));
+    assert(!Is1D(TextureType::Color2D));
+    assert(!Is1D(TextureType::Buffer));
+    std::puts("NS2_SPIRV_DECLARED_CAPS_HOST_PASS");
+}
+'''.replace("__HELPERS__", spirv_helpers)
+compile_and_run("spirv-declared-caps", spirv_caps_fixture)
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1")

@@ -185,9 +185,16 @@ pret_flow_new='''    case Opcode::PRET:
         block->stack.Push(Token::PRET, BranchOffset(pc, inst));
         return AnalysisState::Continue;
 '''
+brx_cbuf_bound='''    if (brx_table->cbuf_index >= 18) {
+        throw NotImplementedException(
+            "Out of bounds constant buffer binding {} in an indirect branch",
+            brx_table->cbuf_index);
+    }
+'''
 assert control_pristine.count(pret_flow_old)==1
 assert control_actual.count(pret_flow_new)==1
-assert control_actual.replace(pret_flow_new,pret_flow_old,1)==control_pristine
+assert control_actual.count(brx_cbuf_bound)==1
+assert control_actual.replace(brx_cbuf_bound,'',1).replace(pret_flow_new,pret_flow_old,1)==control_pristine
 # The shipping Fermi2D owner never samples diagnostics. Reintroducing
 # the helper there produces -Wunused-function on native Clang; only the
 # optional experiment needs the bounded logging helper.

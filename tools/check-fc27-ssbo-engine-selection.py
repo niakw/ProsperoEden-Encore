@@ -72,10 +72,42 @@ def historical_blob(path, replacements, source=None):
 
 sys.path.insert(0, str(V/"tests"))
 from native_msaa_handle_receipt import restore_dual_vertex_storage_budget
-historical_active=restore_dual_vertex_storage_budget(active.name, active.read_text()).encode()
+stop_at_memory_old=(
+    b"    // A value returned by a global memory operation can name a different\n"
+    b"    // storage buffer. Do not select the descriptor used to read that value.\n"
+    b"    // The resolver is applied to the root and every operand, before the\n"
+    b"    // shared exhausted-subgraph cache, in both bias domains.\n"
+    b"    const auto stop_at_memory = [](IR::Value operand) {\n"
+    b"        if (!operand.IsImmediate() && IsGlobalMemory(*operand.InstRecursive())) {\n"
+    b"            return IR::Value{};\n"
+    b"        }\n"
+    b"        return operand;\n"
+    b"    };\n"
+    b"    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory);"
+)
+stop_at_memory_bool=(
+    b"    // A value returned by a global memory operation can name a different\n"
+    b"    // storage buffer. Do not select the descriptor used to read that value.\n"
+    b"    // Nor follow a 1-bit value (a comparison, a select's condition): it decides\n"
+    b"    // which value the address takes, and a word it compares is no part of the\n"
+    b"    // address. The resolver is applied to the root and every operand, before the\n"
+    b"    // shared exhausted-subgraph cache, in both bias domains.\n"
+    b"    const auto stop_at_memory_or_bool = [](IR::Value operand) {\n"
+    b"        if (!operand.IsImmediate() &&\n"
+    b"            (IsGlobalMemory(*operand.InstRecursive()) || operand.Type() == IR::Type::U1)) {\n"
+    b"            return IR::Value{};\n"
+    b"        }\n"
+    b"        return operand;\n"
+    b"    };\n"
+    b"    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory_or_bool);"
+)
+receipt_active=active.read_bytes()
+assert receipt_active.count(stop_at_memory_bool)==1
+receipt_active=receipt_active.replace(stop_at_memory_bool, stop_at_memory_old, 1)
+historical_active=restore_dual_vertex_storage_budget(active.name, receipt_active.decode()).encode()
 assert historical_blob(active, (
     (b"    const size_t limit = host_info.StorageBufferLimit(static_cast<u32>(Info::MAX_SSBOS));", b"    size_t limit = Info::MAX_SSBOS;\n    if (host_info.max_descriptor_set_storage_buffers != 0) {\n        limit = (std::min)(limit, static_cast<size_t>(host_info.max_descriptor_set_storage_buffers));\n    }"),
-    (b"    // A value returned by a global memory operation can name a different\n    // storage buffer. Do not select the descriptor used to read that value.\n    // The resolver is applied to the root and every operand, before the\n    // shared exhausted-subgraph cache, in both bias domains.\n    const auto stop_at_memory = [](IR::Value operand) {\n        if (!operand.IsImmediate() && IsGlobalMemory(*operand.InstRecursive())) {\n            return IR::Value{};\n        }\n        return operand;\n    };\n    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory);",
+    (stop_at_memory_old,
      b"    return BreadthFirstSearchPruned(value, pred, exhausted);"),
     (b"    const IR::Value value{&*block.PrependNewInst(it, new_opcode, {storage_index, offset},\n"
      b"                                               inst.Flags<u32>())};",
@@ -99,8 +131,9 @@ assert CMAKE.count("global_memory_to_storage_buffer_pass.cpp")==3
 
 source=active.read_text()
 header=bfs.read_text()
-assert "BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory)" in source
+assert "BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory_or_bool)" in source
 assert "IsGlobalMemory(*operand.InstRecursive())" in source
+assert "operand.Type() == IR::Type::U1" in source
 assert "biased_exhausted" in source and "unbiased_exhausted" in source
 assert source.split("bool IsGlobalMemory(",1)[1].split("bool IsGlobalMemoryWrite(",1)[0].count("case IR::Opcode::GlobalAtomicCompareExchange32:")==1
 assert "return IR::Opcode::StorageAtomicCompareExchange32;" in source
@@ -260,6 +293,11 @@ assert historical_blob(active_ctx, (
      b"    if (info.uses_local_invocation_id) {\n"
      b"        local_invocation_id = DefineInput(*this, U32[3], false, spv::BuiltIn::LocalInvocationId);\n"
      b"    }\n"),
+    # Reverse the reviewed TCS InvocationId input delta (shader/file_sys lot).
+    (b"    // A tessellation control program indexes its outputs by the invocation ID, also when it\n"
+     b"    // never reads the ID itself.\n"
+     b"    if (info.uses_invocation_id || stage == Stage::TessellationControl) {\n",
+     b"    if (info.uses_invocation_id) {\n"),
 ), source=historical_ctx)=="f79a26724b750363917ea447f3c0e2748f9c96bd"
 assert blob(pinned_ctx)=="ef1f3f2ee83d3d44a571c03f19399dbe0697dd7e"
 

@@ -1,0 +1,246 @@
+diff --git a/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h b/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
+index ff016cb3d1..6fc2a4c013 100644
+--- a/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
++++ b/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
+@@ -374,8 +374,8 @@ private:
+                         if (will_use_pooled_buffer) {
+                             // Read the compressed data into the pooled buffer.
+                             auto* const buffer = pooled_buffer.data();
+-                            m_data_storage->Read(reinterpret_cast<u8*>(buffer), cur_read_size,
+-                                                 required_access_physical_offset);
++                            R_TRY(this->ReadDataStorage(buffer, cur_read_size,
++                                                        required_access_physical_offset));
+ 
+                             // Decompress the data.
+                             size_t buffer_offset;
+@@ -474,10 +474,8 @@ private:
+                                     ASSERT(dst_size == cur_read_size);
+ 
+                                     // Perform the read.
+-                                    m_data_storage->Read(reinterpret_cast<u8*>(dst), cur_read_size,
+-                                                         required_access_physical_offset);
+-
+-                                    R_SUCCEED();
++                                    R_RETURN(this->ReadDataStorage(
++                                        dst, cur_read_size, required_access_physical_offset));
+                                 }));
+                         }
+ 
+@@ -497,10 +495,8 @@ private:
+                         ASSERT(dst_size == total_required_size);
+ 
+                         // Perform the read.
+-                        m_data_storage->Read(reinterpret_cast<u8*>(dst), total_required_size,
+-                                             required_access_physical_offset);
+-
+-                        R_SUCCEED();
++                        R_RETURN(this->ReadDataStorage(dst, total_required_size,
++                                                       required_access_physical_offset));
+                     }));
+                 }
+ 
+@@ -657,10 +653,29 @@ private:
+                 R_TRY(PerformRequiredRead());
+             }
+ 
++            // cur_size counts the bytes of the request not yet written: each step above takes
++            // off only what it wrote into the buffer. The entries of a valid table cover the
++            // request, so nothing is left. A malformed one can leave some (the pooled path keeps
++            // an entry's sizes in u32s), and the read would then be counted in full.
++            R_UNLESS(cur_size == 0, ResultUnexpectedInCompressedStorageD);
++
+             R_SUCCEED();
+         }
+ 
+     private:
++        // Reads `size` bytes of the data storage at `offset`: all of them, or the read fails. An
++        // uncompressed entry is checked against the data storage only where it starts
++        // (OperatePerEntry), so an entry table can map one past the storage's end. The storage
++        // then delivers fewer bytes than asked, and a read that went on would leave the rest of
++        // its destination unwritten and still be counted in full. Refused as a storage read out
++        // of its range is (IStorage::CheckAccessRange).
++        Result ReadDataStorage(void* buffer, size_t size, s64 offset) {
++            R_UNLESS(m_data_storage->Read(static_cast<u8*>(buffer), size,
++                                          static_cast<size_t>(offset)) == size,
++                     ResultOutOfRange);
++            R_SUCCEED();
++        }
++
+         DecompressorFunction GetDecompressor(CompressionType type) const {
+             // Check that we can get a decompressor for the type.
+             if (CompressionTypeUtility::IsUnknownType(type)) {
+@@ -967,8 +982,15 @@ public:
+     }
+ 
+     virtual size_t Read(u8* buffer, size_t size, size_t offset) const override {
+-        if (R_SUCCEEDED(m_cache_manager.Read(m_core, offset, buffer, size))) {
+-            return size;
++        // The cache manager reads up to the end of the storage and succeeds, so a read past the
++        // end counts only what was left; everything it counts it has written.
++        const size_t storage_size = this->GetSize();
++        if (offset >= storage_size) {
++            return 0;
++        }
++        const size_t read_size = std::min<size_t>(size, storage_size - offset);
++        if (R_SUCCEEDED(m_cache_manager.Read(m_core, offset, buffer, read_size))) {
++            return read_size;
+         } else {
+             return 0;
+         }
+diff --git a/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_image.cpp b/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_image.cpp
+index 64e7bad75e..4a633623d7 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_image.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_image.cpp
+@@ -146,10 +146,13 @@ void SwizzleOffsets(EmitContext& ctx, Register off_x, Register off_y, const IR::
+ }
+ 
+ std::string GradOffset(const IR::Value& offset) {
+-    if (offset.IsImmediate()) {
+-        LOG_WARNING(Shader_GLASM, "Gradient offset is a scalar immediate");
++    if (offset.IsEmpty()) {
+         return "";
+     }
++    if (offset.IsImmediate()) {
++        // A 1D image's offset
++        return fmt::format(",({})", static_cast<s32>(offset.U32()));
++    }
+     IR::Inst* const vector{offset.InstRecursive()};
+     if (!vector->AreAllArgsImmediates()) {
+         LOG_WARNING(Shader_GLASM, "Gradient offset vector is not immediate");
+@@ -558,23 +561,25 @@ void EmitImageGradient(EmitContext& ctx, IR::Inst& inst, const IR::Value& index,
+                        const IR::Value& coord, const IR::Value& derivatives,
+                        const IR::Value& offset, const IR::Value& lod_clamp) {
+     const auto info{inst.Flags<IR::TextureInstInfo>()};
+-    ScopedRegister dpdx, dpdy, coords;
++    ScopedRegister dpdx, dpdy;
+     const bool multi_component{info.num_derivatives > 1 || info.has_lod_clamp};
+     if (multi_component) {
+         // Allocate this early to avoid aliasing other registers
+         dpdx = ScopedRegister{ctx.reg_alloc};
+         dpdy = ScopedRegister{ctx.reg_alloc};
+-        if (info.num_derivatives >= 3) {
+-            coords = ScopedRegister{ctx.reg_alloc};
+-        }
+     }
++    // A 3D gradient, folded from an implicit-lod sample, has no offset: that operand holds the
++    // derivatives of the third coordinate, x then y.
++    const bool three_derivatives{info.num_derivatives >= 3};
+     const auto sparse_inst{PrepareSparse(inst)};
+     const std::string_view sparse_mod{sparse_inst ? ".SPARSE" : ""};
+     const std::string_view type{TextureType(info)};
+     const std::string texture{Texture(ctx, info, index)};
+-    const std::string offset_vec{GradOffset(offset)};
++    const std::string offset_vec{three_derivatives ? std::string{} : GradOffset(offset)};
+     const Register coord_vec{ctx.reg_alloc.Consume(coord)};
+     const Register derivatives_vec{ctx.reg_alloc.Consume(derivatives)};
++    const Register third_derivatives{three_derivatives ? Register{ctx.reg_alloc.Consume(offset)}
++                                                       : Register{}};
+     const Register ret{ctx.reg_alloc.Define(inst)};
+     if (multi_component) {
+         ctx.Add("MOV.F {}.x,{}.x;"
+@@ -583,26 +588,19 @@ void EmitImageGradient(EmitContext& ctx, IR::Inst& inst, const IR::Value& index,
+                 "MOV.F {}.y,{}.w;",
+                 dpdx.reg, derivatives_vec, dpdx.reg, derivatives_vec, dpdy.reg, derivatives_vec,
+                 dpdy.reg, derivatives_vec);
+-        Register final_coord;
+-        if (info.num_derivatives >= 3) {
++        if (three_derivatives) {
+             ctx.Add("MOV.F {}.z,{}.x;"
+                     "MOV.F {}.z,{}.y;",
+-                    dpdx.reg, coord_vec, dpdy.reg, coord_vec);
+-            ctx.Add("MOV.F {}.x,0;"
+-                    "MOV.F {}.y,0;",
+-                    "MOV.F {}.z,0;", coords.reg, coords.reg, coords.reg);
+-            final_coord = coords.reg;
+-        } else {
+-            final_coord = coord_vec;
++                    dpdx.reg, third_derivatives, dpdy.reg, third_derivatives);
+         }
+         if (info.has_lod_clamp) {
+             const ScalarF32 lod_clamp_value{ctx.reg_alloc.Consume(lod_clamp)};
+             ctx.Add("MOV.F {}.w,{};"
+                     "TXD.F.LODCLAMP{} {},{},{},{},{},{}{};",
+-                    dpdy.reg, lod_clamp_value, sparse_mod, ret, final_coord, dpdx.reg, dpdy.reg,
++                    dpdy.reg, lod_clamp_value, sparse_mod, ret, coord_vec, dpdx.reg, dpdy.reg,
+                     texture, type, offset_vec);
+         } else {
+-            ctx.Add("TXD.F{} {},{},{},{},{},{}{};", sparse_mod, ret, final_coord, dpdx.reg,
++            ctx.Add("TXD.F{} {},{},{},{},{},{}{};", sparse_mod, ret, coord_vec, dpdx.reg,
+                     dpdy.reg, texture, type, offset_vec);
+         }
+     } else {
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+index d5fa3f356a..467c772c35 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+@@ -194,11 +194,17 @@ public:
+             deriv_x_accum.push_back(ctx.OpCompositeExtract(ctx.F32[1], derivatives, i * 2));
+             deriv_y_accum.push_back(ctx.OpCompositeExtract(ctx.F32[1], derivatives, i * 2 + 1));
+         }
+-        const Id derivatives_X{ctx.OpCompositeConstruct(
+-            ctx.F32[num_derivatives], std::span{deriv_x_accum.data(), deriv_x_accum.size()})};
+-        const Id derivatives_Y{ctx.OpCompositeConstruct(
+-            ctx.F32[num_derivatives], std::span{deriv_y_accum.data(), deriv_y_accum.size()})};
+-        Add(spv::ImageOperandsMask::Grad, derivatives_X, derivatives_Y);
++        if (num_derivatives == 1) {
++            // A 1D image takes scalar derivatives; F32[1] is the scalar type, which can't be the
++            // result of a composite construct.
++            Add(spv::ImageOperandsMask::Grad, deriv_x_accum[0], deriv_y_accum[0]);
++        } else {
++            const Id derivatives_X{ctx.OpCompositeConstruct(
++                ctx.F32[num_derivatives], std::span{deriv_x_accum.data(), deriv_x_accum.size()})};
++            const Id derivatives_Y{ctx.OpCompositeConstruct(
++                ctx.F32[num_derivatives], std::span{deriv_y_accum.data(), deriv_y_accum.size()})};
++            Add(spv::ImageOperandsMask::Grad, derivatives_X, derivatives_Y);
++        }
+         AddOffset(ctx, offset, ImageGradientOffsetAllowed);
+         if (has_lod_clamp) {
+             Add(spv::ImageOperandsMask::MinLod, lod_clamp);
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/texture_gradient.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/texture_gradient.cpp
+index 4ce3dd0cd0..431dd1851a 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/texture_gradient.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/texture_gradient.cpp
+@@ -42,9 +42,13 @@ Shader::TextureType GetType(TextureType type) {
+     throw NotImplementedException("Invalid texture type {}", type);
+ }
+ 
+-IR::Value MakeOffset(TranslatorVisitor& v, IR::Reg reg, bool has_lod_clamp) {
++IR::Value MakeOffset(TranslatorVisitor& v, IR::Reg reg, bool has_lod_clamp, u32 num_derivatives) {
+     const IR::U32 value{v.X(reg)};
+     const u32 base{has_lod_clamp ? 12U : 16U};
++    if (num_derivatives == 1) {
++        // A 1D image takes one offset, as TEX's offsets have
++        return v.ir.BitFieldExtract(value, v.ir.Imm32(base), v.ir.Imm32(4), true);
++    }
+     return v.ir.CompositeConstruct(
+         v.ir.BitFieldExtract(value, v.ir.Imm32(base), v.ir.Imm32(4), true),
+         v.ir.BitFieldExtract(value, v.ir.Imm32(base + 4), v.ir.Imm32(4), true));
+@@ -134,7 +138,7 @@ void Impl(TranslatorVisitor& v, u64 insn, bool is_bindless) {
+ 
+     IR::Value offset;
+     if (txd.aoffi != 0) {
+-        offset = MakeOffset(v, last_reg, has_lod_clamp);
++        offset = MakeOffset(v, last_reg, has_lod_clamp, num_derivatives);
+     }
+ 
+     IR::F32 lod_clamp;
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 1a4fea91d2..c653f14bb0 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -235,6 +235,7 @@ hid_core/resources/npad/npad.cpp
+ shader_recompiler/backend/glasm/emit_glasm.cpp
+ shader_recompiler/backend/glasm/emit_glasm_context_get_set.cpp
+ shader_recompiler/backend/glasm/emit_glasm_floating_point.cpp
++shader_recompiler/backend/glasm/emit_glasm_image.cpp
+ shader_recompiler/backend/glasm/emit_glasm_memory.cpp
+ shader_recompiler/backend/glasm/emit_glasm_not_implemented.cpp
+ shader_recompiler/backend/glasm/glasm_emit_context.cpp
+@@ -288,6 +289,7 @@ shader_recompiler/frontend/maxwell/translate/impl/load_store_memory.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/not_implemented.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/pixel_load.cpp
+ shader_recompiler/frontend/maxwell/translate/impl/surface_load_store.cpp
++shader_recompiler/frontend/maxwell/translate/impl/texture_gradient.cpp
+ shader_recompiler/frontend/maxwell/translate_program.cpp
+ shader_recompiler/ir_opt/collect_shader_info_pass.cpp
+ shader_recompiler/ir_opt/constant_propagation_pass.cpp

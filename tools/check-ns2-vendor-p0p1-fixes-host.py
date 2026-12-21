@@ -31,6 +31,8 @@ small host fixtures (O0/O2, UBSan where requested):
 - Lichii shader/file_sys: lower double conversions and immediates, read F2I doubles
   from both cbuf words, bound cbuf banks and compressed-storage reads, stop SSBO
   tracking at 1-bit values and emit the TCS invocation ID.
+- Lichii shader/file_sys: scalar 1D gradient derivatives and offsets, GLASM 3D
+  gradient operands, fail-short compressed data reads and count only bytes read.
 
 This is a host-only source witness. It does not build PS5 code, run Vulkan or
 claim a console result.
@@ -2066,4 +2068,35 @@ for path in ("shader_recompiler/ir_opt/lower_fp64_to_fp32.cpp",
     assert path in overrides, path
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1")
+# --- Lichii shader: 1D gradient scalar derivatives and GLASM 3D operands ------
+spirv_image_source = (SRC / "shader_recompiler/backend/spirv/emit_spirv_image.cpp").read_text()
+assert "if (num_derivatives == 1) {" in spirv_image_source
+assert "Add(spv::ImageOperandsMask::Grad, deriv_x_accum[0], deriv_y_accum[0]);" in spirv_image_source
+tex_grad_source = (SRC / "shader_recompiler/frontend/maxwell/translate/impl/texture_gradient.cpp").read_text()
+assert "IR::Value MakeOffset(TranslatorVisitor& v, IR::Reg reg, bool has_lod_clamp, u32 num_derivatives) {" in tex_grad_source
+assert "return v.ir.BitFieldExtract(value, v.ir.Imm32(base), v.ir.Imm32(4), true);" in tex_grad_source
+assert "offset = MakeOffset(v, last_reg, has_lod_clamp, num_derivatives);" in tex_grad_source
+glasm_image_source = (SRC / "shader_recompiler/backend/glasm/emit_glasm_image.cpp").read_text()
+assert "if (offset.IsEmpty()) {" in glasm_image_source
+assert "return fmt::format(\",({})\", static_cast<s32>(offset.U32()));" in glasm_image_source
+assert "const bool three_derivatives{info.num_derivatives >= 3};" in glasm_image_source
+assert "const Register third_derivatives{three_derivatives ? Register{ctx.reg_alloc.Consume(offset)}" in glasm_image_source
+assert "final_coord" not in glasm_image_source
+
+# --- Lichii file_sys: compressed data read fails short and counts real bytes -
+compressed_source = (SRC / "core/file_sys/fssystem/fssystem_compressed_storage.h").read_text()
+assert "Result ReadDataStorage(void* buffer, size_t size, s64 offset) {" in compressed_source
+assert "R_UNLESS(m_data_storage->Read(static_cast<u8*>(buffer), size," in compressed_source
+assert "static_cast<size_t>(offset)) == size," in compressed_source
+assert "R_UNLESS(cur_size == 0, ResultUnexpectedInCompressedStorageD);" in compressed_source
+assert "const size_t storage_size = this->GetSize();" in compressed_source
+assert "const size_t read_size = std::min<size_t>(size, storage_size - offset);" in compressed_source
+
+# --- Override manifest includes the newly differing translation units --------
+overrides = (ROOT / "vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text().splitlines()
+for path in ("shader_recompiler/backend/glasm/emit_glasm_image.cpp",
+             "shader_recompiler/frontend/maxwell/translate/impl/texture_gradient.cpp"):
+    assert path in overrides, path
+assert overrides == sorted(set(overrides))
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1")

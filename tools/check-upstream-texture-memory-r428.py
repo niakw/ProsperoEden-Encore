@@ -11,9 +11,31 @@ cmake = (root / "headless/CMakeLists.txt").read_text()
 # preserving an obsolete generated-file assertion.
 active_header = (root / "vendor/encore-active/eden/src/video_core/texture_cache/util.h").read_text()
 original_header = (root / "vendor/sources/eden/src/video_core/texture_cache/util.h").read_text()
-assert active_header == original_header.replace(
+expected_header = original_header.replace(
     "#include <boost/container/small_vector.hpp>",
     "#include <boost/container/small_vector.hpp>\n#include <boost/version.hpp>")
+for old, new in (
+    ("using LevelArray = std::array<u32, MAX_MIP_LEVELS>;",
+     "using LevelArray = std::array<u64, MAX_MIP_LEVELS>;"),
+    ("[[nodiscard]] u32 CalculateGuestSizeInBytes(const ImageInfo& info) noexcept;",
+     "[[nodiscard]] bool IsImageSizeSupported(const ImageInfo& info) noexcept;\n\n"
+     "[[nodiscard]] u64 CalculateGuestSizeInBytes(const ImageInfo& info) noexcept;"),
+    ("[[nodiscard]] u32 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept;",
+     "[[nodiscard]] u64 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept;"),
+    ("[[nodiscard]] u32 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept;",
+     "[[nodiscard]] u64 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept;"),
+    ("[[nodiscard]] u32 CalculateLayerStride(const ImageInfo& info) noexcept;",
+     "[[nodiscard]] u64 CalculateLayerStride(const ImageInfo& info) noexcept;"),
+    ("[[nodiscard]] u32 CalculateLayerSize(const ImageInfo& info) noexcept;",
+     "[[nodiscard]] u64 CalculateLayerSize(const ImageInfo& info) noexcept;"),
+    ("[[nodiscard]] boost::container::small_vector<u32, 16> CalculateSliceOffsets(const ImageInfo& info);",
+     "[[nodiscard]] boost::container::small_vector<u64, 16> CalculateSliceOffsets(const ImageInfo& info);"),
+    ("[[nodiscard]] u32 MapSizeBytes(const ImageBase& image);",
+     "[[nodiscard]] u64 MapSizeBytes(const ImageBase& image);"),
+):
+    assert expected_header.count(old) == 1, old
+    expected_header = expected_header.replace(old, new, 1)
+assert active_header == expected_header
 assert '#include <boost/version.hpp>' in active_header
 assert 'target_include_directories(video_core BEFORE PRIVATE "${EDEN_SMALL_VECTOR_ROOT}")' in cmake
 assert 'file(READ "${PROJECT_SOURCE_DIR}/src/video_core/texture_cache/util.h"' not in cmake
@@ -45,7 +67,14 @@ scratch = re.search(r"const size_t layer_scratch_bytes = [^;]+;", astc).group()
 assert 'decode_scratch.resize_destructive(layer_scratch_bytes);' in astc
 assert 'copy.buffer_size = layer_output * layers;' in astc
 assert 'size_t output_offset = 0;' in astc
-sizing = re.search(r"output_size \+= \(plane_dim / bpp_div\) \* mip_size.depth \* info.resources.layers;", astc).group()
+assert 'u64 output_size = 0;' in astc
+assert 'output_size = SatAdd(' in astc
+assert 'SatMul(SatMul(plane_dim, u64{mip_size.depth}),' in astc
+assert 'u64(info.resources.layers)) /' in astc
+sizing = re.search(
+    r"output_size = SatAdd\(\s*output_size, SatMul\(SatMul\(plane_dim, u64\{mip_size\.depth\}\),"
+    r"\s*u64\(info\.resources\.layers\)\) /\s*bpp_div\);", astc).group()
+assert 'u64{mip_size.depth}' in sizing and 'u64(info.resources.layers)' in sizing
 assert 'level_size / (std::max)(layers, 1u)' not in astc
 assert 'list(REMOVE_ITEM video_sources texture_cache/util.cpp)' in cmake
 assert 'list(APPEND video_sources "${EDEN_MAINTAINED_TEXTURE_UTIL}")' in cmake
@@ -62,6 +91,7 @@ cpp = r"""
 #include <type_traits>
 #include <vector>
 using u32 = std::uint32_t;
+using u64 = std::uint64_t;
 template<typename T, std::size_t N>
 #if BOOST_VERSION >= 108100 || __GNUC__ > 12
 boost::container::small_vector<T,N> FixSmallVectorADL(
@@ -72,6 +102,16 @@ std::vector<T> FixSmallVectorADL(
 #endif
 constexpr u32 DivideUp(u32 a,u32 b){return (a+b-1)/b;}
 constexpr u32 AlignUp(u32 a,u32 b){return DivideUp(a,b)*b;}
+constexpr u64 SatAdd(u64 a, u64 b) {
+    const u64 sum = a + b;
+    return sum < a ? UINT64_MAX : sum;
+}
+constexpr u64 SatMul(u64 a, u64 b) {
+    if (a != 0 && b > UINT64_MAX / a) {
+        return UINT64_MAX;
+    }
+    return a * b;
+}
 using std::size_t;
 enum class PixelFormat { A8B8G8R8_UNORM };
 constexpr u32 BytesPerBlock(PixelFormat){return 4;}
@@ -82,9 +122,9 @@ constexpr size_t ScratchBytes(Copy copy) {
     return layer_scratch_bytes;
 }
 struct Info { struct {u32 layers;} resources; };
-constexpr u32 MipBytes(Extent mip_size, Info info, u32 bpp_div) {
-    const u32 plane_dim=AlignUp(mip_size.width,4)*AlignUp(mip_size.height,4);
-    u32 output_size=0;
+constexpr u64 MipBytes(Extent mip_size, Info info, u32 bpp_div) {
+    const u64 plane_dim = u64{AlignUp(mip_size.width, 4U)} * AlignUp(mip_size.height, 4U);
+    u64 output_size = 0;
     __SIZING__
     return output_size;
 }
@@ -94,9 +134,10 @@ int main(){
     assert(old_level==0);
     assert(ScratchBytes({{4096,4096,128}})==64ull*1024*1024);
     assert(ScratchBytes({{5,7,1}})==140);
-    assert(MipBytes({4096,4096,1},{{256}},2)==2147483648u);
-    assert(MipBytes({32,32,4},{{2}},2)==4096);
-    assert(MipBytes({16,16,2},{{2}},1)==1024);
+    assert(MipBytes({4096,4096,1},{{256}},2)==2147483648ULL);
+    assert(MipBytes({32,32,4},{{2}},2)==4096ULL);
+    assert(MipBytes({16,16,2},{{2}},1)==1024ULL);
+    assert(MipBytes({65536,65536,16384},{{UINT32_MAX}},1)==UINT64_MAX);
     // First error flush is immediate, next flush at 100 ms, oversized log forces a flush.
     long long last_flush=-1000;
     const auto flush_error = [&](long long now, bool oversized) {

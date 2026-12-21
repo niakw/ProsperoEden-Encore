@@ -1,0 +1,222 @@
+diff --git a/encore-active/eden/src/audio_core/renderer/system.cpp b/encore-active/eden/src/audio_core/renderer/system.cpp
+index b7675ff5d..687557a94 100644
+--- a/encore-active/eden/src/audio_core/renderer/system.cpp
++++ b/encore-active/eden/src/audio_core/renderer/system.cpp
+@@ -792,6 +792,13 @@ u32 System::DropVoices(CommandBuffer& command_buffer, u32 estimated_process_time
+             break;
+         }
+ 
++        // The voice index within the node id originates from the guest's voice
++        // parameters; bound it before indexing the voice context, whose getter
++        // only logs on overflow.
++        if (node_id_base >= voice_context.GetCount()) {
++            break;
++        }
++
+         // Don't drop voices marked with the highest priority.
+         auto& voice_info{voice_context.GetInfo(node_id_base)};
+         if (voice_info.priority == HighestVoicePriority) {
+diff --git a/encore-active/eden/src/common/bit_util.h b/encore-active/eden/src/common/bit_util.h
+index ce916e616..7b1e5e61f 100644
+--- a/encore-active/eden/src/common/bit_util.h
++++ b/encore-active/eden/src/common/bit_util.h
+@@ -44,6 +44,17 @@ template<typename T>
+ template <typename T>
+     requires std::is_integral_v<T>
+ [[nodiscard]] T NextPow2(T value) {
++    // 0 would shift the 1 out of the type below (value - 1 wraps, countl_zero is 0 and the
++    // shift exponent is the full width). The smallest power of two that fits a zero-size
++    // request is 1.
++    if (value == T(0)) {
++        return T(1);
++    }
++    // A value above the highest representable power of two has no representable result;
++    // its shift exponent below would be the full width of the type, which is UB. Wrap to 0.
++    if (value > T(1ULL) << (sizeof(T) * CHAR_BIT - 1)) {
++        return T(0);
++    }
+     return T(1ULL << (sizeof(T) * CHAR_BIT - std::countl_zero(value - 1U)));
+ }
+ 
+diff --git a/encore-active/eden/src/common/fixed_point.h b/encore-active/eden/src/common/fixed_point.h
+index c52c87081..a8d2610f3 100644
+--- a/encore-active/eden/src/common/fixed_point.h
++++ b/encore-active/eden/src/common/fixed_point.h
+@@ -204,13 +204,17 @@ constexpr FixedPoint<I, F> multiply(
+ 
+     using next_type = typename FixedPoint<I, F>::next_type;
+     using base_type = typename FixedPoint<I, F>::base_type;
++    using unsigned_next_type = std::make_unsigned_t<next_type>;
+ 
+     constexpr size_t fractional_bits = FixedPoint<I, F>::fractional_bits;
+ 
+-    next_type t(static_cast<next_type>(lhs.to_raw()) * static_cast<next_type>(rhs.to_raw()));
++    // Multiply in the unsigned type: a signed overflow here is UB, while the unsigned
++    // wrap is defined and produces the same bit pattern for every in-range result.
++    unsigned_next_type t(static_cast<unsigned_next_type>(lhs.to_raw()) *
++                         static_cast<unsigned_next_type>(rhs.to_raw()));
+     t >>= fractional_bits;
+ 
+-    return FixedPoint<I, F>::from_base(next_to_base<base_type>(t));
++    return FixedPoint<I, F>::from_base(next_to_base<base_type>(static_cast<next_type>(t)));
+ }
+ 
+ // this is the fall back version we use when we don't have a next size
+@@ -222,6 +226,7 @@ constexpr FixedPoint<I, F> multiply(
+     std::enable_if_t<!type_from_size<I + F>::next_size::is_specialized>* = nullptr) {
+ 
+     using base_type = typename FixedPoint<I, F>::base_type;
++    using unsigned_type = typename FixedPoint<I, F>::unsigned_type;
+ 
+     constexpr size_t fractional_bits = FixedPoint<I, F>::fractional_bits;
+     constexpr base_type integer_mask = FixedPoint<I, F>::integer_mask;
+@@ -233,13 +238,16 @@ constexpr FixedPoint<I, F> multiply(
+     const base_type a_lo = (lhs.to_raw() & fractional_mask);
+     const base_type b_lo = (rhs.to_raw() & fractional_mask);
+ 
+-    const base_type x1 = a_hi * b_hi;
+-    const base_type x2 = a_hi * b_lo;
+-    const base_type x3 = a_lo * b_hi;
+-    const base_type x4 = a_lo * b_lo;
++    // Multiply and combine in the unsigned type: signed overflow and negative left
++    // shifts are UB, while the unsigned operations are defined and produce the same
++    // bit pattern for every in-range result.
++    const unsigned_type x1 = static_cast<unsigned_type>(a_hi) * static_cast<unsigned_type>(b_hi);
++    const unsigned_type x2 = static_cast<unsigned_type>(a_hi) * static_cast<unsigned_type>(b_lo);
++    const unsigned_type x3 = static_cast<unsigned_type>(a_lo) * static_cast<unsigned_type>(b_hi);
++    const unsigned_type x4 = static_cast<unsigned_type>(a_lo) * static_cast<unsigned_type>(b_lo);
+ 
+-    return FixedPoint<I, F>::from_base((x1 << fractional_bits) + (x3 + x2) +
+-                                       (x4 >> fractional_bits));
++    return FixedPoint<I, F>::from_base(
++        static_cast<base_type>((x1 << fractional_bits) + (x3 + x2) + (x4 >> fractional_bits)));
+ }
+ } // namespace detail
+ 
+diff --git a/encore-active/eden/src/core/hle/service/bcat/news/msgpack.cpp b/encore-active/eden/src/core/hle/service/bcat/news/msgpack.cpp
+index b67b75ea9..76c52bd60 100644
+--- a/encore-active/eden/src/core/hle/service/bcat/news/msgpack.cpp
++++ b/encore-active/eden/src/core/hle/service/bcat/news/msgpack.cpp
+@@ -321,11 +321,17 @@ bool MsgPack::Reader::SkipValue() {
+ }
+ 
+ bool MsgPack::Reader::SkipContainer(size_t count, bool /*map_mode*/) {
++    if (skip_depth >= MaxSkipDepth) {
++        return Fail("container nesting too deep");
++    }
++    ++skip_depth;
+     for (size_t i = 0; i < count; ++i) {
+         if (!SkipValue()) {
++            --skip_depth;
+             return false;
+         }
+     }
++    --skip_depth;
+     return true;
+ }
+ 
+diff --git a/encore-active/eden/src/core/hle/service/bcat/news/msgpack.h b/encore-active/eden/src/core/hle/service/bcat/news/msgpack.h
+index a7a2aa40b..0c31e732c 100644
+--- a/encore-active/eden/src/core/hle/service/bcat/news/msgpack.h
++++ b/encore-active/eden/src/core/hle/service/bcat/news/msgpack.h
+@@ -140,8 +140,13 @@ public:
+         bool ReadBinaryCompat(std::vector<u8>& out);
+         bool ReadByteArray(std::vector<u8>& out);
+ 
++        // The input is game-supplied news data, so a deeply nested container must not
++        // recurse without bound. Real news data nests a handful of levels at most.
++        static constexpr size_t MaxSkipDepth = 64;
++
+         std::span<const u8> data;
+         size_t offset{0};
++        size_t skip_depth{0};
+         std::string error;
+     };
+ };
+diff --git a/encore-active/eden/src/core/hle/service/jit/jit_context.cpp b/encore-active/eden/src/core/hle/service/jit/jit_context.cpp
+index 36bf5d664..9a64f2a7a 100644
+--- a/encore-active/eden/src/core/hle/service/jit/jit_context.cpp
++++ b/encore-active/eden/src/core/hle/service/jit/jit_context.cpp
+@@ -141,7 +141,8 @@ public:
+         T ret{};
+         if (boost::icl::contains(mapped_ranges, vaddr)) {
+             memory.ReadBlock(vaddr, &ret, sizeof(T));
+-        } else if (vaddr + sizeof(T) > local_memory.size()) {
++        } else if (vaddr > local_memory.size() || sizeof(T) > local_memory.size() - vaddr) {
++            // Not `vaddr + sizeof(T) > size`: that addition wraps for addresses near 2^64.
+             LOG_CRITICAL(Service_JIT, "plugin: unmapped read @ {:#016x}", vaddr);
+         } else {
+             std::memcpy(&ret, local_memory.data() + vaddr, sizeof(T));
+@@ -153,7 +154,8 @@ public:
+     bool WriteMemory(u64 vaddr, const T value) {
+         if (boost::icl::contains(mapped_ranges, vaddr)) {
+             memory.WriteBlock(vaddr, &value, sizeof(T));
+-        } else if (vaddr + sizeof(T) > local_memory.size()) {
++        } else if (vaddr > local_memory.size() || sizeof(T) > local_memory.size() - vaddr) {
++            // Not `vaddr + sizeof(T) > size`: that addition wraps for addresses near 2^64.
+             LOG_CRITICAL(Service_JIT, "plugin: unmapped write @ {:#016x}", vaddr);
+         } else {
+             std::memcpy(local_memory.data() + vaddr, &value, sizeof(T));
+diff --git a/encore-active/eden/src/core/hle/service/os/multi_wait.cpp b/encore-active/eden/src/core/hle/service/os/multi_wait.cpp
+index 7b80d28be..d20a448cd 100644
+--- a/encore-active/eden/src/core/hle/service/os/multi_wait.cpp
++++ b/encore-active/eden/src/core/hle/service/os/multi_wait.cpp
+@@ -31,12 +31,20 @@ MultiWaitHolder* MultiWait::TimedWaitImpl(Kernel::KernelCore& kernel, s64 timeou
+     s32 out_index = -1;
+     s32 num_objects = 0;
+ 
+-    for (auto it = m_wait_list.begin(); it != m_wait_list.end(); it++) {
+-        ASSERT(num_objects < Kernel::Svc::ArgumentHandleCountMax);
++    // The kernel wait caps at ArgumentHandleCountMax objects; a soft assert
++    // only logs by default, so enforce the cap in the loop itself. Sessions
++    // past the cap are not waited on this round rather than corrupting the
++    // stack arrays above.
++    auto it = m_wait_list.begin();
++    for (; it != m_wait_list.end() && num_objects < Kernel::Svc::ArgumentHandleCountMax; it++) {
+         holders[num_objects] = std::addressof(*it);
+         objects[num_objects] = it->GetNativeHandle();
+         num_objects++;
+     }
++    if (it != m_wait_list.end()) {
++        LOG_ERROR(Service, "MultiWait has more than {} holders; excess holders are not waited on",
++                  Kernel::Svc::ArgumentHandleCountMax);
++    }
+ 
+     Kernel::KSynchronizationObject::Wait(kernel, std::addressof(out_index), objects.data(),
+                                          num_objects, timeout_tick);
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 07c5fdd04..095d73be5 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -8,6 +8,7 @@ audio_core/renderer/command/command_buffer.cpp
+ audio_core/renderer/command/mix/depop_prepare.cpp
+ audio_core/renderer/command/resample/resample.cpp
+ audio_core/renderer/performance/performance_manager.cpp
++audio_core/renderer/system.cpp
+ audio_core/renderer/voice/voice_info.cpp
+ audio_core/sink/sink_details.cpp
+ audio_core/sink/sink_stream.cpp
+@@ -103,6 +104,7 @@ core/hle/service/audio/audio_device.cpp
+ core/hle/service/audio/audio_renderer_manager.cpp
+ core/hle/service/bcat/bcat.cpp
+ core/hle/service/bcat/delivery_cache_storage_service.cpp
++core/hle/service/bcat/news/msgpack.cpp
+ core/hle/service/bcat/service_creator.cpp
+ core/hle/service/bpc/bpc.cpp
+ core/hle/service/btm/btm_system_core.cpp
+@@ -126,6 +128,7 @@ core/hle/service/hid/hid_server.cpp
+ core/hle/service/hid/hid_system_server.cpp
+ core/hle/service/hid/irs.cpp
+ core/hle/service/hle_ipc.cpp
++core/hle/service/jit/jit_context.cpp
+ core/hle/service/kernel_helpers.cpp
+ core/hle/service/ldn/lan_discovery.cpp
+ core/hle/service/ldn/system_local_communication_service.cpp
+@@ -165,6 +168,7 @@ core/hle/service/nvnflinger/hardware_composer.cpp
+ core/hle/service/nvnflinger/surface_flinger.cpp
+ core/hle/service/nvnflinger/ui/graphic_buffer.cpp
+ core/hle/service/olsc/transfer_task_list_controller.cpp
++core/hle/service/os/multi_wait.cpp
+ core/hle/service/os/process.cpp
+ core/hle/service/pctl/parental_control_service.cpp
+ core/hle/service/pm/pm.cpp

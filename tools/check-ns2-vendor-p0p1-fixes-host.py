@@ -2813,6 +2813,92 @@ assert "c.vdivpd(d, a, b);" in vector_fp_arith_source
 assert "!ctx.FPCR(fpcr_controlled).DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)" in vector_fp_arith_source
 assert "ctx.reg_alloc.DefineValue(code, inst, result);" in vector_fp_arith_source
 assert "dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp" in overrides
+# --- Lichii #3275/#3280/#3283/#3284/#3270/#3256: bounded command/service/common paths ---
+jit_context_source = (SRC / "core/hle/service/jit/jit_context.cpp").read_text()
+assert jit_context_source.count("vaddr > local_memory.size() || sizeof(T) > local_memory.size() - vaddr") == 2
+assert "// Not `vaddr + sizeof(T) > size`: that addition wraps for addresses near 2^64." in jit_context_source
+bit_util_source = (SRC / "common/bit_util.h").read_text()
+assert "if (value == T(0)) {\n        return T(1);\n    }" in bit_util_source
+assert "if (value > T(1ULL) << (sizeof(T) * CHAR_BIT - 1)) {\n        return T(0);\n    }" in bit_util_source
+msgpack_cpp = (SRC / "core/hle/service/bcat/news/msgpack.cpp").read_text()
+msgpack_h = (SRC / "core/hle/service/bcat/news/msgpack.h").read_text()
+assert "static constexpr size_t MaxSkipDepth = 64;" in msgpack_h
+assert "if (skip_depth >= MaxSkipDepth) {\n        return Fail(\"container nesting too deep\");\n    }" in msgpack_cpp
+assert msgpack_cpp.count("--skip_depth;") == 2
+fixed_point_source = (SRC / "common/fixed_point.h").read_text()
+assert "using unsigned_next_type = std::make_unsigned_t<next_type>;" in fixed_point_source
+assert "static_cast<unsigned_next_type>(lhs.to_raw()) *" in fixed_point_source
+assert "const unsigned_type x1 = static_cast<unsigned_type>(a_hi) * static_cast<unsigned_type>(b_hi);" in fixed_point_source
+multi_wait_source = (SRC / "core/hle/service/os/multi_wait.cpp").read_text()
+assert "for (; it != m_wait_list.end() && num_objects < Kernel::Svc::ArgumentHandleCountMax; it++)" in multi_wait_source
+assert "LOG_ERROR(Service, \"MultiWait has more than {} holders; excess holders are not waited on\"," in multi_wait_source
+audio_system_source = (SRC / "audio_core/renderer/system.cpp").read_text()
+assert "if (node_id_base >= voice_context.GetCount()) {\n            break;\n        }" in audio_system_source
+for required in (
+    "core/hle/service/jit/jit_context.cpp",
+    "core/hle/service/bcat/news/msgpack.cpp",
+    "core/hle/service/os/multi_wait.cpp",
+    "audio_core/renderer/system.cpp",
+):
+    assert required in overrides
+
+# --- Lichii #3279/#3262/#3276/#3261/#3282/#3264: bounded GPU, codec, input, display paths ---
+buffer_cache_source = (SRC / "video_core/buffer_cache/buffer_cache.h").read_text()
+assert "// Headroom belongs on the side that just grew: a forward stream appends again" in buffer_cache_source
+assert "if (expands_right) {\n                expand_end(CACHING_PAGESIZE * 128);\n            }" in buffer_cache_source
+assert "if (expands_left) {\n                expand_begin(CACHING_PAGESIZE * 128);\n            }" in buffer_cache_source
+decoders_source = (SRC / "video_core/textures/decoders.cpp").read_text()
+assert "Common::AlignUpLog2(static_cast<std::size_t>(width) * bytes_per_pixel," in decoders_source
+assert "return static_cast<std::size_t>(width) * height * depth * bytes_per_pixel;" in decoders_source
+amiibo_source = (SRC / "input_common/drivers/virtual_amiibo.cpp").read_text()
+assert "memcpy(nfc_data.data(), data.data(), (std::min)(data.size_bytes(), nfc_data.size()));" in amiibo_source
+vp9_source = (SRC / "video_core/host1x/codecs/vp9.cpp").read_text()
+assert "std::clamp(current_frame_info.log2_tile_cols, min_tile_cols_log2, max_tile_cols_log2)" in vp9_source
+assert "if (log2_tile_cols < max_tile_cols_log2) {" in vp9_source
+vi_source = (SRC / "core/hle/service/vi/application_display_service.cpp").read_text()
+assert "R_UNLESS(width > 0 && height > 0, ResultOperationFailed);" in vi_source
+assert "const u64 texel_count = static_cast<u64>(width) * static_cast<u64>(height);" in vi_source
+assert "const u64 texture_size = texel_count * 4;" in vi_source
+blitter_source = (SRC / "video_core/engines/sw_blitter/blitter.cpp").read_text()
+assert "if (src_extent_x == 0 || src_extent_y == 0 || dst_extent_x == 0 || dst_extent_y == 0) {" in blitter_source
+assert "if (src_extent_x > src.width || src_extent_y > src.height || dst_extent_x > dst.width ||" in blitter_source
+assert "input_common/drivers/virtual_amiibo.cpp" in overrides
+
+# --- Lichii #3247/#3248/#3249/#3251/#3252/#3253/#3254/#3255/#3257: bounded audio renderer ids and sections ---
+info_updater_source = (SRC / "audio_core/renderer/behavior/info_updater.cpp").read_text()
+assert "if (in_param.id >= voice_count || in_param.channel_count > MaxChannels)" in info_updater_source
+assert "in_param.channel_resource_ids[channel] >= voice_context.GetStateCount()" in info_updater_source
+assert "params.mix_id < 0 || params.mix_id >= mix_context.GetCount()" in info_updater_source
+assert "params.dest_mix_id != UnusedMixId &&\n                (params.dest_mix_id < 0 ||" in info_updater_source
+assert "params.dest_splitter_id >= static_cast<s32>(splitter_context.GetInfoCount())" in info_updater_source
+assert "in_header->splitter_size > expected_input_size - consumed" in info_updater_source
+voice_context_source = (SRC / "audio_core/renderer/voice/voice_context.cpp").read_text()
+voice_context_h = (SRC / "audio_core/renderer/voice/voice_context.h").read_text()
+assert "u32 VoiceContext::GetStateCount() const" in voice_context_source
+assert "u32 GetStateCount() const;" in voice_context_h
+splitter_context_source = (SRC / "audio_core/renderer/splitter/splitter_context.cpp").read_text()
+splitter_context_h = (SRC / "audio_core/renderer/splitter/splitter_context.h").read_text()
+assert "bool SplitterContext::Update(const u8* input, const u32 section_size)" in splitter_context_source
+assert "section_size < sizeof(InParameterHeader)" in splitter_context_source
+assert "splitter_count < 0 || splitter_count > static_cast<s32>(info_count)" in splitter_context_source
+assert "count < 0 || count > static_cast<s32>(destinations_count)" in splitter_context_source
+assert "bool RecomposeDestination(SplitterInfo& out_info," in splitter_context_h
+assert "bool Update(const u8* input, u32 section_size);" in splitter_context_h
+command_generator_source = (SRC / "audio_core/renderer/command/command_generator.cpp").read_text()
+assert "voice_info.splitter_id >= 0 &&\n            voice_info.splitter_id < splitter_context.GetCount()" in command_generator_source
+assert "mix_id >= 0 && mix_id < mix_context.GetCount()" in command_generator_source
+assert "LOG_ERROR(Service_Audio, \"Invalid voice mix id {}\", voice_info.mix_id);" in command_generator_source
+mix_info_source = (SRC / "audio_core/renderer/mix/mix_info.cpp").read_text()
+assert "processing_order < 0 || processing_order >= effect_count" in mix_info_source
+assert "destination_id >= 0 &&\n                        static_cast<u32>(destination_id) < edge_matrix.GetNodeCount()" in mix_info_source
+for required in (
+    "audio_core/renderer/voice/voice_context.cpp",
+    "audio_core/renderer/command/command_generator.cpp",
+    "audio_core/renderer/splitter/splitter_context.cpp",
+    "audio_core/renderer/mix/mix_info.cpp",
+):
+    assert required in overrides
+
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1")

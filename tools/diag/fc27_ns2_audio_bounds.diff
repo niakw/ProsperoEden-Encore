@@ -1,0 +1,534 @@
+diff --git a/encore-active/eden/src/audio_core/renderer/behavior/info_updater.cpp b/encore-active/eden/src/audio_core/renderer/behavior/info_updater.cpp
+index 27e1d953c..fac721b80 100644
+--- a/encore-active/eden/src/audio_core/renderer/behavior/info_updater.cpp
++++ b/encore-active/eden/src/audio_core/renderer/behavior/info_updater.cpp
+@@ -178,9 +178,24 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
+             continue;
+         }
+ 
++        // The guest supplies the voice id, the channel count and the channel resource ids,
++        // and each one indexes a renderer array: the context holds its own voices and states,
++        // and voice_states above holds only MaxChannels entries. Reject an update that steps
++        // outside them instead of reading or writing out of bounds.
++        if (in_param.id >= voice_count || in_param.channel_count > MaxChannels) {
++            LOG_ERROR(Service_Audio, "Invalid voice update: voice id={}, channel count={}",
++                      in_param.id, in_param.channel_count);
++            return Service::Audio::ResultInvalidUpdateInfo;
++        }
++
+         auto& voice_info{voice_context.GetInfo(in_param.id)};
+ 
+         for (u32 channel = 0; channel < in_param.channel_count; channel++) {
++            if (in_param.channel_resource_ids[channel] >= voice_context.GetStateCount()) {
++                LOG_ERROR(Service_Audio, "Invalid voice update: channel resource id={}",
++                          in_param.channel_resource_ids[channel]);
++                return Service::Audio::ResultInvalidUpdateInfo;
++            }
+             voice_states[channel] = &voice_context.GetState(in_param.channel_resource_ids[channel]);
+         }
+ 
+@@ -395,10 +410,49 @@ Result InfoUpdater::UpdateMixes(MixContext& mix_context, const u32 mix_buffer_co
+     for (s32 i = 0; i < mix_count; i++) {
+         const auto& params{in_params[i]};
+ 
++        // A dirty record's mix_id comes from the guest and is used to index the mix
++        // context below; keep it inside the context's array.
++        if (behaviour.IsMixInParameterDirtyOnlyUpdateSupported() &&
++            (params.mix_id < 0 || params.mix_id >= mix_context.GetCount())) {
++            LOG_ERROR(Service_Audio, "Invalid mix id in dirty mix update: id={}, count={}",
++                      params.mix_id, mix_context.GetCount());
++            return Service::Audio::ResultInvalidUpdateInfo;
++        }
++
+         if (params.in_use) {
+             total_buffer_count += params.buffer_count;
+-            if (params.dest_mix_id > static_cast<s32>(mix_context.GetCount()) &&
+-                params.dest_mix_id != UnusedMixId && params.mix_id != FinalMixId) {
++
++            // A non-dirty record's mix_id is stored on the mix and later indexes the mix
++            // array (UpdateDistancesFromFinalMix) and the edge matrix, so keep it in range.
++            if (!behaviour.IsMixInParameterDirtyOnlyUpdateSupported() &&
++                (params.mix_id < 0 ||
++                 params.mix_id >= static_cast<s32>(mix_context.GetCount()))) {
++                LOG_ERROR(Service_Audio, "Invalid mix id in mix update: id={}, count={}",
++                          params.mix_id, mix_context.GetCount());
++                return Service::Audio::ResultInvalidUpdateInfo;
++            }
++
++            // dest_mix_id is stored on the mix and later indexes the mix array and the
++            // edge matrix; UnusedMixId is the only out-of-range value allowed. This must
++            // hold for the final mix too.
++            if (params.dest_mix_id != UnusedMixId &&
++                (params.dest_mix_id < 0 ||
++                 params.dest_mix_id >= static_cast<s32>(mix_context.GetCount()))) {
++                LOG_ERROR(Service_Audio,
++                          "Invalid destination mix id in mix update: id={}, count={}",
++                          params.dest_mix_id, mix_context.GetCount());
++                return Service::Audio::ResultInvalidUpdateInfo;
++            }
++
++            // dest_splitter_id indexes the splitter context in UpdateConnection; keep it
++            // in range where splitters are supported.
++            if (behaviour.IsSplitterSupported() &&
++                params.dest_splitter_id != UnusedSplitterId &&
++                (params.dest_splitter_id < 0 ||
++                 params.dest_splitter_id >= static_cast<s32>(splitter_context.GetInfoCount()))) {
++                LOG_ERROR(Service_Audio,
++                          "Invalid destination splitter id in mix update: id={}, count={}",
++                          params.dest_splitter_id, splitter_context.GetInfoCount());
+                 return Service::Audio::ResultInvalidUpdateInfo;
+             }
+         }
+@@ -621,7 +675,16 @@ Result InfoUpdater::UpdateErrorInfo(const BehaviorInfo& behaviour_) {
+ }
+ 
+ Result InfoUpdater::UpdateSplitterInfo(SplitterContext& splitter_context) {
+-    if (!splitter_context.Update(input)) {
++    if (!splitter_context.Update(input, in_header->splitter_size)) {
++        return Service::Audio::ResultInvalidUpdateInfo;
++    }
++
++    // The splitter section advances the input cursor by the guest-supplied header
++    // size rather than a computed one; reject a size past the end of the buffer
++    // instead of parsing the remaining sections out of bounds.
++    const auto consumed{static_cast<u64>(input - input_origin.data())};
++    if (in_header->splitter_size > expected_input_size - consumed) {
++        LOG_ERROR(Service_Audio, "Invalid splitter size {:X}", in_header->splitter_size);
+         return Service::Audio::ResultInvalidUpdateInfo;
+     }
+ 
+diff --git a/encore-active/eden/src/audio_core/renderer/command/command_generator.cpp b/encore-active/eden/src/audio_core/renderer/command/command_generator.cpp
+index 44f2665b3..d64e5a713 100644
+--- a/encore-active/eden/src/audio_core/renderer/command/command_generator.cpp
++++ b/encore-active/eden/src/audio_core/renderer/command/command_generator.cpp
+@@ -43,13 +43,16 @@ CommandGenerator::CommandGenerator(CommandBuffer& command_buffer_,
+ void CommandGenerator::GenerateDataSourceCommand(VoiceInfo& voice_info,
+                                                  const VoiceState& voice_state, const s8 channel) {
+     if (voice_info.mix_id == UnusedMixId) {
+-        if (voice_info.splitter_id != UnusedSplitterId) {
++        if (voice_info.splitter_id != UnusedSplitterId &&
++            voice_info.splitter_id >= 0 &&
++            voice_info.splitter_id < splitter_context.GetCount()) {
+             auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, 0)};
+             u32 dest_id{0};
+             while (destination != nullptr) {
+                 if (destination->IsConfigured()) {
+                     auto mix_id{destination->GetMixId()};
+-                    if (mix_id < mix_context.GetCount() && mix_id != UnusedSplitterId) {
++                    if (mix_id >= 0 && mix_id < mix_context.GetCount() &&
++                        mix_id != UnusedSplitterId) {
+                         auto mix_info{mix_context.GetInfo(mix_id)};
+                         command_buffer.GenerateDepopPrepareCommand(
+                             voice_info.node_id, voice_state, render_context.depop_buffer,
+@@ -60,12 +63,16 @@ void CommandGenerator::GenerateDataSourceCommand(VoiceInfo& voice_info,
+                 dest_id++;
+                 destination = splitter_context.GetDestinationData(voice_info.splitter_id, dest_id);
+             }
++        } else if (voice_info.splitter_id != UnusedSplitterId) {
++            LOG_ERROR(Service_Audio, "Invalid voice splitter id {}", voice_info.splitter_id);
+         }
+-    } else {
++    } else if (voice_info.mix_id < mix_context.GetCount()) {
+         auto mix_info{mix_context.GetInfo(voice_info.mix_id)};
+         command_buffer.GenerateDepopPrepareCommand(
+             voice_info.node_id, voice_state, render_context.depop_buffer, mix_info->buffer_count,
+             mix_info->buffer_offset, voice_info.was_playing);
++    } else {
++        LOG_ERROR(Service_Audio, "Invalid voice mix id {}", voice_info.mix_id);
+     }
+ 
+     if (voice_info.was_playing) {
+@@ -235,14 +242,15 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+         voice_info.prev_volume = voice_info.volume;
+ 
+         if (voice_info.mix_id == UnusedMixId) {
+-            if (voice_info.splitter_id != UnusedSplitterId) {
++            if (voice_info.splitter_id != UnusedSplitterId && voice_info.splitter_id >= 0 &&
++                voice_info.splitter_id < splitter_context.GetCount()) {
+                 auto i{channel};
+                 auto destination{splitter_context.GetDestinationData(voice_info.splitter_id, i)};
+                 while (destination != nullptr) {
+                     if (destination->IsConfigured()) {
+                         const auto mix_id{destination->GetMixId()};
+-                        if (mix_id < mix_context.GetCount() &&
+-                            static_cast<s32>(mix_id) != UnusedSplitterId) {
++                        if (mix_id >= 0 && mix_id < mix_context.GetCount() &&
++                            mix_id != UnusedSplitterId) {
+                             auto mix_info{mix_context.GetInfo(mix_id)};
+                             GenerateVoiceMixCommand(
+                                 destination->GetMixVolume(), destination->GetMixVolumePrev(),
+@@ -255,7 +263,7 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+                     destination = splitter_context.GetDestinationData(voice_info.splitter_id, i);
+                 }
+             }
+-        } else {
++        } else if (voice_info.mix_id < mix_context.GetCount()) {
+             DetailAspect volume_mix_detail_aspect(*this, PerformanceEntryType::Voice,
+                                                   voice_info.node_id, PerformanceDetailType::Unk3);
+             auto mix_info{mix_context.GetInfo(voice_info.mix_id)};
+@@ -269,6 +277,8 @@ void CommandGenerator::GenerateVoiceCommand(VoiceInfo& voice_info) {
+             }
+ 
+             channel_resource.prev_mix_volumes = channel_resource.mix_volumes;
++        } else {
++            LOG_ERROR(Service_Audio, "Invalid voice mix id {}", voice_info.mix_id);
+         }
+         voice_info.biquad_initialized[0] = voice_info.biquads[0].enabled;
+         voice_info.biquad_initialized[1] = voice_info.biquads[1].enabled;
+@@ -609,7 +619,7 @@ void CommandGenerator::GenerateMixCommands(MixInfo& mix_info) {
+             while (destination != nullptr) {
+                 if (destination->IsConfigured()) {
+                     auto splitter_mix_id{destination->GetMixId()};
+-                    if (splitter_mix_id < mix_context.GetCount()) {
++                    if (splitter_mix_id >= 0 && splitter_mix_id < mix_context.GetCount()) {
+                         auto splitter_mix_info{mix_context.GetInfo(splitter_mix_id)};
+                         const s16 input_index{static_cast<s16>(mix_info.buffer_offset +
+                                                                (dest_id % mix_info.buffer_count))};
+diff --git a/encore-active/eden/src/audio_core/renderer/mix/mix_info.cpp b/encore-active/eden/src/audio_core/renderer/mix/mix_info.cpp
+index 68bbe0aed..c2f925c39 100644
+--- a/encore-active/eden/src/audio_core/renderer/mix/mix_info.cpp
++++ b/encore-active/eden/src/audio_core/renderer/mix/mix_info.cpp
+@@ -56,8 +56,10 @@ bool MixInfo::Update(EdgeMatrix& edge_matrix, const InParameter& in_params,
+     for (u32 i = 0; i < count; i++) {
+         const auto& info{effect_context.GetInfo(i)};
+         if (mix_id == info.GetMixId()) {
++            // processing_order comes from the guest's effect parameters; keep it inside
++            // this mix's order buffer before indexing it.
+             const auto processing_order{info.GetProcessingOrder()};
+-            if (processing_order > effect_count) {
++            if (processing_order < 0 || processing_order >= effect_count) {
+                 break;
+             }
+             effect_order_buffer[processing_order] = i;
+@@ -96,8 +98,11 @@ bool MixInfo::UpdateConnection(EdgeMatrix& edge_matrix, const InParameter& in_pa
+                     splitter_context.GetDestinationData(in_params.dest_splitter_id, i)};
+ 
+                 if (destination) {
++                    // The destination's mix id is guest-controlled and stored
++                    // unchecked; bound it against the graph before connecting.
+                     const auto destination_id{destination->GetMixId()};
+-                    if (destination_id != UnusedMixId) {
++                    if (destination_id >= 0 &&
++                        static_cast<u32>(destination_id) < edge_matrix.GetNodeCount()) {
+                         edge_matrix.Connect(mix_id, destination_id);
+                     }
+                 }
+diff --git a/encore-active/eden/src/audio_core/renderer/splitter/splitter_context.cpp b/encore-active/eden/src/audio_core/renderer/splitter/splitter_context.cpp
+index d74d6ea8a..c93256ca9 100644
+--- a/encore-active/eden/src/audio_core/renderer/splitter/splitter_context.cpp
++++ b/encore-active/eden/src/audio_core/renderer/splitter/splitter_context.cpp
+@@ -21,6 +21,10 @@ SplitterInfo& SplitterContext::GetInfo(const s32 splitter_id) {
+     return splitter_infos[splitter_id];
+ }
+ 
++s32 SplitterContext::GetCount() const {
++    return info_count;
++}
++
+ u32 SplitterContext::GetDataCount() const {
+     return destinations_count;
+ }
+@@ -93,13 +97,18 @@ bool SplitterContext::Initialize(const BehaviorInfo& behavior,
+     return true;
+ }
+ 
+-bool SplitterContext::Update(const u8* input) {
+-    auto in_params{reinterpret_cast<const InParameterHeader*>(input)};
+-
++bool SplitterContext::Update(const u8* input, const u32 section_size) {
+     if (destinations_count == 0 || info_count == 0) {
+         return true;
+     }
+ 
++    // Every read below is bounded by the splitter section of the guest's update buffer.
++    if (section_size < sizeof(InParameterHeader)) {
++        return false;
++    }
++
++    auto in_params{reinterpret_cast<const InParameterHeader*>(input)};
++
+     if (in_params->magic != GetSplitterInParamHeaderMagic()) {
+         return false;
+     }
+@@ -109,25 +118,53 @@ bool SplitterContext::Update(const u8* input) {
+     }
+ 
+     u32 offset{sizeof(InParameterHeader)};
+-    offset = UpdateInfo(input, offset, in_params->info_count);
+-    offset = UpdateData(input, offset, in_params->destination_count);
++    offset = UpdateInfo(input, offset, in_params->info_count, section_size);
++    if (offset == 0) {
++        return false;
++    }
++    offset = UpdateData(input, offset, in_params->destination_count, section_size);
++    if (offset == 0) {
++        return false;
++    }
+     return true;
+ }
+ 
+-u32 SplitterContext::UpdateInfo(const u8* input, u32 offset, const u32 splitter_count) {
+-    for (u32 i = 0; i < splitter_count; i++) {
++u32 SplitterContext::UpdateInfo(const u8* input, u32 offset, const s32 splitter_count,
++                                const u32 section_size) {
++    // One record per splitter per update; more records mean a malformed section.
++    if (splitter_count < 0 || splitter_count > static_cast<s32>(info_count)) {
++        return 0;
++    }
++
++    for (s32 i = 0; i < splitter_count; i++) {
++        if (offset > section_size ||
++            section_size - offset < sizeof(SplitterInfo::InParameter)) {
++            return 0;
++        }
++
+         auto info_header{reinterpret_cast<const SplitterInfo::InParameter*>(input + offset)};
+ 
+         if (info_header->magic != GetSplitterInfoMagic()) {
+             continue;
+         }
+ 
+-        if (info_header->id < 0 || info_header->id > info_count) {
+-            break;
++        if (info_header->id < 0 || info_header->id >= static_cast<s32>(info_count)) {
++            return 0;
++        }
++
++        // The record's destination id list must also fit in the section before it is
++        // read or used to advance the parse offset.
++        const u64 record_size{static_cast<u64>(sizeof(SplitterInfo::InParameter)) +
++                              3 * sizeof(s32) +
++                              static_cast<u64>(info_header->destination_count) * sizeof(s32)};
++        if (record_size > section_size - offset) {
++            return 0;
+         }
+ 
+         auto& info{splitter_infos[info_header->id]};
+-        RecomposeDestination(info, info_header);
++        if (!RecomposeDestination(info, info_header)) {
++            return 0;
++        }
+ 
+         offset += info.Update(info_header);
+     }
+@@ -135,21 +172,32 @@ u32 SplitterContext::UpdateInfo(const u8* input, u32 offset, const u32 splitter_
+     return offset;
+ }
+ 
+-u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
+-    for (u32 i = 0; i < count; i++) {
++u32 SplitterContext::UpdateData(const u8* input, u32 offset, const s32 count,
++                                const u32 section_size) {
++    // One record per destination per update; more records mean a malformed section.
++    if (count < 0 || count > static_cast<s32>(destinations_count)) {
++        return 0;
++    }
++
++    for (s32 i = 0; i < count; i++) {
+         // Version selection based on feature flags:
+         // - REV12: integer biquad params (Version2a)
+         // - REV15: float coeff/biquad v2b
+         // - older: no biquad fields
+         if (!splitter_biquad_param_supported) {
++            if (offset > section_size ||
++                section_size - offset < sizeof(SplitterDestinationData::InParameter)) {
++                return 0;
++            }
+             const auto* data_header =
+                 reinterpret_cast<const SplitterDestinationData::InParameter*>(input + offset);
+ 
+             if (data_header->magic != GetSplitterSendDataMagic()) {
+                 continue;
+             }
+-            if (data_header->id < 0 || data_header->id > destinations_count) {
+-                continue;
++            if (data_header->id < 0 ||
++                data_header->id >= static_cast<s32>(destinations_count)) {
++                return 0;
+             }
+ 
+             auto modified_params = *data_header;
+@@ -160,6 +208,10 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
+             offset += sizeof(SplitterDestinationData::InParameter);
+         } else if (!splitter_float_coeff_supported) {
+             // Version 2a: struct contains legacy fixed-point biquad filter fields (REV12+)
++            if (offset > section_size ||
++                section_size - offset < sizeof(SplitterDestinationData::InParameterVersion2a)) {
++                return 0;
++            }
+             const auto* data_header_v2a =
+                 reinterpret_cast<const SplitterDestinationData::InParameterVersion2a*>(input +
+                                                                                        offset);
+@@ -167,8 +219,9 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
+             if (data_header_v2a->magic != GetSplitterSendDataMagic()) {
+                 continue;
+             }
+-            if (data_header_v2a->id < 0 || data_header_v2a->id > destinations_count) {
+-                continue;
++            if (data_header_v2a->id < 0 ||
++                data_header_v2a->id >= static_cast<s32>(destinations_count)) {
++                return 0;
+             }
+ 
+             // Map common fields to the base format
+@@ -202,6 +255,10 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
+             offset += static_cast<u32>(sizeof(SplitterDestinationData::InParameterVersion2a));
+         } else {
+             // Version 2b: struct contains extra biquad filter fields with float coeffs
++            if (offset > section_size ||
++                section_size - offset < sizeof(SplitterDestinationData::InParameterVersion2b)) {
++                return 0;
++            }
+             const auto* data_header_v2b =
+                 reinterpret_cast<const SplitterDestinationData::InParameterVersion2b*>(input +
+                                                                                        offset);
+@@ -209,8 +266,9 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
+             if (data_header_v2b->magic != GetSplitterSendDataMagic()) {
+                 continue;
+             }
+-            if (data_header_v2b->id < 0 || data_header_v2b->id > destinations_count) {
+-                continue;
++            if (data_header_v2b->id < 0 ||
++                data_header_v2b->id >= static_cast<s32>(destinations_count)) {
++                return 0;
+             }
+ 
+             // Map common fields to the old format
+@@ -246,7 +304,7 @@ void SplitterContext::UpdateInternalState() {
+     }
+ }
+ 
+-void SplitterContext::RecomposeDestination(SplitterInfo& out_info,
++bool SplitterContext::RecomposeDestination(SplitterInfo& out_info,
+                                            const SplitterInfo::InParameter* info_header) {
+     auto destination{out_info.GetData(0)};
+     while (destination != nullptr) {
+@@ -262,11 +320,19 @@ void SplitterContext::RecomposeDestination(SplitterInfo& out_info,
+     }
+ 
+     if (dest_count == 0) {
+-        return;
++        return true;
+     }
+ 
+     std::span<const u32> destination_ids{reinterpret_cast<const u32*>(&info_header[1]), dest_count};
+ 
++    // The id list indexes the destination array; reject out-of-range entries.
++    for (u32 i = 0; i < dest_count; i++) {
++        if (destination_ids[i] >= destinations_count) {
++            LOG_ERROR(Service_Audio, "Invalid splitter destination id {}", destination_ids[i]);
++            return false;
++        }
++    }
++
+     auto head{&splitter_destinations[destination_ids[0]]};
+     auto current_destination{head};
+     for (u32 i = 1; i < dest_count; i++) {
+@@ -277,6 +343,7 @@ void SplitterContext::RecomposeDestination(SplitterInfo& out_info,
+ 
+     out_info.SetDestinations(head);
+     out_info.SetDestinationCount(dest_count);
++    return true;
+ }
+ 
+ u32 SplitterContext::GetDestCountPerInfoForCompat() const {
+diff --git a/encore-active/eden/src/audio_core/renderer/splitter/splitter_context.h b/encore-active/eden/src/audio_core/renderer/splitter/splitter_context.h
+index 4f8d6870e..90084620c 100644
+--- a/encore-active/eden/src/audio_core/renderer/splitter/splitter_context.h
++++ b/encore-active/eden/src/audio_core/renderer/splitter/splitter_context.h
+@@ -105,7 +105,14 @@ public:
+      * @param input         - Input buffer with the new info,
+      *                        expected to point to a InParameterHeader.
+      */
+-    bool Update(const u8* input);
++    bool Update(const u8* input, u32 section_size);
++
++    /**
++     * Get the number of splitters in the workbuffer.
++     *
++     * @return The number of splitters.
++     */
++    s32 GetCount() const;
+ 
+     /**
+      * Update the splitters.
+@@ -116,7 +123,7 @@ public:
+      * @param splitter_count - Number of splitters in the input buffer.
+      * @return Number of bytes consumed in input.
+      */
+-    u32 UpdateInfo(const u8* input, u32 offset, u32 splitter_count);
++    u32 UpdateInfo(const u8* input, u32 offset, s32 splitter_count, u32 section_size);
+ 
+     /**
+      * Update the splitters.
+@@ -128,7 +135,7 @@ public:
+      * @param destination_count - Number of destinations in the input buffer.
+      * @return Number of bytes consumed in input.
+      */
+-    u32 UpdateData(const u8* input, u32 offset, u32 destination_count);
++    u32 UpdateData(const u8* input, u32 offset, s32 destination_count, u32 section_size);
+ 
+     /**
+      * Update the state of all destinations in all splitters.
+@@ -141,7 +148,8 @@ public:
+      * @param out_info    - Splitter to recompose.
+      * @param info_header - Input parameters containing new destination ids.
+      */
+-    void RecomposeDestination(SplitterInfo& out_info, const SplitterInfo::InParameter* info_header);
++    bool RecomposeDestination(SplitterInfo& out_info,
++                              const SplitterInfo::InParameter* info_header);
+ 
+     /**
+      * Old calculation for destinations, this is the thing the splitter bug fixes.
+diff --git a/encore-active/eden/src/audio_core/renderer/voice/voice_context.cpp b/encore-active/eden/src/audio_core/renderer/voice/voice_context.cpp
+index c9b4d57fd..2dba73017 100644
+--- a/encore-active/eden/src/audio_core/renderer/voice/voice_context.cpp
++++ b/encore-active/eden/src/audio_core/renderer/voice/voice_context.cpp
+@@ -60,6 +60,10 @@ VoiceState& VoiceContext::GetState(const u32 index) {
+     return cpu_states[index];
+ }
+ 
++u32 VoiceContext::GetStateCount() const {
++    return static_cast<u32>(cpu_states.size());
++}
++
+ u32 VoiceContext::GetCount() const {
+     return voice_count;
+ }
+diff --git a/encore-active/eden/src/audio_core/renderer/voice/voice_context.h b/encore-active/eden/src/audio_core/renderer/voice/voice_context.h
+index 138ab2773..fdfd5db22 100644
+--- a/encore-active/eden/src/audio_core/renderer/voice/voice_context.h
++++ b/encore-active/eden/src/audio_core/renderer/voice/voice_context.h
+@@ -71,6 +71,13 @@ public:
+      */
+     VoiceState& GetState(u32 index);
+ 
++    /**
++     * Get the number of host voice states.
++     *
++     * @return The number of host voice states.
++     */
++    u32 GetStateCount() const;
++
+     /**
+      * Get the maximum number of voices.
+      * Not all voices in the buffers may be in use, see GetActiveCount.
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 2cd0fb22b..9ae52e0c1 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -5,10 +5,14 @@ audio_core/opus/decoder.cpp
+ audio_core/opus/hardware_opus.cpp
+ audio_core/renderer/behavior/info_updater.cpp
+ audio_core/renderer/command/command_buffer.cpp
++audio_core/renderer/command/command_generator.cpp
+ audio_core/renderer/command/mix/depop_prepare.cpp
+ audio_core/renderer/command/resample/resample.cpp
++audio_core/renderer/mix/mix_info.cpp
+ audio_core/renderer/performance/performance_manager.cpp
++audio_core/renderer/splitter/splitter_context.cpp
+ audio_core/renderer/system.cpp
++audio_core/renderer/voice/voice_context.cpp
+ audio_core/renderer/voice/voice_info.cpp
+ audio_core/sink/sink_details.cpp
+ audio_core/sink/sink_stream.cpp

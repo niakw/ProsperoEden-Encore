@@ -1,0 +1,167 @@
+diff --git a/encore-active/eden/src/core/hle/service/vi/application_display_service.cpp b/encore-active/eden/src/core/hle/service/vi/application_display_service.cpp
+index 66d35a2fa..a87b4e4bc 100644
+--- a/encore-active/eden/src/core/hle/service/vi/application_display_service.cpp
++++ b/encore-active/eden/src/core/hle/service/vi/application_display_service.cpp
+@@ -9,6 +9,8 @@
+ #include "core/hle/service/am/applet.h"
+ #include "core/hle/service/am/applet_manager.h"
+ #include "core/hle/service/am/window_system.h"
++#include <limits>
++
+ #include "core/hle/service/cmif_serialization.h"
+ #include "core/hle/service/nvnflinger/hos_binder_driver.h"
+ #include "core/hle/service/nvnflinger/parcel.h"
+@@ -357,11 +359,21 @@ Result IApplicationDisplayService::GetIndirectLayerImageRequiredMemoryInfo(Out<s
+                                                                            s64 width, s64 height) {
+     LOG_DEBUG(Service_VI, "called width={}, height={}", width, height);
+ 
++    // width and height are guest data, so keep the product in unsigned 64-bit math and
++    // reject dimensions whose texture size would not fit an s64 instead of overflowing a
++    // signed multiply.
++    R_UNLESS(width > 0 && height > 0, ResultOperationFailed);
++    R_UNLESS(static_cast<u64>(width) <=
++                 static_cast<u64>((std::numeric_limits<s64>::max)() / 4) /
++                     static_cast<u64>(height),
++             ResultOperationFailed);
++    const u64 texel_count = static_cast<u64>(width) * static_cast<u64>(height);
++
+     constexpr u64 base_size = 0x20000;
+-    const auto texture_size = width * height * 4;
++    const u64 texture_size = texel_count * 4;
+ 
+     *out_alignment = 0x1000;
+-    *out_size = (texture_size + base_size - 1) / base_size * base_size;
++    *out_size = static_cast<s64>((texture_size + base_size - 1) / base_size * base_size);
+ 
+     R_SUCCEED();
+ }
+diff --git a/encore-active/eden/src/input_common/drivers/virtual_amiibo.cpp b/encore-active/eden/src/input_common/drivers/virtual_amiibo.cpp
+index ccb740d15..87be474dd 100644
+--- a/encore-active/eden/src/input_common/drivers/virtual_amiibo.cpp
++++ b/encore-active/eden/src/input_common/drivers/virtual_amiibo.cpp
+@@ -4,6 +4,7 @@
+ // SPDX-FileCopyrightText: Copyright 2022 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ 
++#include <algorithm>
+ #include <cstring>
+ #include <fmt/ranges.h>
+ 
+@@ -226,7 +227,10 @@ VirtualAmiibo::Info VirtualAmiibo::LoadAmiibo(std::span<u8> data) {
+     status.protocol = 1;
+     state = State::TagNearby;
+     status.state = Common::Input::NfcState::NewAmiibo,
+-    memcpy(nfc_data.data(), data.data(), data.size_bytes());
++    // An amiibo dump with a signature is longer than the tag model; the
++    // signature tail does not fit nfc_data and is not emulated, so only the
++    // bytes that fit are copied.
++    memcpy(nfc_data.data(), data.data(), (std::min)(data.size_bytes(), nfc_data.size()));
+     memcpy(status.uuid.data(), nfc_data.data(), status.uuid_length);
+     SetNfc(identifier, status);
+     return Info::Success;
+diff --git a/encore-active/eden/src/video_core/buffer_cache/buffer_cache.h b/encore-active/eden/src/video_core/buffer_cache/buffer_cache.h
+index c3ffb1a19..769d1b977 100644
+--- a/encore-active/eden/src/video_core/buffer_cache/buffer_cache.h
++++ b/encore-active/eden/src/video_core/buffer_cache/buffer_cache.h
+@@ -3122,11 +3122,14 @@ typename BufferCache<P>::OverlapResult BufferCache<P>::ResolveOverlaps(DAddr dev
+             // When this memory region has been joined a bunch of times, we assume it's being used
+             // as a stream buffer. Increase the size to skip constantly recreating buffers.
+             has_stream_leap = true;
++            // Headroom belongs on the side that just grew: a forward stream appends again
++            // past the end, so slack at the begin does nothing and the next append joins
++            // and recreates the buffer all over (eden-emulator/Issue-Reports#763).
+             if (expands_right) {
+-                expand_begin(CACHING_PAGESIZE * 128);
++                expand_end(CACHING_PAGESIZE * 128);
+             }
+             if (expands_left) {
+-                expand_end(CACHING_PAGESIZE * 128);
++                expand_begin(CACHING_PAGESIZE * 128);
+             }
+         }
+     }
+diff --git a/encore-active/eden/src/video_core/engines/sw_blitter/blitter.cpp b/encore-active/eden/src/video_core/engines/sw_blitter/blitter.cpp
+index d5a5436cd..a638de6c7 100644
+--- a/encore-active/eden/src/video_core/engines/sw_blitter/blitter.cpp
++++ b/encore-active/eden/src/video_core/engines/sw_blitter/blitter.cpp
+@@ -266,6 +266,17 @@ bool SoftwareBlitEngine::Blit(Fermi2D::Surface& src, Fermi2D::Surface& dst,
+ 
+     const u32 dst_extent_x = config.dst_x1 - config.dst_x0;
+     const u32 dst_extent_y = config.dst_y1 - config.dst_y0;
++    if (src_extent_x == 0 || src_extent_y == 0 || dst_extent_x == 0 || dst_extent_y == 0) {
++        // Nothing to blit; the resamplers below would also divide by a zero extent.
++        return true;
++    }
++    // The extents come from guest registers; a wrapped subtraction (x1 < x0) yields a huge
++    // unsigned extent whose staging allocation would not fit in memory. Real blits clip to the
++    // surfaces, so refuse one that exceeds them.
++    if (src_extent_x > src.width || src_extent_y > src.height || dst_extent_x > dst.width ||
++        dst_extent_y > dst.height) {
++        return false;
++    }
+     const auto src_bytes_per_pixel = BytesPerBlock(PixelFormatFromRenderTargetFormat(src.format));
+     const auto dst_bytes_per_pixel = BytesPerBlock(PixelFormatFromRenderTargetFormat(dst.format));
+     const auto src_size = checked_surface_size(src, src_bytes_per_pixel);
+diff --git a/encore-active/eden/src/video_core/host1x/codecs/vp9.cpp b/encore-active/eden/src/video_core/host1x/codecs/vp9.cpp
+index dd91f7f1b..21975cfda 100644
+--- a/encore-active/eden/src/video_core/host1x/codecs/vp9.cpp
++++ b/encore-active/eden/src/video_core/host1x/codecs/vp9.cpp
+@@ -800,12 +800,17 @@ VpxBitStreamWriter VP9::ComposeUncompressedHeader() {
+     const s32 min_tile_cols_log2 = CalcMinLog2TileCols(current_frame_info.frame_size.width);
+     const s32 max_tile_cols_log2 = CalcMaxLog2TileCols(current_frame_info.frame_size.width);
+ 
+-    const s32 tile_cols_log2_diff = current_frame_info.log2_tile_cols - min_tile_cols_log2;
++    // The guest-supplied log2_tile_cols is not validated against the frame width.
++    // Clamp it to the range mandated by section 6.2.14 of the VP9 specification
++    // before it scales the increment-mask shift below (1 << diff is UB otherwise).
++    const s32 log2_tile_cols =
++        std::clamp(current_frame_info.log2_tile_cols, min_tile_cols_log2, max_tile_cols_log2);
++    const s32 tile_cols_log2_diff = log2_tile_cols - min_tile_cols_log2;
+     const s32 tile_cols_log2_inc_mask = (1 << tile_cols_log2_diff) - 1;
+ 
+     // If it's less than the maximum, we need to add an extra 0 on the bitstream
+     // to indicate that it should stop reading.
+-    if (current_frame_info.log2_tile_cols < max_tile_cols_log2) {
++    if (log2_tile_cols < max_tile_cols_log2) {
+         uncomp_writer.WriteU(tile_cols_log2_inc_mask << 1, tile_cols_log2_diff + 1);
+     } else {
+         uncomp_writer.WriteU(tile_cols_log2_inc_mask, tile_cols_log2_diff);
+diff --git a/encore-active/eden/src/video_core/textures/decoders.cpp b/encore-active/eden/src/video_core/textures/decoders.cpp
+index 506396c49..572bcb0ee 100644
+--- a/encore-active/eden/src/video_core/textures/decoders.cpp
++++ b/encore-active/eden/src/video_core/textures/decoders.cpp
+@@ -333,12 +333,18 @@ void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes
+ std::size_t CalculateSize(bool tiled, u32 bytes_per_pixel, u32 width, u32 height, u32 depth,
+                           u32 block_height, u32 block_depth) {
+     if (tiled) {
+-        const u32 aligned_width = Common::AlignUpLog2(width * bytes_per_pixel, GOB_SIZE_X_SHIFT);
+-        const u32 aligned_height = Common::AlignUpLog2(height, GOB_SIZE_Y_SHIFT + block_height);
+-        const u32 aligned_depth = Common::AlignUpLog2(depth, GOB_SIZE_Z_SHIFT + block_depth);
++        // Dimensions come from guest registers; keep every product in size_t so a
++        // large surface cannot wrap the result below the allocation's real needs.
++        const std::size_t aligned_width =
++            Common::AlignUpLog2(static_cast<std::size_t>(width) * bytes_per_pixel,
++                                GOB_SIZE_X_SHIFT);
++        const std::size_t aligned_height =
++            Common::AlignUpLog2(static_cast<std::size_t>(height), GOB_SIZE_Y_SHIFT + block_height);
++        const std::size_t aligned_depth =
++            Common::AlignUpLog2(static_cast<std::size_t>(depth), GOB_SIZE_Z_SHIFT + block_depth);
+         return aligned_width * aligned_height * aligned_depth;
+     } else {
+-        return width * height * depth * bytes_per_pixel;
++        return static_cast<std::size_t>(width) * height * depth * bytes_per_pixel;
+     }
+ }
+ 
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 095d73be5..2cd0fb22b 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -242,6 +242,7 @@ hid_core/hid_core.cpp
+ hid_core/resource_manager.cpp
+ hid_core/resources/applet_resource.cpp
+ hid_core/resources/npad/npad.cpp
++input_common/drivers/virtual_amiibo.cpp
+ qt_common/util/compress.cpp
+ shader_recompiler/backend/glasm/emit_glasm.cpp
+ shader_recompiler/backend/glasm/emit_glasm_barriers.cpp

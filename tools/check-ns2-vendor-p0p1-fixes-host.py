@@ -3374,10 +3374,30 @@ assert "can_rescale = size.width != size.height;" in lot32_tc
 assert (lot32_tc.index("check_rescale(render_targets.depth_buffer_id, tmp_depth_image);") <
         lot32_tc.index("can_rescale = size.width != size.height;") <
         lot32_tc.index("if (can_rescale) {\n            rescaled"))
+lot33_shader_info = (SRC / "shader_recompiler/shader_info.h").read_text()
+assert "static constexpr size_t MAX_COMPUTE_CBUFS{8};" in lot33_shader_info
+lot33_passes = (SRC / "shader_recompiler/ir_opt/passes.h").read_text()
+assert "void ValidateConstantBufferBanks(const IR::Program& program);" in lot33_passes
+lot33_info = (SRC / "shader_recompiler/ir_opt/collect_shader_info_pass.cpp").read_text()
+assert "void ValidateConstantBufferBank(Stage stage, u32 index) {" in lot33_info
+assert 'throw RuntimeError("Constant buffer bank {} is out of range for {} (limit {})",' in lot33_info
+assert "ValidateConstantBufferBank(stage, bank);" in lot33_info
+assert "u32& size{info.constant_buffer_used_sizes[bank]};" in lot33_info
+assert "void ValidateConstantBufferBanks(const IR::Program& program) {" in lot33_info
+assert "ValidateConstantBufferBank(program.stage, inst.Arg(0).U32());" in lot33_info
+assert "Visit(program.stage, info, inst);" in lot33_info
+lot33_translate = (SRC / "shader_recompiler/frontend/maxwell/translate_program.cpp").read_text()
+assert (lot33_translate.index("Optimization::BlitConstantsPass(env, program);") <
+        lot33_translate.index("Optimization::ValidateConstantBufferBanks(program);") <
+        lot33_translate.index("Optimization::GlobalMemoryToStorageBufferPass(program, normalized_host_info);"))
+lot33_env = (SRC / "video_core/shader_environment.cpp").read_text()
+assert "static_assert(Shader::Info::MAX_COMPUTE_CBUFS == Tegra::Engines::KeplerCompute::NumConstBuffers);" in lot33_env
+lot33_dmm = (SRC / "core/device_memory_manager.inc").read_text()
+assert "void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_pointer, size_t size) {\n    std::scoped_lock lk(mapping_guard);" in lot33_dmm
 for required in ("common/android/applets/software_keyboard.cpp",
                  "core/hle/service/am/frontend/applet_software_keyboard.cpp"):
     assert required in overrides
 
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1")

@@ -1,0 +1,174 @@
+diff --git a/encore-active/eden/src/core/device_memory_manager.inc b/encore-active/eden/src/core/device_memory_manager.inc
+index d465743e6..9a23d9c5b 100644
+--- a/encore-active/eden/src/core/device_memory_manager.inc
++++ b/encore-active/eden/src/core/device_memory_manager.inc
+@@ -792,6 +792,7 @@ void DeviceMemoryManager<Traits>::WriteBlock(DAddr address, const void* src_poin
+ 
+ template <typename Traits>
+ void DeviceMemoryManager<Traits>::ReadBlockUnsafe(DAddr address, void* dest_pointer, size_t size) {
++    std::scoped_lock lk(mapping_guard);
+     const std::size_t page_offset = address & Memory::YUZU_PAGEMASK;
+     if (size <= Memory::YUZU_PAGESIZE - page_offset
+ #ifdef PS5_NATIVE
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate_program.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate_program.cpp
+index 90faf459c..3a021e731 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate_program.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate_program.cpp
+@@ -527,6 +527,8 @@ IR::Program TranslateProgram(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Blo
+     Optimization::PositionPass(env, program);
+     Optimization::BlitConstantsPass(env, program);
+ 
++    // Resource tracking can consume resolved banks and remove their loads before info collection.
++    Optimization::ValidateConstantBufferBanks(program);
+     Optimization::GlobalMemoryToStorageBufferPass(program, normalized_host_info);
+     Optimization::GeometryCompactionPass(program, normalized_host_info);
+     Optimization::TexturePass(env, program, normalized_host_info);
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp
+index dfe371bdb..c4bf1b896 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp
+@@ -14,6 +14,14 @@
+ 
+ namespace Shader::Optimization {
+ namespace {
++void ValidateConstantBufferBank(Stage stage, u32 index) {
++    const size_t limit{stage == Stage::Compute ? Info::MAX_COMPUTE_CBUFS : Info::MAX_CBUFS};
++    if (index >= limit) {
++        throw RuntimeError("Constant buffer bank {} is out of range for {} (limit {})", index,
++                           stage, limit);
++    }
++}
++
+ void AddConstantBufferDescriptor(Info& info, u32 index, u32 count) {
+     if (count != 1) {
+         throw NotImplementedException("Constant buffer descriptor indexing");
+@@ -118,7 +126,7 @@ void CheckCBufNVN(Info& info, IR::Inst& inst) {
+     }
+ }
+ 
+-void VisitUsages(Info& info, IR::Inst& inst) {
++void VisitUsages(Stage stage, Info& info, IR::Inst& inst) {
+     switch (inst.GetOpcode()) {
+     case IR::Opcode::CompositeConstructF16x2:
+     case IR::Opcode::CompositeConstructF16x3:
+@@ -520,9 +528,11 @@ void VisitUsages(Info& info, IR::Inst& inst) {
+         const IR::Value index{inst.Arg(0)};
+         const IR::Value offset{inst.Arg(1)};
+         if (index.IsImmediate()) {
+-            AddConstantBufferDescriptor(info, index.U32(), 1);
++            const u32 bank{index.U32()};
++            ValidateConstantBufferBank(stage, bank);
++            AddConstantBufferDescriptor(info, bank, 1);
+             u32 element_size = GetElementSize(info.used_constant_buffer_types, inst.GetOpcode());
+-            u32& size{info.constant_buffer_used_sizes[index.U32()]};
++            u32& size{info.constant_buffer_used_sizes[bank]};
+             if (offset.IsImmediate()) {
+                 size = Common::AlignUp((std::max)(size, offset.U32() + element_size), 16u);
+             } else {
+@@ -855,24 +865,22 @@ void VisitFpModifiers(Info& info, IR::Inst& inst) {
+     }
+ }
+ 
+-void VisitCbufs(Info& info, IR::Inst& inst) {
+-    switch (inst.GetOpcode()) {
++bool IsConstantBufferRead(IR::Opcode opcode) {
++    switch (opcode) {
+     case IR::Opcode::GetCbufU8:
+     case IR::Opcode::GetCbufS8:
+     case IR::Opcode::GetCbufU16:
+     case IR::Opcode::GetCbufS16:
+     case IR::Opcode::GetCbufU32:
+     case IR::Opcode::GetCbufF32:
+-    case IR::Opcode::GetCbufU32x2: {
+-        CheckCBufNVN(info, inst);
+-        break;
+-    }
++    case IR::Opcode::GetCbufU32x2:
++        return true;
+     default:
+-        break;
++        return false;
+     }
+ }
+ 
+-void Visit(Info& info, IR::Inst& inst) {
++void Visit(Stage stage, Info& info, IR::Inst& inst) {
+     // The global-to-SSBO pass preserves the flag on rewritten loads. Unresolved
+     // loads retain it on their global opcode for the existing runtime helpers.
+     switch (inst.GetOpcode()) {
+@@ -895,9 +903,11 @@ void Visit(Info& info, IR::Inst& inst) {
+     default:
+         break;
+     }
+-    VisitUsages(info, inst);
++    VisitUsages(stage, info, inst);
+     VisitFpModifiers(info, inst);
+-    VisitCbufs(info, inst);
++    if (IsConstantBufferRead(inst.GetOpcode())) {
++        CheckCBufNVN(info, inst);
++    }
+ }
+ 
+ void GatherInfoFromHeader(Environment& env, Info& info, const VaryingState& direct_stores) {
+@@ -1033,6 +1043,16 @@ void GatherInfoFromHeader(Environment& env, Info& info, const VaryingState& dire
+ }
+ } // Anonymous namespace
+ 
++void ValidateConstantBufferBanks(const IR::Program& program) {
++    for (const IR::Block* block : program.post_order_blocks) {
++        for (const IR::Inst& inst : block->Instructions()) {
++            if (IsConstantBufferRead(inst.GetOpcode()) && inst.Arg(0).IsImmediate()) {
++                ValidateConstantBufferBank(program.stage, inst.Arg(0).U32());
++            }
++        }
++    }
++}
++
+ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
+     Info& info{program.info};
+     const u32 base{[&] {
+@@ -1067,7 +1087,7 @@ void CollectShaderInfoPass(Environment& env, IR::Program& program) {
+     VaryingState direct_stores;
+     for (IR::Block* const block : program.post_order_blocks) {
+         for (IR::Inst& inst : block->Instructions()) {
+-            Visit(info, inst);
++            Visit(program.stage, info, inst);
+             if (inst.GetOpcode() == IR::Opcode::SetAttribute) {
+                 direct_stores.Set(inst.Arg(0).Attribute());
+             }
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/passes.h b/encore-active/eden/src/shader_recompiler/ir_opt/passes.h
+index 98cd9dc3e..975e73bdd 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/passes.h
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/passes.h
+@@ -15,6 +15,7 @@ struct HostTranslateInfo;
+ 
+ namespace Shader::Optimization {
+ 
++void ValidateConstantBufferBanks(const IR::Program& program);
+ void CollectShaderInfoPass(Environment& env, IR::Program& program);
+ void ConditionalBarrierPass(IR::Program& program);
+ void ConstantPropagationPass(Environment& env, IR::Program& program);
+diff --git a/encore-active/eden/src/shader_recompiler/shader_info.h b/encore-active/eden/src/shader_recompiler/shader_info.h
+index 307fc5b10..0da67bec4 100644
+--- a/encore-active/eden/src/shader_recompiler/shader_info.h
++++ b/encore-active/eden/src/shader_recompiler/shader_info.h
+@@ -386,6 +386,7 @@ struct MeshInfo {
+ struct Info {
+     static constexpr size_t MAX_INDIRECT_CBUFS{14};
+     static constexpr size_t MAX_CBUFS{18};
++    static constexpr size_t MAX_COMPUTE_CBUFS{8};
+     static constexpr size_t MAX_SSBOS{64};
+ 
+     bool is_task{}; ///< Switch 2 task program (Stage::Task)
+diff --git a/encore-active/eden/src/video_core/shader_environment.cpp b/encore-active/eden/src/video_core/shader_environment.cpp
+index 4a4a7a3fc..2bedee092 100644
+--- a/encore-active/eden/src/video_core/shader_environment.cpp
++++ b/encore-active/eden/src/video_core/shader_environment.cpp
+@@ -649,6 +649,7 @@ ComputeEnvironment::ComputeEnvironment(Tegra::Engines::KeplerCompute& kepler_com
+ }
+ 
+ u32 ComputeEnvironment::ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) {
++    static_assert(Shader::Info::MAX_COMPUTE_CBUFS == Tegra::Engines::KeplerCompute::NumConstBuffers);
+     const auto& qmd{kepler_compute->launch_description};
+     if (cbuf_index >= qmd.const_buffer_config.size()) {
+         throw Shader::LogicError("Compute CBUF index out of bounds");

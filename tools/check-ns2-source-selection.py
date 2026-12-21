@@ -42,17 +42,20 @@ constexpr size_t MaxOpenFiles = 128;
 constexpr size_t MaxOpenFiles = 8192;
 #endif'''
     # The concurrent real-VFS read delta (Lichii #3166 / 617b3864, via
-    # Eglantine #1280 patch 04) and the RomFS extraction path delta (Lichii
-    # #3563) are reviewed separately from the PS5 cap hunk. Pin the exact
-    # owner content without the cap so any other drift fails.
+    # Eglantine #1280 patch 04), the RomFS extraction path delta (Lichii
+    # #3563) and the shared-state file lifetime delta (Lichii #1673 / #3044)
+    # are reviewed separately from the PS5 cap hunk. Pin the exact owner
+    # content without the cap so any other drift fails.
     stripped_vfs = active_vfs.replace(ps5_cap, old_cap)
     stripped_sha1 = hashlib.sha1(b"blob " + str(len(stripped_vfs.encode())).encode() + b"\0" +
                                  stripped_vfs.encode()).hexdigest()
     require(pinned_vfs.count(old_cap) == 1 and active_vfs.count(ps5_cap) == 1
-            and stripped_sha1 == "9a77f2d5f9f7c66e0f67c888c36eb2aaaeba3ee5"
+            and stripped_sha1 == "0500853a1a87958c840e830d196c1450793f31c1"
             and "io_file->ReadAt(static_cast<u64>(offset), std::span{data, length});" in active_vfs
             and "reference->active_reads++;" in active_vfs
-            and "base.reads_cv.wait(lk, [this] { return reference->pending_closes == 0; });" in active_vfs
+            and "state->reads_cv.wait(lk, [this] { return reference->pending_closes == 0; });" in active_vfs
+            and "state->alive.store(false);" in active_vfs
+            and "RealVfsFilesystem::DropReference(*state, std::move(reference));" in active_vfs
             and "void RealVfsFilesystem::CloseCachedReferenceLocked(" in active_vfs
             and "bool IsExtractionComponent(std::string_view name) {" in active_vfs
             and "bool CanCreateExtractionEntry(std::string_view path, bool directory) {" in active_vfs

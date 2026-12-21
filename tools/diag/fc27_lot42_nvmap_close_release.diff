@@ -1,0 +1,97 @@
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/core/container.cpp b/encore-active/eden/src/core/hle/service/nvdrv/core/container.cpp
+index 9259b01..dd84a66 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/core/container.cpp
++++ b/encore-active/eden/src/core/hle/service/nvdrv/core/container.cpp
+@@ -6,8 +6,10 @@
+ 
+ #include <atomic>
+ #include <deque>
++#include <memory>
+ #include <mutex>
+ #include <limits>
++#include <vector>
+ 
+ #include "core/hle/kernel/k_process.h"
+ #include "core/hle/service/nvdrv/core/container.h"
+@@ -151,6 +153,8 @@ std::optional<SessionId> Container::RetainSessionForHandle(u32 handle_id) {
+ }
+ 
+ void Container::CloseSession(SessionId session_id) {
++    // Destroyed after the session is closed and unlocked: the last handle can end its process.
++    std::vector<std::shared_ptr<NvMap::Handle>> released;
+     std::unique_lock lk(impl->session_guard);
+     // SessionId originates in the NVDRV FD table; stale and malformed FDs
+     // must not index outside the stable deque or close a reused ASID twice.
+@@ -166,7 +170,7 @@ void Container::CloseSession(SessionId session_id) {
+     if (--session.ref_count > 0) {
+         return;
+     }
+-    impl->file.UnmapAllHandles(session_id);
++    released = impl->file.UnmapAllHandles(session_id);
+     auto& smmu = impl->host1x.MemoryManager();
+     if (session.has_preallocated_area) {
+         const DAddr region_start = session.mapper->GetRegionStart();
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.cpp b/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.cpp
+index ee96716..2139cf6 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.cpp
++++ b/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.cpp
+@@ -459,12 +459,14 @@ std::optional<NvMap::FreeInfo> NvMap::FreeHandleImpl(Handle::Id handle, bool int
+     return freeInfo;
+ }
+ 
+-void NvMap::UnmapAllHandles(NvCore::SessionId session_id) {
++std::vector<std::shared_ptr<NvMap::Handle>> NvMap::UnmapAllHandles(
++    NvCore::SessionId session_id) {
+     auto handles_copy = [&] {
+         std::scoped_lock lk{handles_lock};
+         return handles;
+     }();
+ 
++    std::vector<std::shared_ptr<Handle>> released;
+     for (auto& [id, handle] : handles_copy) {
+         s32 guest_references{};
+         {
+@@ -484,10 +486,13 @@ void NvMap::UnmapAllHandles(NvCore::SessionId session_id) {
+                 break;
+             }
+         }
+-        // The snapshot retains shared_ptrs during cleanup. Their destructor
+-        // releases any true IocAlloc device share when the LAST owner exits,
+-        // never speculatively during session close.
++        // The snapshot retains shared_ptrs during cleanup. Return them so the
++        // caller destroys the last owners after unlocking the session: Handle
++        // destruction can close its device_share_owner process and re-enter
++        // other services.
++        released.push_back(std::move(handle));
+     }
++    return released;
+ }
+ 
+ } // namespace Service::Nvidia::NvCore
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.h b/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.h
+index 8695936..165b67f 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.h
++++ b/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.h
+@@ -13,6 +13,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <optional>
++#include <vector>
+ #include "common/container/unordered_map.h"
+ #include <assert.h>
+ 
+@@ -199,7 +200,13 @@ public:
+     // pins/duplicates, rather than letting the legacy final free force-unmap.
+     std::optional<FreeInfo> FreeHandleIfUnpinned(Handle::Id handle);
+ 
+-    void UnmapAllHandles(NvCore::SessionId session_id);
++    /**
++     * @brief Unmaps the session's handles and drops every guest reference to them
++     * @return The handles released: each may be the last owner of its process, so the caller
++     * destroys them once it is done with the session.
++     */
++    [[nodiscard]] std::vector<std::shared_ptr<Handle>> UnmapAllHandles(
++        NvCore::SessionId session_id);
+ 
+ private:
+     std::optional<FreeInfo> FreeHandleImpl(Handle::Id handle, bool internal_session,

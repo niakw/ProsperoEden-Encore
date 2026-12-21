@@ -3505,6 +3505,8 @@ lot38_pm = (SRC / "core/hle/service/acc/profile_manager.cpp").read_text()
 lot38_pmh = (SRC / "core/hle/service/acc/profile_manager.h").read_text()
 assert "bool user_save_file_locked{};" in lot38_pmh
 assert "bool user_save_file_damaged{};" in lot38_pmh
+lot38_pmh_include = (ROOT / "vendor/encore-active/eden/include/core/hle/service/acc/profile_manager.h").read_text()
+assert lot38_pmh_include == lot38_pmh
 assert lot38_pm.count("user_save_file_locked = false;") == 1
 assert lot38_pm.count("user_save_file_damaged = false;") == 2
 assert "const auto status = std::filesystem::status(save_path, error);" in lot38_pm

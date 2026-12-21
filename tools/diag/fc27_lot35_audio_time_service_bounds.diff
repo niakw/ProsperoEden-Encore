@@ -1,0 +1,155 @@
+diff --git a/encore-active/eden/src/audio_core/opus/decoder.cpp b/encore-active/eden/src/audio_core/opus/decoder.cpp
+index 712daf7e9..108816d52 100644
+--- a/encore-active/eden/src/audio_core/opus/decoder.cpp
++++ b/encore-active/eden/src/audio_core/opus/decoder.cpp
+@@ -183,7 +183,10 @@ Result OpusDecoder::DecodeInterleaved(u32* out_data_size, u64* out_time_taken,
+                                           channel_count, in_data.data(), header.size,
+                                           shared_buffer.data(), time_taken, reset));
+ 
+-    std::memcpy(output_data.data(), out_data.data(), out_samples * channel_count * sizeof(s16));
++    const u64 out_bytes{u64{out_samples} * channel_count * sizeof(s16)};
++    R_UNLESS(out_bytes <= output_data.size_bytes() && out_bytes <= out_data.size_bytes(),
++             ResultBufferTooSmall);
++    std::memcpy(output_data.data(), out_data.data(), out_bytes);
+ 
+     *out_data_size = header.size + sizeof(OpusPacketHeader);
+     *out_sample_count = out_samples;
+@@ -229,7 +232,10 @@ Result OpusDecoder::DecodeInterleavedForMultiStream(u32* out_data_size, u64* out
+         out_samples, out_data.data(), out_data.size_bytes(), channel_count, in_data.data(),
+         header.size, shared_buffer.data(), time_taken, reset));
+ 
+-    std::memcpy(output_data.data(), out_data.data(), out_samples * channel_count * sizeof(s16));
++    const u64 out_bytes{u64{out_samples} * channel_count * sizeof(s16)};
++    R_UNLESS(out_bytes <= output_data.size_bytes() && out_bytes <= out_data.size_bytes(),
++             ResultBufferTooSmall);
++    std::memcpy(output_data.data(), out_data.data(), out_bytes);
+ 
+     *out_data_size = header.size + sizeof(OpusPacketHeader);
+     *out_sample_count = out_samples;
+diff --git a/encore-active/eden/src/core/hle/service/hid/hidbus.cpp b/encore-active/eden/src/core/hle/service/hid/hidbus.cpp
+index 70bb5437e..aff4dc0f4 100644
+--- a/encore-active/eden/src/core/hle/service/hid/hidbus.cpp
++++ b/encore-active/eden/src/core/hle/service/hid/hidbus.cpp
+@@ -12,6 +12,7 @@
+ #include "core/hle/kernel/k_readable_event.h"
+ #include "core/hle/kernel/k_shared_memory.h"
+ #include "core/hle/kernel/k_transfer_memory.h"
++#include "core/hle/kernel/svc_results.h"
+ #include "core/hle/service/cmif_serialization.h"
+ #include "core/hle/service/hid/hidbus.h"
+ #include "core/hle/service/ipc_helpers.h"
+@@ -297,6 +298,7 @@ Result Hidbus::GetSharedMemoryHandle(OutCopyHandle<Kernel::KSharedMemory> out_sh
+ Result Hidbus::EnableJoyPollingReceiveMode(u32 t_mem_size, JoyPollingMode polling_mode,
+                                            BusHandle bus_handle,
+                                            InCopyHandle<Kernel::KTransferMemory> t_mem) {
++    R_UNLESS(t_mem, Kernel::ResultInvalidHandle);
+     ASSERT_MSG(t_mem_size == 0x1000, "t_mem_size is not 0x1000 bytes");
+     ASSERT_MSG(t_mem->GetSize() == t_mem_size, "t_mem has incorrect size");
+ 
+diff --git a/encore-active/eden/src/core/hle/service/hid/irs.cpp b/encore-active/eden/src/core/hle/service/hid/irs.cpp
+index e5958dd69..16d0daab9 100644
+--- a/encore-active/eden/src/core/hle/service/hid/irs.cpp
++++ b/encore-active/eden/src/core/hle/service/hid/irs.cpp
+@@ -12,6 +12,7 @@
+ #include "core/hle/kernel/k_shared_memory.h"
+ #include "core/hle/kernel/k_transfer_memory.h"
+ #include "core/hle/kernel/kernel.h"
++#include "core/hle/kernel/svc_results.h"
+ #include "core/hle/service/cmif_serialization.h"
+ #include "core/hle/service/hid/irs.h"
+ #include "core/hle/service/ipc_helpers.h"
+@@ -151,6 +152,7 @@ Result IRS::RunImageTransferProcessor(
+     const Core::IrSensor::PackedImageTransferProcessorConfig& processor_config,
+     u64 transfer_memory_size, InCopyHandle<Kernel::KTransferMemory> t_mem) {
+ 
++    R_UNLESS(t_mem, Kernel::ResultInvalidHandle);
+     ASSERT_MSG(t_mem->GetSize() == transfer_memory_size, "t_mem has incorrect size");
+ 
+     LOG_INFO(Service_IRS,
+@@ -303,6 +305,7 @@ Result IRS::RunImageTransferExProcessor(
+     const Core::IrSensor::PackedImageTransferProcessorExConfig& processor_config,
+     u64 transfer_memory_size, InCopyHandle<Kernel::KTransferMemory> t_mem) {
+ 
++    R_UNLESS(t_mem, Kernel::ResultInvalidHandle);
+     ASSERT_MSG(t_mem->GetSize() == transfer_memory_size, "t_mem has incorrect size");
+ 
+     LOG_INFO(Service_IRS,
+diff --git a/encore-active/eden/src/core/hle/service/psc/time/time_zone.cpp b/encore-active/eden/src/core/hle/service/psc/time/time_zone.cpp
+index 81bfb9092..43424c95b 100644
+--- a/encore-active/eden/src/core/hle/service/psc/time/time_zone.cpp
++++ b/encore-active/eden/src/core/hle/service/psc/time/time_zone.cpp
+@@ -1,6 +1,8 @@
+ // SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
++
+ #include "core/hle/service/psc/time/time_zone.h"
+ 
+ namespace Service::PSC::Time {
+@@ -215,6 +217,10 @@ Result TimeZone::ToCalendarTimeImpl(CalendarTime& out_calendar_time,
+ Result TimeZone::ToPosixTimeImpl(u32& out_count, std::span<s64> out_times,
+                                  size_t out_times_max_count, const CalendarTime& calendar,
+                                  const Tz::Rule& rule, s32 is_dst) {
++    // The guest chooses the size of the output buffer, and it can be empty.
++    const size_t out_capacity = std::min(out_times_max_count, out_times.size());
++    R_UNLESS(out_capacity >= 1, ResultInvalidArgument);
++
+     R_TRY(ValidateRule(rule));
+ 
+     CalendarTime local_calendar{calendar};
+@@ -257,7 +263,7 @@ Result TimeZone::ToPosixTimeImpl(u32& out_count, std::span<s64> out_times,
+     }
+ 
+     out_times[0] = time;
+-    if (out_times_max_count < 2) {
++    if (out_capacity < 2) {
+         out_count = 1;
+         R_SUCCEED();
+     }
+diff --git a/encore-active/eden/src/core/hle/service/ro/ro.cpp b/encore-active/eden/src/core/hle/service/ro/ro.cpp
+index 53e3689c3..fba858e22 100644
+--- a/encore-active/eden/src/core/hle/service/ro/ro.cpp
++++ b/encore-active/eden/src/core/hle/service/ro/ro.cpp
+@@ -313,6 +313,9 @@ public:
+     explicit RoContext() = default;
+ 
+     Result RegisterProcess(Kernel::KernelCore& kernel, size_t* out_context_id, Kernel::KProcess* process, u64 process_id) {
++        // The handle can be one the guest made up, which arrives as a null process.
++        R_UNLESS(process != nullptr, RO::ResultInvalidProcess);
++
+         // Validate process id.
+         R_UNLESS(process->GetProcessId() == process_id, RO::ResultInvalidProcess);
+ 
+diff --git a/encore-active/eden/src/core/hle/service/ssl/ssl.cpp b/encore-active/eden/src/core/hle/service/ssl/ssl.cpp
+index aaf82f289..23bb49727 100644
+--- a/encore-active/eden/src/core/hle/service/ssl/ssl.cpp
++++ b/encore-active/eden/src/core/hle/service/ssl/ssl.cpp
+@@ -240,6 +240,7 @@ private:
+ 
+     Result GetSocketDescriptor(Out<u32> out_fd) {
+         LOG_WARNING(Service_SSL, "(STUBBED)");
++        R_UNLESS(socket, ResultNoSocket);
+         *out_fd = socket->GetFD();
+         R_SUCCEED();
+     }
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 0f3ccfc9e..d4aaa0025 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -164,6 +164,7 @@ core/hle/service/grc/grc.cpp
+ core/hle/service/hid/hid.cpp
+ core/hle/service/hid/hid_server.cpp
+ core/hle/service/hid/hid_system_server.cpp
++core/hle/service/hid/hidbus.cpp
+ core/hle/service/hid/irs.cpp
+ core/hle/service/hle_ipc.cpp
+ core/hle/service/jit/jit_context.cpp
+@@ -216,6 +217,7 @@ core/hle/service/psc/ovln/receiver_service.cpp
+ core/hle/service/psc/ovln/sender.cpp
+ core/hle/service/psc/ovln/sender_service.cpp
+ core/hle/service/psc/psc.cpp
++core/hle/service/psc/time/time_zone.cpp
+ core/hle/service/ptm/psm.cpp
+ core/hle/service/ro/ro.cpp
+ core/hle/service/server_manager.cpp

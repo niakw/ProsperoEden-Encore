@@ -3412,10 +3412,41 @@ lot34_sink = (SRC / "audio_core/sink/sink_stream.cpp").read_text()
 assert "if (queued_buffers >= limit + QueueWaitExtraBlocks) {\n        if (!can_continue()) {\n            WaitingForSpace();\n        }\n        release_cv.wait(lk, stop_token, can_continue);" in lot34_sink
 lot34_sinkh = (SRC / "audio_core/sink/sink_stream.h").read_text()
 assert "virtual void WaitingForSpace() {}" in lot34_sinkh
+lot35_opus = decoder_source
+assert lot35_opus.count("const u64 out_bytes{u64{out_samples} * channel_count * sizeof(s16)};") == 2
+assert lot35_opus.count("R_UNLESS(out_bytes <= output_data.size_bytes() && out_bytes <= out_data.size_bytes(),\n             ResultBufferTooSmall);") == 2
+assert lot35_opus.count("std::memcpy(output_data.data(), out_data.data(), out_bytes);") == 2
+lot35_tz = (SRC / "core/hle/service/psc/time/time_zone.cpp").read_text()
+assert "#include <algorithm>" in lot35_tz
+assert "const size_t out_capacity = std::min(out_times_max_count, out_times.size());" in lot35_tz
+assert "R_UNLESS(out_capacity >= 1, ResultInvalidArgument);" in lot35_tz
+assert "if (out_capacity < 2) {" in lot35_tz
+lot35_tz_impl = lot35_tz[lot35_tz.index("Result TimeZone::ToPosixTimeImpl"):]
+assert (lot35_tz_impl.index("const size_t out_capacity") <
+        lot35_tz_impl.index("R_TRY(ValidateRule(rule));") <
+        lot35_tz_impl.index("out_times[0] = time;"))
+lot35_ro = (SRC / "core/hle/service/ro/ro.cpp").read_text()
+assert ("Result RegisterProcess(Kernel::KernelCore& kernel, size_t* out_context_id, "
+        "Kernel::KProcess* process, u64 process_id) {\n"
+        "        // The handle can be one the guest made up, which arrives as a null process.\n"
+        "        R_UNLESS(process != nullptr, RO::ResultInvalidProcess);") in lot35_ro
+lot35_ssl = (SRC / "core/hle/service/ssl/ssl.cpp").read_text()
+assert "R_UNLESS(socket, ResultNoSocket);\n        *out_fd = socket->GetFD();" in lot35_ssl
+lot35_hidbus = (SRC / "core/hle/service/hid/hidbus.cpp").read_text()
+assert '#include "core/hle/kernel/svc_results.h"' in lot35_hidbus
+assert lot35_hidbus.count("R_UNLESS(t_mem, Kernel::ResultInvalidHandle);") == 1
+assert (lot35_hidbus.index("R_UNLESS(t_mem, Kernel::ResultInvalidHandle);") <
+        lot35_hidbus.index("ASSERT_MSG(t_mem->GetSize() == t_mem_size"))
+lot35_irs = (SRC / "core/hle/service/hid/irs.cpp").read_text()
+assert '#include "core/hle/kernel/svc_results.h"' in lot35_irs
+assert lot35_irs.count("R_UNLESS(t_mem, Kernel::ResultInvalidHandle);") == 2
+for required in ("core/hle/service/hid/hidbus.cpp",
+                 "core/hle/service/psc/time/time_zone.cpp"):
+    assert required in overrides
 for required in ("common/android/applets/software_keyboard.cpp",
                  "core/hle/service/am/frontend/applet_software_keyboard.cpp"):
     assert required in overrides
 
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1")

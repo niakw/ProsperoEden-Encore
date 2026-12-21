@@ -47,6 +47,44 @@ for pcm in ("PCM16","PCMFloat"):
             f'            LOG_ERROR(Service_Audio, "Invalid {pcm} start/end wavebuffer sizes!");' )
     assert expected_voice.count(before)==1,pcm
     expected_voice=expected_voice.replace(before,after)
+voice_lot28_rewrites = (
+    (
+        """    if (ShouldUpdateParameters(params)) {
+        data_unmapped = !pool_mapper.TryAttachBuffer(error_info, data_address,
+                                                     params.src_data_address, params.src_data_size);
+    } else {""",
+        """    if (sample_format == SampleFormat::Adpcm && params.src_data_size != sizeof(AdpcmCoefficients)) {
+        data_address.Setup(0, 0);
+        data_unmapped = true;
+        error_info.error_code = Service::Audio::ResultInvalidUpdateInfo;
+        error_info.address = params.src_data_address;
+    } else if (ShouldUpdateParameters(params)) {
+        data_unmapped = !pool_mapper.TryAttachBuffer(error_info, data_address,
+                                                     params.src_data_address, params.src_data_size);
+    } else {""",
+    ),
+    (
+        """    wave_buffer.start_offset = wave_buffer_internal.start_offset;""",
+        """    const bool has_adpcm_context = sample_format_ == SampleFormat::Adpcm &&
+                                   behavior.IsAdpcmLoopContextBugFixed() &&
+                                   wave_buffer_internal.context_address != 0;
+    if (has_adpcm_context && wave_buffer_internal.context_size != sizeof(VoiceState::AdpcmContext)) {
+        error_info[1].error_code = Service::Audio::ResultInvalidUpdateInfo;
+        error_info[1].address = wave_buffer_internal.context_address;
+        return;
+    }
+
+    wave_buffer.start_offset = wave_buffer_internal.start_offset;""",
+    ),
+    (
+        """    if (sample_format_ == SampleFormat::Adpcm && behavior.IsAdpcmLoopContextBugFixed() &&
+        wave_buffer_internal.context_address != 0) {""",
+        """    if (has_adpcm_context) {""",
+    ),
+)
+for before, after in voice_lot28_rewrites:
+    assert expected_voice.count(before)==1
+    expected_voice=expected_voice.replace(before,after)
 assert (active/"audio_core/renderer/voice/voice_info.cpp").read_text()==expected_voice
 
 # Historical native sink-stream translation-unit parity. Do not use CMake

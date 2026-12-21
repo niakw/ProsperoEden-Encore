@@ -3090,12 +3090,12 @@ assert "u64 buffer_size = 0;" in lot24_gl_texture_cache_h
 assert "return static_cast<u32>(buffer_size);" in lot24_gl_texture_cache_h
 lot24_compute_pipeline_h = (SRC / "video_core/renderer_vulkan/vk_compute_pipeline.h").read_text()
 assert lot24_compute_pipeline_h.count("u64 guest_bytes{};") == 2
-for required in (
-    "video_core/renderer_vulkan/vk_rasterizer_deferred.cpp",
-    "video_core/renderer_vulkan/vulkan_rasterizer.cpp",
-    "video_core/texture_cache/image_info.cpp",
-):
+for required in ("video_core/texture_cache/image_info.cpp",):
     assert required in overrides
+# These TUs exist only in the active tree, not in the frozen baseline, so the
+# frozen-TU override manifest must not list them.
+assert "video_core/renderer_vulkan/vk_rasterizer_deferred.cpp" not in overrides
+assert "video_core/renderer_vulkan/vulkan_rasterizer.cpp" not in overrides
 
 assert overrides == sorted(set(overrides))
 

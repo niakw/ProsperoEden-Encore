@@ -743,22 +743,10 @@ index 69a45a6f6..75dda4fa8 100644
  // TODO: Remove once Debian STABLE no longer has such outdated boost
  // This is a gcc bug where ADL lookup fails for range niebloids of std::span<T>
 diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
-index c21590957..07e6a18ec 100644
+index c21590957..6cfc0ad6b 100644
 --- a/encore-active/eden/tooling/active-tu-overrides.txt
 +++ b/encore-active/eden/tooling/active-tu-overrides.txt
-@@ -404,16 +404,19 @@ video_core/renderer_vulkan/vk_pipeline_cache.cpp
- video_core/renderer_vulkan/vk_present_manager.cpp
- video_core/renderer_vulkan/vk_query_cache.cpp
- video_core/renderer_vulkan/vk_rasterizer.cpp
-+video_core/renderer_vulkan/vk_rasterizer_deferred.cpp
- video_core/renderer_vulkan/vk_render_pass_cache.cpp
- video_core/renderer_vulkan/vk_scheduler.cpp
- video_core/renderer_vulkan/vk_staging_buffer_pool.cpp
- video_core/renderer_vulkan/vk_state_tracker.cpp
- video_core/renderer_vulkan/vk_swapchain.cpp
- video_core/renderer_vulkan/vk_texture_cache.cpp
-+video_core/renderer_vulkan/vulkan_rasterizer.cpp
- video_core/shader_environment.cpp
+@@ -414,6 +414,7 @@ video_core/shader_environment.cpp
  video_core/surface.cpp
  video_core/texture_cache/format_lookup_table.cpp
  video_core/texture_cache/image_base.cpp

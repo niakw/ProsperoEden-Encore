@@ -2179,4 +2179,39 @@ assert "shader_recompiler/frontend/maxwell/translate_program.cpp" in overrides
 assert "core/file_sys/fssystem/fssystem_indirect_storage.cpp" in overrides
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1")
+# --- Lichii #3690: prefer a graphics+compute family that can also present ---
+vulkan_header = (SRC / "video_core/vulkan_common/vulkan_device.h").read_text()
+vulkan_source = (SRC / "video_core/vulkan_common/vulkan_device.cpp").read_text()
+assert "struct QueueFamilies {" in vulkan_header
+assert "QueueFamilies SelectQueueFamilies(std::span<const VkQueueFamilyProperties> families," in vulkan_header
+assert "constexpr VkQueueFlags required = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;" in vulkan_header
+assert "family.queueCount > families[*result.graphics].queueCount" in vulkan_header
+assert "const auto [graphics, present] = SelectQueueFamilies(" in vulkan_source
+assert "Device lacks a queue supporting both graphics and compute" in vulkan_source
+assert "present_family = *present;" in vulkan_source
+assert "!::Eden::DevVulkan::disable_sparse;" in vulkan_source
+
+# --- Lichii #3039: shutdown ends escalated nvhost waits and stops Host1x ---
+core_header = (SRC / "core/core.h").read_text()
+core_source = (SRC / "core/core.cpp").read_text()
+nvhost_header = (SRC / "core/hle/service/nvdrv/devices/nvhost_ctrl.h").read_text()
+nvhost_source = (SRC / "core/hle/service/nvdrv/devices/nvhost_ctrl.cpp").read_text()
+host1x_header = (SRC / "video_core/host1x/host1x.h").read_text()
+host1x_source = (SRC / "video_core/host1x/host1x.cpp").read_text()
+assert "constexpr bool ResumesAfterStall(bool paused, bool stop_requested)" in core_header
+assert "std::stop_token StopToken() const;" in core_header
+assert "if (stop_event.stop_requested()) {" in core_source
+assert "Core::ResumesAfterStall(IsPaused(), stop_event.stop_requested())" in core_source
+assert "std::stop_token System::StopToken() const" in core_source
+assert "host1x_core->StopDevices();" in core_source
+assert "bool WaitHostStalled(Tegra::Host1x::SyncpointManager& manager" in nvhost_header
+assert "enum class Escalated { No, Reached, Stopped };" in nvhost_source
+assert "case Escalated::Stopped:" in nvhost_source
+assert "system.StopToken()," in nvhost_source
+assert "void StopDevices();" in host1x_header
+assert "std::mutex devices_mutex;" in host1x_header
+assert "bool devices_stopped{};" in host1x_header
+assert "void Host1x::StopDevices()" in host1x_source
+assert "if (devices_stopped) {" in host1x_source
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1")

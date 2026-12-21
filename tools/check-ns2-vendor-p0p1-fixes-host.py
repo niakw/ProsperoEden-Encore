@@ -2866,7 +2866,7 @@ assert "input_common/drivers/virtual_amiibo.cpp" in overrides
 
 # --- Lichii #3247/#3248/#3249/#3251/#3252/#3253/#3254/#3255/#3257: bounded audio renderer ids and sections ---
 info_updater_source = (SRC / "audio_core/renderer/behavior/info_updater.cpp").read_text()
-assert "if (in_param.id >= voice_count || in_param.channel_count > MaxChannels)" in info_updater_source
+assert "if (in_param.id >= voice_count || in_param.channel_count > MaxChannels ||" in info_updater_source
 assert "in_param.channel_resource_ids[channel] >= voice_context.GetStateCount()" in info_updater_source
 assert "params.mix_id < 0 || params.mix_id >= mix_context.GetCount()" in info_updater_source
 assert "params.dest_mix_id != UnusedMixId &&\n                (params.dest_mix_id < 0 ||" in info_updater_source
@@ -2931,6 +2931,75 @@ for required in (
 ):
     assert required in overrides
 
+# --- Lot20 (#3055/#3056/#3068/#3069/#3074/#3075/#3077/#3078/#3080/#3082/#3089/#3092/#3094/#3095/#3099/#3100): bounded service, placeholder, TAS and audio requests ---
+system_source = (SRC / "audio_core/renderer/system.cpp").read_text()
+assert "if (process_handle_ == 0 || transfer_memory == nullptr) {" in system_source
+assert "if (!initialized) {" in system_source
+device_command_source = (SRC / "audio_core/renderer/command/sink/device.cpp").read_text()
+assert "if (input_index < 0 ||" in device_command_source
+registered_cache_source = (SRC / "core/file_sys/registered_cache.cpp").read_text()
+assert "constexpr u64 MaxPlaceholderSize = 16ULL << 30; // 16 GiB" in registered_cache_source
+assert "if (!PlaceholderFits(dir, size, size)) {" in registered_cache_source
+acc_source = (SRC / "core/hle/service/acc/acc.cpp").read_text()
+assert "if (!SanitizeJPEGImageSize(buffer)) {" in acc_source
+applet_source = (SRC / "core/hle/service/am/service/library_applet_creator.cpp").read_text()
+assert "constexpr s64 MaxBufferStorageSize = 0x10000000; // 256 MiB" in applet_source
+parcel_source = (SRC / "core/hle/service/nvnflinger/parcel.h").read_text()
+assert "ASSERT_OR_EXECUTE(read_index + sizeof(T) <= read_buffer.size(), { return T{}; });" in parcel_source
+raw_mii_source = (SRC / "core/hle/service/mii/types/raw_data.cpp").read_text()
+assert "ClampVer3Index(color, FromVer3FacelineColorTable.size())" in raw_mii_source
+tas_limits_source = (SRC / "input_common/drivers/tas_limits.h").read_text()
+assert "inline constexpr long long MaxTasFrames = 1LL << 25;" in tas_limits_source
+tas_input_source = (SRC / "input_common/drivers/tas_input.cpp").read_text()
+assert "if (!IsTasFrameJumpAllowed(frame_no, num_frames)) {" in tas_input_source
+for required in (
+    "audio_core/renderer/command/sink/device.cpp",
+    "core/file_sys/registered_cache.cpp",
+    "core/hle/service/acc/acc.cpp",
+    "input_common/drivers/tas_input.cpp",
+):
+    assert required in overrides
+
+# --- Lot21 (#3081/#3083/#3084/#3085/#3086/#3087/#3098/#3101/#3102): bounded audio renderer and Opus paths ---
+decoder_source = (SRC / "audio_core/opus/decoder.cpp").read_text()
+assert "bool IsValidSampleRate(u32 sample_rate) {" in decoder_source
+assert "R_UNLESS(IsValidSampleRate(params.sample_rate), ResultInvalidOpusSampleRate);" in decoder_source
+decode_source = (SRC / "audio_core/renderer/command/data_source/decode.cpp").read_text()
+assert "if (sample_rate_ratio.to_raw() == 0) {" in decode_source
+assert "std::min<u64>(wavebuffer.context_size," in decode_source
+assert "std::min<u64>(args.data_size," in decode_source
+memory_pool_source = (SRC / "audio_core/renderer/memory/memory_pool_info.cpp").read_text()
+assert "size_ <= size && address_ - cpu_address <= size - size_" in memory_pool_source
+delay_source = (SRC / "audio_core/renderer/command/effect/delay.cpp").read_text()
+assert "constexpr u32 MaxDelayLineSamples{0x800000};" in delay_source
+circular_sink_source = (SRC / "audio_core/renderer/sink/circular_buffer_sink_info.cpp").read_text()
+assert "current_params->input_count = (std::min)(current_params->input_count, MaxChannels);" in circular_sink_source
+device_sink_source = (SRC / "audio_core/renderer/sink/device_sink_info.cpp").read_text()
+assert "current_params->input_count = (std::min)(current_params->input_count, MaxChannels);" in device_sink_source
+assert "in_param.wave_buffer_index >= MaxWaveBuffers" in info_updater_source
+assert "in_param.wave_buffer_count > MaxWaveBuffers" in info_updater_source
+assert "bool InfoUpdater::Fits(const u64 input_bytes, const u64 output_bytes) const {" in info_updater_source
+assert "if (!Fits(in_header->splitter_size, 0)) {" in info_updater_source
+assert "u64 total_buffer_count{0};" in info_updater_source
+assert "if (params.buffer_count > MaxMixBuffers) {" in info_updater_source
+assert "if (input.size() < 0x40 || output.size() < 0x40) {" in system_source
+mix_context_source = (SRC / "audio_core/renderer/mix/mix_context.cpp").read_text()
+assert "if (mix_id < 0 || mix_id >= count) {" in mix_context_source
+edge_matrix_source = (SRC / "audio_core/renderer/nodes/edge_matrix.cpp").read_text()
+assert "if (id >= count || destination_id >= count) {" in edge_matrix_source
+command_processor_h = (SRC / "audio_core/adsp/apps/audio_renderer/command_list_processor.h").read_text()
+assert "std::span<s32> GetMixBuffer(const s64 index) const {" in command_processor_h
+for required in (
+    "audio_core/opus/decoder.cpp",
+    "audio_core/renderer/behavior/info_updater.cpp",
+    "audio_core/renderer/command/data_source/adpcm.cpp",
+    "audio_core/renderer/command/effect/delay.cpp",
+    "audio_core/renderer/memory/memory_pool_info.cpp",
+    "audio_core/renderer/sink/circular_buffer_sink_info.cpp",
+    "audio_core/renderer/system.cpp",
+):
+    assert required in overrides
+
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1")

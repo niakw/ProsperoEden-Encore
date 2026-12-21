@@ -1,0 +1,635 @@
+diff --git a/encore-active/eden/src/audio_core/renderer/command/sink/device.cpp b/encore-active/eden/src/audio_core/renderer/command/sink/device.cpp
+index 16b1bd746..202990eb7 100644
+--- a/encore-active/eden/src/audio_core/renderer/command/sink/device.cpp
++++ b/encore-active/eden/src/audio_core/renderer/command/sink/device.cpp
+@@ -38,7 +38,14 @@ void DeviceSinkCommand::Process(const AudioRenderer::CommandListProcessor& proce
+ 
+     std::array<s16, TargetSampleCount * MaxChannels> samples{};
+     for (u32 channel = 0; channel < input_count; channel++) {
+-        const auto offset{inputs[channel] * out_buffer.frames};
++        // inputs comes from guest s8 values (offset by the mix buffer base), so it can be
++        // negative or past the end of the sample buffer.
++        const s32 input_index{inputs[channel]};
++        if (input_index < 0 ||
++            (u64{static_cast<u32>(input_index)} + 1) * out_buffer.frames > sample_buffer.size()) {
++            continue;
++        }
++        const auto offset{static_cast<u32>(input_index) * out_buffer.frames};
+ 
+         for (u32 index = 0; index < out_buffer.frames; index++) {
+             samples[index * input_count + channel] =
+diff --git a/encore-active/eden/src/audio_core/renderer/system.cpp b/encore-active/eden/src/audio_core/renderer/system.cpp
+index 687557a94..fac1e79d4 100644
+--- a/encore-active/eden/src/audio_core/renderer/system.cpp
++++ b/encore-active/eden/src/audio_core/renderer/system.cpp
+@@ -115,7 +115,7 @@ Result System::Initialize(const AudioRendererParameterInternal& params,
+         return Service::Audio::ResultInsufficientBuffer;
+     }
+ 
+-    if (process_handle_ == 0) {
++    if (process_handle_ == 0 || transfer_memory == nullptr) {
+         return Service::Audio::ResultInvalidHandle;
+     }
+ 
+@@ -431,6 +431,9 @@ void System::Finalize() {
+ 
+ void System::Start() {
+     std::scoped_lock l{lock};
++    if (!initialized) {
++        return;
++    }
+     frames_elapsed = 0;
+     state = State::Started;
+     active = true;
+@@ -451,6 +454,12 @@ void System::Stop() {
+ Result System::Update(std::span<const u8> input, std::span<u8> performance, std::span<u8> output) {
+     std::scoped_lock l{lock};
+ 
++    // Renderer::Initialize ignores the result of System::Initialize, so a rejected open (bad
++    // revision, buffer too small) still leaves a session the guest can call into.
++    if (!initialized) {
++        return Service::Audio::ResultOperationFailed;
++    }
++
+     const auto start_time{core.CoreTiming().GetGlobalTimeNs().count()};
+     std::memset(output.data(), 0, output.size());
+ 
+diff --git a/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h b/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
+index 6fc2a4c01..2ee7e5fa4 100644
+--- a/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
++++ b/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
+@@ -559,8 +559,10 @@ private:
+                         }
+                     }
+ 
+-                    // Sanity check that we're within bounds on entries.
+-                    ASSERT(entry_count < EntriesCountMax);
++                    // Sanity check that we're within bounds on entries. The flush above only runs
++                    // while physical bytes are pending, so entries with a zero physical size could
++                    // otherwise fill the array. ASSERT only logs in this tree.
++                    R_UNLESS(entry_count < EntriesCountMax, ResultUnexpectedInCompressedStorageD);
+ 
+                     // Determine if a buffer allocation is needed.
+                     if (entry.compression_type != CompressionType::None ||
+diff --git a/encore-active/eden/src/core/file_sys/registered_cache.cpp b/encore-active/eden/src/core/file_sys/registered_cache.cpp
+index 5627d9955..b5814e7c4 100644
+--- a/encore-active/eden/src/core/file_sys/registered_cache.cpp
++++ b/encore-active/eden/src/core/file_sys/registered_cache.cpp
+@@ -5,11 +5,13 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <filesystem>
+ #include <limits>
+ #include <random>
+ #include <regex>
+ #include <openssl/evp.h>
+ #include "common/assert.h"
++#include "common/fs/fs.h"
+ #include "common/fs/path_util.h"
+ #include "common/hex_util.h"
+ #include "common/logging.h"
+@@ -365,6 +367,32 @@ std::optional<u64> ContentProvider::GetParentApplicationId(u64 program_id) const
+     return std::nullopt;
+ }
+ 
++namespace {
++
++// The guest picks a placeholder's size, and the file is made that large on the host. No game
++// installs a single NCA near this size, so anything above it is refused outright.
++constexpr u64 MaxPlaceholderSize = 16ULL << 30; // 16 GiB
++
++// Whether a placeholder in dir can grow by growth bytes to new_size. The size stays under the
++// ceiling, and when dir is a folder on the host it also has to fit in that disk's free space.
++bool PlaceholderFits(const VirtualDir& dir, u64 new_size, u64 growth) {
++    if (new_size > MaxPlaceholderSize) {
++        return false;
++    }
++    if (growth == 0) {
++        return true;
++    }
++    const auto host_path = std::filesystem::path{Common::FS::ToU8String(dir->GetFullPath())};
++    std::error_code ec;
++    if (!std::filesystem::exists(host_path, ec)) {
++        // Not a host folder (an in memory directory), so there is no disk to check.
++        return true;
++    }
++    return growth <= Common::FS::GetFreeSpaceSize(host_path);
++}
++
++} // namespace
++
+ PlaceholderCache::PlaceholderCache(VirtualDir dir_) : dir(std::move(dir_)) {}
+ 
+ bool PlaceholderCache::Create(const NcaID& id, u64 size) const {
+@@ -374,6 +402,11 @@ bool PlaceholderCache::Create(const NcaID& id, u64 size) const {
+         return false;
+     }
+ 
++    if (!PlaceholderFits(dir, size, size)) {
++        LOG_ERROR(Loader, "placeholder size {:#x} is over the limit or the free space", size);
++        return false;
++    }
++
+     Core::Crypto::SHA256Hash hash{};
+     u32 hash_len = 0;
+     EVP_Digest(id.data(), id.size(), hash.data(), &hash_len, EVP_sha256(), nullptr);
+@@ -430,6 +463,12 @@ bool PlaceholderCache::Write(const NcaID& id, u64 offset, const std::vector<u8>&
+     if (file == nullptr)
+         return false;
+ 
++    // A placeholder is as large as it was created or resized to, and a write stays inside it. A
++    // guest offset must not grow the backing file on its own.
++    const u64 size = file->GetSize();
++    if (offset > size || data.size() > size - offset)
++        return false;
++
+     return file->WriteBytes(data, offset) == data.size();
+ }
+ 
+@@ -534,6 +573,12 @@ bool PlaceholderCache::SetSize(const NcaID& id, u64 new_size) const {
+     if (file == nullptr)
+         return false;
+ 
++    const u64 old_size = file->GetSize();
++    if (!PlaceholderFits(dir, new_size, new_size > old_size ? new_size - old_size : 0)) {
++        LOG_ERROR(Loader, "placeholder size {:#x} is over the limit or the free space", new_size);
++        return false;
++    }
++
+     return file->Resize(new_size);
+ }
+ 
+diff --git a/encore-active/eden/src/core/hle/service/acc/acc.cpp b/encore-active/eden/src/core/hle/service/acc/acc.cpp
+index 91c5fbeb7..64c1e0d37 100644
+--- a/encore-active/eden/src/core/hle/service/acc/acc.cpp
++++ b/encore-active/eden/src/core/hle/service/acc/acc.cpp
+@@ -54,14 +54,23 @@ static void JPGToMemory(void* context, void* data, int len) {
+     jpg_image->insert(jpg_image->end(), jpg, jpg + len);
+ }
+ 
+-static void SanitizeJPEGImageSize(std::vector<u8>& image) {
++// Cuts an avatar down to the profile size. Returns false when the bytes are not an image stb can
++// decode: StoreWithImage writes whatever the guest sends, so the file can be anything.
++static bool SanitizeJPEGImageSize(std::vector<u8>& image) {
+     constexpr std::size_t max_jpeg_image_size = 0x20000;
+     constexpr int profile_dimensions = 256;
+-    int original_width, original_height, color_channels;
++    int original_width = 0, original_height = 0, color_channels = 0;
+ 
+-    const auto plain_image =
++    if (image.empty()) {
++        return false;
++    }
++
++    auto* const plain_image =
+         stbi_load_from_memory(image.data(), static_cast<int>(image.size()), &original_width,
+                               &original_height, &color_channels, STBI_rgb);
++    if (plain_image == nullptr) {
++        return false;
++    }
+ 
+     // Resize image to match 256*256
+     if (original_width != profile_dimensions || original_height != profile_dimensions) {
+@@ -76,8 +85,10 @@ static void SanitizeJPEGImageSize(std::vector<u8>& image) {
+             LOG_ERROR(Service_ACC, "Failed to resize the user provided image.");
+         }
+     }
++    stbi_image_free(plain_image);
+ 
+     image.resize((std::min)(image.size(), max_jpeg_image_size));
++    return true;
+ }
+ 
+ class IManagerForSystemService final : public ServiceFramework<IManagerForSystemService> {
+@@ -556,7 +567,13 @@ protected:
+             LOG_ERROR(Service_ACC, "Failed to read all the bytes in the user provided image.");
+         }
+ 
+-        SanitizeJPEGImageSize(buffer);
++        if (!SanitizeJPEGImageSize(buffer)) {
++            LOG_WARNING(Service_ACC, "User provided image is not a readable image! Falling back "
++                                     "to built-in backup...");
++            ctx.WriteBuffer(Core::Constants::ACCOUNT_BACKUP_JPEG);
++            rb.Push(static_cast<u32>(Core::Constants::ACCOUNT_BACKUP_JPEG.size()));
++            return;
++        }
+ 
+         ctx.WriteBuffer(buffer);
+         rb.Push(static_cast<u32>(buffer.size()));
+@@ -583,7 +600,12 @@ protected:
+             LOG_ERROR(Service_ACC, "Failed to read all the bytes in the user provided image.");
+         }
+ 
+-        SanitizeJPEGImageSize(buffer);
++        if (!SanitizeJPEGImageSize(buffer)) {
++            LOG_WARNING(Service_ACC, "User provided image is not a readable image! Falling back "
++                                     "to built-in backup...");
++            rb.Push(static_cast<u32>(Core::Constants::ACCOUNT_BACKUP_JPEG.size()));
++            return;
++        }
+         rb.Push(static_cast<u32>(buffer.size()));
+     }
+ 
+diff --git a/encore-active/eden/src/core/hle/service/am/service/library_applet_creator.cpp b/encore-active/eden/src/core/hle/service/am/service/library_applet_creator.cpp
+index a0047ecdc..14426858f 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/library_applet_creator.cpp
++++ b/encore-active/eden/src/core/hle/service/am/service/library_applet_creator.cpp
+@@ -264,6 +264,15 @@ Result ILibraryAppletCreator::CreateStorage(Out<SharedPointer<IStorage>> out_sto
+         R_THROW(ResultUnknown);
+     }
+ 
++    // The size is guest controlled and backs a host allocation. Without a cap a huge value
++    // throws std::length_error / std::bad_alloc out of the service handler.
++    constexpr s64 MaxBufferStorageSize = 0x10000000; // 256 MiB
++    if (size > MaxBufferStorageSize) {
++        LOG_ERROR(Service_AM, "size {:#x} is larger than the maximum {:#x}", size,
++                  MaxBufferStorageSize);
++        R_THROW(ResultUnknown);
++    }
++
+     *out_storage = std::make_shared<IStorage>(system, AM::CreateStorage(std::vector<u8>(size)));
+     R_SUCCEED();
+ }
+@@ -283,6 +292,14 @@ Result ILibraryAppletCreator::CreateTransferMemoryStorage(
+         R_THROW(ResultUnknown);
+     }
+ 
++    // The storage reads and writes the guest memory behind the handle at offsets up to size.
++    // A size past the transfer memory would reach whatever is mapped after it.
++    if (static_cast<u64>(size) > transfer_memory_handle->GetSize()) {
++        LOG_ERROR(Service_AM, "size {:#x} is larger than the transfer memory ({:#x})", size,
++                  static_cast<u64>(transfer_memory_handle->GetSize()));
++        R_THROW(ResultUnknown);
++    }
++
+     *out_storage = std::make_shared<IStorage>(
+         system, AM::CreateTransferMemoryStorage(system.Kernel(), transfer_memory_handle->GetOwner()->GetMemory(),
+                                                 transfer_memory_handle.Get(), is_writable, size));
+@@ -304,6 +321,14 @@ Result ILibraryAppletCreator::CreateHandleStorage(
+         R_THROW(ResultUnknown);
+     }
+ 
++    // The storage reads and writes the guest memory behind the handle at offsets up to size.
++    // A size past the transfer memory would reach whatever is mapped after it.
++    if (static_cast<u64>(size) > transfer_memory_handle->GetSize()) {
++        LOG_ERROR(Service_AM, "size {:#x} is larger than the transfer memory ({:#x})", size,
++                  static_cast<u64>(transfer_memory_handle->GetSize()));
++        R_THROW(ResultUnknown);
++    }
++
+     *out_storage = std::make_shared<IStorage>(
+         system, AM::CreateHandleStorage(system.Kernel(), transfer_memory_handle->GetOwner()->GetMemory(),
+                                         transfer_memory_handle.Get(), size));
+diff --git a/encore-active/eden/src/core/hle/service/hid/hid_server.cpp b/encore-active/eden/src/core/hle/service/hid/hid_server.cpp
+index e9bc20bd4..2f03a9b88 100644
+--- a/encore-active/eden/src/core/hle/service/hid/hid_server.cpp
++++ b/encore-active/eden/src/core/hle/service/hid/hid_server.cpp
+@@ -403,11 +403,12 @@ Result IHidServer::GetXpadIds(Out<u64> out_count,
+     LOG_DEBUG(Service_HID, "called");
+ 
+     // This function has been hardcoded since 10.0.0+
+-    out_basic_pad_ids[0] = 0;
+-    out_basic_pad_ids[1] = 1;
+-    out_basic_pad_ids[2] = 2;
+-    out_basic_pad_ids[3] = 3;
+-    *out_count = 4;
++    // The guest picks the size of the output buffer, so only fill what fits.
++    const u64 count = std::min<u64>(out_basic_pad_ids.size(), 4);
++    for (u64 i = 0; i < count; i++) {
++        out_basic_pad_ids[i] = static_cast<u32>(i);
++    }
++    *out_count = count;
+     R_SUCCEED();
+ }
+ 
+diff --git a/encore-active/eden/src/core/hle/service/mii/mii.cpp b/encore-active/eden/src/core/hle/service/mii/mii.cpp
+index ba2d64bea..50c0cb415 100644
+--- a/encore-active/eden/src/core/hle/service/mii/mii.cpp
++++ b/encore-active/eden/src/core/hle/service/mii/mii.cpp
+@@ -143,7 +143,8 @@ private:
+ 
+     Result BuildDefault(Out<CharInfo> out_char_info, s32 index) {
+         LOG_DEBUG(Service_Mii, "called with index={}", index);
+-        R_UNLESS(index < static_cast<s32>(RawData::DefaultMii.size()), ResultInvalidArgument);
++        R_UNLESS(index >= 0 && index < static_cast<s32>(RawData::DefaultMii.size()),
++                 ResultInvalidArgument);
+ 
+         manager->BuildDefault(*out_char_info, index);
+ 
+diff --git a/encore-active/eden/src/core/hle/service/mii/types/raw_data.cpp b/encore-active/eden/src/core/hle/service/mii/types/raw_data.cpp
+index 0e1a07fd7..7a1c51770 100644
+--- a/encore-active/eden/src/core/hle/service/mii/types/raw_data.cpp
++++ b/encore-active/eden/src/core/hle/service/mii/types/raw_data.cpp
+@@ -1731,48 +1731,62 @@ const std::array<RandomMiiData2, 3> RandomMiiGlassType{
+     },
+ };
+ 
++namespace {
++// A color or type index can come from a guest or an amiibo (a Ver3 field, or a StoreData field
++// wider than its table is long). An index past the table reads the first entry instead of past
++// the array.
++constexpr std::size_t ClampVer3Index(u32 color, std::size_t size) {
++    return color < size ? static_cast<std::size_t>(color) : 0;
++}
++} // namespace
++
+ u8 FromVer3GetFacelineColor(u8 color) {
+-    return FromVer3FacelineColorTable[color];
++    return FromVer3FacelineColorTable[ClampVer3Index(color, FromVer3FacelineColorTable.size())];
+ }
+ 
+ u8 FromVer3GetHairColor(u8 color) {
+-    return FromVer3HairColorTable[color];
++    return FromVer3HairColorTable[ClampVer3Index(color, FromVer3HairColorTable.size())];
+ }
+ 
+ u8 FromVer3GetEyeColor(u8 color) {
+-    return FromVer3EyeColorTable[color];
++    return FromVer3EyeColorTable[ClampVer3Index(color, FromVer3EyeColorTable.size())];
+ }
+ 
+ u8 FromVer3GetMouthlineColor(u8 color) {
+-    return FromVer3MouthlineColorTable[color];
++    return FromVer3MouthlineColorTable[ClampVer3Index(color, FromVer3MouthlineColorTable.size())];
+ }
+ 
+ u8 FromVer3GetGlassColor(u8 color) {
+-    return FromVer3GlassColorTable[color];
++    return FromVer3GlassColorTable[ClampVer3Index(color, FromVer3GlassColorTable.size())];
+ }
+ 
+ u8 FromVer3GetGlassType(u8 type) {
+-    return FromVer3GlassTypeTable[type];
++    return FromVer3GlassTypeTable[ClampVer3Index(type, FromVer3GlassTypeTable.size())];
+ }
+ 
+ FacelineColor GetFacelineColorFromVer3(u32 color) {
+-    return static_cast<FacelineColor>(Ver3FacelineColorTable[color]);
++    return static_cast<FacelineColor>(
++        Ver3FacelineColorTable[ClampVer3Index(color, Ver3FacelineColorTable.size())]);
+ }
+ 
+ CommonColor GetHairColorFromVer3(u32 color) {
+-    return static_cast<CommonColor>(Ver3HairColorTable[color]);
++    return static_cast<CommonColor>(
++        Ver3HairColorTable[ClampVer3Index(color, Ver3HairColorTable.size())]);
+ }
+ 
+ CommonColor GetEyeColorFromVer3(u32 color) {
+-    return static_cast<CommonColor>(Ver3EyeColorTable[color]);
++    return static_cast<CommonColor>(
++        Ver3EyeColorTable[ClampVer3Index(color, Ver3EyeColorTable.size())]);
+ }
+ 
+ CommonColor GetMouthColorFromVer3(u32 color) {
+-    return static_cast<CommonColor>(Ver3MouthColorTable[color]);
++    return static_cast<CommonColor>(
++        Ver3MouthColorTable[ClampVer3Index(color, Ver3MouthColorTable.size())]);
+ }
+ 
+ CommonColor GetGlassColorFromVer3(u32 color) {
+-    return static_cast<CommonColor>(Ver3GlassColorTable[color]);
++    return static_cast<CommonColor>(
++        Ver3GlassColorTable[ClampVer3Index(color, Ver3GlassColorTable.size())]);
+ }
+ 
+ } // namespace Service::Mii::RawData
+diff --git a/encore-active/eden/src/core/hle/service/ns/read_only_application_control_data_interface.cpp b/encore-active/eden/src/core/hle/service/ns/read_only_application_control_data_interface.cpp
+index e51972afc..078d9cb94 100644
+--- a/encore-active/eden/src/core/hle/service/ns/read_only_application_control_data_interface.cpp
++++ b/encore-active/eden/src/core/hle/service/ns/read_only_application_control_data_interface.cpp
+@@ -373,10 +373,13 @@ void IReadOnlyApplicationControlDataInterface::ListApplicationTitle(HLERequestCo
+     auto t_mem_obj = ctx.GetObjectFromHandle<Kernel::KTransferMemory>(ctx.GetCopyHandle(0));
+     auto* t_mem = t_mem_obj.GetPointerUnsafe();
+     constexpr size_t title_entry_size = sizeof(FileSys::LanguageEntry);
+-    const size_t total_data_size = app_count * title_entry_size;
++    size_t total_data_size = 0;
+     constexpr s32 data_offset = 0;
+-    if (t_mem != nullptr && app_count > 0) {
+-        auto& memory = system.ApplicationMemory();
++    // Only write what the guest's transfer memory can hold, into its owner's memory.
++    if (t_mem != nullptr && t_mem->GetOwner() != nullptr && app_count > 0 &&
++        t_mem->GetSize() / title_entry_size >= app_count) {
++        total_data_size = app_count * title_entry_size;
++        auto& memory = t_mem->GetOwner()->GetMemory();
+         const auto t_mem_address = t_mem->GetSourceAddress();
+         for (size_t i = 0; i < app_count; ++i) {
+             const u64 app_id = application_ids[i];
+diff --git a/encore-active/eden/src/core/hle/service/nvnflinger/parcel.h b/encore-active/eden/src/core/hle/service/nvnflinger/parcel.h
+index 456794201..4f87c8b47 100644
+--- a/encore-active/eden/src/core/hle/service/nvnflinger/parcel.h
++++ b/encore-active/eden/src/core/hle/service/nvnflinger/parcel.h
+@@ -36,7 +36,13 @@ public:
+     template <typename T>
+     void Read(T& val) {
+         static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable.");
+-        ASSERT(read_index + sizeof(T) <= read_buffer.size());
++        // The parcel is guest-supplied and may end early; soft asserts only
++        // log by default, so fail with a zeroed value instead of reading past
++        // the buffer.
++        ASSERT_OR_EXECUTE(read_index + sizeof(T) <= read_buffer.size(), {
++            val = T{};
++            return;
++        });
+ 
+         std::memcpy(&val, read_buffer.data() + read_index, sizeof(T));
+         read_index += sizeof(T);
+@@ -53,7 +59,10 @@ public:
+     template <typename T>
+     void ReadFlattened(T& val) {
+         const auto flattened_size = Read<s64>();
+-        ASSERT(sizeof(T) == flattened_size);
++        ASSERT_OR_EXECUTE(sizeof(T) == flattened_size, {
++            val = T{};
++            return;
++        });
+         Read(val);
+     }
+ 
+@@ -67,7 +76,7 @@ public:
+     template <typename T>
+     T ReadUnaligned() {
+         static_assert(std::is_trivially_copyable_v<T>, "T must be trivially copyable.");
+-        ASSERT(read_index + sizeof(T) <= read_buffer.size());
++        ASSERT_OR_EXECUTE(read_index + sizeof(T) <= read_buffer.size(), { return T{}; });
+ 
+         T val;
+         std::memcpy(&val, read_buffer.data() + read_index, sizeof(T));
+@@ -94,6 +103,15 @@ public:
+         [[maybe_unused]] const u32 unknown = Read<u32>();
+         const u32 length = Read<u32>();
+ 
++        // The length is guest-controlled: a token can never extend past the
++        // parcel. Rejecting also keeps reserve() from taking a huge size.
++        const std::size_t remaining =
++            read_index <= read_buffer.size() ? read_buffer.size() - read_index : 0;
++        ASSERT_OR_EXECUTE(static_cast<u64>(length) + 1 <= remaining / sizeof(u16), {
++            read_index = read_buffer.size();
++            return {};
++        });
++
+         std::u16string token;
+         token.reserve(length + 1);
+ 
+@@ -107,11 +125,21 @@ public:
+     }
+ 
+     void DeserializeHeader() {
+-        ASSERT(read_buffer.size() > sizeof(ParcelHeader));
++        // The header is guest-supplied; soft asserts only log by default, so
++        // reject short buffers and out-of-range offsets here instead of
++        // reading past the parcel.
++        ASSERT_OR_EXECUTE(read_buffer.size() >= sizeof(ParcelHeader), {
++            read_index = read_buffer.size();
++            return;
++        });
+ 
+         ParcelHeader header{};
+         std::memcpy(&header, read_buffer.data(), sizeof(ParcelHeader));
+ 
++        ASSERT_OR_EXECUTE(header.data_offset <= read_buffer.size(), {
++            read_index = read_buffer.size();
++            return;
++        });
+         read_index = header.data_offset;
+     }
+ 
+diff --git a/encore-active/eden/src/core/hle/service/set/system_settings_server.cpp b/encore-active/eden/src/core/hle/service/set/system_settings_server.cpp
+index 3a709621a..4c6e85091 100644
+--- a/encore-active/eden/src/core/hle/service/set/system_settings_server.cpp
++++ b/encore-active/eden/src/core/hle/service/set/system_settings_server.cpp
+@@ -634,7 +634,8 @@ Result ISystemSettingsServer::SetEulaVersions(
+     InArray<EulaVersion, BufferAttr_HipcMapAlias> eula_versions) {
+     LOG_INFO(Service_SET, "called, elements={}", eula_versions.size());
+ 
+-    ASSERT(eula_versions.size() <= m_system_settings.eula_versions.size());
++    // The array is the guest's. ASSERT only logs here, so it can't guard the memcpy below.
++    R_UNLESS(eula_versions.size() <= m_system_settings.eula_versions.size(), ResultUnknown);
+ 
+     m_system_settings.eula_version_count = static_cast<s32>(eula_versions.size());
+     std::memcpy(m_system_settings.eula_versions.data(), eula_versions.data(),
+@@ -703,8 +704,9 @@ Result ISystemSettingsServer::SetAccountNotificationSettings(
+     InArray<AccountNotificationSettings, BufferAttr_HipcMapAlias> account_notification_settings) {
+     LOG_INFO(Service_SET, "called, elements={}", account_notification_settings.size());
+ 
+-    ASSERT(account_notification_settings.size() <=
+-           m_system_settings.account_notification_settings.size());
++    R_UNLESS(account_notification_settings.size() <=
++                 m_system_settings.account_notification_settings.size(),
++             ResultUnknown);
+ 
+     m_system_settings.account_notification_settings_count =
+         static_cast<s32>(account_notification_settings.size());
+diff --git a/encore-active/eden/src/hid_core/hidbus/ringcon.cpp b/encore-active/eden/src/hid_core/hidbus/ringcon.cpp
+index a6798d22a..2cab8cf51 100644
+--- a/encore-active/eden/src/hid_core/hidbus/ringcon.cpp
++++ b/encore-active/eden/src/hid_core/hidbus/ringcon.cpp
+@@ -152,7 +152,15 @@ bool RingController::SetCommand(std::span<const u8> data) {
+         send_command_async_event->Signal(system.Kernel());
+         return true;
+     case RingConCommands::SaveCalData: {
+-        ASSERT_MSG(data.size() == 0x14, "data.size is not 0x14 bytes");
++        // ASSERT_MSG only logs in this tree, and the copy below reads sizeof(SaveCalData)
++        // bytes from a guest sized buffer.
++        if (data.size() < sizeof(SaveCalData)) {
++            LOG_ERROR(Service_HID, "SaveCalData command size not supported {}", data.size());
++            command = RingConCommands::Error;
++            // Signal a reply to avoid softlocking the game
++            send_command_async_event->Signal(system.Kernel());
++            return false;
++        }
+ 
+         SaveCalData save_info{};
+         std::memcpy(&save_info, data.data(), sizeof(SaveCalData));
+diff --git a/encore-active/eden/src/input_common/CMakeLists.txt b/encore-active/eden/src/input_common/CMakeLists.txt
+index 840602f4c..03f5a9033 100644
+--- a/encore-active/eden/src/input_common/CMakeLists.txt
++++ b/encore-active/eden/src/input_common/CMakeLists.txt
+@@ -13,6 +13,7 @@ add_library(input_common STATIC
+     drivers/mouse.h
+     drivers/tas_input.cpp
+     drivers/tas_input.h
++    drivers/tas_limits.h
+     drivers/touch_screen.cpp
+     drivers/touch_screen.h
+     drivers/udp_client.cpp
+diff --git a/encore-active/eden/src/input_common/drivers/tas_input.cpp b/encore-active/eden/src/input_common/drivers/tas_input.cpp
+index 32febc083..35ca1625f 100644
+--- a/encore-active/eden/src/input_common/drivers/tas_input.cpp
++++ b/encore-active/eden/src/input_common/drivers/tas_input.cpp
+@@ -14,6 +14,7 @@
+ #include "common/logging.h"
+ #include "common/settings.h"
+ #include "input_common/drivers/tas_input.h"
++#include "input_common/drivers/tas_limits.h"
+ 
+ namespace InputCommon::TasInput {
+ 
+@@ -111,6 +112,11 @@ void Tas::LoadTasFile(size_t player_index, size_t file_index) {
+ 
+         try {
+             const auto num_frames = std::stoi(seg_list[0]);
++            if (!IsTasFrameJumpAllowed(frame_no, num_frames)) {
++                LOG_ERROR(Input, "Frame jump to {} from {} is too large, stopping the load",
++                          num_frames, frame_no);
++                break;
++            }
+             while (frame_no < num_frames) {
+                 commands[player_index].emplace_back();
+                 frame_no++;
+diff --git a/encore-active/eden/src/input_common/drivers/tas_limits.h b/encore-active/eden/src/input_common/drivers/tas_limits.h
+new file mode 100644
+index 000000000..cdd3f1d0d
+--- /dev/null
++++ b/encore-active/eden/src/input_common/drivers/tas_limits.h
+@@ -0,0 +1,17 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++namespace InputCommon::TasInput {
++
++/// Largest number of frames a single TAS script line may pad (about 5 days at 60 fps).
++inline constexpr long long MaxTasFrames = 1LL << 25;
++
++/// Whether a script line that jumps from frame_no to num_frames is acceptable. A line that
++/// jumps backwards pads nothing and is always accepted.
++constexpr bool IsTasFrameJumpAllowed(long long frame_no, long long num_frames) {
++    return num_frames <= frame_no || num_frames - frame_no <= MaxTasFrames;
++}
++
++} // namespace InputCommon::TasInput
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index fa6bc0f5d..5888b49af 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -8,6 +8,7 @@ audio_core/renderer/command/command_buffer.cpp
+ audio_core/renderer/command/command_generator.cpp
+ audio_core/renderer/command/mix/depop_prepare.cpp
+ audio_core/renderer/command/resample/resample.cpp
++audio_core/renderer/command/sink/device.cpp
+ audio_core/renderer/mix/mix_info.cpp
+ audio_core/renderer/performance/performance_manager.cpp
+ audio_core/renderer/splitter/splitter_context.cpp
+@@ -139,6 +140,7 @@ core/hle/service/ldn/system_local_communication_service.cpp
+ core/hle/service/ldr/ldr.cpp
+ core/hle/service/lm/lm.cpp
+ core/hle/service/mii/mii.cpp
++core/hle/service/mii/types/raw_data.cpp
+ core/hle/service/nfc/common/amiibo_crypto.cpp
+ core/hle/service/nfp/nfp.cpp
+ core/hle/service/ngc/ngc.cpp
+@@ -243,9 +245,11 @@ dynarmic/src/dynarmic/ir/opt_passes.cpp
+ hid_core/frontend/emulated_controller.cpp
+ hid_core/frontend/emulated_devices.cpp
+ hid_core/hid_core.cpp
++hid_core/hidbus/ringcon.cpp
+ hid_core/resource_manager.cpp
+ hid_core/resources/applet_resource.cpp
+ hid_core/resources/npad/npad.cpp
++input_common/drivers/tas_input.cpp
+ input_common/drivers/virtual_amiibo.cpp
+ qt_common/util/compress.cpp
+ qt_common/util/content.cpp

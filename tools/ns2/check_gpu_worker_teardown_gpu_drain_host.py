@@ -142,8 +142,10 @@ assert 'native_retired' not in frozen_nvmap
 # destructive count, native retirement and weak lifetime are production C++.
 nvmap_source=(ROOT/'vendor/encore-active/eden/src/core/hle/service/nvdrv/core/nvmap.cpp').read_text()
 start='std::optional<NvMap::FreeInfo> NvMap::FreeHandle('
-end='void NvMap::UnmapAllHandles('
-actual=nvmap_source[nvmap_source.index(start):nvmap_source.index(end)]
+end='std::vector<std::shared_ptr<NvMap::Handle>> NvMap::UnmapAllHandles('
+stop=nvmap_source.index(end)
+assert nvmap_source[stop-1]=='\n'
+actual=nvmap_source[nvmap_source.index(start):stop]
 assert 'if (handle_description->native_retired) return 0;' in nvmap_source
 # Run the actual maintained Duplicate method in this same native C++ fixture:
 # a stale external shared_ptr must never revive a fully retired handle.

@@ -25,7 +25,7 @@ assert 'return std::nullopt;' in owner
 # internal duplicate and pin. The last internal free must retire it instead.
 # Check the actual selected FreeHandleImpl in addition to the real Unpin body.
 release=owner.split('std::optional<NvMap::FreeInfo> NvMap::FreeHandleImpl(',1)[1].split(
-    '\nvoid NvMap::UnmapAllHandles(',1)[0]
+    '\nstd::vector<std::shared_ptr<NvMap::Handle>> NvMap::UnmapAllHandles(',1)[0]
 assert 'if (--handle_description->dupes == 0)' not in release
 assert 'if (handle_description->dupes <= 0)' in release
 assert 'if (handle_description->internal_dupes <= 0)' in release

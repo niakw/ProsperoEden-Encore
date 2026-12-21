@@ -16,7 +16,7 @@ SOURCE=(ROOT/'vendor/encore-active/eden/src/core/hle/service/nvdrv/core/containe
 CMAKE=(ROOT/'headless/CMakeLists.txt').read_text()
 BASELINE=(ROOT/'vendor/sources/eden/src/core/hle/service/nvdrv/core/container.cpp').read_text()
 start='void Container::CloseSession(SessionId session_id) {'
-stop='    impl->file.UnmapAllHandles(session_id);'
+stop='    released = impl->file.UnmapAllHandles(session_id);'
 assert SOURCE.count(start)==SOURCE.count(stop)==1
 head=SOURCE[SOURCE.index(start):SOURCE.index(stop,SOURCE.index(start))]
 assert 'std::unique_lock lk(impl->session_guard);' in head
@@ -39,6 +39,8 @@ fixture=r'''
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <vector>
+struct NvMap { struct Handle {}; };
 struct SessionId {std::size_t id;};
 struct Session {bool is_active{};int ref_count{};void* process{};};
 struct ContainerImpl {
@@ -51,6 +53,7 @@ struct Container {
     void CloseSession(SessionId id);
 };
 __REAL_CLOSE_PREFLIGHT__
+    (void)released;
     // All GPU unmaps/ASID release/process Close happen only after this point.
     ++impl->cleanup_calls;
     session.is_active=false;

@@ -1,0 +1,46 @@
+diff --git a/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_integer.cpp b/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_integer.cpp
+index c3f0e504f6..1a1338c975 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_integer.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_integer.cpp
+@@ -45,7 +45,7 @@ void EmitIAdd32(EmitContext& ctx, IR::Inst& inst, std::string_view a, std::strin
+         constexpr u32 s32_max{static_cast<u32>((std::numeric_limits<s32>::max)())};
+         const auto sub_a{fmt::format("{}u-{}", s32_max, a)};
+         const auto positive_result{fmt::format("int({})>int({})", b, sub_a)};
+-        const auto negative_result{fmt::format("int({})<int({})", b, sub_a)};
++        const auto negative_result{fmt::format("int({})<=int({})", b, sub_a)};
+         ctx.AddU1("{}=int({})>=0?{}:{};", *overflow, a, positive_result, negative_result);
+         overflow->Invalidate();
+     }
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_integer.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_integer.cpp
+index 7c9a233fb8..2250c4f46d 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_integer.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_integer.cpp
+@@ -50,7 +50,7 @@ Id EmitIAdd32(EmitContext& ctx, IR::Inst* inst, Id a, Id b) {
+         const Id sub_a{ctx.OpISub(ctx.U32[1], ctx.Const(s32_max), a)};
+ 
+         const Id positive_test{ctx.OpSGreaterThan(ctx.U1, b, sub_a)};
+-        const Id negative_test{ctx.OpSLessThan(ctx.U1, b, sub_a)};
++        const Id negative_test{ctx.OpSLessThanEqual(ctx.U1, b, sub_a)};
+         const Id carry_flag{ctx.OpSelect(ctx.U1, is_positive, positive_test, negative_test)};
+         overflow->SetDefinition(carry_flag);
+         overflow->Invalidate();
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 6c37ba711d..aa335efe51 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -235,6 +235,7 @@ shader_recompiler/backend/glasm/glasm_emit_context.cpp
+ shader_recompiler/backend/glsl/emit_glsl_atomic.cpp
+ shader_recompiler/backend/glsl/emit_glsl_context_get_set.cpp
+ shader_recompiler/backend/glsl/emit_glsl_floating_point.cpp
++shader_recompiler/backend/glsl/emit_glsl_integer.cpp
+ shader_recompiler/backend/glsl/emit_glsl_not_implemented.cpp
+ shader_recompiler/backend/glsl/glsl_emit_context.cpp
+ shader_recompiler/backend/spirv/emit_spirv.cpp
+@@ -244,6 +245,7 @@ shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+ shader_recompiler/backend/spirv/emit_spirv_floating_point.cpp
+ shader_recompiler/backend/spirv/emit_spirv_image.cpp
+ shader_recompiler/backend/spirv/emit_spirv_image_atomic.cpp
++shader_recompiler/backend/spirv/emit_spirv_integer.cpp
+ shader_recompiler/backend/spirv/emit_spirv_memory.cpp
+ shader_recompiler/backend/spirv/emit_spirv_special.cpp
+ shader_recompiler/backend/spirv/emit_spirv_warp.cpp

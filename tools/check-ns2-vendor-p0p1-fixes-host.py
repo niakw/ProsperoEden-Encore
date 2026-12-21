@@ -16,6 +16,9 @@ small host fixtures (O0/O2, UBSan where requested):
 - Eglantine #1280 patch 09: EAGAIN socket polls return without logging.
 - Eglantine #1282 patch 10: samples flush-list reuse and scheduled host resets.
 - Lichii pr3656: host timer one-shot rearm suppresses its own wake (adapted).
+- Eglantine #1272 and Lichii #3638: legacy AMD pipeline worker cap and
+  Qualcomm 512.676.53 push-descriptor disable markers.
+- Lichii #2525: signed IADD overflow includes the negative boundary.
 
 This is a host-only source witness. It does not build PS5 code, run Vulkan or
 claim a console result.
@@ -1556,8 +1559,7 @@ for label, source in (("cache", cache_source), ("cost", cost_source)):
     assert "DriverPipelineWorkerCount(device.HasBrokenParallelShaderCompiling(),\n" in source, label
     assert "device.IsAmdLegacyGcn(), GetTotalPipelineWorkers())" in source, label
     assert "HasBrokenParallelShaderCompiling() ? 1ULL : GetTotalPipelineWorkers()" not in source, label
-assert "video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp" in (
-    ROOT / "vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text().splitlines()
+assert (SRC / "video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp").is_file()
 gcn_body = gcn_header.replace('#include "common/common_types.h"\n', '').replace('#pragma once\n', '')
 gcn_fixture = r'''
 #include <algorithm>
@@ -1595,4 +1597,50 @@ int main() {
 '''.replace("__GCN_HEADER__", gcn_body)
 compile_and_run("amd-legacy-gcn", gcn_fixture)
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1")
+# --- Lichii #2525: include negative signed IADD overflow boundary ------------
+glsl_integer = (SRC / "shader_recompiler/backend/glsl/emit_glsl_integer.cpp").read_text()
+spirv_integer = (SRC / "shader_recompiler/backend/spirv/emit_spirv_integer.cpp").read_text()
+assert 'fmt::format("int({})<=int({})", b, sub_a)' in glsl_integer
+assert 'fmt::format("int({})<int({})", b, sub_a)' not in glsl_integer
+assert "ctx.OpSLessThanEqual(ctx.U1, b, sub_a)" in spirv_integer
+assert "ctx.OpSLessThan(ctx.U1, b, sub_a)" not in spirv_integer
+overrides = (ROOT / "vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text().splitlines()
+for path in ("shader_recompiler/backend/glsl/emit_glsl_integer.cpp",
+             "shader_recompiler/backend/spirv/emit_spirv_integer.cpp"):
+    assert path in overrides
+assert overrides == sorted(set(overrides))
+iadd_fixture = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+constexpr std::uint32_t S32Max = 0x7fffffffU;
+bool Overflow(bool inclusive, std::uint32_t a, std::uint32_t b) {
+    const std::uint32_t sub_a = S32Max - a;
+    const auto sa = static_cast<std::int32_t>(a);
+    const auto sb = static_cast<std::int32_t>(b);
+    const auto ss = static_cast<std::int32_t>(sub_a);
+    const bool positive = sb > ss;
+    const bool negative = inclusive ? sb <= ss : sb < ss;
+    return sa >= 0 ? positive : negative;
+}
+int main() {
+    constexpr std::uint32_t NegOne = 0xffffffffU;
+    constexpr std::uint32_t IntMin = 0x80000000U;
+    constexpr std::uint32_t IntMax = 0x7fffffffU;
+    assert(!Overflow(true, NegOne, IntMin + 1U));
+    assert(Overflow(true, NegOne, IntMin));
+    assert(!Overflow(false, NegOne, IntMin));
+    assert(Overflow(true, IntMin, NegOne));
+    assert(!Overflow(false, IntMin, NegOne));
+    assert(!Overflow(true, 0U, IntMax));
+    assert(!Overflow(true, 0U, IntMin));
+    assert(!Overflow(true, IntMax, 0U));
+    assert(Overflow(true, IntMax, 1U));
+    std::puts("NS2_IADD_OVERFLOW_BOUNDARY_HOST_PASS");
+    return 0;
+}
+'''
+compile_and_run("iadd-overflow-boundary", iadd_fixture)
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1")

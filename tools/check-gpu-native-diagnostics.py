@@ -132,7 +132,15 @@ pret_flow_new='''    case Opcode::PRET:
 '''
 assert pinned_control.count(pret_flow_old)==1
 assert native_control.count(pret_flow_new)==1
-assert native_control.replace(pret_flow_new,pret_flow_old,1)==pinned_control
+# Lichii hardened indirect-branch constant buffer bindings after the pinned source.
+brx_cbuf_new = '''    if (brx_table->cbuf_index >= 18) {
+        throw NotImplementedException(
+            "Out of bounds constant buffer binding {} in an indirect branch",
+            brx_table->cbuf_index);
+    }
+'''
+assert native_control.count(brx_cbuf_new) == 1
+assert native_control.replace(brx_cbuf_new, "", 1).replace(pret_flow_new,pret_flow_old,1)==pinned_control
 pret_old=extract_method(pinned_prmt,"PRET")
 pret_new=extract_method(prmt,"PRET")
 assert "ThrowNotImplemented(Opcode::PRET);" in pret_old

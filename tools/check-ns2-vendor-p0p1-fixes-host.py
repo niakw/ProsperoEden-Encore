@@ -2099,4 +2099,33 @@ for path in ("shader_recompiler/backend/glasm/emit_glasm_image.cpp",
     assert path in overrides, path
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1")
+# --- Lichii numeric and FP exceptions: F2I64 split, GLASM slots, NaN lanes ---
+lower64_source = (SRC / "shader_recompiler/ir_opt/lower_int64_to_int32.cpp").read_text()
+assert "if (src_bitsize == 64) {" in lower64_source
+assert "const IR::F64 high_f{ir.FPFloor(ir.FPMul(value, ir.Imm64(1.0 / 4294967296.0)))};" in lower64_source
+assert "const IR::F32 magnitude{is_signed ? IR::F32{ir.FPAbs(value)} : value};" in lower64_source
+assert "const IR::U32 borrow{ir.Select(ir.INotEqual(low_magnitude, zero), ir.Imm32(1u), zero)};" in lower64_source
+glasm_ctx_source = (SRC / "shader_recompiler/backend/glasm/emit_glasm_context_get_set.cpp").read_text()
+assert "const u32 slot{static_cast<u32>(IR::Attribute::PositionX) >> 2};" in glasm_ctx_source
+assert "const u32 generic_slot{static_cast<u32>(IR::Attribute::Generic0X) >> 2};" in glasm_ctx_source
+assert 'ctx.Add("MOV.F {}.x,0;", ret);' in glasm_ctx_source
+x64_fp_source = (SRC / "dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp").read_text()
+assert "FCODE(vcmpunords)(tmp, result, result);" in x64_fp_source
+assert "FCODE(cmpunords)(tmp, tmp);" in x64_fp_source
+simd_fdiv_source = (SRC / "dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp").read_text()
+assert "const IR::U128 operand1 = operand(Vn);" in simd_fdiv_source
+assert "return Q ? value : ir.VectorBroadcastElement(64, value, 0);" in simd_fdiv_source
+fccmp_source = (SRC / "dynarmic/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp").read_text()
+assert "const IR::U32U64 zero = v.I(*datasize, 0);" in fccmp_source
+assert "v.ir.ConditionalSelect(cond, IR::U32U64{v.V_scalar(*datasize, Vn)}, zero)" in fccmp_source
+recip_source = (SRC / "dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp").read_text()
+assert "IR::U128 EstimateOperand(TranslatorVisitor& v, bool Q, Vec Vn) {" in recip_source
+assert recip_source.count("const IR::U128 operand = EstimateOperand(*this, Q, Vn);") == 4
+for path in ("dynarmic/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp",
+             "dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp",
+             "dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp",
+             "shader_recompiler/ir_opt/lower_int64_to_int32.cpp"):
+    assert path in overrides, path
+assert overrides == sorted(set(overrides))
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1")

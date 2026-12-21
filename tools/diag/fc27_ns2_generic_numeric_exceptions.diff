@@ -1,0 +1,239 @@
+diff --git a/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp b/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
+index dd71639a34..fc0b36775f 100644
+--- a/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
++++ b/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/emit_x64_floating_point.cpp
+@@ -152,8 +152,13 @@ SharedLabel ProcessNaN(BlockOfCode& code, EmitContext& ctx, Xbyak::Xmm a) {
+ 
+ template<size_t fsize>
+ void PostProcessNaN(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm tmp) {
+-    code.movaps(tmp, result);
+-    FCODE(cmpunordp)(tmp, tmp);
++    // A packed comparison would raise invalid for a signaling NaN in an unused lane.
++    if (code.HasHostFeature(HostFeature::AVX)) {
++        FCODE(vcmpunords)(tmp, result, result);
++    } else {
++        code.movaps(tmp, result);
++        FCODE(cmpunords)(tmp, tmp);
++    }
+     ICODE(psll)(tmp, int(fsize - 1));
+     code.xorps(result, tmp);
+ }
+diff --git a/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp b/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp
+index a0b1022410..656f00ee03 100644
+--- a/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp
++++ b/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp
+@@ -14,8 +14,10 @@ bool FPCompare(TranslatorVisitor& v, Imm<2> type, Vec Vm, Cond cond, Vec Vn, Imm
+     }
+     const u32 flags = nzcv.ZeroExtend<u32>() << 28;
+ 
+-    const IR::U32U64 operand1 = v.V_scalar(*datasize, Vn);
+-    const IR::U32U64 operand2 = v.V_scalar(*datasize, Vm);
++    // Selecting the flags alone would still raise exceptions on a failed condition.
++    const IR::U32U64 zero = v.I(*datasize, 0);
++    const IR::U32U64 operand1 = v.ir.ConditionalSelect(cond, IR::U32U64{v.V_scalar(*datasize, Vn)}, zero);
++    const IR::U32U64 operand2 = v.ir.ConditionalSelect(cond, IR::U32U64{v.V_scalar(*datasize, Vm)}, zero);
+ 
+     const IR::NZCV then_flags = v.ir.FPCompare(operand1, operand2, exc_on_qnan);
+     const IR::NZCV else_flags = v.ir.NZCVFromPackedFlags(v.ir.Imm32(flags));
+diff --git a/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp b/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
+index 1cfc2ced78..4535d640ec 100644
+--- a/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
++++ b/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
+@@ -1190,14 +1190,15 @@ bool TranslatorVisitor::FDIV_2(bool Q, bool sz, Vec Vm, Vec Vn, Vec Vd) {
+     const size_t esize = sz ? 64 : 32;
+     const size_t datasize = Q ? 128 : 64;
+ 
+-    const IR::U128 operand1 = V(datasize, Vn);
+-    const IR::U128 operand2 = V(datasize, Vm);
+-    IR::U128 result = ir.FPVectorDiv(esize, operand1, operand2);
+-    if (datasize == 64) {
+-        result = ir.VectorZeroUpper(result);
+-    }
+-
+-    V(datasize, Vd, result);
++    // Replicate the active pair so packed division cannot raise invalid for 0/0
++    // in the unused lanes. V(64, ...) clears the upper half on writeback.
++    const auto operand = [&](Vec reg) {
++        const IR::U128 value = V(datasize, reg);
++        return Q ? value : ir.VectorBroadcastElement(64, value, 0);
++    };
++    const IR::U128 operand1 = operand(Vn);
++    const IR::U128 operand2 = operand(Vm);
++    V(datasize, Vd, ir.FPVectorDiv(esize, operand1, operand2));
+     return true;
+ }
+ 
+diff --git a/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp b/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp
+index 80a8e531a7..77d90d68d2 100644
+--- a/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp
++++ b/encore-active/eden/src/dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp
+@@ -197,6 +197,13 @@ bool PairedAddLong(TranslatorVisitor& v, bool Q, Imm<2> size, Vec Vn, Vec Vd, Si
+     return true;
+ }
+ 
++// Packed estimates would treat the unused zero lanes as division by zero.
++// Repeat the active half instead, so only active inputs can trigger the fallback.
++IR::U128 EstimateOperand(TranslatorVisitor& v, bool Q, Vec Vn) {
++    const IR::U128 value = v.V(128, Vn);
++    return Q ? value : v.ir.VectorBroadcastElement(64, value, 0);
++}
++
+ }  // Anonymous namespace
+ 
+ bool TranslatorVisitor::CLS_asimd(bool Q, Imm<2> size, Vec Vn, Vec Vd) {
+@@ -530,7 +537,7 @@ bool TranslatorVisitor::FRECPE_3(bool Q, Vec Vn, Vec Vd) {
+     const size_t datasize = Q ? 128 : 64;
+     const size_t esize = 16;
+ 
+-    const IR::U128 operand = V(datasize, Vn);
++    const IR::U128 operand = EstimateOperand(*this, Q, Vn);
+     const IR::U128 result = ir.FPVectorRecipEstimate(esize, operand);
+ 
+     V(datasize, Vd, result);
+@@ -545,7 +552,7 @@ bool TranslatorVisitor::FRECPE_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     const size_t datasize = Q ? 128 : 64;
+     const size_t esize = sz ? 64 : 32;
+ 
+-    const IR::U128 operand = V(datasize, Vn);
++    const IR::U128 operand = EstimateOperand(*this, Q, Vn);
+     const IR::U128 result = ir.FPVectorRecipEstimate(esize, operand);
+ 
+     V(datasize, Vd, result);
+@@ -571,7 +578,7 @@ bool TranslatorVisitor::FRSQRTE_3(bool Q, Vec Vn, Vec Vd) {
+     const size_t datasize = Q ? 128 : 64;
+     const size_t esize = 16;
+ 
+-    const IR::U128 operand = V(datasize, Vn);
++    const IR::U128 operand = EstimateOperand(*this, Q, Vn);
+     const IR::U128 result = ir.FPVectorRSqrtEstimate(esize, operand);
+ 
+     V(datasize, Vd, result);
+@@ -586,7 +593,7 @@ bool TranslatorVisitor::FRSQRTE_4(bool Q, bool sz, Vec Vn, Vec Vd) {
+     const size_t datasize = Q ? 128 : 64;
+     const size_t esize = sz ? 64 : 32;
+ 
+-    const IR::U128 operand = V(datasize, Vn);
++    const IR::U128 operand = EstimateOperand(*this, Q, Vn);
+     const IR::U128 result = ir.FPVectorRSqrtEstimate(esize, operand);
+ 
+     V(datasize, Vd, result);
+diff --git a/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_context_get_set.cpp b/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_context_get_set.cpp
+index eed2bdd4df..0a0003859e 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_context_get_set.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_context_get_set.cpp
+@@ -273,9 +273,9 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, ScalarF32 value,
+ }
+ 
+ void EmitGetAttributeIndexed(EmitContext& ctx, IR::Inst& inst, ScalarS32 offset, ScalarU32 vertex) {
+-    // RC.x = base_index
+-    // RC.y = masked_index
+-    // RC.z = compare_index
++    // RC.x = base_index (the attribute)
++    // RC.y = masked_index (its component)
++    // RC.z = compare_index (its vec4 slot, as the GLSL and SPIR-V backends switch on)
+     ctx.Add("SHR.S RC.x,{},2;"
+             "AND.S RC.y,RC.x,3;"
+             "SHR.S RC.z,{},4;",
+@@ -316,19 +316,23 @@ void EmitGetAttributeIndexed(EmitContext& ctx, IR::Inst& inst, ScalarS32 offset,
+         read(compare_index, values);
+     }};
+     if (ctx.info.loads.AnyComponent(IR::Attribute::PositionX)) {
+-        const u32 index{static_cast<u32>(IR::Attribute::PositionX)};
++        const u32 slot{static_cast<u32>(IR::Attribute::PositionX) >> 2};
+         if (IsInputArray(ctx.stage)) {
+-            read_swizzled(index, fmt::format("vertex_position{}", VertexIndex(ctx, vertex)));
++            read_swizzled(slot, fmt::format("vertex_position{}", VertexIndex(ctx, vertex)));
+         } else {
+-            read_swizzled(index, fmt::format("{}.position", ctx.attrib_name));
++            read_swizzled(slot, fmt::format("{}.position", ctx.attrib_name));
+         }
+     }
++    const u32 generic_slot{static_cast<u32>(IR::Attribute::Generic0X) >> 2};
+     for (u32 index = 0; index < static_cast<u32>(IR::NUM_GENERICS); ++index) {
+         if (!ctx.info.loads.Generic(index)) {
+             continue;
+         }
+-        read_swizzled(index, fmt::format("in_attr{}{}[0]", index, VertexIndex(ctx, vertex)));
++        read_swizzled(generic_slot + index,
++                      fmt::format("in_attr{}{}[0]", index, VertexIndex(ctx, vertex)));
+     }
++    // An attribute none of the above reads gives 0, as in the GLSL and SPIR-V backends.
++    ctx.Add("MOV.F {}.x,0;", ret);
+     for (u32 i = 0; i < num_endifs; ++i) {
+         ctx.Add("ENDIF;");
+     }
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/lower_int64_to_int32.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/lower_int64_to_int32.cpp
+index dbca9643d8..b1df3f6b33 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/lower_int64_to_int32.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/lower_int64_to_int32.cpp
+@@ -240,13 +240,42 @@ void IntToFloat64To32(IR::Block& block, IR::Inst& inst, bool is_signed, size_t d
+ 
+ void FloatToInt64To32(IR::Block& block, IR::Inst& inst, bool is_signed, size_t src_bitsize) {
+     IR::IREmitter ir(block, IR::Block::InstructionList::s_iterator_to(inst));
++    if (src_bitsize == 64) {
++        // Split in float64, where both halves are exact and in range. Narrowing to float32 first
++        // rounds to nearest, so the largest doubles below 2^64 and 2^63 became the limit and gave
++        // a high half of 2^32 or 2^31. A double source only remains here when the host has
++        // float64: LowerFp64ToFp32 runs first otherwise. The value is assumed integral, as F2I
++        // rounds before converting: a negative fraction would take the floor's high half.
++        const IR::F64 value{inst.Arg(0)};
++        const IR::F64 high_f{ir.FPFloor(ir.FPMul(value, ir.Imm64(1.0 / 4294967296.0)))};
++        const IR::F64 low_f{ir.FPFma(high_f, ir.Imm64(-4294967296.0), value)};
++        const IR::U32 hi{is_signed ? IR::U32{ir.ConvertFToS(32, high_f)}
++                                   : IR::U32{ir.ConvertFToU(32, high_f)}};
++        const IR::U32 lo{ir.ConvertFToU(32, low_f)};
++        inst.ReplaceUsesWith(ir.CompositeConstruct(lo, hi));
++        return;
++    }
+     const IR::F32 value{src_bitsize == 32 ? IR::F32{inst.Arg(0)}
+                                           : IR::F32{ir.FPConvert(32, IR::F16F32F64{inst.Arg(0)})}};
+-    const IR::F32 high_f{ir.FPFloor(ir.FPMul(value, ir.Imm32(1.0f / 4294967296.0f)))};
+-    const IR::U32 hi{is_signed ? IR::U32{ir.ConvertFToS(32, high_f)}
+-                               : IR::U32{ir.ConvertFToU(32, high_f)}};
+-    const IR::F32 low_f{ir.FPFma(high_f, ir.FPNeg(ir.Imm32(4294967296.0f)), value)};
+-    const IR::U32 lo{IR::U32{ir.ConvertFToU(32, low_f)}};
++    // Split the magnitude, which float32 holds exactly in each half, and negate the pair as an
++    // integer. A negative value's low half 2^32 + value needs up to 32 bits, so float32 rounded
++    // it: -1.0 gave 2^32, out of the conversion's range.
++    const IR::F32 magnitude{is_signed ? IR::F32{ir.FPAbs(value)} : value};
++    const IR::F32 high_f{ir.FPFloor(ir.FPMul(magnitude, ir.Imm32(1.0f / 4294967296.0f)))};
++    const IR::F32 low_f{ir.FPFma(high_f, ir.FPNeg(ir.Imm32(4294967296.0f)), magnitude)};
++    const IR::U32 high_magnitude{ir.ConvertFToU(32, high_f)};
++    const IR::U32 low_magnitude{ir.ConvertFToU(32, low_f)};
++    if (!is_signed) {
++        inst.ReplaceUsesWith(ir.CompositeConstruct(low_magnitude, high_magnitude));
++        return;
++    }
++    const IR::U32 zero{ir.Imm32(0u)};
++    const IR::U32 negated_lo{ir.ISub(zero, low_magnitude)};
++    const IR::U32 borrow{ir.Select(ir.INotEqual(low_magnitude, zero), ir.Imm32(1u), zero)};
++    const IR::U32 negated_hi{ir.ISub(ir.ISub(zero, high_magnitude), borrow)};
++    const IR::U1 negative{ir.FPLessThan(value, ir.Imm32(0.0f))};
++    const IR::U32 lo{ir.Select(negative, negated_lo, low_magnitude)};
++    const IR::U32 hi{ir.Select(negative, negated_hi, high_magnitude)};
+     inst.ReplaceUsesWith(ir.CompositeConstruct(lo, hi));
+ }
+ 
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index c653f14bb0..97c3ba43e9 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -224,7 +224,10 @@ dynarmic/src/dynarmic/common/spin_lock_x64.cpp
+ dynarmic/src/dynarmic/frontend/A32/translate/impl/asimd_three_regs.cpp
+ dynarmic/src/dynarmic/frontend/A32/translate/impl/asimd_two_regs_misc.cpp
+ dynarmic/src/dynarmic/frontend/A64/translate/a64_translate.cpp
++dynarmic/src/dynarmic/frontend/A64/translate/impl/floating_point_conditional_compare.cpp
+ dynarmic/src/dynarmic/frontend/A64/translate/impl/impl.cpp
++dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_three_same.cpp
++dynarmic/src/dynarmic/frontend/A64/translate/impl/simd_two_register_misc.cpp
+ dynarmic/src/dynarmic/ir/opt_passes.cpp
+ hid_core/frontend/emulated_controller.cpp
+ hid_core/frontend/emulated_devices.cpp
+@@ -295,6 +298,7 @@ shader_recompiler/ir_opt/collect_shader_info_pass.cpp
+ shader_recompiler/ir_opt/constant_propagation_pass.cpp
+ shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
+ shader_recompiler/ir_opt/lower_fp64_to_fp32.cpp
++shader_recompiler/ir_opt/lower_int64_to_int32.cpp
+ shader_recompiler/ir_opt/position_pass.cpp
+ shader_recompiler/ir_opt/ssa_rewrite_pass.cpp
+ shader_recompiler/ir_opt/texture_pass.cpp

@@ -2414,6 +2414,102 @@ int main() {
 }
 '''.replace("__HELPERS__", spirv_helpers)
 compile_and_run("spirv-declared-caps", spirv_caps_fixture)
+
+# --- Lichii #3465: storage image sampled type follows the declared format ---
+image_source = (SHADER / "backend/spirv/emit_spirv_image.cpp").read_text()
+assert "struct StorageImage {" in image_source
+assert "StorageImage Image(EmitContext& ctx, const IR::Value& index, IR::TextureInstInfo info)" in image_source
+assert image_source.count("return {image, def.is_integer, def.is_signed};") == 2
+assert "const Id result_type{is_signed ? ctx.S32[4] : is_integer ? ctx.U32[4] : ctx.F32[4]};" in image_source
+assert "if (!is_integer || is_signed) {" in image_source
+assert "if (is_signed) {\n        color = ctx.OpBitcast(ctx.S32[4], color);" in image_source
+assert "bool is_signed{};" in header
+assert header.count("bool is_signed{};") >= 2
+assert "enum class StorageSampled { Float, Unsigned, Signed };" in context
+assert "StorageSampled StorageSampledOf(ImageFormat format, bool view_is_integer)" in context
+assert "Id StorageSampledType(const EmitContext& ctx, StorageSampled sampled)" in context
+assert context.count(".is_signed = sampled == StorageSampled::Signed,") >= 2
+sampled_fn = "StorageSampled StorageSampledOf(ImageFormat format, bool view_is_integer) {\n" + section(
+    context, "StorageSampled StorageSampledOf(ImageFormat format, bool view_is_integer) {\n",
+    "\n}\n", "StorageSampledOf") + "\n}\n"
+sampled_fixture = r'''
+#include <cassert>
+#include <cstdio>
+enum class ImageFormat {
+    Typeless, R8_UINT, R8_SINT, R16_UINT, R16_SINT, R32_UINT, R32G32_UINT, R32G32B32A32_UINT
+};
+enum class StorageSampled { Float, Unsigned, Signed };
+__FN__
+int main() {
+    assert(StorageSampledOf(ImageFormat::R8_SINT, true) == StorageSampled::Signed);
+    assert(StorageSampledOf(ImageFormat::R16_SINT, true) == StorageSampled::Signed);
+    assert(StorageSampledOf(ImageFormat::R8_UINT, true) == StorageSampled::Unsigned);
+    assert(StorageSampledOf(ImageFormat::R32G32_UINT, true) == StorageSampled::Unsigned);
+    assert(StorageSampledOf(ImageFormat::Typeless, false) == StorageSampled::Float);
+    assert(StorageSampledOf(ImageFormat::Typeless, true) == StorageSampled::Unsigned);
+    std::puts("NS2_STORAGE_IMAGE_SAMPLED_HOST_PASS");
+}
+'''.replace("__FN__", sampled_fn)
+compile_and_run("storage-image-sampled", sampled_fixture)
+
+# --- Lichii #3469/#3466/#3473: barrier scope, 2D gradient, tessellation inputs ---
+spirv_barriers = (SHADER / "backend/spirv/emit_spirv_barriers.cpp").read_text()
+glsl_barriers = (SHADER / "backend/glsl/emit_glsl_barriers.cpp").read_text()
+glasm_barriers = (SHADER / "backend/glasm/emit_glasm_barriers.cpp").read_text()
+assert "spv::Scope WorkgroupMemoryScope(const EmitContext& ctx)" in spirv_barriers
+assert "case Stage::Task:\n    case Stage::Mesh:\n        return spv::Scope::Workgroup;" in spirv_barriers
+assert "if (ctx.stage == Stage::TessellationControl && !ctx.requires_coherent_global_memory &&" in spirv_barriers
+assert "ctx.OpControlBarrier(ctx.Const(static_cast<u32>(execution)), invocation, ctx.u32_zero_value);" in spirv_barriers
+assert "MemoryBarrier(ctx, WorkgroupMemoryScope(ctx));" in spirv_barriers
+assert 'ctx.stage == Stage::Compute ? "groupMemoryBarrier();" : "memoryBarrier();"' in glsl_barriers
+assert "if (ctx.info.requires_coherent_global_memory) {" in glsl_barriers
+assert 'ctx.stage == Stage::Compute ? "MEMBAR.CTA;" : "MEMBAR;"' in glasm_barriers
+assert "if (ctx.info.requires_coherent_global_memory) {" in glasm_barriers
+assert "shader_recompiler/shader_info.h" in glsl_barriers and "shader_recompiler/shader_info.h" in glasm_barriers
+glsl_image_source = (SHADER / "backend/glsl/emit_glsl_image.cpp").read_text()
+assert "vec2({}.xz),vec2({}.yw)" in glsl_image_source
+assert "vec2({}.xz),vec2({}.yz)" not in glsl_image_source
+glsl_get_set_source = (SHADER / "backend/glsl/emit_glsl_context_get_set.cpp").read_text()
+assert "const bool is_array{IsInputArray(ctx.stage)};" in glsl_get_set_source
+glsl_context_source = (SHADER / "backend/glsl/glsl_emit_context.cpp").read_text()
+assert "const bool is_array{!InputArrayDecorator(stage).empty()};" in glsl_context_source
+for path in ("shader_recompiler/backend/glasm/emit_glasm_barriers.cpp",
+             "shader_recompiler/backend/glsl/emit_glsl_barriers.cpp",
+             "shader_recompiler/backend/glsl/emit_glsl_context_get_set.cpp",
+             "shader_recompiler/backend/glsl/emit_glsl_image.cpp",
+             "shader_recompiler/backend/glsl/glsl_emit_context.cpp",
+             "shader_recompiler/backend/spirv/emit_spirv_barriers.cpp"):
+    assert path in overrides
+barrier_fn = "spv::Scope WorkgroupMemoryScope(const EmitContext& ctx) {" + section(
+    spirv_barriers, "spv::Scope WorkgroupMemoryScope(const EmitContext& ctx) {",
+    "\n}\n", "WorkgroupMemoryScope") + "\n}\n"
+barrier_fixture = r'''
+#include <cassert>
+#include <cstdio>
+enum class Stage {
+    VertexB, TessellationControl, TessellationEval, Geometry, Fragment, Compute, VertexA, Task, Mesh
+};
+namespace spv { enum class Scope { Device, Workgroup }; }
+struct EmitContext { Stage stage; };
+namespace Shader::Backend::SPIRV {
+__FN__
+}
+int main() {
+    using Shader::Backend::SPIRV::WorkgroupMemoryScope;
+    using spv::Scope;
+    assert(WorkgroupMemoryScope({Stage::VertexB}) == Scope::Device);
+    assert(WorkgroupMemoryScope({Stage::TessellationControl}) == Scope::Device);
+    assert(WorkgroupMemoryScope({Stage::TessellationEval}) == Scope::Device);
+    assert(WorkgroupMemoryScope({Stage::Geometry}) == Scope::Device);
+    assert(WorkgroupMemoryScope({Stage::Fragment}) == Scope::Device);
+    assert(WorkgroupMemoryScope({Stage::VertexA}) == Scope::Device);
+    assert(WorkgroupMemoryScope({Stage::Compute}) == Scope::Workgroup);
+    assert(WorkgroupMemoryScope({Stage::Task}) == Scope::Workgroup);
+    assert(WorkgroupMemoryScope({Stage::Mesh}) == Scope::Workgroup);
+    std::puts("NS2_BARRIER_SCOPE_HOST_PASS");
+}
+'''.replace("__FN__", barrier_fn)
+compile_and_run("barrier-scope", barrier_fixture)
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1")

@@ -1,0 +1,177 @@
+diff --git a/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_barriers.cpp b/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_barriers.cpp
+index c42fa6cd1..7235bf575 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_barriers.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/glasm/emit_glasm_barriers.cpp
+@@ -3,15 +3,26 @@
+ 
+ #include "shader_recompiler/backend/glasm/emit_glasm_instructions.h"
+ #include "shader_recompiler/backend/glasm/glasm_emit_context.h"
++#include "shader_recompiler/shader_info.h"
+ 
+ namespace Shader::Backend::GLASM {
++namespace {
++/// MEMBAR.CTA orders memory within a compute program's thread group. Other programs have no thread
++/// group, and MEMBAR, which every program type has, orders at least as much.
++const char* WorkgroupMemoryBarrier(const EmitContext& ctx) {
++    return ctx.stage == Stage::Compute ? "MEMBAR.CTA;" : "MEMBAR;";
++}
++} // Anonymous namespace
+ 
+ void EmitBarrier(EmitContext& ctx) {
++    if (ctx.info.requires_coherent_global_memory) {
++        ctx.Add(WorkgroupMemoryBarrier(ctx));
++    }
+     ctx.Add("BAR;");
+ }
+ 
+ void EmitWorkgroupMemoryBarrier(EmitContext& ctx) {
+-    ctx.Add("MEMBAR.CTA;");
++    ctx.Add(WorkgroupMemoryBarrier(ctx));
+ }
+ 
+ void EmitDeviceMemoryBarrier(EmitContext& ctx) {
+diff --git a/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_barriers.cpp b/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_barriers.cpp
+index 2cf614045..db6dd6c02 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_barriers.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_barriers.cpp
+@@ -3,14 +3,26 @@
+ 
+ #include "shader_recompiler/backend/glsl/emit_glsl_instructions.h"
+ #include "shader_recompiler/backend/glsl/glsl_emit_context.h"
++#include "shader_recompiler/shader_info.h"
+ 
+ namespace Shader::Backend::GLSL {
++namespace {
++/// GLSL has groupMemoryBarrier() only in compute programs. Elsewhere a program has no workgroup to
++/// order memory for, and memoryBarrier(), which every stage has, orders at least as much.
++const char* WorkgroupMemoryBarrier(const EmitContext& ctx) {
++    return ctx.stage == Stage::Compute ? "groupMemoryBarrier();" : "memoryBarrier();";
++}
++} // Anonymous namespace
++
+ void EmitBarrier(EmitContext& ctx) {
++    if (ctx.info.requires_coherent_global_memory) {
++        ctx.Add(WorkgroupMemoryBarrier(ctx));
++    }
+     ctx.Add("barrier();");
+ }
+ 
+ void EmitWorkgroupMemoryBarrier(EmitContext& ctx) {
+-    ctx.Add("groupMemoryBarrier();");
++    ctx.Add(WorkgroupMemoryBarrier(ctx));
+ }
+ 
+ void EmitDeviceMemoryBarrier(EmitContext& ctx) {
+diff --git a/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_context_get_set.cpp b/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_context_get_set.cpp
+index 5d2a65f7e..ba4de78bb 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_context_get_set.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_context_get_set.cpp
+@@ -349,7 +349,7 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, std::string_view val
+ 
+ void EmitGetAttributeIndexed(EmitContext& ctx, IR::Inst& inst, std::string_view offset,
+                              std::string_view vertex) {
+-    const bool is_array{ctx.stage == Stage::Geometry};
++    const bool is_array{IsInputArray(ctx.stage)};
+     const auto vertex_arg{is_array ? fmt::format(",{}", vertex) : ""};
+     ctx.AddF32("{}=IndexedAttrLoad(int({}){});", inst, offset, vertex_arg);
+ }
+diff --git a/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_image.cpp b/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_image.cpp
+index ad39f44c3..8fb6e1656 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_image.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/glsl/emit_glsl_image.cpp
+@@ -562,7 +562,7 @@ void EmitImageGradient(EmitContext& ctx, IR::Inst& inst, const IR::Value& index,
+                     coords, derivatives_vec, offset_vec, derivatives_vec, offset_vec);
+             return;
+         }
+-        ctx.Add("{}=textureGrad({},{},vec2({}.xz),vec2({}.yz));", texel, texture, coords,
++        ctx.Add("{}=textureGrad({},{},vec2({}.xz),vec2({}.yw));", texel, texture, coords,
+                 derivatives_vec, derivatives_vec);
+     } else {
+         ctx.Add("{}=textureGrad({},{},float({}.x),float({}.y));", texel, texture, coords,
+diff --git a/encore-active/eden/src/shader_recompiler/backend/glsl/glsl_emit_context.cpp b/encore-active/eden/src/shader_recompiler/backend/glsl/glsl_emit_context.cpp
+index 4f835eb03..751653aae 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/glsl/glsl_emit_context.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/glsl/glsl_emit_context.cpp
+@@ -607,7 +607,8 @@ void EmitContext::DefineHelperFunctions() {
+         header += DefineGlobalMemoryFunctions();
+     }
+     if (info.loads_indexed_attributes) {
+-        const bool is_array{stage == Stage::Geometry};
++        // The inputs are arrays of vertices where InputArrayDecorator declares them so.
++        const bool is_array{!InputArrayDecorator(stage).empty()};
+         const auto vertex_arg{is_array ? ",uint vertex" : ""};
+         std::string func{
+             fmt::format("float IndexedAttrLoad(int offset{}){{int base_index=offset>>2;uint "
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_barriers.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_barriers.cpp
+index a4545053c..dd91f7fe8 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_barriers.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_barriers.cpp
+@@ -13,11 +13,35 @@ void MemoryBarrier(EmitContext& ctx, spv::Scope scope) {
+         spv::MemorySemanticsMask::ImageMemory};
+     ctx.OpMemoryBarrier(ctx.Const(static_cast<u32>(scope)), ctx.Const(static_cast<u32>(semantics)));
+ }
++
++/// The memory scope of a workgroup barrier. Vulkan allows the Workgroup memory scope in compute,
++/// task and mesh programs; tessellation control programs would need the Vulkan memory model, and
++/// the other stages have no workgroup. Elsewhere the device scope, which every stage allows,
++/// orders at least as much.
++spv::Scope WorkgroupMemoryScope(const EmitContext& ctx) {
++    switch (ctx.stage) {
++    case Stage::Compute:
++    case Stage::Task:
++    case Stage::Mesh:
++        return spv::Scope::Workgroup;
++    default:
++        return spv::Scope::Device;
++    }
++}
+ } // Anonymous namespace
+ 
+ void EmitBarrier(EmitContext& ctx) {
+     const auto execution{spv::Scope::Workgroup};
+-    const auto memory{spv::Scope::Workgroup};
++    if (ctx.stage == Stage::TessellationControl && !ctx.requires_coherent_global_memory &&
++        !ctx.requires_coherent_image_memory) {
++        // A tessellation control program's barrier orders its outputs by itself: writes to Output
++        // variables before it are visible to every invocation of the patch after it. With no
++        // other memory to order, it needs no memory semantics, as glslang emits for barrier().
++        const Id invocation{ctx.Const(static_cast<u32>(spv::Scope::Invocation))};
++        ctx.OpControlBarrier(ctx.Const(static_cast<u32>(execution)), invocation, ctx.u32_zero_value);
++        return;
++    }
++    const auto memory{WorkgroupMemoryScope(ctx)};
+     auto memory_semantics{spv::MemorySemanticsMask::AcquireRelease |
+                           spv::MemorySemanticsMask::WorkgroupMemory};
+     if (ctx.requires_coherent_global_memory) {
+@@ -32,7 +56,7 @@ void EmitBarrier(EmitContext& ctx) {
+ }
+ 
+ void EmitWorkgroupMemoryBarrier(EmitContext& ctx) {
+-    MemoryBarrier(ctx, spv::Scope::Workgroup);
++    MemoryBarrier(ctx, WorkgroupMemoryScope(ctx));
+ }
+ 
+ void EmitDeviceMemoryBarrier(EmitContext& ctx) {
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 600a51671..f4ed319e5 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -239,6 +239,7 @@ hid_core/resource_manager.cpp
+ hid_core/resources/applet_resource.cpp
+ hid_core/resources/npad/npad.cpp
+ shader_recompiler/backend/glasm/emit_glasm.cpp
++shader_recompiler/backend/glasm/emit_glasm_barriers.cpp
+ shader_recompiler/backend/glasm/emit_glasm_context_get_set.cpp
+ shader_recompiler/backend/glasm/emit_glasm_floating_point.cpp
+ shader_recompiler/backend/glasm/emit_glasm_image.cpp
+@@ -246,8 +247,10 @@ shader_recompiler/backend/glasm/emit_glasm_memory.cpp
+ shader_recompiler/backend/glasm/emit_glasm_not_implemented.cpp
+ shader_recompiler/backend/glasm/glasm_emit_context.cpp
+ shader_recompiler/backend/glsl/emit_glsl_atomic.cpp
++shader_recompiler/backend/glsl/emit_glsl_barriers.cpp
+ shader_recompiler/backend/glsl/emit_glsl_context_get_set.cpp
+ shader_recompiler/backend/glsl/emit_glsl_floating_point.cpp
++shader_recompiler/backend/glsl/emit_glsl_image.cpp
+ shader_recompiler/backend/glsl/emit_glsl_integer.cpp
+ shader_recompiler/backend/glsl/emit_glsl_not_implemented.cpp
+ shader_recompiler/backend/glsl/glsl_emit_context.cpp

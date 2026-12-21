@@ -1,0 +1,176 @@
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+index 467c772c3..20b59f26c 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp
+@@ -493,7 +493,15 @@ Id TextureImage(EmitContext& ctx, IR::TextureInstInfo info, const IR::Value& ind
+     }
+ }
+ 
+-std::pair<Id, bool> Image(EmitContext& ctx, const IR::Value& index, IR::TextureInstInfo info) {
++// A storage image or texel buffer loaded for an access, with its sampled type: a float, or a 32-bit
++// integer, unsigned or signed
++struct StorageImage {
++    Id image;
++    bool is_integer;
++    bool is_signed;
++};
++
++StorageImage Image(EmitContext& ctx, const IR::Value& index, IR::TextureInstInfo info) {
+     if (info.type == TextureType::Buffer) {
+         const ImageBufferDefinition def{CheckedImageDescriptor(ctx.image_buffers, info.descriptor_index)};
+         if (def.count > 1) {
+@@ -506,10 +514,10 @@ std::pair<Id, bool> Image(EmitContext& ctx, const IR::Value& index, IR::TextureI
+                 DecorateNonUniform(ctx, ptr);
+                 DecorateNonUniform(ctx, image);
+             }
+-            return {image, def.is_integer};
++            return {image, def.is_integer, def.is_signed};
+         }
+         CheckSingletonTextureIndex(index, def.count);
+-        return {ctx.OpLoad(def.image_type, def.id), def.is_integer};
++        return {ctx.OpLoad(def.image_type, def.id), def.is_integer, def.is_signed};
+     } else {
+         const ImageDefinition def{CheckedImageDescriptor(ctx.images, info.descriptor_index)};
+         if (def.count > 1) {
+@@ -521,10 +529,10 @@ std::pair<Id, bool> Image(EmitContext& ctx, const IR::Value& index, IR::TextureI
+                 DecorateNonUniform(ctx, ptr);
+                 DecorateNonUniform(ctx, image);
+             }
+-            return {image, def.is_integer};
++            return {image, def.is_integer, def.is_signed};
+         }
+         CheckSingletonTextureIndex(index, def.count);
+-        return {ctx.OpLoad(def.image_type, def.id), def.is_integer};
++        return {ctx.OpLoad(def.image_type, def.id), def.is_integer, def.is_signed};
+     }
+ }
+ 
+@@ -1021,11 +1029,11 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
+         LOG_WARNING(Shader_SPIRV, "Typeless image read not supported by host");
+         return ctx.ConstantNull(ctx.U32[4]);
+     }
+-    const auto [image, is_integer] = Image(ctx, index, info);
+-    const Id result_type{is_integer ? ctx.U32[4] : ctx.F32[4]};
++    const auto [image, is_integer, is_signed] = Image(ctx, index, info);
++    const Id result_type{is_signed ? ctx.S32[4] : is_integer ? ctx.U32[4] : ctx.F32[4]};
+     Id color{Emit(&EmitContext::OpImageSparseRead, &EmitContext::OpImageRead, ctx, inst,
+                   result_type, image, coords, std::nullopt, std::span<const Id>{})};
+-    if (!is_integer) {
++    if (!is_integer || is_signed) {
+         color = ctx.OpBitcast(ctx.U32[4], color);
+     }
+     return color;
+@@ -1033,8 +1041,10 @@ Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id co
+ 
+ void EmitImageWrite(EmitContext& ctx, IR::Inst* inst, const IR::Value& index, Id coords, Id color) {
+     const auto info{inst->Flags<IR::TextureInstInfo>()};
+-    const auto [image, is_integer] = Image(ctx, index, info);
+-    if (!is_integer) {
++    const auto [image, is_integer, is_signed] = Image(ctx, index, info);
++    if (is_signed) {
++        color = ctx.OpBitcast(ctx.S32[4], color);
++    } else if (!is_integer) {
+         color = ctx.OpBitcast(ctx.F32[4], color);
+     }
+     ctx.OpImageWrite(image, coords, color);
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index 62fa959c6..a8937fa7e 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -122,6 +122,36 @@ bool Is1D(TextureType type) {
+     return type == TextureType::Color1D || type == TextureType::ColorArray1D;
+ }
+ 
++enum class StorageSampled { Float, Unsigned, Signed };
++
++// The sampled type of a storage image or texel buffer, which Vulkan requires to have the numeric
++// type of a declared format. A format with a signed/unsigned numeric type takes that type;
++// otherwise it takes the bound view's: float, or unsigned for an integer view.
++StorageSampled StorageSampledOf(ImageFormat format, bool view_is_integer) {
++    switch (format) {
++    case ImageFormat::Typeless:
++        break;
++    case ImageFormat::R8_SINT:
++    case ImageFormat::R16_SINT:
++        return StorageSampled::Signed;
++    default:
++        return StorageSampled::Unsigned;
++    }
++    return view_is_integer ? StorageSampled::Unsigned : StorageSampled::Float;
++}
++
++Id StorageSampledType(const EmitContext& ctx, StorageSampled sampled) {
++    switch (sampled) {
++    case StorageSampled::Float:
++        return ctx.F32[1];
++    case StorageSampled::Unsigned:
++        return ctx.U32[1];
++    case StorageSampled::Signed:
++        return ctx.S32[1];
++    }
++    throw InvalidArgument("Invalid storage sampled type {}", sampled);
++}
++
+ Id ImageType(EmitContext& ctx, const ImageDescriptor& desc, Id sampled_type) {
+     const spv::ImageFormat format{GetImageFormat(desc.format)};
+     switch (desc.type) {
+@@ -1771,7 +1801,8 @@ void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
+     image_buffers.reserve(info.image_buffer_descriptors.size());
+     for (const ImageBufferDescriptor& desc : info.image_buffer_descriptors) {
+         const spv::ImageFormat format{GetImageFormat(desc.format)};
+-        const Id sampled_type{desc.is_integer ? U32[1] : F32[1]};
++        const StorageSampled sampled{StorageSampledOf(desc.format, desc.is_integer)};
++        const Id sampled_type{StorageSampledType(*this, sampled)};
+         const Id image_type{
+             TypeImage(sampled_type, spv::Dim::Buffer, false, false, false, 2, format)};
+         // The declared type needs these whether or not an instruction still uses it.
+@@ -1796,7 +1827,8 @@ void EmitContext::DefineImageBuffers(const Info& info, u32& binding) {
+             .image_type = image_type,
+             .pointer_type = pointer_type,
+             .count = desc.count,
+-            .is_integer = desc.is_integer,
++            .is_integer = sampled != StorageSampled::Float,
++            .is_signed = sampled == StorageSampled::Signed,
+         });
+         if (profile.supported_spirv >= 0x00010400) {
+             interfaces.push_back(id);
+@@ -1844,7 +1876,8 @@ void EmitContext::DefineTextures(const Info& info, u32& binding, u32& scaling_in
+ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_index) {
+     images.reserve(info.image_descriptors.size());
+     for (const ImageDescriptor& desc : info.image_descriptors) {
+-        const Id sampled_type{desc.is_integer ? U32[1] : F32[1]};
++        const StorageSampled sampled{StorageSampledOf(desc.format, desc.is_integer)};
++        const Id sampled_type{StorageSampledType(*this, sampled)};
+         const Id image_type{ImageType(*this, desc, sampled_type)};
+         // From the declared type, used by an instruction or not.
+         if (NeedsExtendedFormats(GetImageFormat(desc.format))) {
+@@ -1870,7 +1903,8 @@ void EmitContext::DefineImages(const Info& info, u32& binding, u32& scaling_inde
+             .image_type = image_type,
+             .pointer_type = pointer_type,
+             .count = desc.count,
+-            .is_integer = desc.is_integer,
++            .is_integer = sampled != StorageSampled::Float,
++            .is_signed = sampled == StorageSampled::Signed,
+         });
+         if (profile.supported_spirv >= 0x00010400) {
+             interfaces.push_back(id);
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+index d1fb8289e..82e3eae82 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.h
+@@ -58,6 +58,7 @@ struct ImageBufferDefinition {
+     Id pointer_type;
+     u32 count;
+     bool is_integer;
++    bool is_signed{};
+ };
+ 
+ struct ImageDefinition {
+@@ -66,6 +67,7 @@ struct ImageDefinition {
+     Id pointer_type;
+     u32 count;
+     bool is_integer;
++    bool is_signed{};
+ };
+ 
+ struct UniformDefinitions {

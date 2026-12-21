@@ -2214,4 +2214,25 @@ assert "bool devices_stopped{};" in host1x_header
 assert "void Host1x::StopDevices()" in host1x_source
 assert "if (devices_stopped) {" in host1x_source
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1")
+# --- Lichii #3538: control flow analysis stays inside the program size ---
+env_header = (SRC / "shader_recompiler/environment.h").read_text()
+flow_header = (SRC / "shader_recompiler/frontend/maxwell/control_flow.h").read_text()
+flow_source = (SRC / "shader_recompiler/frontend/maxwell/control_flow.cpp").read_text()
+shader_env_source = (SRC / "video_core/shader_environment.cpp").read_text()
+assert "inline constexpr u32 MAX_PROGRAM_SIZE{0x100000};" in env_header
+assert "virtual u32 ProgramSizeLimit() const" in env_header
+assert "u32 program_size_limit{};" in flow_header
+assert "program_size_limit{env_.ProgramSizeLimit()}" in flow_source
+assert "pc.Offset() - program_start.Offset() >= program_size_limit" in flow_source
+assert "Program analysis reached {:#x}, outside {:#x} bytes from its start " in flow_source
+assert "u32 FileEnvironment::ProgramSizeLimit() const" in shader_env_source
+assert "return std::numeric_limits<u32>::max();" in shader_env_source
+
+# --- Lichii #3541: failed bindless handle searches stay cached per block ---
+texture_pass_source = (SRC / "shader_recompiler/ir_opt/texture_pass.cpp").read_text()
+assert "std::unordered_set<const IR::Inst*> track_misses;" in env_header
+assert "env.track_misses.find(key) != env.track_misses.end()" in texture_pass_source
+assert "env.track_misses.insert(key);" in texture_pass_source
+assert texture_pass_source.count("env.track_misses.clear();") == 2
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1")

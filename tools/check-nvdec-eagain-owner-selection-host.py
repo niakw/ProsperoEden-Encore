@@ -527,19 +527,25 @@ H1_CPP=V/"encore-active/eden/src/video_core/host1x/host1x.cpp"
 H1_HDR=V/"encore-active/eden/src/video_core/host1x/host1x.h"
 H1_ORIG_CPP=V/"sources/eden/src/video_core/host1x/host1x.cpp"
 H1_ORIG_HDR=V/"sources/eden/src/video_core/host1x/host1x.h"
-assert blob(H1_CPP)=="1815363b19282be07bb4217dd01f369a38e53272"
-assert blob(H1_HDR)=="d716ee97dd8be807d2f29219c4b0c7072ed6b028"
+# The reviewed #3039 shutdown wait extends the same Host1x owner: the whole
+# source and header blobs record that contract, and the fixture below compiles
+# its StopDevices method.
+assert blob(H1_CPP)=="7bb709c0e7c5b05c6b27be203bf8f4a65c93d8a1"
+assert blob(H1_HDR)=="7a7cf03ac044170e70c8e121dfe999279887ca0e"
 assert blob(H1_ORIG_CPP)=="590b0e0ff2f7d5f9f3771b07659afcbb49814863"
 assert blob(H1_ORIG_HDR)=="3b886a59d59763278d1c44b8b993d25f7260656d"
 HS=H1_CPP.read_text();HH=H1_HDR.read_text()
 OS=H1_ORIG_CPP.read_text();OH=H1_ORIG_HDR.read_text()
 guard="fd < 0 || static_cast<std::size_t>(fd) >= devices.size()"
 assert HS.count(guard)==3 and HH.count(guard)==0
-assert HS.count("devices[fd]")==4 and "devices[fd]" not in HH
+# Two guarded dispatches, one dispatch, the open probe and StopDevices' loop.
+assert HS.count("devices[fd]")==5 and "devices[fd]" not in HH
 assert "std::array<std::mutex, 1024> device_dispatch_mutexes;" in HS
 assert HS.count("std::scoped_lock lk{device_dispatch_mutexes[static_cast<std::size_t>(fd)]};")==3
 assert "void Host1x::PushEntries(" in HS
+assert "void Host1x::StopDevices()" in HS
 assert "void PushEntries(s32 fd, ChCommandHeaderList&& entries);" in HH
+assert "void StopDevices();" in HH
 assert "std::array<std::mutex, 1024> device_dispatch_mutexes" not in HH # no Host1x class size / ABI change
 # Two dispatches and two guarded re-open probes; both happen after the FD preflight.
 # The two StartDevice dispatches are reached only after the signed range guard.
@@ -556,6 +562,19 @@ limit="\n    Core::System& system;"
 new_push=HH[HH.index(push):HH.index(limit)]
 old_push=OH[OH.index(push):OH.index(limit)]
 assert HH.replace(
+    "    /// Destroys every device, which stops and joins its thread: a list in progress ends at its\n"
+    "    /// next word and queued ones are dropped. For shutdown, while what the lists use (the\n"
+    "    /// services' sessions, syncpoint actions and memory mappings, and the GPU's rasterizer that\n"
+    "    /// Host1x's memory managers are bound to) still exists. From then on StartDevice starts\n"
+    "    /// nothing, and PushEntries, StopDevice and StopDevices do nothing. The services' threads can\n"
+    "    /// still run when it is called, so the devices are changed under a lock.\n"
+    "    void StopDevices();\n\n",""
+).replace(
+    "    /// Guards `devices` and `devices_stopped`: nvdrv's service threads start, feed and stop the\n"
+    "    /// devices, and the shutdown stops them all.\n"
+    "    std::mutex devices_mutex;\n"
+    "    bool devices_stopped{};\n",""
+).replace("#include <mutex>\n\n","",1).replace(
     "    // Submission and FD close/reopen can originate from different NVDRV\n"
     "    // service threads. Dispatch must not race with device variant teardown.\n",""
 ).replace(new_push,old_push,1).replace(
@@ -613,9 +632,12 @@ struct Vic {
 };
 struct Host1x {
     std::array<std::variant<std::monostate,Nvdec,Vic>,1024> devices{};
+    std::mutex devices_mutex;
+    bool devices_stopped{};
     ~Host1x();
     void StartDevice(s32,ChannelType,u32);
     void StopDevice(s32,ChannelType);
+    void StopDevices();
 __PUSH__
 };
 __METHODS__
@@ -674,10 +696,17 @@ int main() {
     submit_release.store(true,std::memory_order_release);
     submitter.join();closer.join();unrelated.join();
     assert(separate_fd_progress);
-    assert(close_finished.load(std::memory_order_acquire));
+        assert(close_finished.load(std::memory_order_acquire));
     assert(std::holds_alternative<std::monostate>(h.devices[7]));
-}
-""".replace("__PUSH__",new_push).replace("__METHODS__",source_methods)
+    // Shutdown stops every variant, and late operations do nothing.
+    h.StopDevices();
+    assert(std::holds_alternative<std::monostate>(h.devices[8]));
+    h.StartDevice(9,ChannelType::NvDec,0);
+    assert(std::holds_alternative<std::monostate>(h.devices[9]));
+    h.PushEntries(9,{1});
+    h.StopDevice(8,ChannelType::VIC);
+    h.StopDevices();
+}""".replace("__PUSH__",new_push).replace("__METHODS__",source_methods)
 compiler=shutil.which("clang++-18") or shutil.which("clang++")
 assert compiler
 with tempfile.TemporaryDirectory(prefix="encore-host1x-device-fd-") as tmp:

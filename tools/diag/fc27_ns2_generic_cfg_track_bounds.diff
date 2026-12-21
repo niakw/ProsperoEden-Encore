@@ -1,0 +1,167 @@
+diff --git a/encore-active/eden/src/shader_recompiler/environment.h b/encore-active/eden/src/shader_recompiler/environment.h
+index e82057f7b..95b68a634 100644
+--- a/encore-active/eden/src/shader_recompiler/environment.h
++++ b/encore-active/eden/src/shader_recompiler/environment.h
+@@ -8,6 +8,7 @@
+ 
+ #include <array>
+ #include <optional>
++#include <unordered_set>
+ #include "common/container/unordered_map.h"
+ 
+ #include "common/common_types.h"
+@@ -81,10 +82,19 @@ struct ConstBufferAddr {
+     u32 handle_program{~0U}; ///< index in Info::handle_programs for a handle computed per draw
+ };
+ 
++/// The farthest a program read from guest memory may reach from its start, in bytes. The shader
++/// cache searches this far for a program's end (GenericEnvironment::TryFindSize).
++inline constexpr u32 MAX_PROGRAM_SIZE{0x100000};
++
+ class Environment {
+ public:
+     virtual ~Environment() = default;
+ 
++    /// How far from its start control flow analysis may follow the program, in bytes. An
++    /// environment whose ReadInstruction already refuses addresses outside the program can raise
++    /// it: control flow analysis throws past it.
++    [[nodiscard]] virtual u32 ProgramSizeLimit() const { return MAX_PROGRAM_SIZE; }
++
+     [[nodiscard]] virtual u64 ReadInstruction(u32 address) = 0;
+ 
+     [[nodiscard]] virtual u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) = 0;
+@@ -165,6 +175,9 @@ public:
+     ::Common::unordered_map<HandleKey,  u32, HandleKeyHash> handle_cache;
+     // nullopt denotes an active recursive search, never a cached failure.
+     ::Common::unordered_map<const IR::Inst*, std::optional<ConstBufferAddr>> track_cache;
++    /// Values already proven untrackable in the current block, so repeated searches do not redo
++    /// the work below them.
++    std::unordered_set<const IR::Inst*> track_misses;
+     u32 track_depth{};
+ };
+ 
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp
+index 09d417259..8671d879d 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp
+@@ -189,8 +189,8 @@ Function::Function(ObjectPool<Block>& block_pool, Location start_address)
+ 
+ CFG::CFG(Environment& env_, ObjectPool<Block>& block_pool_, Location start_address,
+          bool exits_to_dispatcher_)
+-    : env{env_}, block_pool{block_pool_}, program_start{start_address}, exits_to_dispatcher{
+-                                                                            exits_to_dispatcher_} {
++    : env{env_}, block_pool{block_pool_}, program_start{start_address},
++      program_size_limit{env_.ProgramSizeLimit()}, exits_to_dispatcher{exits_to_dispatcher_} {
+     if (exits_to_dispatcher) {
+         dispatch_block = block_pool.Create(Block{});
+         dispatch_block->begin = {};
+@@ -273,6 +273,13 @@ bool CFG::InspectVisitedBlocks(FunctionId function_id, const Label& label) {
+ }
+ 
+ CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
++    // A program with no reachable exit would otherwise be analyzed on through memory without
++    // bound. The subtraction wraps for an address before the start, which is rejected too.
++    if (pc.Offset() - program_start.Offset() >= program_size_limit) {
++        throw RuntimeError("Program analysis reached {:#x}, outside {:#x} bytes from its start "
++                           "{:#x}",
++                           pc.Offset(), program_size_limit, program_start.Offset());
++    }
+     const Instruction inst{env.ReadInstruction(pc.Offset())};
+     const Opcode opcode{Decode(inst.raw)};
+     switch (opcode) {
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.h b/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.h
+index 1ce45b3a5..0b6f9b404 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.h
+@@ -161,6 +161,7 @@ private:
+     ObjectPool<Block>& block_pool;
+     boost::container::small_vector<Function, 1> functions;
+     Location program_start;
++    u32 program_size_limit{};
+     bool exits_to_dispatcher{};
+     Block* dispatch_block{};
+ };
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp
+index 63c01417c..37a3196ea 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp
+@@ -538,6 +538,9 @@ static inline std::optional<ConstBufferAddr> TrackCached(const IR::Value& v, Env
+                 throw NotImplementedException("Cyclic bindless handle expression");
+             return it->second;
+         }
++        if (env.track_misses.find(key) != env.track_misses.end()) {
++            return std::nullopt;
++        }
+         // Each BFS has its own visited set, but the mask/OR/shift visitors
+         // recursively start new searches. A shared active-path marker is
+         // necessary for loop-carried Phi values. Limit acyclic nesting too.
+@@ -548,14 +551,22 @@ static inline std::optional<ConstBufferAddr> TrackCached(const IR::Value& v, Env
+         ++env.track_depth;
+         SCOPE_EXIT {
+             --env.track_depth;
+-            // Do not cache failures or keep in-progress markers after an
+-            // exception. A recursive insertion can rehash the map.
++            // Remove only an unfinished marker left by an exception. A
++            // completed answer, found or not, stays cached for the block so
++            // repeated searches do not redo the work below this value.
+             const auto it = env.track_cache.find(key);
+             if (it != env.track_cache.end() && !it->second)
+                 env.track_cache.erase(key);
+         };
+         auto found = Track(resolved, env, host_info, block);
+-        if (found) env.track_cache.find(key)->second = *found;
++        if (found) {
++            env.track_cache.find(key)->second = *found;
++        } else {
++            const auto it = env.track_cache.find(key);
++            if (it != env.track_cache.end() && !it->second)
++                env.track_cache.erase(it);
++            env.track_misses.insert(key);
++        }
+         return found;
+     }
+     return Track(resolved, env, host_info, block);
+@@ -2413,11 +2424,13 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+     env.cbuf_word_cache.clear();
+     env.handle_cache.clear();
+     env.track_cache.clear();
++    env.track_misses.clear();
+     g_handle_programs = &program.info.handle_programs;
+     SCOPE_EXIT { g_handle_programs = nullptr; };
+     TextureInstVector to_replace;
+     for (IR::Block* const block : program.post_order_blocks) {
+         env.track_cache.clear();
++        env.track_misses.clear();
+         for (IR::Inst& inst : block->Instructions()) {
+             if (!IsTextureInstruction(inst)) {
+                 continue;
+diff --git a/encore-active/eden/src/video_core/shader_environment.cpp b/encore-active/eden/src/video_core/shader_environment.cpp
+index 89ea422a1..4a4a7a3fc 100644
+--- a/encore-active/eden/src/video_core/shader_environment.cpp
++++ b/encore-active/eden/src/video_core/shader_environment.cpp
+@@ -759,6 +759,12 @@ void FileEnvironment::Dump(u64 pipeline_hash, u64 shader_hash) {
+     DumpImpl(pipeline_hash, shader_hash, code, read_highest, read_lowest, initial_offset, stage);
+ }
+ 
++u32 FileEnvironment::ProgramSizeLimit() const {
++    // Only the recorded range is read (ReadInstruction throws outside it), and a lowered native
++    // program it replays may be longer than a Maxwell program's limit.
++    return std::numeric_limits<u32>::max();
++}
++
+ u64 FileEnvironment::ReadInstruction(u32 address) {
+     if (address < read_lowest || address > read_highest) {
+         throw Shader::LogicError("Out of bounds address {}", address);
+diff --git a/encore-active/eden/src/video_core/shader_environment.h b/encore-active/eden/src/video_core/shader_environment.h
+index 924e61ef4..552f6734b 100644
+--- a/encore-active/eden/src/video_core/shader_environment.h
++++ b/encore-active/eden/src/video_core/shader_environment.h
+@@ -172,6 +172,8 @@ public:
+ 
+     [[nodiscard]] u64 ReadInstruction(u32 address) override;
+ 
++    [[nodiscard]] u32 ProgramSizeLimit() const override;
++
+     [[nodiscard]] u32 ReadCbufValue(u32 cbuf_index, u32 cbuf_offset) override;
+ 
+     [[nodiscard]] Shader::TextureType ReadTextureType(u32 handle) override;

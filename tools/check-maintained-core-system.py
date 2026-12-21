@@ -363,14 +363,32 @@ for previous, current in (
 ):
     assert ns2_pre_effective_exefs.count(current) == 1, "effective ExeFS delta drift"
     ns2_pre_effective_exefs = ns2_pre_effective_exefs.replace(current, previous, 1)
+# Lichii #3039: shutdown stop token, stalled-wait release and Host1x StopDevices.
+# Reverse these reviewed deltas before replaying the prior NS2 Core source seal.
+for previous, current in (
+    ("        std::unique_lock<std::mutex> lk(suspend_guard);\n        kernel.SuspendEmulation(true);\n", "        std::unique_lock<std::mutex> lk(suspend_guard);\n        // Under the lock, as the un-stall decides: once shutdown has requested its stop, a stall\n        // neither suspends nor pauses. Shutdown has suspended the guest and resumed core timing\n        // already, or will once it gets the lock, and a pause made after that would never be\n        // undone (core timing would stay paused through the teardown).\n        if (stop_event.stop_requested()) {\n            return lk;\n        }\n        kernel.SuspendEmulation(true);\n"),
+    ("    void UnstallApplication() {\n        if (!IsPaused()) {\n", "    void UnstallApplication() {\n        // Under suspend_guard (the stall's lock, still held). Once shutdown has requested its\n        // stop, the guest stays suspended: shutdown suspends it itself and must find it so.\n        // IsShuttingDown would be too early: Qt sets it seconds before the teardown starts.\n        if (Core::ResumesAfterStall(IsPaused(), stop_event.stop_requested())) {\n"),
+    ("        stop_event.request_stop();\n        core_timing.SyncPause(false);\n", "        stop_event.request_stop();\n        // An escalated nvdrv wait (IocCtrlEventWait) holds suspend_guard while it waits with the\n        // guest stalled, and the stop just requested ends it. Taking the lock waits until its\n        // UnstallApplication has run: that one saw the stop and left the guest suspended, or\n        // resumed it before the stop, and SuspendEmulation below suspends it again. A stall\n        // starting from now on sees the stop and does not wait. So no un-stall resumes the guest\n        // after this point.\n        {\n            std::scoped_lock lk{suspend_guard};\n        }\n        core_timing.SyncPause(false);\n"),
+    ("        ::Eden::ReportStep(\"shutdown\", \"Completed kernel.SuspendEmulation(true)\");\n        // GPU::Impl owns the Vulkan worker, scheduler, channel states and\n", "        ::Eden::ReportStep(\"shutdown\", \"Completed kernel.SuspendEmulation(true)\");\n        // Host1x's devices run the lists nvdrv gave them on threads of their own, using what the\n        // services own (their sessions' memory mappings, which closing a session unmaps, and their\n        // syncpoint actions) and Host1x's memory managers, bound to the GPU's rasterizer. Stop\n        // them before CloseServices destroys the per-session nvdrv handlers (nvdrv:a's), and\n        // before the services and the GPU go away. The guest no longer runs; a request a service\n        // thread is still serving finds the devices stopped (StartDevice starts nothing now).\n        if (host1x_core) {\n            host1x_core->StopDevices();\n        }\n        // GPU::Impl owns the Vulkan worker, scheduler, channel states and\n"),
+    ("void System::UnstallApplication() {\n    impl->UnstallApplication();\n}\n\nvoid System::NotifyNVDECChannelOpen(u64 process_id) {\n", "void System::UnstallApplication() {\n    impl->UnstallApplication();\n}\n\nstd::stop_token System::StopToken() const {\n    return impl->stop_event.get_token();\n}\n\nvoid System::NotifyNVDECChannelOpen(u64 process_id) {\n"),
+):
+    assert ns2_pre_effective_exefs.count(current) == 1, "#3039 Core source delta drift"
+    ns2_pre_effective_exefs = ns2_pre_effective_exefs.replace(current, previous, 1)
 assert git_blob(ns2_pre_effective_exefs) == "602f7740940bb38e44020691e753be1b9dbd814b", (
     "reviewed current NS2 Core source drift")
+assert "if (stop_event.stop_requested()) {" in ns2
+assert "Core::ResumesAfterStall(IsPaused(), stop_event.stop_requested())" in ns2
+assert "std::stop_token System::StopToken() const" in ns2
 ns2_shutdown = ns2.split("    void ShutdownMainProcess() {", 1)[1].split(
     "\n    bool IsShuttingDown()", 1)[0]
 assert ns2_shutdown.count("cheat_engine.reset();") == 1
 assert ns2_shutdown.index("cheat_engine.reset();") < ns2_shutdown.index(
     "core_timing.SyncPause(false);")
+assert ns2_shutdown.count("host1x_core->StopDevices();") == 1
+assert ns2_shutdown.index("stop_event.request_stop();") < ns2_shutdown.index(
+    "host1x_core->StopDevices();")
 shutdown_order = (
+    "host1x_core->StopDevices();",
     "gpu_core.reset();",
     "service_manager->Close();",
     "kernel.CloseServices();",

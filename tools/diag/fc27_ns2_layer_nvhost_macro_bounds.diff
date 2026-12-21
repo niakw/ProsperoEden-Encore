@@ -1,0 +1,79 @@
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp b/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp
+index e646852be..cb485a4ed 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp
++++ b/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp
+@@ -2030,9 +2030,15 @@ NvResult nvhost_as_gpu::Remap(std::span<IoctlRemapEntry> entries) {
+                 return NvResult::BadValue;
+             }
+ 
++            const u64 handle_offset =
++                static_cast<u64>(entry.handle_offset_big_pages) << vm.big_page_size_bits;
++            if (handle_offset > handle->size || size > handle->size - handle_offset) {
++                LOG_WARNING(Service_NVDRV, "Remap range is outside handle {}", entry.handle);
++                return NvResult::BadValue;
++            }
++
+             const DAddr base = nvmap.PinHandle(entry.handle, false);
+-            const u64 source = static_cast<u64>(entry.handle_offset_big_pages)
+-                               << vm.big_page_size_bits;
++            const u64 source = handle_offset;
+             if (!NativePinnedPhysicalSpan(base, source, size)) {
+                 if (base) nvmap.UnpinHandle(entry.handle);
+                 return NvResult::InsufficientMemory;
+diff --git a/encore-active/eden/src/video_core/engines/maxwell_3d.cpp b/encore-active/eden/src/video_core/engines/maxwell_3d.cpp
+index 66b94240e..3b4e6be10 100644
+--- a/encore-active/eden/src/video_core/engines/maxwell_3d.cpp
++++ b/encore-active/eden/src/video_core/engines/maxwell_3d.cpp
+@@ -744,6 +744,9 @@ Texture::TSCEntry Maxwell3D::GetTSCEntry(u32 tsc_index) const {
+ 
+ u32 Maxwell3D::GetRegisterValue(u32 method) const {
+     ASSERT(method < Regs::NUM_REGS && "Invalid Maxwell3D register");
++    if (method >= Regs::NUM_REGS) {
++        return 0;
++    }
+     return regs.reg_array[method];
+ }
+ 
+diff --git a/encore-active/eden/src/video_core/macro.cpp b/encore-active/eden/src/video_core/macro.cpp
+index 995741a2f..e541d3649 100644
+--- a/encore-active/eden/src/video_core/macro.cpp
++++ b/encore-active/eden/src/video_core/macro.cpp
+@@ -411,10 +411,10 @@ void HLE_BindShader::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d
+     auto& regs = maxwell3d.regs;
+     const u32 index = parameters[0];
+     const size_t bind_group_id = parameters[3] & 0x7F;
+-    // The guest index also selects scratch keys; the low nibble addresses
+-    // only six pipeline programs. CBUF bind groups have five stages.
+-    if ((index & 0xF) >= regs.pipelines.size() ||
+-        index >= regs.shadow_scratch.size() - 34 ||
++    // The guest index selects both a pipeline program and scratch keys.
++    // CBUF bind groups have five stages.
++    if (index >= regs.pipelines.size() ||
++        34 + size_t{index} >= regs.shadow_scratch.size() ||
+         bind_group_id >= Maxwell3D::Regs::MaxShaderStage) {
+         return;
+     }
+@@ -423,7 +423,7 @@ void HLE_BindShader::Execute(Core::System& system, Engines::Maxwell3D& maxwell3d
+         return;
+     }
+ 
+-    regs.pipelines[index & 0xF].offset = parameters[2];
++    regs.pipelines[index].offset = parameters[2];
+     maxwell3d.dirty.flags[VideoCommon::Dirty::Shaders] = true;
+     regs.shadow_scratch[28 + index] = parameters[1];
+     regs.shadow_scratch[34 + index] = parameters[2];
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/present/layer.cpp b/encore-active/eden/src/video_core/renderer_vulkan/present/layer.cpp
+index 5e6777e1f..6812a48fd 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/present/layer.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/present/layer.cpp
+@@ -443,6 +443,10 @@ void Layer::UpdateRawImage(RasterizerVulkan& rasterizer,
+     constexpr u32 block_height_log2 = 4;
+     const u32 bytes_per_pixel = GetBytesPerPixel(framebuffer);
+     const u64 linear_size{GetSizeInBytes(framebuffer)};
++    // Guest buffer fields size the copy. Never write outside the staging buffer.
++    if (image_offset > mapped_span.size() || linear_size > mapped_span.size() - image_offset) {
++        return;
++    }
+     const u64 tiled_size{Tegra::Texture::CalculateSize(
+         true, bytes_per_pixel, framebuffer.stride, framebuffer.height, 1, block_height_log2, 0)};
+     const auto linear_span = mapped_span.subspan(image_offset, linear_size);

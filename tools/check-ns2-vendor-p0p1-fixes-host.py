@@ -3269,6 +3269,108 @@ int main() {
 """.replace("__HELPER__", "namespace VideoCommon {\n" + lot30_helper + "\n}")
 compile_and_run("graphics-tb-limit", lot30_fixture)
 
+# --- Lot31 (#3564): inline keyboard limits, UTF-16 validation and locking ---
+lot31_frontend_h = (SRC / "core/frontend/applets/software_keyboard.h").read_text()
+lot31_swkbd = (SRC / "core/hle/service/am/frontend/applet_software_keyboard.cpp").read_text()
+lot31_android_h = (SRC / "common/android/applets/software_keyboard.h").read_text()
+lot31_android = (SRC / "common/android/applets/software_keyboard.cpp").read_text()
+assert "#include <string_view>" in lot31_frontend_h
+assert "constexpr std::u16string_view LimitInlineText(std::u16string_view text," in lot31_frontend_h
+assert "Leave a surrogate pair intact when it crosses the limit." in lot31_frontend_h
+assert "#include <algorithm>" in lot31_swkbd and "#include <utility>" in lot31_swkbd
+assert "s32 ClampInlineCursor(s32 cursor, std::size_t text_length) {" in lot31_swkbd
+assert "bool IsValidInlineUtf16(std::u16string_view text) {" in lot31_swkbd
+assert "std::pair<std::string, u32> EncodeInlineReplyUtf8(std::u16string_view text) {" in lot31_swkbd
+assert "text = Core::Frontend::LimitInlineText(text, REPLY_UTF8_SIZE / 3);" in lot31_swkbd
+assert "if (!IsValidInlineUtf16(text)) {" in lot31_swkbd
+assert "text = u\"\\uFFFD\";" in lot31_swkbd
+assert "SubmitTextInline(reply_type, std::move(submitted_text), cursor_position);" in lot31_swkbd
+assert lot31_swkbd.count("current_cursor_position = ClampInlineCursor(current_cursor_position, current_text.size());") == 2
+assert lot31_swkbd.count("Core::Frontend::LimitInlineText(current_text, DEFAULT_MAX_TEXT_LENGTH).size());") == 2
+assert lot31_swkbd.count("Core::Frontend::LimitInlineText(current_text, REPLY_UTF16_SIZE / sizeof(char16_t));") == 6
+assert lot31_swkbd.count("const auto [text, text_length] = EncodeInlineReplyUtf8(current_text);") == 5
+assert "#include <mutex>" in lot31_android_h
+assert "mutable std::mutex m_inline_mutex;" in lot31_android_h
+assert "mutable u32 m_inline_max_text_length{};" in lot31_android_h
+assert "mutable std::u16string m_current_text;" in lot31_android_h
+assert "std::scoped_lock lock{m_inline_mutex};" in lot31_android
+assert "m_inline_max_text_length = appear_parameters.max_text_length;" in lot31_android
+assert "Core::Frontend::LimitInlineText(submitted_text, remaining);" in lot31_android
+assert "text.swap(m_current_text);" in lot31_android
+assert "const auto is_high = [](char16_t unit) { return unit >= 0xD800 && unit <= 0xDBFF; };" in lot31_android
+assert "const auto is_low = [](char16_t unit) { return unit >= 0xDC00 && unit <= 0xDFFF; };" in lot31_android
+def lot31_extract(text: str, start: str, end: str) -> str:
+    begin = text.index(start)
+    return text[begin:text.index(end, begin)]
+lot31_limit = lot31_extract(lot31_frontend_h,
+                            "[[nodiscard]] constexpr std::u16string_view LimitInlineText(",
+                            "\n\nstruct InlineTextParameters")
+lot31_clamp = lot31_extract(lot31_swkbd, "s32 ClampInlineCursor(",
+                            "\n\nbool IsValidInlineUtf16")
+lot31_valid = lot31_extract(lot31_swkbd, "bool IsValidInlineUtf16(",
+                            "\n\nstd::pair<std::string, u32> EncodeInlineReplyUtf8")
+lot31_encode = lot31_extract(lot31_swkbd,
+                             "std::pair<std::string, u32> EncodeInlineReplyUtf8(",
+                             "\n\nconstexpr const char* GetTextCheckResultName")
+lot31_fixture = r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <string_view>
+#include <utility>
+using u32 = std::uint32_t;
+using s32 = std::int32_t;
+constexpr std::size_t REPLY_UTF8_SIZE = 0x7D4;
+namespace Core::Frontend {
+__LIMIT__
+}
+namespace Common {
+std::string UTF16ToUTF8(std::u16string_view input) {
+    return std::string(input.size() * 3, 'x');
+}
+}
+__CLAMP__
+__VALID__
+__ENCODE__
+int main() {
+    using namespace Core::Frontend;
+    const char16_t high = char16_t{0xD83D};
+    const char16_t low = char16_t{0xDE00};
+    const std::u16string emoji{u'a', u'b', u'c', high, low};
+    assert(LimitInlineText(emoji, 10) == emoji);
+    assert(LimitInlineText(emoji, 4) == std::u16string_view(u"abc"));
+    assert(LimitInlineText(emoji, 0).empty());
+    const std::u16string bmp = u"abcd";
+    assert(LimitInlineText(bmp, 2) == std::u16string_view(u"ab"));
+    assert(ClampInlineCursor(-5, 10) == 0);
+    assert(ClampInlineCursor(5, 10) == 5);
+    assert(ClampInlineCursor(50, 10) == 10);
+    assert(ClampInlineCursor(0, 0) == 0);
+    assert(IsValidInlineUtf16(std::u16string{}));
+    assert(IsValidInlineUtf16(emoji));
+    assert(!IsValidInlineUtf16(std::u16string{u'a', char16_t{0xD800}}));
+    assert(!IsValidInlineUtf16(std::u16string{char16_t{0xDC00}}));
+    assert(!IsValidInlineUtf16(std::u16string{char16_t{0xDE00}, high}));
+    auto [ascii, ascii_length] = EncodeInlineReplyUtf8(u"hello");
+    assert(ascii.size() == 15 && ascii_length == 5);
+    auto [bad, bad_length] = EncodeInlineReplyUtf8(
+        std::u16string{u'A', char16_t{0xD800}});
+    assert(bad.size() == 3 && bad_length == 1);
+    std::u16string long_text(1000, u'a');
+    auto [limited, limited_length] = EncodeInlineReplyUtf8(long_text);
+    assert(limited_length == REPLY_UTF8_SIZE / 3);
+    assert(limited.size() == limited_length * 3);
+    std::puts("NS2_SWKBD_INLINE_LIMITS_HOST_PASS");
+}
+""".replace("__LIMIT__", lot31_limit).replace("__CLAMP__", lot31_clamp).replace(
+    "__VALID__", lot31_valid).replace("__ENCODE__", lot31_encode)
+compile_and_run("swkbd-inline-limits", lot31_fixture)
+for required in ("common/android/applets/software_keyboard.cpp",
+                 "core/hle/service/am/frontend/applet_software_keyboard.cpp"):
+    assert required in overrides
+
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1")

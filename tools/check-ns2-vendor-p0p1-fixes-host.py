@@ -2789,6 +2789,30 @@ int main() {
 }
 """.replace("__REWRITE_OPCODES__", rewrite_opcodes_fn)
 compile_and_run("subgroup-fadd", subgroup_fadd_fixture)
+
+# --- Lichii #3676: A64 vector FP arithmetic propagates NaNs like ARM ---
+vector_fp_arith_source = (SRC / "dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp").read_text()
+assert "void EmitInlineVectorNaNFixup(BlockOfCode& code, Xbyak::Xmm result, Xbyak::Xmm xmm_a, Xbyak::Xmm xmm_b)" in vector_fp_arith_source
+assert "void EmitThreeOpVectorArith(BlockOfCode& code, EmitContext& ctx, IR::Inst* inst, VexFn vex_fn, SseFn sse_fn)" in vector_fp_arith_source
+assert "EmitInlineVectorNaNFixup<fsize>(code, result, xmm_a, xmm_b);" in vector_fp_arith_source
+assert "FCODE(vcmpunordp)(xmm0, result, result);" in vector_fp_arith_source
+assert "code.vptest(xmm0, xmm0);" in vector_fp_arith_source
+assert "FCODE(vblendvp)(result, result, t2, t1);" in vector_fp_arith_source
+assert "code.vpslld(t1, t1, 9);" in vector_fp_arith_source
+assert "code.vpsllq(t1, t1, 12);" in vector_fp_arith_source
+assert "EmitThreeOpVectorArith<32>(" in vector_fp_arith_source
+assert "EmitThreeOpVectorArith<64>(" in vector_fp_arith_source
+assert "c.vaddps(d, a, b);" in vector_fp_arith_source
+assert "c.vsubps(d, a, b);" in vector_fp_arith_source
+assert "c.vmulps(d, a, b);" in vector_fp_arith_source
+assert "c.vdivps(d, a, b);" in vector_fp_arith_source
+assert "c.vaddpd(d, a, b);" in vector_fp_arith_source
+assert "c.vsubpd(d, a, b);" in vector_fp_arith_source
+assert "c.vmulpd(d, a, b);" in vector_fp_arith_source
+assert "c.vdivpd(d, a, b);" in vector_fp_arith_source
+assert "!ctx.FPCR(fpcr_controlled).DN() && !ctx.HasOptimization(OptimizationFlag::Unsafe_InaccurateNaN)" in vector_fp_arith_source
+assert "ctx.reg_alloc.DefineValue(code, inst, result);" in vector_fp_arith_source
+assert "dynarmic/src/dynarmic/backend/x64/emit_x64_vector_floating_point.cpp" in overrides
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1")

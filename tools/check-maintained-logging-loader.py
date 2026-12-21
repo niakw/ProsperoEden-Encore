@@ -41,7 +41,9 @@ maintained_logging_git_blob = hashlib.sha1(
 ).hexdigest()
 # d02a830a: only FileBackend constructor initialization changed; desktop has no
 # retained filename member. Exact reverse of this delta recovers 0a3a70c8.
-assert maintained_logging_git_blob == "d4da4758d7075a711663e84085a712999c02de61", (
+# 6c3e4c197f: FormatLogMessage is noexcept and returns an empty string when
+# formatting throws std::bad_alloc; the frozen desktop owner is unchanged.
+assert maintained_logging_git_blob == "a388784827476520c7bebd92235f9c657ce370a7", (
     "maintained PS5 logging owner changed: repeat owner review",
     maintained_logging_git_blob,
 )

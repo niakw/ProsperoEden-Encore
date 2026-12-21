@@ -795,6 +795,55 @@ adapt('src/video_core/renderer_vulkan/vk_update_descriptor.h',
 ])
 
 adapt('src/video_core/renderer_vulkan/vk_swapchain.cpp', 'vulkan_swapchain.cpp', [
+    # Lichii #3583: keep mutable swapchain views in one channel order. Only
+    # preserve the selected base format and its matching UNORM/sRGB partner;
+    # unrelated channel orders made PowerVR view creation choose another order.
+    ('namespace {\n\nVkSurfaceFormatKHR ChooseSwapSurfaceFormat(',
+     '''namespace {
+
+constexpr std::array<VkFormat, 2> SwapchainViewFormats(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_R8G8B8A8_UNORM:
+        return {format, VK_FORMAT_R8G8B8A8_SRGB};
+    case VK_FORMAT_R8G8B8A8_SRGB:
+        return {format, VK_FORMAT_R8G8B8A8_UNORM};
+    case VK_FORMAT_B8G8R8A8_UNORM:
+        return {format, VK_FORMAT_B8G8R8A8_SRGB};
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        return {format, VK_FORMAT_B8G8R8A8_UNORM};
+    default:
+        return {format, VK_FORMAT_UNDEFINED};
+    }
+}
+
+VkSurfaceFormatKHR ChooseSwapSurfaceFormat('''),
+    ('    // According to Vulkan spec, when using VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR,\n'
+     '    // the base format (imageFormat) MUST be included in pViewFormats\n'
+     '    const std::array view_formats{\n'
+     '        swapchain_ci.imageFormat,  // Base format MUST be first\n'
+     '        VK_FORMAT_B8G8R8A8_UNORM,\n'
+     '        VK_FORMAT_B8G8R8A8_SRGB,\n'
+     '#ifdef __ANDROID__\n'
+     '        VK_FORMAT_R8G8B8A8_UNORM,  // Android may use RGBA\n'
+     '        VK_FORMAT_R8G8B8A8_SRGB,\n'
+     '#endif\n'
+     '    };\n'
+     '    VkImageFormatListCreateInfo format_list{\n'
+     '        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR,\n'
+     '        .pNext = nullptr,\n'
+     '        .viewFormatCount = static_cast<u32>(view_formats.size()),\n'
+     '        .pViewFormats = view_formats.data(),\n'
+     '    };\n'
+     '    if (device.IsKhrSwapchainMutableFormatEnabled()) {',
+     '    const auto view_formats = SwapchainViewFormats(swapchain_ci.imageFormat);\n'
+     '    VkImageFormatListCreateInfo format_list{\n'
+     '        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO_KHR,\n'
+     '        .pNext = nullptr,\n'
+     '        .viewFormatCount = static_cast<u32>(view_formats.size()),\n'
+     '        .pViewFormats = view_formats.data(),\n'
+     '    };\n'
+     '    if (view_formats[1] != VK_FORMAT_UNDEFINED && device.IsKhrSwapchainMutableFormatEnabled() &&\n'
+     '        surface_format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {'),
     # A single VkQueue requires host external synchronization; two distinct
     # queue *families* do not. Avoid holding the graphics submit lock over a
     # potentially blocking WSI call only when the handles are provably distinct.

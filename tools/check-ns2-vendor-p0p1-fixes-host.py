@@ -1396,4 +1396,82 @@ int main() {
 '''.replace("__FIRING_SCOPE__", firing_scope).replace("__SCHEDULE__", schedule_event)
 compile_and_run("core-timing-one-shot", timer_fixture)
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1")
+# --- Lichii #3583: mutable swapchain views keep one channel order ----------
+vk_swap = (SRC / "video_core/renderer_vulkan/vk_swapchain.cpp").read_text()
+vulkan_swap = (SRC / "video_core/renderer_vulkan/vulkan_swapchain.cpp").read_text()
+helper_begin = "constexpr std::array<VkFormat, 2> SwapchainViewFormats(VkFormat format) {"
+helper_end = "\n}\n\nVkSurfaceFormatKHR ChooseSwapSurfaceFormat("
+assert vk_swap.count(helper_begin) == 1
+helper_start = vk_swap.index(helper_begin)
+swap_helper = vk_swap[helper_start:vk_swap.index(helper_end, helper_start) + 2]
+for swap_text, swap_label in ((vk_swap, "vk_swapchain.cpp"),
+                              (vulkan_swap, "vulkan_swapchain.cpp")):
+    assert swap_helper in swap_text, swap_label
+    assert swap_text.count("const auto view_formats = SwapchainViewFormats(swapchain_ci.imageFormat);") == 1, swap_label
+    assert ("if (view_formats[1] != VK_FORMAT_UNDEFINED && "
+            "device.IsKhrSwapchainMutableFormatEnabled() &&") in swap_text, swap_label
+    assert "surface_format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {" in swap_text, swap_label
+    assert "const std::array view_formats{" not in swap_text, swap_label
+    assert "VK_FORMAT_B8G8R8A8_UNORM,\n        VK_FORMAT_B8G8R8A8_SRGB," not in swap_text, swap_label
+vulkan_port = (ROOT / "tools/prepare-vulkan-port.py").read_text()
+assert "constexpr std::array<VkFormat, 2> SwapchainViewFormats(VkFormat format)" in vulkan_port
+assert ("if (view_formats[1] != VK_FORMAT_UNDEFINED && "
+        "device.IsKhrSwapchainMutableFormatEnabled() &&") in vulkan_port
+assert "surface_format.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {" in vulkan_port
+swap_fixture = r'''
+#include <array>
+#include <cassert>
+#include <cstdio>
+enum VkFormat {
+    VK_FORMAT_UNDEFINED = 0,
+    VK_FORMAT_R8G8B8A8_UNORM = 37,
+    VK_FORMAT_R8G8B8A8_SRGB = 43,
+    VK_FORMAT_B8G8R8A8_UNORM = 44,
+    VK_FORMAT_B8G8R8A8_SRGB = 50,
+    VK_FORMAT_A2B10G10R10_UNORM_PACK32 = 64,
+};
+__HELPER__
+int main() {
+    for (const auto pair : {std::array{VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB},
+                            std::array{VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB}}) {
+        const std::array reversed{pair[1], pair[0]};
+        assert(SwapchainViewFormats(pair[0]) == pair);
+        assert(SwapchainViewFormats(pair[1]) == reversed);
+    }
+    const auto other = SwapchainViewFormats(VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    assert(other[0] == VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    assert(other[1] == VK_FORMAT_UNDEFINED);
+    std::puts("NS2_SWAPCHAIN_VIEW_FORMATS_HOST_PASS");
+    return 0;
+}
+'''.replace("__HELPER__", swap_helper)
+compile_and_run("swapchain-view-formats", swap_fixture)
+
+# --- Eglantine #1285 patch 03: zero-initialize the IPC command buffer -------
+hle_header = (SRC / "core/hle/service/hle_ipc.h").read_text()
+hle_source = (SRC / "core/hle/service/hle_ipc.cpp").read_text()
+assert "std::array<u32, IPC::COMMAND_BUFFER_LENGTH> cmd_buf{};" in hle_header
+assert "std::array<u32, IPC::COMMAND_BUFFER_LENGTH> cmd_buf;" not in hle_header
+assert "cmd_buf[0] = 0;" not in hle_source
+hle_fixture = r'''
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+using u32 = std::uint32_t;
+constexpr std::size_t CommandBufferLength = 64;
+struct RequestContext {
+    std::array<u32, CommandBufferLength> cmd_buf{};
+};
+int main() {
+    RequestContext context;
+    for (u32 word : context.cmd_buf) {
+        assert(word == 0);
+    }
+    std::puts("NS2_IPC_CMD_BUF_ZERO_HOST_PASS");
+    return 0;
+}
+'''
+compile_and_run("ipc-cmd-buf-zero", hle_fixture)
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1")

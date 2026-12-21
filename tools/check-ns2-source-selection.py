@@ -7,6 +7,7 @@ this check applies to the single current production source graph. Functional
 shader/GMMU/NVDRV/IPC assertions are exercised by the separate host tests.
 """
 from pathlib import Path
+import hashlib
 import re
 import subprocess
 import sys
@@ -40,9 +41,19 @@ constexpr size_t MaxOpenFiles = 128;
 #else
 constexpr size_t MaxOpenFiles = 8192;
 #endif'''
+    # The concurrent real-VFS read delta (Lichii #3166 / 617b3864, via
+    # Eglantine #1280 patch 04) is reviewed separately from the PS5 cap hunk.
+    # Pin the exact owner content without the cap so any other drift fails.
+    stripped_vfs = active_vfs.replace(ps5_cap, old_cap)
+    stripped_sha1 = hashlib.sha1(b"blob " + str(len(stripped_vfs.encode())).encode() + b"\0" +
+                                 stripped_vfs.encode()).hexdigest()
     require(pinned_vfs.count(old_cap) == 1 and active_vfs.count(ps5_cap) == 1
-            and active_vfs.replace(ps5_cap, old_cap) == pinned_vfs,
-            'selected PS5 VFS differs outside the reviewed descriptor-cap hunk')
+            and stripped_sha1 == "3ff0821cb318c0cf9d81bb354c4c33080293f2ae"
+            and "io_file->ReadAt(static_cast<u64>(offset), std::span{data, length});" in active_vfs
+            and "reference->active_reads++;" in active_vfs
+            and "base.reads_cv.wait(lk, [this] { return reference->pending_closes == 0; });" in active_vfs
+            and "void RealVfsFilesystem::CloseCachedReferenceLocked(" in active_vfs,
+            'selected PS5 VFS differs outside the reviewed descriptor-cap and concurrent-read hunks')
     require('"file_sys/vfs/vfs_real.cpp"' in CMAKE and
             'list(REMOVE_ITEM core_sources "${eden_vfs_relative}")' in CMAKE and
             'list(APPEND core_sources "${eden_vfs_maintained}")' in CMAKE,

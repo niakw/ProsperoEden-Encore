@@ -2899,6 +2899,38 @@ for required in (
 ):
     assert required in overrides
 
+# --- Lichii #3110/#3112/#3114/#3115/#3149: bounded subrect copies, DMA sinks, extraction and descriptors ---
+decoders_source = (SRC / "video_core/textures/decoders.cpp").read_text()
+assert "bool SubrectInBounds(std::size_t swizzled_size, std::size_t linear_size, u32 bytes_per_pixel," in decoders_source
+assert "extent_x == 0 || num_lines == 0 || depth == 0 || origin_z >= depth" in decoders_source
+assert "(std::min<u64>)(slices_used, depth - origin_z) - 1;" in decoders_source
+assert "SubrectInBounds(output.size(), input.size(), bytes_per_pixel, width, height, depth," in decoders_source
+assert "SubrectInBounds(input.size(), output.size(), bytes_per_pixel, width, height, depth," in decoders_source
+assert "SwizzleSubrect rectangle is outside its buffers" in decoders_source
+assert "UnswizzleSubrect rectangle is outside its buffers" in decoders_source
+fermi_source = (SRC / "video_core/engines/fermi_2d.cpp").read_text()
+assert "Ignoring Fermi2D method {:#x} past the register file" in fermi_source
+assert "if (method < Regs::NUM_REGS) {\n            regs.reg_array[method] = value;\n        }" in fermi_source
+kepler_source = (SRC / "video_core/engines/kepler_memory.cpp").read_text()
+assert "Ignoring KeplerMemory method {:#x} past the register file" in kepler_source
+assert "if (method < Regs::NUM_REGS) {\n            regs.reg_array[method] = value;\n        }" in kepler_source
+content_source = (SRC / "qt_common/util/content.cpp").read_text()
+assert "Compress::extractDir(\n        location, qCacheDir, [](std::size_t, std::size_t) { return true; });" in content_source
+mod_source = (SRC / "qt_common/util/mod.cpp").read_text()
+assert '#include "compress.h"' in mod_source
+assert "Compress::extractDir(\n        path, qCacheDir, [](std::size_t, std::size_t) { return true; });" in mod_source
+lan_source = (SRC / "core/hle/service/ldn/lan_discovery.cpp").read_text()
+assert "constexpr std::size_t ScanResultsMax = 256;" in lan_source
+assert "scan_results.size() >= ScanResultsMax" in lan_source
+texture_pass_source = (SRC / "shader_recompiler/ir_opt/texture_pass.cpp").read_text()
+assert "NumDescriptors(info.texture_buffer_descriptors) + sampler_static_count;" in texture_pass_source
+for required in (
+    "video_core/engines/kepler_memory.cpp",
+    "qt_common/util/content.cpp",
+    "qt_common/util/mod.cpp",
+):
+    assert required in overrides
+
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1")

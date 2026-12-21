@@ -231,16 +231,31 @@ int main() {
     constexpr DAddr page=0x10000;
     constexpr u32 large=128*1024*1024;
     constexpr DAddr start=page*256;
-    auto check=[&](DAddr addr,DAddr wanted_begin) {
+    auto check=[&](DAddr addr,DAddr wanted_begin,DAddr wanted_end) {
         BufferCache<Vulkan> cache;
         cache.slot_buffers.push_back(Buffer{addr,2*u32(page),17,false});
         cache.page_table[addr>>16]=BufferId{1};
         cache.page_table[(addr>>16)+1]=BufferId{1};
         const auto result=cache.ResolveOverlaps(addr,u32(page));
         assert(result.has_stream_leap && result.begin==wanted_begin);
-        assert(result.end==addr+2*page && result.ids.size()==1 && result.cut.empty());
+        assert(result.end==wanted_end && result.ids.size()==1 && result.cut.empty());
     };
-    check(page,page); check(2*page,page+Core::DEVICE_PAGESIZE); check(0x2000000,0x2000000-page*128);
+    // A forward stream grows at the end, where the next append joins it;
+    // expanding the begin used to waste the headroom and recreate the buffer.
+    check(page,page,page+2*page+page*128);
+    check(2*page,2*page,2*page+2*page+page*128);
+    check(0x2000000,0x2000000,0x2000000+2*page+page*128);
+    // A backward stream still grows at the begin.
+    {
+        BufferCache<Vulkan> cache;
+        constexpr DAddr back=0x2000000;
+        cache.slot_buffers.push_back(Buffer{back,2*u32(page),17,false});
+        cache.page_table[back>>16]=BufferId{1};
+        cache.page_table[(back>>16)+1]=BufferId{1};
+        const auto result=cache.ResolveOverlaps(back+page,2*page);
+        assert(result.has_stream_leap && result.begin==back-page*128);
+        assert(result.end==back+3*page && result.ids.size()==1 && result.cut.empty());
+    }
     for(int condition=0;condition<9;++condition){
         BufferCache<Vulkan> c;
         u32 old_size=condition==7?large-u32(page):large;

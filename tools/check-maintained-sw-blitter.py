@@ -22,7 +22,8 @@ def git_blob(data: str) -> str:
 
 assert upstream != maintained
 assert "floor/ceil yield ordinary pixel coordinates" in maintained
-assert git_blob(maintained) == "d5a5436cdc2414c53834a886cdaa4578b4dc8a94", (
+# Lichii #3264 adds zero-extent and destination-extent guards to the maintained blitter.
+assert git_blob(maintained) == "a638de6c793c0bbca196321129de3644ac89f686", (
     "Unreviewed shipping PS5 Fermi2D software blitter; historical predecessor was "
     "2c5aaf8fe19835dc72eee40f3c9eebc17f17350b")
 assert "#include <optional>" in maintained

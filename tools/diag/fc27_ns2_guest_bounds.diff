@@ -1,0 +1,238 @@
+diff --git a/encore-active/eden/src/core/hle/service/ldn/lan_discovery.cpp b/encore-active/eden/src/core/hle/service/ldn/lan_discovery.cpp
+index 77855109d..4ad619213 100644
+--- a/encore-active/eden/src/core/hle/service/ldn/lan_discovery.cpp
++++ b/encore-active/eden/src/core/hle/service/ldn/lan_discovery.cpp
+@@ -529,6 +529,13 @@ void LANDiscovery::ReceivePacket(const Network::LDNPacket& packet) {
+ 
+         NetworkInfo info{};
+         std::memcpy(&info, packet.data.data(), sizeof(NetworkInfo));
++        // Anyone on the LAN or in the room can send these, and they are only cleared when the
++        // next scan starts, so keep the table bounded.
++        constexpr std::size_t ScanResultsMax = 256;
++        if (scan_results.size() >= ScanResultsMax &&
++            scan_results.find(info.common.bssid) == scan_results.end()) {
++            break;
++        }
+         scan_results.insert({info.common.bssid, info});
+ 
+         break;
+diff --git a/encore-active/eden/src/qt_common/util/content.cpp b/encore-active/eden/src/qt_common/util/content.cpp
+index 2838cd854..f9b67e796 100644
+--- a/encore-active/eden/src/qt_common/util/content.cpp
++++ b/encore-active/eden/src/qt_common/util/content.cpp
+@@ -190,10 +190,9 @@ QString UnzipFirmwareToTmp(const QString& location) {
+ 
+     QString qCacheDir = QString::fromStdString(tmp.string());
+ 
+-    QFile zip(location);
+-
+-    // TODO(crueter): use QtCompress
+-    QStringList result = JlCompress::extractDir(&zip, qCacheDir);
++    // The in-tree extractor refuses symlinks and writes that leave the target folder.
++    QStringList result = Compress::extractDir(
++        location, qCacheDir, [](std::size_t, std::size_t) { return true; });
+     if (result.isEmpty()) {
+         return QString();
+     }
+diff --git a/encore-active/eden/src/qt_common/util/mod.cpp b/encore-active/eden/src/qt_common/util/mod.cpp
+index 9256d4e14..0a21e8076 100644
+--- a/encore-active/eden/src/qt_common/util/mod.cpp
++++ b/encore-active/eden/src/qt_common/util/mod.cpp
+@@ -6,6 +6,7 @@
+ #include <JlCompress.h>
+ #include "frontend_common/mod_manager.h"
+ #include "mod.h"
++#include "compress.h"
+ #include "qt_common/abstract/frontend.h"
+ 
+ namespace QtCommon::Mod {
+@@ -132,10 +133,9 @@ const QString ExtractMod(const QString& path) {
+ 
+     QString qCacheDir = QString::fromStdString(tmp.string());
+ 
+-    QFile zip{path};
+-
+-    // TODO(crueter): use QtCompress
+-    QStringList result = JlCompress::extractDir(&zip, qCacheDir);
++    // The in-tree extractor refuses symlinks and writes that leave the target folder.
++    QStringList result = Compress::extractDir(
++        path, qCacheDir, [](std::size_t, std::size_t) { return true; });
+     if (result.isEmpty()) {
+         QtCommon::Frontend::Critical(tr("Mod Extract Failed"),
+                                      tr("Zip file %1 is empty").arg(path));
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp
+index ed4d70486..dfcf23e4a 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp
+@@ -258,7 +258,7 @@ u32 DynamicSampledTextureCap(const Info& info, const HostTranslateInfo& host_inf
+     auto const resource_limit = (std::max)(1U, host_info.max_per_stage_resources);
+     if (dynamic_arrays > 0) {
+         auto const sampler_static_count = StaticDescriptorCount(info.texture_descriptors);
+-        auto const sampled_static_count = StaticDescriptorCount(info.texture_buffer_descriptors) + sampler_static_count;
++        auto const sampled_static_count = NumDescriptors(info.texture_buffer_descriptors) + sampler_static_count;
+         auto const resource_static_count =
+             NumDescriptors(info.constant_buffer_descriptors)
+             + NumDescriptors(info.storage_buffers_descriptors)
+diff --git a/encore-active/eden/src/video_core/engines/fermi_2d.cpp b/encore-active/eden/src/video_core/engines/fermi_2d.cpp
+index debcc95f5..ce5febe0c 100644
+--- a/encore-active/eden/src/video_core/engines/fermi_2d.cpp
++++ b/encore-active/eden/src/video_core/engines/fermi_2d.cpp
+@@ -36,7 +36,10 @@ void Fermi2D::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) {
+ }
+ 
+ void Fermi2D::CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) {
+-    ASSERT_MSG(method < Regs::NUM_REGS, "Invalid Fermi2D register, increase the size of the Regs structure");
++    if (method >= Regs::NUM_REGS) {
++        LOG_DEBUG(HW_GPU, "Ignoring Fermi2D method {:#x} past the register file", method);
++        return;
++    }
+     regs.reg_array[method] = method_argument;
+ 
+     if (method == FERMI2D_REG_INDEX(pixels_from_memory.src_y0) + 1) {
+@@ -52,7 +55,9 @@ void Fermi2D::CallMultiMethod(Core::System& system, u32 method, const u32* base_
+ 
+ void Fermi2D::ConsumeSinkImpl(Core::System& system) {
+     for (auto [method, value] : method_sink) {
+-        regs.reg_array[method] = value;
++        if (method < Regs::NUM_REGS) {
++            regs.reg_array[method] = value;
++        }
+     }
+     method_sink.clear();
+ }
+diff --git a/encore-active/eden/src/video_core/engines/kepler_memory.cpp b/encore-active/eden/src/video_core/engines/kepler_memory.cpp
+index 3af5f9127..3ccaf0427 100644
+--- a/encore-active/eden/src/video_core/engines/kepler_memory.cpp
++++ b/encore-active/eden/src/video_core/engines/kepler_memory.cpp
+@@ -30,13 +30,18 @@ void KeplerMemory::BindRasterizer(VideoCore::RasterizerInterface* rasterizer_) {
+ 
+ void KeplerMemory::ConsumeSinkImpl(Core::System& system) {
+     for (auto [method, value] : method_sink) {
+-        regs.reg_array[method] = value;
++        if (method < Regs::NUM_REGS) {
++            regs.reg_array[method] = value;
++        }
+     }
+     method_sink.clear();
+ }
+ 
+ void KeplerMemory::CallMethod(Core::System& system, u32 method, u32 method_argument, bool is_last_call) {
+-    ASSERT_MSG(method < Regs::NUM_REGS, "Invalid KeplerMemory register, increase the size of the Regs structure");
++    if (method >= Regs::NUM_REGS) {
++        LOG_DEBUG(HW_GPU, "Ignoring KeplerMemory method {:#x} past the register file", method);
++        return;
++    }
+ 
+     regs.reg_array[method] = method_argument;
+ 
+diff --git a/encore-active/eden/src/video_core/textures/decoders.cpp b/encore-active/eden/src/video_core/textures/decoders.cpp
+index 572bcb0ee..ab3efbe92 100644
+--- a/encore-active/eden/src/video_core/textures/decoders.cpp
++++ b/encore-active/eden/src/video_core/textures/decoders.cpp
+@@ -4,6 +4,7 @@
+ // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <algorithm>
+ #include <array>
+ #include <cmath>
+ #include <cstring>
+@@ -13,6 +14,7 @@
+ #include "common/assert.h"
+ #include "common/bit_util.h"
+ #include "common/div_ceil.h"
++#include "common/logging.h"
+ #include "video_core/gpu.h"
+ #include "video_core/textures/decoders.h"
+ 
+@@ -241,6 +243,43 @@ void Swizzle(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixe
+     }
+ }
+ 
++/// The subrect copies take every extent from guest registers. Check the rectangle lies inside the
++/// surface and that both buffers cover what SwizzleSubrectImpl will touch, so a bad extent
++/// cannot write or read outside them.
++bool SubrectInBounds(std::size_t swizzled_size, std::size_t linear_size, u32 bytes_per_pixel,
++                     u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 origin_z,
++                     u32 extent_x, u32 num_lines, u32 block_height, u32 block_depth,
++                     u32 pitch_linear) {
++    if (block_height > 7 || block_depth > 7) {
++        return false;
++    }
++    if (extent_x == 0 || num_lines == 0 || depth == 0 || origin_z >= depth) {
++        return true; // nothing is copied
++    }
++    if (origin_y >= height || u64{origin_x} + extent_x > width) {
++        return false;
++    }
++    const auto align_up = [](u64 value, u32 shift) {
++        return (value + (u64{1} << shift) - 1) >> shift << shift;
++    };
++    const u64 swizzled_needed = align_up(u64{width} * bytes_per_pixel, GOB_SIZE_X_SHIFT) *
++                                align_up(height, GOB_SIZE_Y_SHIFT + block_height) *
++                                align_up(depth, GOB_SIZE_Z_SHIFT + block_depth);
++    if (swizzled_needed > swizzled_size) {
++        return false;
++    }
++    // The impl copies min(num_lines, height - origin_y) lines per slice until num_lines is used.
++    const u64 lines_per_slice = (std::min<u64>)(num_lines, height - origin_y);
++    const u64 slices_used = (u64{num_lines} + lines_per_slice - 1) / lines_per_slice;
++    // The impl stops after the last slice, so at most depth - origin_z slices are touched.
++    const u64 last_slice = (std::min<u64>)(slices_used, depth - origin_z) - 1;
++    const u64 lines_before = last_slice * lines_per_slice;
++    const u64 last_lines = (std::min<u64>)(u64{num_lines} - lines_before, lines_per_slice);
++    const u64 last_row = (last_slice * height + (last_lines - 1)) * pitch_linear;
++    const u64 linear_needed = last_row + u64{extent_x} * bytes_per_pixel;
++    return linear_needed <= linear_size;
++}
++
+ } // Anonymous namespace
+ 
+ void UnswizzleTexture(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
+@@ -276,6 +315,12 @@ void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_p
+                     u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 extent_y,
+                     u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling,
+                     u32 origin_z) {
++    if (!SubrectInBounds(output.size(), input.size(), bytes_per_pixel, width, height, depth,
++                         origin_x, origin_y, origin_z, extent_x, extent_y, block_height,
++                         block_depth, pitch_linear)) {
++        LOG_ERROR(HW_GPU, "SwizzleSubrect rectangle is outside its buffers");
++        return;
++    }
+     switch (bytes_per_pixel) {
+ #define BPP_CASE(x)                                                                                \
+     case x:                                                                                        \
+@@ -309,6 +354,12 @@ void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes
+                       u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x,
+                       u32 extent_y, u32 block_height, u32 block_depth, u32 pitch_linear,
+                       bool native_tiling, u32 origin_z) {
++    if (!SubrectInBounds(input.size(), output.size(), bytes_per_pixel, width, height, depth,
++                         origin_x, origin_y, origin_z, extent_x, extent_y, block_height,
++                         block_depth, pitch_linear)) {
++        LOG_ERROR(HW_GPU, "UnswizzleSubrect rectangle is outside its buffers");
++        return;
++    }
+     switch (bytes_per_pixel) {
+ #define BPP_CASE(x)                                                                                \
+     case x:                                                                                        \
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index 9ae52e0c1..fa6bc0f5d 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -248,6 +248,8 @@ hid_core/resources/applet_resource.cpp
+ hid_core/resources/npad/npad.cpp
+ input_common/drivers/virtual_amiibo.cpp
+ qt_common/util/compress.cpp
++qt_common/util/content.cpp
++qt_common/util/mod.cpp
+ shader_recompiler/backend/glasm/emit_glasm.cpp
+ shader_recompiler/backend/glasm/emit_glasm_barriers.cpp
+ shader_recompiler/backend/glasm/emit_glasm_context_get_set.cpp
+@@ -328,6 +330,7 @@ video_core/engines/draw_manager.cpp
+ video_core/engines/engine_upload.cpp
+ video_core/engines/fermi_2d.cpp
+ video_core/engines/kepler_compute.cpp
++video_core/engines/kepler_memory.cpp
+ video_core/engines/maxwell_3d.cpp
+ video_core/engines/maxwell_dma.cpp
+ video_core/engines/puller.cpp

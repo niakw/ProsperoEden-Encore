@@ -3582,6 +3582,11 @@ assert "released = impl->file.UnmapAllHandles(session_id);" in lot42_close
 assert lot42_close.index("std::vector<std::shared_ptr<NvMap::Handle>> released;") < lot42_close.index("std::unique_lock lk")
 assert lot42_close.index("released = impl->file.UnmapAllHandles") < lot42_close.index("lk.unlock();")
 assert lot42_close.index("lk.unlock();") < lot42_close.index("process->Close(")
+lot42_test = (ROOT / "vendor/tests/ns2_gpu_identity_mapping_source.py").read_text()
+assert "nvmap_cleanup_prefix = \"std::vector<std::shared_ptr<NvMap::Handle>> NvMap::UnmapAllHandles(\"" in lot42_test
+assert "std::vector<std::shared_ptr<Handle>> UnmapAllHandles(SessionId session_id);" in lot42_test
+assert "assert(released.size() == 4);" in lot42_test
+assert "assert(released_foreign.size() == 1);" in lot42_test
 for required in ("video_core/host1x/codecs/decoder.cpp",
                  "video_core/host1x/codecs/vp8.cpp"):
     assert required in overrides

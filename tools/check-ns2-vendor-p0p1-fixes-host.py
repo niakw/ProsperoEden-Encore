@@ -2510,6 +2510,195 @@ int main() {
 }
 '''.replace("__FN__", barrier_fn)
 compile_and_run("barrier-scope", barrier_fixture)
+
+# --- Lichii #3468: F2I operand range and saturation ----------------------------
+f2i_conv_source = (SRC / "shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp").read_text()
+assert "#include <optional>" in f2i_conv_source
+assert "std::optional<IR::U1> at_limit;" in f2i_conv_source
+assert "const bool f64_i64{f2i.dest_format == DestFormat::I64 && f2i.src_format == SrcFormat::F64};" in f2i_conv_source
+assert "const f64 f64_i64_limit{is_signed ? 0x1p63 : 0x1p64};" in f2i_conv_source
+assert "const auto clamp_f32 = [&](IR::F32 value) -> IR::F32 {" in f2i_conv_source
+assert "const f32 limit{is_64 ? (is_signed ? 0x1p63f : 0x1p64f) : (is_signed ? 0x1p31f : 0x1p32f)};" in f2i_conv_source
+assert "const f32 below_limit{is_64 ? (is_signed ? 0x1.fffffep62f : 0x1.fffffep63f)" in f2i_conv_source
+assert "at_limit = v.ir.FPGreaterThanEqual(value, v.ir.Imm32(limit));" in f2i_conv_source
+assert "intermediate = clamp_f32(v.ir.FPConvert(32, IR::F16{rounded_value}));" in f2i_conv_source
+assert "intermediate = clamp_f32(IR::F32{rounded_value});" in f2i_conv_source
+assert "at_limit = v.ir.FPGreaterThanEqual(rounded, v.ir.Imm64(f64_i64_limit));" in f2i_conv_source
+assert "const f64 below_limit{is_signed ? 0x1.fffffffffffffp62 : 0x1.fffffffffffffp63};" in f2i_conv_source
+assert "result = IR::U64{v.ir.Select(*at_limit, v.ir.Imm64(saturated), result)};" in f2i_conv_source
+assert "result = IR::U32{v.ir.Select(*at_limit, v.ir.Imm32(saturated), result)};" in f2i_conv_source
+dest_enum = "enum class DestFormat : u64 {" + section(
+    f2i_conv_source, "enum class DestFormat : u64 {", "\n};\n", "DestFormat") + "\n};\n"
+clamp_bounds_fn = "std::pair<f64, f64> ClampBounds(DestFormat format, bool is_signed) {" + section(
+    f2i_conv_source, "std::pair<f64, f64> ClampBounds(DestFormat format, bool is_signed) {",
+    "\n}\n", "ClampBounds") + "\n}\n"
+clamp_f32_fn = "const auto clamp_f32 = [&](IR::F32 value) -> IR::F32 {" + section(
+    f2i_conv_source, "const auto clamp_f32 = [&](IR::F32 value) -> IR::F32 {",
+    "\n    };\n", "clamp_f32") + "\n    };\n"
+f2i_range_fixture = r'''
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <limits>
+#include <optional>
+#include <utility>
+using f32 = float;
+using f64 = double;
+using s16 = std::int16_t;
+using s32 = std::int32_t;
+using s64 = std::int64_t;
+using u16 = std::uint16_t;
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+struct NotImplementedException {
+    template <typename... Args>
+    NotImplementedException(const char*, Args&&...) {}
+};
+__DEST_ENUM__
+__CLAMP_BOUNDS__
+namespace IR {
+struct U1 { bool v{}; };
+struct F32 { f32 v{}; };
+}
+struct IREmitter {
+    IR::F32 Imm32(f32 v) { return {v}; }
+    IR::U1 FPIsNan(IR::F32 v) { return {std::isnan(v.v)}; }
+    IR::U1 FPGreaterThanEqual(IR::F32 a, IR::F32 b) { return {a.v >= b.v}; }
+    IR::U1 LogicalOr(IR::U1 a, IR::U1 b) { return {a.v || b.v}; }
+    IR::F32 Select(IR::U1 c, IR::F32 a, IR::F32 b) { return c.v ? a : b; }
+    IR::F32 FPClamp(IR::F32 v, IR::F32 lo, IR::F32 hi) {
+        return {v.v < lo.v ? lo.v : (v.v > hi.v ? hi.v : v.v)};
+    }
+};
+int main() {
+    DestFormat dest_format{DestFormat::I32};
+    bool is_signed{true};
+    f64 max_bound{};
+    f64 min_bound{};
+    struct V { IREmitter ir; } v;
+    struct F2IFields { DestFormat dest_format; } f2i{dest_format};
+    std::optional<IR::U1> at_limit;
+__CLAMP_FN__
+    auto run = [&](DestFormat d, bool s, f32 in, f32& out, bool& at) {
+        dest_format = d;
+        is_signed = s;
+        f2i.dest_format = d;
+        const auto bounds = ClampBounds(d, s);
+        max_bound = bounds.first;
+        min_bound = bounds.second;
+        at_limit.reset();
+        out = clamp_f32(IR::F32{in}).v;
+        at = at_limit && at_limit->v;
+    };
+    f32 out{};
+    bool at{};
+    const f32 inf = std::numeric_limits<f32>::infinity();
+    run(DestFormat::I32, true, inf, out, at);
+    assert(at && out == 0.0f);
+    run(DestFormat::I32, true, 0x1p31f, out, at);
+    assert(at && out == 0.0f);
+    run(DestFormat::I32, true, 0x1.fffffep30f, out, at);
+    assert(!at && out == 0x1.fffffep30f);
+    run(DestFormat::I32, true, -inf, out, at);
+    assert(!at && out == static_cast<f32>(-2147483648.0));
+    run(DestFormat::I32, true, std::numeric_limits<f32>::quiet_NaN(), out, at);
+    assert(!at && out == 0.0f);
+    run(DestFormat::I32, false, 0x1p32f, out, at);
+    assert(at && out == 0.0f);
+    run(DestFormat::I32, false, 0x1.fffffep31f, out, at);
+    assert(!at && out == 0x1.fffffep31f);
+    run(DestFormat::I64, true, 0x1p63f, out, at);
+    assert(at && out == 0.0f);
+    run(DestFormat::I64, true, 0x1.fffffep62f, out, at);
+    assert(!at && out == 0x1.fffffep62f);
+    run(DestFormat::I64, false, 0x1p64f, out, at);
+    assert(at && out == 0.0f);
+    run(DestFormat::I64, false, 0x1.fffffep63f, out, at);
+    assert(!at && out == 0x1.fffffep63f);
+    run(DestFormat::I16, true, inf, out, at);
+    assert(!at && out == 32767.0f);
+    run(DestFormat::I16, true, std::numeric_limits<f32>::quiet_NaN(), out, at);
+    assert(!at && out == -32768.0f);
+    run(DestFormat::I16, false, inf, out, at);
+    assert(!at && out == 65535.0f);
+    f64 double_limit{};
+    run(DestFormat::I64, true, 0.0f, out, at);
+    double_limit = 0x1.fffffffffffffp62;
+    assert(static_cast<u64>(double_limit) <= static_cast<u64>((std::numeric_limits<std::int64_t>::max)()));
+    assert(double_limit < 0x1p63);
+    std::puts("NS2_F2I_RANGE_HOST_PASS");
+}
+'''.replace("__DEST_ENUM__", dest_enum).replace("__CLAMP_BOUNDS__", clamp_bounds_fn).replace(
+    "__CLAMP_FN__", clamp_f32_fn)
+compile_and_run("f2i-range", f2i_range_fixture)
+
+# --- Lichii #3113: archive extraction refuses escaping symlinks ----------------
+qt_compress_source = (SRC / "qt_common/util/compress.cpp").read_text()
+assert "QString ResolveParentInside(const QString& absFilePath, const QString& rootCanonical) {" in qt_compress_source
+assert "bool SymlinkTargetInside(const QString& resolvedParent, const QString& target," in qt_compress_source
+assert "const QString rootCanonical = QDir(absCleanDir).canonicalPath();" in qt_compress_source
+assert "const QString resolvedParent = rootCanonical.isEmpty()" in qt_compress_source
+assert "if (resolvedParent.isEmpty() || QFileInfo(absFilePath).isSymLink()) {" in qt_compress_source
+assert "if (zip.getCurrentFileInfo(&entryInfo) && entryInfo.isSymbolicLink()) {" in qt_compress_source
+assert "entryInfo.uncompressedSize > 4096" in qt_compress_source
+assert "if (seen_name) {" in qt_compress_source
+assert "return resolved == rootCanonical || resolved.startsWith(rootCanonical + QLatin1Char('/'));" in qt_compress_source
+assert "qt_common/util/compress.cpp" in overrides
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1")
+# --- Lichii #3537: texture index word emitted before its texture instruction ---
+texture_pass_source = (SRC / "shader_recompiler/ir_opt/texture_pass.cpp").read_text()
+assert "class EmissionOrder {" in texture_pass_source
+assert "thread_local const IR::Program* g_program{};" in texture_pass_source
+assert "thread_local std::optional<EmissionOrder> g_emission_order;" in texture_pass_source
+assert "bool DynamicOffsetEmittedBefore(const ConstBufferAddr& addr, const IR::Inst& inst) {" in texture_pass_source
+assert "return g_emission_order->Before(addr.dynamic_offset.InstRecursive(), &inst);" in texture_pass_source
+assert "if (track_addr && DynamicOffsetEmittedBefore(*track_addr, inst)) {" in texture_pass_source
+assert "const bool index_dropped{!DynamicOffsetEmittedBefore(cbuf, inst)};" in texture_pass_source
+assert "cbuf.dynamic_offset = {};" in texture_pass_source
+assert "cbuf.count = 1;" in texture_pass_source
+assert texture_pass_source.count("g_emission_order.reset();") == 2
+assert "shader_recompiler/ir_opt/texture_pass.cpp" in overrides
+assert overrides == sorted(set(overrides))
+emission_order_cls = "class EmissionOrder {" + section(
+    texture_pass_source, "class EmissionOrder {", "\n};\n", "EmissionOrder") + "\n};\n"
+emission_order_fixture = r'''
+#include <cassert>
+#include <cstddef>
+#include <cstdio>
+#include <unordered_map>
+#include <vector>
+namespace IR {
+struct Inst {};
+struct Block {
+    std::vector<Inst> insts;
+    const std::vector<Inst>& Instructions() const { return insts; }
+};
+struct Program {
+    std::vector<const Block*> blocks;
+};
+}
+__CLASS__
+int main() {
+    IR::Block first{};
+    IR::Block second{};
+    first.insts.resize(2);
+    second.insts.resize(2);
+    IR::Program program{};
+    program.blocks = {&first, &second};
+    const EmissionOrder order{program};
+    assert(order.Before(&first.insts[0], &first.insts[1]));
+    assert(order.Before(&first.insts[1], &second.insts[0]));
+    assert(!order.Before(&second.insts[0], &first.insts[0]));
+    assert(!order.Before(&first.insts[0], &first.insts[0]));
+    IR::Inst unknown{};
+    assert(!order.Before(&unknown, &first.insts[0]));
+    assert(!order.Before(&first.insts[0], &unknown));
+    std::puts("NS2_TEXTURE_EMISSION_ORDER_HOST_PASS");
+}
+'''.replace("__CLASS__", emission_order_cls)
+compile_and_run("texture-emission-order", emission_order_fixture)
+assert overrides == sorted(set(overrides))
+
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1")

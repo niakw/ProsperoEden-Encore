@@ -394,6 +394,7 @@ gc_cpp=r"""
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 using u32=std::uint32_t;
@@ -443,9 +444,14 @@ struct Allocator {
         return std::make_shared<VkImage>(next++);
     }
 };
+struct AstcDecoderPass {
+    unsigned flushes{};
+    void FlushPending() { ++flushes; }
+};
 struct TextureCacheRuntime {
     Scheduler scheduler{};
     Allocator memory_allocator{};
+    std::optional<AstcDecoderPass> astc_decoder_pass{};
     std::vector<MsaaScratchImage> msaa_scratch_images{};
     std::vector<std::pair<u64,int>> pending_resolve_shadows{};
     std::vector<PendingGpuResource> pending_retired_views{};
@@ -458,9 +464,11 @@ __GC_ACQUIRE__
 __GC_TICK__
 int main() {
     TextureCacheRuntime r;
+    r.astc_decoder_pass.emplace();
     // Native has no pending MSAA objects at startup. Both operations must
     // avoid even the formerly unconditional GPU completion snapshot.
     r.TickFrame();
+    assert(r.astc_decoder_pass->flushes==1);
 #ifdef PS5_NATIVE
     assert(r.scheduler.semaphore.polls==0);
 #endif

@@ -437,6 +437,7 @@ tick_cpp = r"""
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 using u32 = std::uint32_t;
@@ -455,8 +456,13 @@ struct Scheduler {
     MasterSemaphore& GetMasterSemaphore() { return master; }
     bool IsFree(u64 tick) { return tick <= master.completed; }
 };
+struct AstcDecoderPass {
+    unsigned flushes{};
+    void FlushPending() { ++flushes; }
+};
 struct TextureCacheRuntime {
     Scheduler scheduler;
+    std::optional<AstcDecoderPass> astc_decoder_pass;
     std::vector<MsaaScratchImage> msaa_scratch_images;
     std::vector<std::pair<u64,int>> pending_resolve_shadows;
 #ifdef PS5_NATIVE
@@ -481,7 +487,9 @@ struct TextureCacheRuntime {
 __ACTUAL_TICKFRAME__
 int main() {
     TextureCacheRuntime r;
+    r.astc_decoder_pass.emplace();
     r.TickFrame();
+    assert(r.astc_decoder_pass->flushes == 1);
     assert(r.scheduler.master.probes == 0);
     // Every scratch is checked out: a native frame does no semaphore query.
     r.msaa_scratch_images.push_back({});

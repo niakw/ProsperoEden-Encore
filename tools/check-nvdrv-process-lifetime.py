@@ -23,7 +23,8 @@ struct Session {SessionId id;Kernel::KProcess* process;Core::Asid asid;bool has_
 struct Smmu {std::vector<Kernel::KProcess*> owners;Core::Asid RegisterProcess(int*p){for(size_t i=0;i<owners.size();++i)if(&owners[i]->memory==p){owners[i]->registered=true;return {i};}assert(false);return{};}void UnregisterProcess(Core::Asid a){assert(owners[a.id]->refs);owners[a.id]->registered=false;}void Free(DAddr,size_t){}};
 struct SystemType {int Kernel(){return 0;}};
 struct Host {Smmu smmu;SystemType sys;Smmu& MemoryManager(){return smmu;}SystemType& System(){return sys;}};
-struct Impl {std::mutex session_guard;std::deque<Session> sessions;std::deque<size_t> id_pool;size_t new_ids=0;Host host1x;struct File{Impl*p;void UnmapAllHandles(SessionId id){assert(p->sessions[id.id].process->refs>0);assert(p->sessions[id.id].process->memory==7);}} file{this};};
+struct NvMap {struct Handle{};};
+struct Impl {std::mutex session_guard;std::deque<Session> sessions;std::deque<size_t> id_pool;size_t new_ids=0;Host host1x;struct File{Impl*p;std::vector<std::shared_ptr<NvMap::Handle>> UnmapAllHandles(SessionId id){assert(p->sessions[id.id].process->refs>0);assert(p->sessions[id.id].process->memory==7);return {std::make_shared<NvMap::Handle>()};}} file{this};};
 struct Container {Impl storage;Impl*impl=&storage;SessionId OpenSession(Kernel::KProcess*);void CloseSession(SessionId);};
 '''+opening+closing+r'''
 int main(){

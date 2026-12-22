@@ -17,6 +17,10 @@ assert 'class NativeVideoReadyState' in header
 assert 'std::scoped_lock lock{m_mutex};' in header
 assert 'if (m_running && m_room && m_pulse) m_pulse();' in header
 assert 'm_pulse = {};' in header
+assert 'void Tick() {' in header
+assert 'void SetFed(bool fed) {' in header
+assert 'if (!m_fed && ++m_idle_ticks % IdleTicksPerSignal != 0) return;' in header
+assert 'static constexpr std::uint32_t IdleTicksPerSignal = 4;' in header
 assert 'm_ready->Attach([event, &kernel = system.Kernel()]' in owner
 assert 'm_ready_timer = Core::Timing::CreateEvent(' in owner
 assert 'ScheduleLoopingEvent(Interval, Interval, m_ready_timer)' in owner
@@ -24,6 +28,23 @@ assert 'std::chrono::milliseconds{4}' in owner
 assert 'm_ready->Detach();' in owner
 assert 'system.CoreTiming().UnscheduleEvent(m_ready_timer)' in owner
 assert owner.index('m_ready->Detach();') < owner.index('m_context.CloseEvent(m_event)')
+assert 'ready->Tick();' in owner
+assert 'ready->Notify();\n                    return std::nullopt;' not in owner
+assert owner.count('m_ready->SetFed(false);') == 2
+assert owner.count('m_ready->SetFed(true);') == 1
+configure = owner.split('void IGraphicsVideoDecoderSession::Configure(', 1)[1].split(
+    'void IGraphicsVideoDecoderSession::Start(', 1)[0]
+assert configure.count('m_ready->SetFed(false);') == 1
+assert configure.index('m_decoder = std::move(decoder);') < configure.index('m_ready->SetFed(false);')
+stop = owner.split('void IGraphicsVideoDecoderSession::Stop(', 1)[1].split(
+    'void IGraphicsVideoDecoderSession::Finalize(', 1)[0]
+assert stop.count('m_ready->SetFed(false);') == 1
+assert stop.index('m_ready->SetFed(false);') < stop.index('m_ready->Set(m_started')
+submit = owner.split('void IGraphicsVideoDecoderSession::SubmitInput(', 1)[1].split(
+    'void IGraphicsVideoDecoderSession::GetOutputInfo(', 1)[0]
+assert submit.count('m_ready->SetFed(true);') == 1
+assert submit.index('m_ready->SetRoom(m_pending.size() < MaxFrames);') < submit.index(
+    'm_ready->SetFed(true);') < submit.index('m_ready->Notify();')
 assert 'm_ready->Set(m_started, m_pending.size() < MaxFrames);' in owner
 assert 'm_ready->Set(false, false);' in owner
 # A terminal guest Finalize must retire the CoreTiming periodic callback
@@ -74,6 +95,43 @@ int main() {
  worker.join();
  state->Set(true,true);state->Notify();
  assert(pulses.load()==snapshot);
+ auto tick_state=std::make_shared<NativeVideoReadyState>();
+ std::atomic<unsigned> tick_pulses{};
+ tick_state->Attach([&tick_pulses] { tick_pulses.fetch_add(1, std::memory_order_relaxed); });
+ tick_state->Set(true,true);
+ tick_state->Notify();
+ assert(tick_pulses.load()==1);
+ tick_state->SetFed(false);
+ for(int i=0;i<3;++i)tick_state->Tick();
+ assert(tick_pulses.load()==1);
+ tick_state->Tick();
+ assert(tick_pulses.load()==2);
+ tick_state->SetFed(true);
+ for(int i=0;i<3;++i)tick_state->Tick();
+ assert(tick_pulses.load()==5);
+ tick_state->SetFed(false);
+ for(int i=0;i<3;++i)tick_state->Tick();
+ assert(tick_pulses.load()==5);
+ tick_state->Tick();
+ assert(tick_pulses.load()==6);
+ tick_state->SetRoom(false);
+ for(int i=0;i<4;++i)tick_state->Tick();
+ assert(tick_pulses.load()==6);
+ tick_state->SetRoom(true);
+ tick_state->SetFed(true);
+ tick_state->Tick();
+ assert(tick_pulses.load()==7);
+ tick_state->Set(false,true);
+ tick_state->Tick();
+ assert(tick_pulses.load()==7);
+ tick_state->Set(true,true);
+ tick_state->SetFed(false);
+ tick_state->Notify();
+ assert(tick_pulses.load()==8);
+ tick_state->Detach();
+ tick_state->SetFed(true);
+ tick_state->Tick();
+ assert(tick_pulses.load()==8);
 }
 '''
 compilers=list(dict.fromkeys(filter(None,(shutil.which('clang++'),shutil.which('g++')))))
@@ -94,4 +152,4 @@ with tempfile.TemporaryDirectory(prefix='eden-video-ready-state-') as tmp:
             run=subprocess.run([str(exe)],env=env,text=True,capture_output=True,timeout=15)
             assert run.returncode==0,(args,run.stderr[-2800:])
             print(Path(compiler).name,opt,'P1_NATIVE_VIDEO_READY_EVENT_PASS',flush=True)
-print('P1_NATIVE_VIDEO_READY_EVENT_HOST_PASS event_autoclear_rearm=1 full_ring_silent=1 stop_silent=1 detach_safe=1')
+print('P1_NATIVE_VIDEO_READY_EVENT_HOST_PASS event_autoclear_rearm=1 full_ring_silent=1 stop_silent=1 detach_safe=1 idle_tick_throttle=1')

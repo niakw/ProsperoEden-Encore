@@ -37,6 +37,9 @@ small host fixtures (O0/O2, UBSan where requested):
   use under a mutex, keeping header validation and update detection eager.
 - Eglantine #1323: the x64 dynarmic backend reports block compile start and end,
   and other guest cores wait on a per-process stall gate while a compile runs.
+- Lichii #3721 (NS2 subset): SPIR-V narrow global loads, idle throttling of the
+  video ready event until input, BGRA storage views for red/blue-swizzled RGBA
+  descriptors, and full-surface DMA copies skip reading the destination.
 
 This is a host-only source witness. It does not build PS5 code, run Vulkan or
 claim a console result.
@@ -4571,6 +4574,266 @@ for key, value in (("STALL_GATE", lot48_gate), ("RUN", lot48_run_fixture),
     lot48_fixture = lot48_fixture.replace(f"__{key}__", value)
 compile_and_run("compile-stall-gate", lot48_fixture)
 
+# --- Lichii #3721 (NS2 subset): narrow SPIR-V global loads ---
+emit_memory = (SHADER / "backend/spirv/emit_spirv_memory.cpp").read_text()
+assert "Id EmitLoadGlobalU8(EmitContext& ctx, Id address);" in emit_instructions_h
+assert "Id EmitLoadGlobalS8(EmitContext& ctx, Id address);" in emit_instructions_h
+assert "Id EmitLoadGlobalU16(EmitContext& ctx, Id address);" in emit_instructions_h
+assert "Id EmitLoadGlobalS16(EmitContext& ctx, Id address);" in emit_instructions_h
+assert "Id LoadGlobalSmall(EmitContext& ctx, Id address, u32 bits, bool is_signed) {" in emit_memory
+assert emit_memory.count("ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, aligned)") == 1
+for old in ("void EmitLoadGlobalU8(EmitContext&) {", "void EmitLoadGlobalS8(EmitContext&) {",
+            "void EmitLoadGlobalU16(EmitContext&) {", "void EmitLoadGlobalS16(EmitContext&) {"):
+    assert old not in emit_memory
+assert emit_memory.count("return LoadGlobalSmall(ctx, address, 8, false);") == 1
+assert emit_memory.count("return LoadGlobalSmall(ctx, address, 8, true);") == 1
+assert emit_memory.count("return LoadGlobalSmall(ctx, address, 16, false);") == 1
+assert emit_memory.count("return LoadGlobalSmall(ctx, address, 16, true);") == 1
+load_small = "Id LoadGlobalSmall(" + section(
+    emit_memory, "Id LoadGlobalSmall(", "\n}\n", "LoadGlobalSmall") + "\n}\n"
+load_small_fns = emit_memory[
+    emit_memory.index("Id EmitLoadGlobalU8(EmitContext& ctx, Id address) {"):
+    emit_memory.index("Id EmitLoadGlobal32(")]
+assert "NotImplementedException" not in load_small_fns
+narrow_load_fixture = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <vector>
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+#define LOG_WARNING(...) ((void)0)
+namespace Shader::Backend::SPIRV {
+struct Id { int v; };
+struct Profile { bool support_int64; };
+struct EmitContext {
+    Profile profile{};
+    Id U64{0};
+    Id U32[2]{{1}, {2}};
+    Id load_global_func_u32{99};
+    struct Node { int op; u64 imm; Id a; Id b; Id c; Id d; };
+    std::vector<Node> nodes;
+    u64 word_base{};
+    u32 word{};
+    u32 calls{};
+    u32 last_call_aligned{};
+    Id add(int op, u64 imm = 0, Id a = {0}, Id b = {0}, Id c = {0}, Id d = {0}) {
+        nodes.push_back({op, imm, a, b, c, d});
+        return Id{static_cast<int>(nodes.size() - 1)};
+    }
+    Id Const(u32 value) { return add(0, value); }
+    Id Constant(Id, u64 value) { return add(0, value); }
+    Id OpBitwiseAnd(Id, Id a, Id b) { return add(1, 0, a, b); }
+    Id OpFunctionCall(Id, Id func, Id aligned) {
+        (void)func;
+        ++calls;
+        last_call_aligned = static_cast<u32>(eval(aligned));
+        return add(2, 0, aligned);
+    }
+    Id OpUConvert(Id, Id a) { return add(3, 0, a); }
+    Id OpShiftLeftLogical(Id, Id a, Id b) { return add(4, 0, a, b); }
+    Id OpBitFieldUExtract(Id, Id base, Id off, Id count) { return add(5, 0, base, off, count); }
+    Id OpBitFieldSExtract(Id, Id base, Id off, Id count) { return add(6, 0, base, off, count); }
+    u64 eval(Id id) const {
+        const Node& n = nodes[static_cast<size_t>(id.v)];
+        switch (n.op) {
+        case 0: return n.imm;
+        case 1: return eval(n.a) & eval(n.b);
+        case 2: return eval(n.a) == word_base ? word : 0;
+        case 3: return static_cast<u32>(eval(n.a));
+        case 4: return static_cast<u32>(eval(n.a)) << (static_cast<u32>(eval(n.b)) & 31u);
+        case 5: {
+            const u32 base = static_cast<u32>(eval(n.a));
+            const u32 off = static_cast<u32>(eval(n.b));
+            const u32 count = static_cast<u32>(eval(n.c));
+            return (base >> off) & (0xffffffffu >> (32u - count));
+        }
+        case 6: {
+            const u32 base = static_cast<u32>(eval(n.a));
+            const u32 off = static_cast<u32>(eval(n.b));
+            const u32 count = static_cast<u32>(eval(n.c));
+            u32 value = base >> off;
+            value <<= (32u - count);
+            return static_cast<u32>(static_cast<std::int32_t>(value) >> (32u - count));
+        }
+        }
+        return 0;
+    }
+};
+__LOAD_SMALL__
+__LOAD_FNS__
+}
+int main() {
+    using namespace Shader::Backend::SPIRV;
+    EmitContext ctx{};
+    ctx.profile.support_int64 = true;
+    ctx.word_base = 0x1000;
+    ctx.word = 0x80FF7F01u;
+    const auto load = [&](u64 addr, u32 bits, bool sign) {
+        ctx.nodes.clear();
+        ctx.calls = 0;
+        const Id address = ctx.Constant(ctx.U64, addr);
+        const Id out = bits == 8
+            ? (sign ? EmitLoadGlobalS8(ctx, address) : EmitLoadGlobalU8(ctx, address))
+            : (sign ? EmitLoadGlobalS16(ctx, address) : EmitLoadGlobalU16(ctx, address));
+        assert(ctx.calls == 1 && ctx.last_call_aligned == 0x1000);
+        return static_cast<u32>(ctx.eval(out));
+    };
+    assert(load(0x1000, 8, false) == 0x01u);
+    assert(load(0x1000, 8, true) == 0x01u);
+    assert(load(0x1001, 8, true) == 0x7Fu);
+    assert(load(0x1003, 8, false) == 0x80u);
+    assert(load(0x1003, 8, true) == 0xFFFFFF80u);
+    assert(load(0x1000, 16, false) == 0x7F01u);
+    assert(load(0x1000, 16, true) == 0x7F01u);
+    assert(load(0x1002, 16, false) == 0x80FFu);
+    assert(load(0x1002, 16, true) == 0xFFFF80FFu);
+    ctx.profile.support_int64 = false;
+    ctx.nodes.clear();
+    ctx.calls = 0;
+    const Id zero = EmitLoadGlobalU8(ctx, ctx.Constant(ctx.U64, 0x1000));
+    assert(ctx.calls == 0 && ctx.eval(zero) == 0);
+    std::puts("NS2_NARROW_GLOBAL_LOAD_HOST_PASS");
+}
+'''
+narrow_load_fixture = narrow_load_fixture.replace("__LOAD_SMALL__", load_small).replace(
+    "__LOAD_FNS__", load_small_fns)
+compile_and_run("narrow-global-load", narrow_load_fixture)
+
+# --- Lichii #3721 (NS2 subset): idle-throttled video ready event ---
+ready_header = (SRC / "core/hle/service/am/service/native_video_ready_state.h").read_text()
+decoder_session = (SRC / "core/hle/service/am/service/graphics_video_decoder_session.cpp").read_text()
+assert "if (!m_fed && ++m_idle_ticks % IdleTicksPerSignal != 0) return;" in ready_header
+assert "static constexpr std::uint32_t IdleTicksPerSignal = 4;" in ready_header
+assert "if (m_running && m_room && m_pulse) m_pulse();" in ready_header
+assert "ready->Tick();" in decoder_session
+assert "m_ready->Attach([event, &kernel = system.Kernel()]" in decoder_session
+assert decoder_session.count("m_ready->SetFed(false);") == 2
+assert decoder_session.count("m_ready->SetFed(true);") == 1
+assert decoder_session.index("ready->Tick();") < decoder_session.index("m_ready->SetFed(true);")
+
+# --- Lichii #3721 (NS2 subset): storage views swap red and blue ---
+texture_cache = (SRC / "video_core/renderer_vulkan/vk_texture_cache.cpp").read_text()
+texture_cache_cost = (SRC / "video_core/renderer_vulkan/vk_texture_cache_cost.cpp").read_text()
+texture_cache_h = (SRC / "video_core/renderer_vulkan/vk_texture_cache.h").read_text()
+swap_begin = "VkFormat ImageView::SwapRedBlueStorageFormat(VkFormat vk_format) const {"
+swap_end = "\n}\n\nbool ImageView::IsRescaled() const noexcept {"
+assert "[[nodiscard]] VkFormat SwapRedBlueStorageFormat(VkFormat vk_format) const;" in texture_cache_h
+swap_desktop = swap_begin + section(texture_cache, swap_begin, swap_end, "swap desktop") + "\n}\n"
+swap_cost = swap_begin + section(texture_cache_cost, swap_begin, swap_end, "swap cost") + "\n}\n"
+assert swap_desktop == swap_cost
+assert texture_cache.count("SwapRedBlueStorageFormat(base_format)") == 1
+assert texture_cache_cost.count("SwapRedBlueStorageFormat(base_format)") == 1
+assert "swizzle_mapping.r == VK_COMPONENT_SWIZZLE_B" in swap_desktop
+assert "swizzle_mapping.a == VK_COMPONENT_SWIZZLE_ONE" in swap_desktop
+swap_fixture = r'''
+#include <cassert>
+#include <cstdio>
+using VkFormat = int;
+struct VkComponentMapping { int r{}, g{}, b{}, a{}; };
+enum {
+    VK_COMPONENT_SWIZZLE_IDENTITY = 0, VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+    VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A, VK_COMPONENT_SWIZZLE_ONE,
+    VK_COMPONENT_SWIZZLE_ZERO,
+};
+enum {
+    VK_FORMAT_UNDEFINED = 0, VK_FORMAT_R8G8B8A8_UNORM = 37,
+    VK_FORMAT_A8B8G8R8_UNORM_PACK32 = 44, VK_FORMAT_B8G8R8A8_UNORM = 50,
+    VK_FORMAT_R16G16B16A16_SFLOAT = 97,
+};
+struct ImageView {
+    VkComponentMapping swizzle_mapping{};
+    VkFormat SwapRedBlueStorageFormat(VkFormat vk_format) const;
+};
+__SWAP__
+int main() {
+    ImageView view{};
+    view.swizzle_mapping = {VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_G,
+                            VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_A};
+    assert(view.SwapRedBlueStorageFormat(VK_FORMAT_A8B8G8R8_UNORM_PACK32) == VK_FORMAT_B8G8R8A8_UNORM);
+    assert(view.SwapRedBlueStorageFormat(VK_FORMAT_R8G8B8A8_UNORM) == VK_FORMAT_B8G8R8A8_UNORM);
+    assert(view.SwapRedBlueStorageFormat(VK_FORMAT_R16G16B16A16_SFLOAT) == VK_FORMAT_R16G16B16A16_SFLOAT);
+    view.swizzle_mapping.a = VK_COMPONENT_SWIZZLE_ONE;
+    assert(view.SwapRedBlueStorageFormat(VK_FORMAT_R8G8B8A8_UNORM) == VK_FORMAT_B8G8R8A8_UNORM);
+    view.swizzle_mapping.a = VK_COMPONENT_SWIZZLE_ZERO;
+    assert(view.SwapRedBlueStorageFormat(VK_FORMAT_R8G8B8A8_UNORM) == VK_FORMAT_R8G8B8A8_UNORM);
+    view.swizzle_mapping = {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+                            VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY};
+    assert(view.SwapRedBlueStorageFormat(VK_FORMAT_R8G8B8A8_UNORM) == VK_FORMAT_R8G8B8A8_UNORM);
+    view.swizzle_mapping = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+                            VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    assert(view.SwapRedBlueStorageFormat(VK_FORMAT_A8B8G8R8_UNORM_PACK32) == VK_FORMAT_A8B8G8R8_UNORM_PACK32);
+    std::puts("NS2_STORAGE_VIEW_SWIZZLE_HOST_PASS");
+}
+'''.replace("__SWAP__", swap_desktop)
+compile_and_run("storage-view-swizzle", swap_fixture)
+
+# --- Lichii #3721 (NS2 subset): full-surface DMA skips destination reads ---
+dma_source = (SRC / "video_core/engines/maxwell_dma.cpp").read_text()
+assert "// A copy over the whole destination surface writes every byte of it: as in" in dma_source
+tiled = dma_source[
+    dma_source.index("void MaxwellDMA::CopyBlockLinearToBlockLinear() {"):
+    dma_source.index("void MaxwellDMA::ReleaseSemaphore() {")]
+assert tiled.count("if (covers_full_surface) {") == 1
+assert tiled.count("UnsafeReadCachedWrite") == 1
+assert tiled.count("SafeReadCachedWrite") == 1
+assert tiled.count("swizzle(tmp_write_buffer);") == 2
+assert tiled.index("if (covers_full_surface) {") < tiled.index("UnsafeReadCachedWrite")
+else_at = tiled.index("} else {", tiled.index("if (covers_full_surface) {"))
+first_swizzle = tiled.index("swizzle(tmp_write_buffer);")
+second_swizzle = tiled.index("swizzle(tmp_write_buffer);", first_swizzle + 1)
+assert (tiled.index("UnsafeReadCachedWrite") < first_swizzle < else_at <
+        tiled.index("SafeReadCachedWrite") < second_swizzle)
+assert "memory_manager.UsesNativeTiling(), dst.layer);" in tiled
+assert "NativeTilingAt" not in dma_source
+cond_start = "const bool covers_full_surface ="
+cond = tiled[tiled.index(cond_start):]
+cond = cond[:cond.index(";\n") + 1]
+assert "dst_x_offset == 0 && dst.origin.y.Value() == 0" in cond
+assert "x_elements >= dst_width && regs.line_count >= dst.height" in cond
+assert "dst.depth == 1 && dst.layer == 0" in cond
+dma_fixture = r'''
+#include <cassert>
+#include <cstdio>
+using u32 = unsigned;
+struct F { u32 v; u32 Value() const { return v; } };
+struct Origin { F y; };
+struct Params { u32 width; u32 height; u32 depth; u32 layer; Origin origin; };
+struct Regs { u32 line_count; };
+int main() {
+    struct Case {
+        u32 dst_x_offset, dst_y, dst_width, x_elements, dst_height, line_count, dst_depth,
+            dst_layer;
+        bool expected;
+    };
+    const Case cases[] = {
+        {0, 0, 64, 64, 32, 32, 1, 0, true},
+        {1, 0, 64, 64, 32, 32, 1, 0, false},
+        {0, 1, 64, 64, 32, 32, 1, 0, false},
+        {0, 0, 64, 63, 32, 32, 1, 0, false},
+        {0, 0, 64, 64, 32, 31, 1, 0, false},
+        {0, 0, 64, 64, 32, 32, 2, 0, false},
+        {0, 0, 64, 64, 32, 32, 2, 1, false},
+        {0, 0, 64, 128, 32, 64, 1, 0, true},
+    };
+    for (const Case& c : cases) {
+        const u32 dst_x_offset = c.dst_x_offset;
+        const u32 dst_width = c.dst_width;
+        const u32 x_elements = c.x_elements;
+        Regs regs{c.line_count};
+        Params dst{c.dst_width, c.dst_height, c.dst_depth, c.dst_layer, {F{c.dst_y}}};
+        __COND__
+        assert(covers_full_surface == c.expected);
+    }
+    std::puts("NS2_DMA_FULL_SURFACE_HOST_PASS");
+}
+'''.replace("__COND__", cond)
+compile_and_run("dma-full-surface", dma_fixture)
+for required in ("shader_recompiler/backend/spirv/emit_spirv_memory.cpp",
+                 "video_core/engines/maxwell_dma.cpp",
+                 "video_core/renderer_vulkan/vk_texture_cache.cpp"):
+    assert required in overrides
+
 for required in ("video_core/host1x/codecs/decoder.cpp",
                  "video_core/host1x/codecs/vp8.cpp"):
     assert required in overrides
@@ -4587,4 +4850,4 @@ assert overrides == sorted(set(overrides))
 assert "core/file_sys/content_archive.cpp" in overrides
 assert "dynarmic/src/dynarmic/backend/x64/a64_interface.cpp" in overrides
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1 astc_batch_submit=1 nca_lazy_sections=1 compile_stall_gate=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1 astc_batch_submit=1 nca_lazy_sections=1 compile_stall_gate=1 ns2_narrow_global_loads=1 ns2_video_ready_tick=1 storage_view_swizzle=1 dma_full_surface_copy=1")

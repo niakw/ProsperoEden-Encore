@@ -493,6 +493,7 @@ struct FakeReady {
     bool room{};
     unsigned notifications{};
     void SetRoom(bool v){room=v;}
+    void SetFed(bool){}
     void Notify(){++notifications;}
 };
 class IGraphicsVideoDecoderSession {

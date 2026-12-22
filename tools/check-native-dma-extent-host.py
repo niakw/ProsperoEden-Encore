@@ -27,6 +27,7 @@ integrated_dma = selected_sha(native) in {
     "3eb6d0462cde2cdcef613b2bf89d74574c18ea01",
     "d083d3298b3fb11373d7a7fc164a42ba92bdb2b5",
     "1fe0b4f25d6f4bbd24406e2f929868151d32c133",
+    "da2acd340cab33fed66a0dfe526f915b15c4bc4d",
 }
 if selected_sha(native) == "cb40e4c0de66f8f9d5f6126e6cf898fabacd8805":
     import re
@@ -38,6 +39,7 @@ if selected_sha(native) in {
     "3eb6d0462cde2cdcef613b2bf89d74574c18ea01",
     "d083d3298b3fb11373d7a7fc164a42ba92bdb2b5",
     "1fe0b4f25d6f4bbd24406e2f929868151d32c133",
+    "da2acd340cab33fed66a0dfe526f915b15c4bc4d",
 }:
     # Exact reviewed GOB3D successors use the same authenticated
     # source decoder; the new per-side Z arguments are not present in
@@ -51,6 +53,7 @@ if selected_sha(native) in {
         "3eb6d0462cde2cdcef613b2bf89d74574c18ea01": 6,
         "d083d3298b3fb11373d7a7fc164a42ba92bdb2b5": 9,
         "1fe0b4f25d6f4bbd24406e2f929868151d32c133": 9,
+        "da2acd340cab33fed66a0dfe526f915b15c4bc4d": 9,
     }[selected_sha(native)]
     # Remapped B0B5 reads layers through regs.src/dst_params;
     # the six other DMA paths use local source/destination parameter aliases.
@@ -383,7 +386,8 @@ if integrated_dma:
     assert "width > (~u32{0}) / rows" in selected_numeric
     assert "const u64 delta = magnitude * (rows - 1);" in selected_numeric
     assert "bytes > MAX_ADDRESS - base - delta" in selected_numeric
-    if selected_sha(native) == "1fe0b4f25d6f4bbd24406e2f929868151d32c133":
+    if selected_sha(native) in {"1fe0b4f25d6f4bbd24406e2f929868151d32c133",
+                             "da2acd340cab33fed66a0dfe526f915b15c4bc4d"}:
         begin = native.index("constexpr bool DmaVolumeLinearRows(")
         end = native.index("// MemoryManager::CopyBlock is an individual-row transfer", begin)
         assert begin < end and "return true;" in native[begin:end]
@@ -417,7 +421,8 @@ int main() {
     assert(!PitchDmaEnvelope(mx - 10, 16, 2, 8, begin, end));
 }
 """.replace("__SELECTED_NUMERIC__", selected_numeric)
-    if selected_sha(native) == "1fe0b4f25d6f4bbd24406e2f929868151d32c133":
+    if selected_sha(native) in {"1fe0b4f25d6f4bbd24406e2f929868151d32c133",
+                             "da2acd340cab33fed66a0dfe526f915b15c4bc4d"}:
         cpp = cpp.replace("int main() {", """int main() {
     u64 rows{};
     for (u32 h = 0; h <= 9; ++h)

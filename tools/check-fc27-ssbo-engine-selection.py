@@ -145,8 +145,67 @@ active_mem=V/"encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_
 pinned_mem=V/"sources/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp"
 active_ctx=V/"encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
 pinned_ctx=V/"sources/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp"
-assert blob(active_mem)=="fd4036b9f48c7f7ed87e6f65005d8022d13427ec"
 assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
+# Reverse the reviewed Lichii #3721 narrow global load delta to recover the
+# exact historical FC27 SSBO emitter blob from the current source.
+current_mem = active_mem.read_bytes()
+narrow_loads = (
+    b'namespace {\n'
+    b"/// An 8 or 16-bit global load: the 32-bit word holding it, then its bits at the address's byte.\n"
+    b'/// A 16-bit value is assumed not to straddle two words (it is 2-byte aligned).\n'
+    b'Id LoadGlobalSmall(EmitContext& ctx, Id address, u32 bits, bool is_signed) {\n'
+    b'    if (!ctx.profile.support_int64) {\n'
+    b'        LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");\n'
+    b'        return ctx.Const(0u);\n'
+    b'    }\n'
+    b'    const Id aligned{ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, u64{~u64{3}}))};\n'
+    b'    const Id word{ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, aligned)};\n'
+    b'    const Id byte{ctx.OpUConvert(ctx.U32[1],\n'
+    b'                                 ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, u64{3})))};\n'
+    b'    const Id offset{ctx.OpShiftLeftLogical(ctx.U32[1], byte, ctx.Const(3u))};\n'
+    b'    return is_signed ? ctx.OpBitFieldSExtract(ctx.U32[1], word, offset, ctx.Const(bits))\n'
+    b'                     : ctx.OpBitFieldUExtract(ctx.U32[1], word, offset, ctx.Const(bits));\n'
+    b'}\n'
+    b'} // Anonymous namespace\n'
+    b'\n'
+    b'Id EmitLoadGlobalU8(EmitContext& ctx, Id address) {\n'
+    b'    return LoadGlobalSmall(ctx, address, 8, false);\n'
+    b'}\n'
+    b'\n'
+    b'Id EmitLoadGlobalS8(EmitContext& ctx, Id address) {\n'
+    b'    return LoadGlobalSmall(ctx, address, 8, true);\n'
+    b'}\n'
+    b'\n'
+    b'Id EmitLoadGlobalU16(EmitContext& ctx, Id address) {\n'
+    b'    return LoadGlobalSmall(ctx, address, 16, false);\n'
+    b'}\n'
+    b'\n'
+    b'Id EmitLoadGlobalS16(EmitContext& ctx, Id address) {\n'
+    b'    return LoadGlobalSmall(ctx, address, 16, true);\n'
+    b'}\n'
+    b'\n'
+)
+narrow_loads_old = (
+    b'void EmitLoadGlobalU8(EmitContext&) {\n'
+    b'    throw NotImplementedException("SPIR-V Instruction");\n'
+    b'}\n'
+    b'\n'
+    b'void EmitLoadGlobalS8(EmitContext&) {\n'
+    b'    throw NotImplementedException("SPIR-V Instruction");\n'
+    b'}\n'
+    b'\n'
+    b'void EmitLoadGlobalU16(EmitContext&) {\n'
+    b'    throw NotImplementedException("SPIR-V Instruction");\n'
+    b'}\n'
+    b'\n'
+    b'void EmitLoadGlobalS16(EmitContext&) {\n'
+    b'    throw NotImplementedException("SPIR-V Instruction");\n'
+    b'}\n'
+    b'\n'
+)
+assert current_mem.count(narrow_loads) == 1, "narrow global load delta changed"
+current_mem = current_mem.replace(narrow_loads, narrow_loads_old, 1)
+assert historical_blob(active_mem, (), source=current_mem) == "fd4036b9f48c7f7ed87e6f65005d8022d13427ec"
 # Reconstruct the historical context exactly before checking its fixed blob.
 # Lichii #3471 adds an indexed-only dispatch selector, not any SSBO change.
 # This reversible delta is an additional strict admission check on the current

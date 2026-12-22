@@ -98,6 +98,11 @@ struct Ready {
     }
     void Detach(){callback={};++detached;}
     void Set(bool started,bool has_room) {active=started;room=has_room;}
+    void SetFed(bool fed) {(void)fed;}
+    void Tick() {
+        ++notified;
+        if(active&&room&&callback)callback();
+    }
     void Notify() {
         ++notified;
         if(active&&room&&callback)callback();

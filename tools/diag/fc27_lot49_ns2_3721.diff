@@ -1,0 +1,312 @@
+diff --git a/encore-active/eden/src/core/hle/service/am/service/graphics_video_decoder_session.cpp b/encore-active/eden/src/core/hle/service/am/service/graphics_video_decoder_session.cpp
+index f66871f2f..00805ed52 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/graphics_video_decoder_session.cpp
++++ b/encore-active/eden/src/core/hle/service/am/service/graphics_video_decoder_session.cpp
+@@ -178,6 +178,7 @@ void IGraphicsVideoDecoderSession::Configure(HLERequestContext& ctx) {
+         return;
+     }
+     m_decoder = std::move(decoder);
++    m_ready->SetFed(false);
+     Acknowledge(ctx, ResultSuccess);
+ }
+ 
+@@ -206,6 +207,7 @@ void IGraphicsVideoDecoderSession::Stop(HLERequestContext& ctx) {
+         m_stopped = true;
+         CancelPendingFences();
+     }
++    m_ready->SetFed(false);
+     m_ready->Set(m_started, m_pending.size() < MaxFrames);
+     if (!m_started && m_event) m_event->Clear(system.Kernel());
+     // Flush preserves reservations. Stop cancels them without creating
+@@ -257,7 +259,7 @@ void IGraphicsVideoDecoderSession::GetEvent(HLERequestContext& ctx) {
+                 "NS2VideoInputReadyPulse",
+                 [ready = m_ready](s64, std::chrono::nanoseconds)
+                     -> std::optional<std::chrono::nanoseconds> {
+-                    ready->Notify();
++                    ready->Tick();
+                     return std::nullopt;
+                 });
+             constexpr auto Interval = std::chrono::milliseconds{4};
+@@ -676,6 +678,7 @@ void IGraphicsVideoDecoderSession::SubmitInput(HLERequestContext& ctx) {
+     }
+     Pump();
+     m_ready->SetRoom(m_pending.size() < MaxFrames);
++    m_ready->SetFed(true);
+     m_ready->Notify();
+     ++m_submitted;
+     IPC::ResponseBuilder rb{ctx, 4};
+diff --git a/encore-active/eden/src/core/hle/service/am/service/native_video_ready_state.h b/encore-active/eden/src/core/hle/service/am/service/native_video_ready_state.h
+index bbc1927a4..e4fb504f6 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/native_video_ready_state.h
++++ b/encore-active/eden/src/core/hle/service/am/service/native_video_ready_state.h
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0-or-later
+ #pragma once
+ 
++#include <cstdint>
+ #include <functional>
+ #include <mutex>
+ #include <utility>
+@@ -25,6 +26,22 @@ public:
+         std::scoped_lock lock{m_mutex};
+         m_room = room;
+     }
++    void SetFed(bool fed) {
++        std::scoped_lock lock{m_mutex};
++        m_fed = fed;
++        if (!fed) m_idle_ticks = 0;
++    }
++    /// Periodic re-signal (every 4 ms). Before the client has fed the decoder,
++    /// pulse only every IdleTicksPerSignal ticks: Monster Hunter Stories 3's
++    /// movie player waits on this event with an 8 ms timeout and only starts
++    /// its decoder thread once a wait times out. A 4 ms pulse never let it time
++    /// out, so its intro movie never started.
++    void Tick() {
++        std::scoped_lock lock{m_mutex};
++        if (!m_fed && ++m_idle_ticks % IdleTicksPerSignal != 0) return;
++        if (m_running && m_room && m_pulse) m_pulse();
++    }
++    static constexpr std::uint32_t IdleTicksPerSignal = 4; // 16 ms at a 4 ms tick
+     void Notify() {
+         std::scoped_lock lock{m_mutex};
+         if (m_running && m_room && m_pulse) m_pulse();
+@@ -33,12 +50,16 @@ public:
+         std::scoped_lock lock{m_mutex};
+         m_running = false;
+         m_room = false;
++        m_fed = false;
++        m_idle_ticks = 0;
+         m_pulse = {};
+     }
+ private:
+     std::mutex m_mutex;
+     bool m_running{};
+     bool m_room{};
++    bool m_fed{};
++    std::uint32_t m_idle_ticks{};
+     std::function<void()> m_pulse;
+ };
+ } // namespace Service::AM::VideoDecoderProtocol
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
+index 850c4f68e..3d801c99f 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_instructions.h
+@@ -98,10 +98,10 @@ Id EmitUndefU8(EmitContext& ctx);
+ Id EmitUndefU16(EmitContext& ctx);
+ Id EmitUndefU32(EmitContext& ctx);
+ Id EmitUndefU64(EmitContext& ctx);
+-void EmitLoadGlobalU8(EmitContext& ctx);
+-void EmitLoadGlobalS8(EmitContext& ctx);
+-void EmitLoadGlobalU16(EmitContext& ctx);
+-void EmitLoadGlobalS16(EmitContext& ctx);
++Id EmitLoadGlobalU8(EmitContext& ctx, Id address);
++Id EmitLoadGlobalS8(EmitContext& ctx, Id address);
++Id EmitLoadGlobalU16(EmitContext& ctx, Id address);
++Id EmitLoadGlobalS16(EmitContext& ctx, Id address);
+ Id EmitLoadGlobal32(EmitContext& ctx, Id address);
+ Id EmitLoadGlobal64(EmitContext& ctx, Id address);
+ Id EmitLoadGlobal128(EmitContext& ctx, Id address);
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
+index fd4036b9f..43f306d6a 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp
+@@ -78,20 +78,38 @@ void WriteStorageByCasLoop(EmitContext& ctx, const IR::Value& binding, const IR:
+ }
+ } // Anonymous namespace
+ 
+-void EmitLoadGlobalU8(EmitContext&) {
+-    throw NotImplementedException("SPIR-V Instruction");
++namespace {
++/// An 8 or 16-bit global load: the 32-bit word holding it, then its bits at the address's byte.
++/// A 16-bit value is assumed not to straddle two words (it is 2-byte aligned).
++Id LoadGlobalSmall(EmitContext& ctx, Id address, u32 bits, bool is_signed) {
++    if (!ctx.profile.support_int64) {
++        LOG_WARNING(Shader_SPIRV, "Int64 not supported, ignoring memory operation");
++        return ctx.Const(0u);
++    }
++    const Id aligned{ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, u64{~u64{3}}))};
++    const Id word{ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, aligned)};
++    const Id byte{ctx.OpUConvert(ctx.U32[1],
++                                 ctx.OpBitwiseAnd(ctx.U64, address, ctx.Constant(ctx.U64, u64{3})))};
++    const Id offset{ctx.OpShiftLeftLogical(ctx.U32[1], byte, ctx.Const(3u))};
++    return is_signed ? ctx.OpBitFieldSExtract(ctx.U32[1], word, offset, ctx.Const(bits))
++                     : ctx.OpBitFieldUExtract(ctx.U32[1], word, offset, ctx.Const(bits));
++}
++} // Anonymous namespace
++
++Id EmitLoadGlobalU8(EmitContext& ctx, Id address) {
++    return LoadGlobalSmall(ctx, address, 8, false);
+ }
+ 
+-void EmitLoadGlobalS8(EmitContext&) {
+-    throw NotImplementedException("SPIR-V Instruction");
++Id EmitLoadGlobalS8(EmitContext& ctx, Id address) {
++    return LoadGlobalSmall(ctx, address, 8, true);
+ }
+ 
+-void EmitLoadGlobalU16(EmitContext&) {
+-    throw NotImplementedException("SPIR-V Instruction");
++Id EmitLoadGlobalU16(EmitContext& ctx, Id address) {
++    return LoadGlobalSmall(ctx, address, 16, false);
+ }
+ 
+-void EmitLoadGlobalS16(EmitContext&) {
+-    throw NotImplementedException("SPIR-V Instruction");
++Id EmitLoadGlobalS16(EmitContext& ctx, Id address) {
++    return LoadGlobalSmall(ctx, address, 16, true);
+ }
+ 
+ Id EmitLoadGlobal32(EmitContext& ctx, Id address) {
+diff --git a/encore-active/eden/src/video_core/engines/maxwell_dma.cpp b/encore-active/eden/src/video_core/engines/maxwell_dma.cpp
+index 1fe0b4f25..da2acd340 100644
+--- a/encore-active/eden/src/video_core/engines/maxwell_dma.cpp
++++ b/encore-active/eden/src/video_core/engines/maxwell_dma.cpp
+@@ -1430,20 +1430,40 @@ void MaxwellDMA::CopyBlockLinearToBlockLinear() {
+ 
+     intermediate_buffer.resize_destructive(mid_buffer_size);
+ 
+-    Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead> tmp_read_buffer(
+-        memory_manager, regs.offset_in, src_size, &read_buffer);
+-    Tegra::Memory::GpuGuestMemoryScoped<u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
+-        tmp_write_buffer(memory_manager, regs.offset_out, dst_size, &write_buffer);
+-
+-    UnswizzleSubrect(intermediate_buffer, tmp_read_buffer, bytes_per_pixel, src_width, src.height,
+-                     src.depth, src_x_offset, src.origin.y, x_elements, regs.line_count,
+-                     src.block_size.height, src.block_size.depth, pitch,
+-                     memory_manager.UsesNativeTiling(), src.layer);
+-
+-    SwizzleSubrect(tmp_write_buffer, intermediate_buffer, bytes_per_pixel, dst_width, dst.height,
+-                   dst.depth, dst_x_offset, dst.origin.y, x_elements, regs.line_count,
+-                   dst.block_size.height, dst.block_size.depth, pitch,
+-                   memory_manager.UsesNativeTiling(), dst.layer);
++    // A copy over the whole destination surface writes every byte of it: as in
++    // CopyPitchToBlockLinear, the destination is not read first, so a GPU-written image there is
++    // not downloaded (with a wait for the host GPU) only to be overwritten. Monster Hunter Stories
++    // 3 copies a 2048x2048 depth surface over its shadow map so every frame.
++    const bool covers_full_surface = dst_x_offset == 0 && dst.origin.y.Value() == 0 &&
++                                     x_elements >= dst_width && regs.line_count >= dst.height &&
++                                     dst.depth == 1 && dst.layer == 0;
++    {
++        Tegra::Memory::GpuGuestMemory<u8, Tegra::Memory::GuestMemoryFlags::SafeRead>
++            tmp_read_buffer(memory_manager, regs.offset_in, src_size, &read_buffer);
++
++        UnswizzleSubrect(intermediate_buffer, tmp_read_buffer, bytes_per_pixel, src_width,
++                         src.height, src.depth, src_x_offset, src.origin.y, x_elements,
++                         regs.line_count, src.block_size.height, src.block_size.depth, pitch,
++                         memory_manager.UsesNativeTiling(), src.layer);
++
++        const auto swizzle = [&](auto& tmp_write_buffer) {
++            SwizzleSubrect(tmp_write_buffer, intermediate_buffer, bytes_per_pixel, dst_width,
++                           dst.height, dst.depth, dst_x_offset, dst.origin.y, x_elements,
++                           regs.line_count, dst.block_size.height, dst.block_size.depth, pitch,
++                           memory_manager.UsesNativeTiling(), dst.layer);
++        };
++        if (covers_full_surface) {
++            Tegra::Memory::GpuGuestMemoryScoped<
++                u8, Tegra::Memory::GuestMemoryFlags::UnsafeReadCachedWrite>
++                tmp_write_buffer(memory_manager, regs.offset_out, dst_size, &write_buffer);
++            swizzle(tmp_write_buffer);
++        } else {
++            Tegra::Memory::GpuGuestMemoryScoped<
++                u8, Tegra::Memory::GuestMemoryFlags::SafeReadCachedWrite>
++                tmp_write_buffer(memory_manager, regs.offset_out, dst_size, &write_buffer);
++            swizzle(tmp_write_buffer);
++        }
++    }
+ }
+ 
+ void MaxwellDMA::ReleaseSemaphore() {
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+index 1689d23fd..9002a9352 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+@@ -2843,9 +2843,10 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
+             return VK_NULL_HANDLE;
+         }
+     }
+-    const VkFormat vk_format = image_format == Shader::ImageFormat::Typeless
++    const VkFormat base_format = image_format == Shader::ImageFormat::Typeless
+         ? MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format).format
+         : Format(image_format);
++    const VkFormat vk_format = SwapRedBlueStorageFormat(base_format);
+     // Signedness alone aliases R8/R16/R32 and wider storage formats.
+     // Typeless descriptors also need the requested image dimension.
+     for (const auto& entry : storage_views) {
+@@ -2864,6 +2865,24 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
+     return handle;
+ }
+ 
++VkFormat ImageView::SwapRedBlueStorageFormat(VkFormat vk_format) const {
++    // A guest descriptor's swizzle applies to the image's stores too, but a Vulkan storage view
++    // ignores its component mapping. An 8-bit RGBA descriptor swapping red and blue (Monster
++    // Hunter Stories 3 composes its present image through one, over BGRA-drawn memory, and
++    // samples it back with the same swizzle) then stored RGBA bytes where BGRA ones belong, and
++    // the screen showed red and blue swapped. A BGRA view stores the same bytes the guest does.
++    const bool swaps_red_blue = swizzle_mapping.r == VK_COMPONENT_SWIZZLE_B &&
++                                swizzle_mapping.g == VK_COMPONENT_SWIZZLE_G &&
++                                swizzle_mapping.b == VK_COMPONENT_SWIZZLE_R &&
++                                (swizzle_mapping.a == VK_COMPONENT_SWIZZLE_A ||
++                                 swizzle_mapping.a == VK_COMPONENT_SWIZZLE_ONE);
++    if (swaps_red_blue && (vk_format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 ||
++                           vk_format == VK_FORMAT_R8G8B8A8_UNORM)) {
++        return VK_FORMAT_B8G8R8A8_UNORM;
++    }
++    return vk_format;
++}
++
+ bool ImageView::IsRescaled() const noexcept {
+     return (*slot_images)[image_id].IsRescaled();
+ }
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.h b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.h
+index dfa748533..23a41d046 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.h
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.h
+@@ -669,6 +669,7 @@ private:
+     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+     u64 buffer_size = 0;
+ 
++    [[nodiscard]] VkFormat SwapRedBlueStorageFormat(VkFormat vk_format) const;
+     VkComponentMapping swizzle_mapping{};
+ 
+     bool supports_depth_comparison = false;
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp
+index 0a66749cd..74daef952 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp
+@@ -3503,9 +3503,10 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
+             return VK_NULL_HANDLE;
+         }
+     }
+-    const VkFormat vk_format = image_format == Shader::ImageFormat::Typeless
++    const VkFormat base_format = image_format == Shader::ImageFormat::Typeless
+         ? MaxwellToVK::SurfaceFormat(*device, FormatType::Optimal, true, format).format
+         : Format(image_format);
++    const VkFormat vk_format = SwapRedBlueStorageFormat(base_format);
+     // Signedness alone aliases R8/R16/R32 and wider storage formats.
+     // Typeless descriptors also need the requested image dimension.
+     for (const auto& entry : storage_views) {
+@@ -3522,6 +3523,24 @@ VkImageView ImageView::StorageView(Shader::TextureType texture_type,
+     return handle;
+ }
+ 
++VkFormat ImageView::SwapRedBlueStorageFormat(VkFormat vk_format) const {
++    // A guest descriptor's swizzle applies to the image's stores too, but a Vulkan storage view
++    // ignores its component mapping. An 8-bit RGBA descriptor swapping red and blue (Monster
++    // Hunter Stories 3 composes its present image through one, over BGRA-drawn memory, and
++    // samples it back with the same swizzle) then stored RGBA bytes where BGRA ones belong, and
++    // the screen showed red and blue swapped. A BGRA view stores the same bytes the guest does.
++    const bool swaps_red_blue = swizzle_mapping.r == VK_COMPONENT_SWIZZLE_B &&
++                                swizzle_mapping.g == VK_COMPONENT_SWIZZLE_G &&
++                                swizzle_mapping.b == VK_COMPONENT_SWIZZLE_R &&
++                                (swizzle_mapping.a == VK_COMPONENT_SWIZZLE_A ||
++                                 swizzle_mapping.a == VK_COMPONENT_SWIZZLE_ONE);
++    if (swaps_red_blue && (vk_format == VK_FORMAT_A8B8G8R8_UNORM_PACK32 ||
++                           vk_format == VK_FORMAT_R8G8B8A8_UNORM)) {
++        return VK_FORMAT_B8G8R8A8_UNORM;
++    }
++    return vk_format;
++}
++
+ bool ImageView::IsRescaled() const noexcept {
+     return (*slot_images)[image_id].IsRescaled();
+ }

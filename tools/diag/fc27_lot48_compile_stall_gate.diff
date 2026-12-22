@@ -1,0 +1,213 @@
+diff --git a/encore-active/eden/src/core/arm/arm_interface.h b/encore-active/eden/src/core/arm/arm_interface.h
+index 495963eef..5df35735c 100644
+--- a/encore-active/eden/src/core/arm/arm_interface.h
++++ b/encore-active/eden/src/core/arm/arm_interface.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <span>
+ #include <string>
+ #include <vector>
+@@ -44,6 +45,10 @@ enum class Architecture {
+     AArch32,
+ };
+ 
++struct StallGate {
++    std::atomic<u32> stalls{0};
++};
++
+ /// Generic ARMv8 CPU interface
+ class ArmInterface {
+ public:
+@@ -56,6 +61,8 @@ public:
+     // Perform any backend-specific initialization.
+     virtual void Initialize() {}
+ 
++    virtual void RequestStallHalt() {}
++
+     // Runs the CPU until an event happens.
+     virtual HaltReason RunThread(Kernel::KThread* thread) = 0;
+ 
+diff --git a/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic.h b/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic.h
+index 8e6b1d976..f4e5f8a86 100644
+--- a/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic.h
++++ b/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic.h
+@@ -18,6 +18,7 @@ constexpr Dynarmic::HaltReason BreakLoop = Dynarmic::HaltReason::UserDefined2;
+ constexpr Dynarmic::HaltReason SupervisorCall = Dynarmic::HaltReason::UserDefined3;
+ constexpr Dynarmic::HaltReason InstructionBreakpoint = Dynarmic::HaltReason::UserDefined4;
+ constexpr Dynarmic::HaltReason PrefetchAbort = Dynarmic::HaltReason::UserDefined6;
++constexpr Dynarmic::HaltReason StallHalt = Dynarmic::HaltReason::UserDefined7;
+ 
+ constexpr HaltReason TranslateHaltReason(Dynarmic::HaltReason hr) {
+     static_assert(u64(HaltReason::StepThread) == u64(StepThread));
+diff --git a/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.cpp b/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.cpp
+index 260ef359b..410f5a9bc 100644
+--- a/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.cpp
++++ b/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.cpp
+@@ -1,5 +1,8 @@
+ #include <atomic>
+ #include <bit>
++#if defined(__x86_64__) || defined(_M_X64)
++#include <immintrin.h>
++#endif
+ #include "jit-startup-retry.h"
+ #include "jit_memory_policy.h"
+ // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+@@ -479,7 +482,48 @@ void ArmDynarmic64::MakeJit(Common::PageTable* page_table, std::size_t address_s
+ 
+ HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {
+     m_jit->ClearExclusiveState();
+-    return TranslateHaltReason(m_jit->Run());
++    const auto run = [this] { return m_jit->Run(); };
++    if (m_gate == nullptr) {
++        return TranslateHaltReason(run());
++    }
++    while (true) {
++        while (m_gate->stalls.load(std::memory_order_acquire) != 0) {
++#if defined(__x86_64__) || defined(_M_X64)
++            _mm_pause();
++#endif
++        }
++        const Dynarmic::HaltReason hr = run();
++        if (hr != StallHalt) {
++            return TranslateHaltReason(hr & ~StallHalt);
++        }
++    }
++}
++
++void DynarmicCallbacks64::CompileBegin() {
++    StallGate* gate = m_parent.m_gate;
++    if (gate == nullptr) {
++        return;
++    }
++    gate->stalls.fetch_add(1, std::memory_order_acq_rel);
++    for (std::size_t core = 0; core < Core::Hardware::NUM_CPU_CORES; ++core) {
++        if (core != m_parent.m_core_index) {
++            if (auto* arm = m_process->GetArmInterface(core)) {
++                arm->RequestStallHalt();
++            }
++        }
++    }
++}
++
++void DynarmicCallbacks64::CompileEnd() {
++    if (StallGate* gate = m_parent.m_gate) {
++        gate->stalls.fetch_sub(1, std::memory_order_acq_rel);
++    }
++}
++
++void ArmDynarmic64::RequestStallHalt() {
++    if (m_gate != nullptr) {
++        m_jit->HaltExecution(StallHalt);
++    }
+ }
+ 
+ HaltReason ArmDynarmic64::StepThread(Kernel::KThread* thread) {
+@@ -516,6 +560,9 @@ ArmDynarmic64::ArmDynarmic64(System& system, bool uses_wall_clock, Kernel::KProc
+     , m_cb(std::make_optional<DynarmicCallbacks64>(*this, process))
+     , m_core_index{core_index}
+ {
++    if (uses_wall_clock && process->IsApplication()) {
++        m_gate = &process->GetStallGate();
++    }
+     auto& page_table = process->GetPageTable().GetBasePageTable();
+     auto& page_table_impl = page_table.GetImpl();
+     MakeJit(&page_table_impl, page_table.GetAddressSpaceWidth());
+diff --git a/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.h b/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.h
+index f42d12638..3b7e64dd6 100644
+--- a/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.h
++++ b/encore-active/eden/src/core/arm/dynarmic/arm_dynarmic_64.h
+@@ -56,6 +56,8 @@ public:
+     bool MemoryWriteExclusive64(u64 vaddr, std::uint64_t value, std::uint64_t expected) override;
+     bool MemoryWriteExclusive128(u64 vaddr, Dynarmic::A64::Vector value, Dynarmic::A64::Vector expected) override;
+     void InstructionCacheOperationRaised(Dynarmic::A64::InstructionCacheOperation op, u64 value) override;
++    void CompileBegin() override;
++    void CompileEnd() override;
+     void ExceptionRaised(u64 pc, Dynarmic::A64::Exception exception) override;
+     void CallSVC(u32 svc) override;
+     void AddTicks(u64 ticks) override;
+@@ -101,6 +103,7 @@ public:
+     void SignalInterrupt(Kernel::KThread* thread) override;
+     void ClearInstructionCache() override;
+     void InvalidateCacheRange(u64 addr, std::size_t size) override;
++    void RequestStallHalt() override;
+ 
+ protected:
+     const Kernel::DebugWatchpoint* HaltedWatchpoint() const override;
+@@ -116,6 +119,7 @@ private:
+     void MakeJit(Common::PageTable* page_table, std::size_t address_space_bits);
+     std::optional<DynarmicCallbacks64> m_cb{};
+     std::size_t m_core_index{};
++    StallGate* m_gate{};
+ 
+     std::optional<Dynarmic::A64::Jit> m_jit{};
+ 
+diff --git a/encore-active/eden/src/core/hle/kernel/k_process.h b/encore-active/eden/src/core/hle/kernel/k_process.h
+index 1e29a696d..6c4b45edd 100644
+--- a/encore-active/eden/src/core/hle/kernel/k_process.h
++++ b/encore-active/eden/src/core/hle/kernel/k_process.h
+@@ -71,6 +71,7 @@ private:
+ 
+ private:
+     std::array<std::unique_ptr<Core::ArmInterface>, Core::Hardware::NUM_CPU_CORES> m_arm_interfaces{};
++    Core::StallGate m_stall_gate;
+     std::array<KThread*, Core::Hardware::NUM_CPU_CORES> m_running_threads{};
+     std::array<u64, Core::Hardware::NUM_CPU_CORES> m_running_thread_idle_counts{};
+     std::array<u64, Core::Hardware::NUM_CPU_CORES> m_running_thread_switch_counts{};
+@@ -505,6 +506,10 @@ public:
+     }
+ #endif
+ 
++    Core::StallGate& GetStallGate() {
++        return m_stall_gate;
++    }
++
+     Core::ArmInterface* GetArmInterface(size_t core_index) const {
+         return m_arm_interfaces[core_index].get();
+     }
+diff --git a/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp b/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp
+index bb072129e..6ea152e37 100644
+--- a/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp
++++ b/encore-active/eden/src/dynarmic/src/dynarmic/backend/x64/a64_interface.cpp
+@@ -257,10 +257,13 @@ private:
+         const auto get_code = [this](u64 vaddr) { return conf.callbacks->MemoryReadCode(vaddr); };
+         // LocationDescriptor ctor() does important ops (like tflags) do not skip
+         auto const arch_descriptor = A64::LocationDescriptor{descriptor};
++        conf.callbacks->CompileBegin();
+         ir_block.Reset(arch_descriptor);
+         A64::Translate(ir_block, arch_descriptor, get_code, {conf.define_unpredictable_behaviour, conf.wall_clock_cntpct});
+         Optimization::Optimize(ir_block, conf, polyfill_options);
+-        return emitter.Emit(ir_block).entrypoint;
++        const auto entrypoint = emitter.Emit(ir_block).entrypoint;
++        conf.callbacks->CompileEnd();
++        return entrypoint;
+     }
+ 
+     void PerformRequestedCacheInvalidation(HaltReason hr) {
+diff --git a/encore-active/eden/src/dynarmic/src/dynarmic/interface/A64/config.h b/encore-active/eden/src/dynarmic/src/dynarmic/interface/A64/config.h
+index 818aed73e..8244931d9 100644
+--- a/encore-active/eden/src/dynarmic/src/dynarmic/interface/A64/config.h
++++ b/encore-active/eden/src/dynarmic/src/dynarmic/interface/A64/config.h
+@@ -125,6 +125,8 @@ struct UserCallbacks {
+     virtual void DataCacheOperationRaised(DataCacheOperation /*op*/, VAddr /*value*/) {}
+     virtual void InstructionCacheOperationRaised(InstructionCacheOperation /*op*/, VAddr /*value*/) {}
+     virtual void InstructionSynchronizationBarrierRaised() {}
++    virtual void CompileBegin() {}
++    virtual void CompileEnd() {}
+ 
+     // Timing-related callbacks
+     // ticks ticks have passed
+diff --git a/encore-active/eden/tooling/active-tu-overrides.txt b/encore-active/eden/tooling/active-tu-overrides.txt
+index da5072e59..57a3b6bb4 100644
+--- a/encore-active/eden/tooling/active-tu-overrides.txt
++++ b/encore-active/eden/tooling/active-tu-overrides.txt
+@@ -262,6 +262,7 @@ dynarmic/src/dynarmic/backend/block_range_information.cpp
+ dynarmic/src/dynarmic/backend/x64/a32_emit_x64.cpp
+ dynarmic/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp
+ dynarmic/src/dynarmic/backend/x64/a64_emit_x64_memory.cpp
++dynarmic/src/dynarmic/backend/x64/a64_interface.cpp
+ dynarmic/src/dynarmic/backend/x64/callback.cpp
+ dynarmic/src/dynarmic/backend/x64/constant_pool.cpp
+ dynarmic/src/dynarmic/backend/x64/emit_x64_data_processing.cpp

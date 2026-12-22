@@ -35,6 +35,8 @@ small host fixtures (O0/O2, UBSan where requested):
   gradient operands, fail-short compressed data reads and count only bytes read.
 - Eglantine #1260: NCA section storage and partition filesystems open on first
   use under a mutex, keeping header validation and update detection eager.
+- Eglantine #1323: the x64 dynarmic backend reports block compile start and end,
+  and other guest cores wait on a per-process stall gate while a compile runs.
 
 This is a host-only source witness. It does not build PS5 code, run Vulkan or
 claim a console result.
@@ -4313,6 +4315,262 @@ for key in ("OPEN", "FILES", "DIRS", "ROMFS", "EXEFS", "LOGO"):
     lot47_fixture = lot47_fixture.replace(f"__{key}__", lot47_methods[key.lower()])
 compile_and_run("nca-lazy-sections", lot47_fixture)
 
+# --- Eglantine #1323: stall other cores while a block compiles ----------------
+arm_interface_h = (SRC / "core/arm/arm_interface.h").read_text()
+arm_dynarmic_h = (SRC / "core/arm/dynarmic/arm_dynarmic.h").read_text()
+arm_dynarmic_64_h = (SRC / "core/arm/dynarmic/arm_dynarmic_64.h").read_text()
+arm_dynarmic_64 = (SRC / "core/arm/dynarmic/arm_dynarmic_64.cpp").read_text()
+k_process_h = (SRC / "core/hle/kernel/k_process.h").read_text()
+a64_config_h = (SRC / "dynarmic/src/dynarmic/interface/A64/config.h").read_text()
+a64_interface = (SRC / "dynarmic/src/dynarmic/backend/x64/a64_interface.cpp").read_text()
+
+assert "#include <atomic>" in arm_interface_h
+assert "struct StallGate {\n    std::atomic<u32> stalls{0};\n};" in arm_interface_h
+assert "virtual void RequestStallHalt() {}" in arm_interface_h
+assert "constexpr Dynarmic::HaltReason StallHalt = Dynarmic::HaltReason::UserDefined7;" in arm_dynarmic_h
+for required in ("void CompileBegin() override;", "void CompileEnd() override;",
+                 "void RequestStallHalt() override;", "StallGate* m_gate{};"):
+    assert required in arm_dynarmic_64_h, required
+assert "Core::StallGate m_stall_gate;" in k_process_h
+assert "Core::StallGate& GetStallGate() {\n        return m_stall_gate;\n    }" in k_process_h
+assert "virtual void CompileBegin() {}" in a64_config_h
+assert "virtual void CompileEnd() {}" in a64_config_h
+assert "#if defined(__x86_64__) || defined(_M_X64)\n#include <immintrin.h>\n#endif" in arm_dynarmic_64
+
+compile_begin = a64_interface.index("conf.callbacks->CompileBegin();")
+reset = a64_interface.index("ir_block.Reset(arch_descriptor);")
+translate = a64_interface.index("A64::Translate(ir_block, arch_descriptor, get_code,")
+optimize = a64_interface.index("Optimization::Optimize(ir_block, conf, polyfill_options);")
+emit = a64_interface.index("const auto entrypoint = emitter.Emit(ir_block).entrypoint;")
+compile_end = a64_interface.index("conf.callbacks->CompileEnd();")
+assert compile_begin < reset < translate < optimize < emit < compile_end
+assert a64_interface.count("conf.callbacks->CompileBegin();") == 1
+assert a64_interface.count("conf.callbacks->CompileEnd();") == 1
+assert "return emitter.Emit(ir_block).entrypoint;" not in a64_interface
+
+def braces_block(source: str, marker: str) -> str:
+    assert source.count(marker) == 1, marker
+    start = source.index(marker)
+    depth = 0
+    seen = False
+    for pos in range(start, len(source)):
+        ch = source[pos]
+        if ch == "{":
+            depth += 1
+            seen = True
+        elif ch == "}":
+            depth -= 1
+            if seen and depth == 0:
+                return source[start:pos + 1]
+    raise AssertionError(marker)
+
+lot48_gate = braces_block(arm_interface_h, "struct StallGate {") + ";"
+lot48_run = braces_block(arm_dynarmic_64,
+                         "HaltReason ArmDynarmic64::RunThread(Kernel::KThread* thread) {")
+lot48_begin = braces_block(arm_dynarmic_64, "void DynarmicCallbacks64::CompileBegin() {")
+lot48_end = braces_block(arm_dynarmic_64, "void DynarmicCallbacks64::CompileEnd() {")
+lot48_halt = braces_block(arm_dynarmic_64, "void ArmDynarmic64::RequestStallHalt() {")
+assert "m_jit->ClearExclusiveState();" in lot48_run
+assert "if (m_gate == nullptr) {" in lot48_run
+assert "m_gate->stalls.load(std::memory_order_acquire) != 0" in lot48_run
+assert "if (hr != StallHalt)" in lot48_run
+assert "TranslateHaltReason(hr & ~StallHalt)" in lot48_run
+assert lot48_run.index("if (m_gate == nullptr)") < lot48_run.index("while (true)")
+assert lot48_begin.index("if (gate == nullptr)") < lot48_begin.index("fetch_add")
+assert "gate->stalls.fetch_add(1, std::memory_order_acq_rel);" in lot48_begin
+assert "if (core != m_parent.m_core_index)" in lot48_begin
+assert "arm->RequestStallHalt();" in lot48_begin
+assert "gate->stalls.fetch_sub(1, std::memory_order_acq_rel);" in lot48_end
+assert "m_jit->HaltExecution(StallHalt);" in lot48_halt
+assert "if (m_gate != nullptr)" in lot48_halt
+assert ("if (uses_wall_clock && process->IsApplication()) {\n"
+        "        m_gate = &process->GetStallGate();\n"
+        "    }" in arm_dynarmic_64)
+
+lot48_run_fixture = lot48_run.replace("Kernel::KThread* thread", "Kernel::KThread*")
+lot48_fixture = r'''
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <thread>
+#include <vector>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+using u32 = std::uint32_t;
+namespace Dynarmic {
+enum class HaltReason : std::uint32_t {
+    None = 0,
+    Step = 0x00000001,
+    SupervisorCall = 0x04000000,
+    UserDefined7 = 0x40000000,
+};
+constexpr HaltReason operator~(HaltReason hr) {
+    return static_cast<HaltReason>(~static_cast<std::uint32_t>(hr));
+}
+constexpr HaltReason operator|(HaltReason a, HaltReason b) {
+    return static_cast<HaltReason>(static_cast<std::uint32_t>(a) | static_cast<std::uint32_t>(b));
+}
+constexpr HaltReason operator&(HaltReason a, HaltReason b) {
+    return static_cast<HaltReason>(static_cast<std::uint32_t>(a) & static_cast<std::uint32_t>(b));
+}
+} // namespace Dynarmic
+using HaltReason = Dynarmic::HaltReason;
+constexpr HaltReason StallHalt = Dynarmic::HaltReason::UserDefined7;
+constexpr HaltReason TranslateHaltReason(Dynarmic::HaltReason hr) { return hr; }
+namespace Core {
+__STALL_GATE__
+namespace Hardware {
+constexpr std::size_t NUM_CPU_CORES = 4;
+}
+} // namespace Core
+using Core::StallGate;
+struct ArmInterface {
+    virtual ~ArmInterface() = default;
+    virtual void RequestStallHalt() {}
+};
+struct TestArm final : ArmInterface {
+    int requests{};
+    void RequestStallHalt() override { ++requests; }
+};
+namespace Kernel {
+struct KThread {};
+struct KProcess {
+    std::array<ArmInterface*, Core::Hardware::NUM_CPU_CORES> arms{};
+    Core::StallGate gate;
+    Core::StallGate& GetStallGate() { return gate; }
+    ArmInterface* GetArmInterface(std::size_t index) const { return arms[index]; }
+};
+} // namespace Kernel
+struct FakeJit {
+    std::atomic<int> run_calls{0};
+    std::atomic<int> clear_calls{0};
+    std::atomic<int> halt_calls{0};
+    std::atomic<u32> last_halt{0};
+    std::vector<Dynarmic::HaltReason> results;
+    std::size_t next{};
+    Dynarmic::HaltReason Run() {
+        ++run_calls;
+        if (next < results.size()) {
+            return results[next++];
+        }
+        return Dynarmic::HaltReason::None;
+    }
+    void ClearExclusiveState() { ++clear_calls; }
+    void HaltExecution(Dynarmic::HaltReason hr) {
+        ++halt_calls;
+        last_halt.store(static_cast<u32>(hr), std::memory_order_relaxed);
+    }
+};
+class ArmDynarmic64;
+class DynarmicCallbacks64 {
+public:
+    DynarmicCallbacks64(ArmDynarmic64& parent, Kernel::KProcess* process)
+        : m_parent(parent), m_process(process) {}
+    void CompileBegin();
+    void CompileEnd();
+    ArmDynarmic64& m_parent;
+    Kernel::KProcess* m_process{};
+};
+class ArmDynarmic64 {
+public:
+    ArmDynarmic64(std::size_t core_index, StallGate* gate)
+        : m_core_index(core_index), m_gate(gate) {}
+    HaltReason RunThread(Kernel::KThread* thread);
+    void RequestStallHalt();
+    std::shared_ptr<FakeJit> m_jit{std::make_shared<FakeJit>()};
+    std::size_t m_core_index{};
+    StallGate* m_gate{};
+};
+__RUN__
+__BEGIN__
+__END__
+__HALT__
+int main() {
+    Kernel::KThread guest_thread;
+    {
+        Kernel::KProcess process;
+        TestArm arm0, arm2, arm3;
+        process.arms = {&arm0, nullptr, &arm2, &arm3};
+        ArmDynarmic64 compiler(1, &process.gate);
+        DynarmicCallbacks64 callbacks(compiler, &process);
+        assert(process.gate.stalls.load() == 0);
+        callbacks.CompileBegin();
+        assert(process.gate.stalls.load() == 1);
+        assert(arm0.requests == 1 && arm2.requests == 1 && arm3.requests == 1);
+        callbacks.CompileBegin();
+        assert(process.gate.stalls.load() == 2);
+        assert(arm0.requests == 2 && arm2.requests == 2 && arm3.requests == 2);
+        callbacks.CompileEnd();
+        assert(process.gate.stalls.load() == 1);
+        callbacks.CompileEnd();
+        assert(process.gate.stalls.load() == 0);
+        ArmDynarmic64 ungated(0, nullptr);
+        DynarmicCallbacks64 none(ungated, &process);
+        none.CompileBegin();
+        none.CompileEnd();
+        assert(arm0.requests == 2 && arm2.requests == 2 && arm3.requests == 2);
+    }
+    {
+        StallGate gate;
+        ArmDynarmic64 armed(0, &gate);
+        armed.RequestStallHalt();
+        assert(armed.m_jit->halt_calls.load() == 1);
+        assert(armed.m_jit->last_halt.load() == static_cast<u32>(StallHalt));
+        ArmDynarmic64 ungated(0, nullptr);
+        ungated.RequestStallHalt();
+        assert(ungated.m_jit->halt_calls.load() == 0);
+    }
+    {
+        ArmDynarmic64 arm(0, nullptr);
+        arm.m_jit->results = {Dynarmic::HaltReason::SupervisorCall};
+        assert(arm.RunThread(&guest_thread) == Dynarmic::HaltReason::SupervisorCall);
+        assert(arm.m_jit->clear_calls.load() == 1 && arm.m_jit->run_calls.load() == 1);
+    }
+    {
+        StallGate gate;
+        ArmDynarmic64 arm(0, &gate);
+        arm.m_jit->results = {Dynarmic::HaltReason::SupervisorCall | StallHalt};
+        assert(arm.RunThread(&guest_thread) == Dynarmic::HaltReason::SupervisorCall);
+        assert(arm.m_jit->run_calls.load() == 1 && arm.m_jit->clear_calls.load() == 1);
+    }
+    {
+        StallGate gate;
+        ArmDynarmic64 arm(0, &gate);
+        arm.m_jit->results = {StallHalt, Dynarmic::HaltReason::Step};
+        assert(arm.RunThread(&guest_thread) == Dynarmic::HaltReason::Step);
+        assert(arm.m_jit->run_calls.load() == 2 && arm.m_jit->clear_calls.load() == 1);
+    }
+    {
+        StallGate gate;
+        gate.stalls.store(1);
+        ArmDynarmic64 arm(0, &gate);
+        arm.m_jit->results = {StallHalt, Dynarmic::HaltReason::Step};
+        std::atomic<bool> finished{false};
+        std::thread worker([&] {
+            assert(arm.RunThread(&guest_thread) == Dynarmic::HaltReason::Step);
+            finished.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        assert(arm.m_jit->run_calls.load() == 0);
+        assert(!finished.load());
+        gate.stalls.fetch_sub(1);
+        worker.join();
+        assert(finished.load() && arm.m_jit->run_calls.load() == 2);
+    }
+    std::puts("NS2_COMPILE_STALL_GATE_HOST_PASS");
+    return 0;
+}
+'''
+for key, value in (("STALL_GATE", lot48_gate), ("RUN", lot48_run_fixture),
+                   ("BEGIN", lot48_begin), ("END", lot48_end), ("HALT", lot48_halt)):
+    lot48_fixture = lot48_fixture.replace(f"__{key}__", value)
+compile_and_run("compile-stall-gate", lot48_fixture)
+
 for required in ("video_core/host1x/codecs/decoder.cpp",
                  "video_core/host1x/codecs/vp8.cpp"):
     assert required in overrides
@@ -4327,5 +4585,6 @@ for required in ("common/android/applets/software_keyboard.cpp",
 
 assert overrides == sorted(set(overrides))
 assert "core/file_sys/content_archive.cpp" in overrides
+assert "dynarmic/src/dynarmic/backend/x64/a64_interface.cpp" in overrides
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1 astc_batch_submit=1 nca_lazy_sections=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1 astc_batch_submit=1 nca_lazy_sections=1 compile_stall_gate=1")

@@ -33,6 +33,8 @@ small host fixtures (O0/O2, UBSan where requested):
   tracking at 1-bit values and emit the TCS invocation ID.
 - Lichii shader/file_sys: scalar 1D gradient derivatives and offsets, GLASM 3D
   gradient operands, fail-short compressed data reads and count only bytes read.
+- Eglantine #1260: NCA section storage and partition filesystems open on first
+  use under a mutex, keeping header validation and update detection eager.
 
 This is a host-only source witness. It does not build PS5 code, run Vulkan or
 claim a console result.
@@ -4098,6 +4100,219 @@ lot46_fixture = (lot46_fixture
     .replace("__SUBMIT__", lot46_submit))
 compile_and_run("vulkan-astc-batch-submit", lot46_fixture)
 
+# --- Eglantine #1260: NCA sections open on first use -------------------------
+nca_archive = (SRC / "core/file_sys/content_archive.cpp").read_text()
+nca_archive_h = (SRC / "core/file_sys/content_archive.h").read_text()
+assert "base_reader = base_nca ? base_nca->reader : nullptr;" in nca_archive
+assert "if (!reader->HasFsInfo(i) || R_FAILED(header_reader.Initialize(*reader, i)))" in nca_archive
+assert "section.partition = header_reader.GetFsType() == NcaFsHeader::FsType::PartitionFs;" in nca_archive
+assert "Result rc = fs.OpenStorage(&filesystems[i]" not in nca_archive
+assert "NcaFileSystemDriver fs(base_nca ? base_nca->reader : nullptr, reader);" not in nca_archive
+assert nca_archive.count("header_reader.GetEncryptionType() == NcaFsHeader::EncryptionType::AesCtrEx") == 1
+assert "void NCA::OpenSection(Section& section) const {" in nca_archive
+assert "LOG_ERROR(Loader, \"Cannot open section {} of {}\", section.index, file->GetName());" in nca_archive
+assert "section.storage = nullptr;" in nca_archive
+assert "section.partition_fs = std::move(pfs);" in nca_archive
+for required in ("struct Section {", "void OpenSection(Section& section) const;",
+                 "mutable std::mutex sections_mutex;", "mutable std::vector<Section> sections;",
+                 "std::shared_ptr<NcaReader> base_reader;"):
+    assert required in nca_archive_h, required
+for removed in ("std::vector<VirtualDir> dirs;", "std::vector<VirtualFile> files;",
+                "VirtualFile romfs = nullptr;", "VirtualDir exefs = nullptr;",
+                "VirtualDir logo = nullptr;"):
+    assert removed not in nca_archive_h, removed
+assert nca_archive_h.count("#include <mutex>") == 1
+
+def nca_function(signature: str) -> str:
+    assert nca_archive.count(signature) == 1, signature
+    start = nca_archive.index(signature)
+    depth = 0
+    for pos in range(start, len(nca_archive)):
+        if nca_archive[pos] == "{":
+            depth += 1
+        elif nca_archive[pos] == "}":
+            depth -= 1
+            if depth == 0:
+                return nca_archive[start:pos + 1]
+    raise AssertionError(signature)
+
+lot47_methods = {}
+for name, signature in (
+        ("open", "void NCA::OpenSection(Section& section) const {"),
+        ("files", "std::vector<VirtualFile> NCA::GetFiles() const {"),
+        ("dirs", "std::vector<VirtualDir> NCA::GetSubdirectories() const {"),
+        ("romfs", "VirtualFile NCA::GetRomFS() const {"),
+        ("exefs", "VirtualDir NCA::GetExeFS() const {"),
+        ("logo", "VirtualDir NCA::GetLogoPartition() const {")):
+    body = nca_function(signature)
+    assert "std::scoped_lock lock{sections_mutex};" in body or name == "open"
+    lot47_methods[name] = body
+assert "if (section.opened)" in lot47_methods["open"]
+assert "if (section.partition) {\n            continue;\n        }" in lot47_methods["files"]
+assert "if (!section.partition) {\n            continue;\n        }" in lot47_methods["dirs"]
+assert "!IsDirectoryExeFS(section.partition_fs) &&" in lot47_methods["logo"]
+assert "return section.partition_fs;" in lot47_methods["exefs"]
+lot47_fixture = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+#include <vector>
+using s32 = std::int32_t;
+struct Result { int code{}; };
+inline bool R_FAILED(const Result& result) { return result.code < 0; }
+#define LOG_ERROR(...) ((void)0)
+namespace Loader {
+enum class ResultStatus { Success, ErrorBadNCAHeader, ErrorBadPFSHeader };
+}
+enum class Kind { RomFs = 0, ExeFS = 1, Logo = 2, Other = 3 };
+struct FakeFile {
+    Kind kind{Kind::RomFs};
+    bool partition_ok{true};
+    const std::string& GetName() const { return name; }
+    std::string name{"test.nca"};
+};
+using VirtualFile = std::shared_ptr<FakeFile>;
+struct PartitionFilesystem {
+    bool exefs{};
+    bool logo{};
+    bool ok{true};
+    explicit PartitionFilesystem(VirtualFile storage) {
+        if (!storage) {
+            ok = false;
+            return;
+        }
+        exefs = storage->kind == Kind::ExeFS;
+        logo = storage->kind == Kind::Logo;
+        ok = storage->partition_ok && storage->kind != Kind::Other;
+    }
+    Loader::ResultStatus GetStatus() const {
+        return ok ? Loader::ResultStatus::Success : Loader::ResultStatus::ErrorBadPFSHeader;
+    }
+};
+using VirtualDir = std::shared_ptr<PartitionFilesystem>;
+inline bool IsDirectoryExeFS(const VirtualDir& pfs) { return pfs && pfs->exefs; }
+inline bool IsDirectoryLogoPartition(const VirtualDir& pfs) { return pfs && pfs->logo; }
+struct NcaReader {};
+struct NcaFsHeaderReader {};
+struct OpenLog {
+    std::vector<s32> order;
+    int calls{};
+    s32 fail_section{-1};
+};
+OpenLog g_open;
+std::vector<Kind> g_section_kind;
+std::vector<bool> g_partition_bad;
+struct NcaFileSystemDriver {
+    NcaFileSystemDriver(std::shared_ptr<NcaReader>, std::shared_ptr<NcaReader>) {}
+    Result OpenStorage(VirtualFile* out, NcaFsHeaderReader*, s32 index) {
+        ++g_open.calls;
+        g_open.order.push_back(index);
+        if (g_open.fail_section == index) {
+            return {-1};
+        }
+        auto storage = std::make_shared<FakeFile>();
+        storage->kind = g_section_kind[static_cast<std::size_t>(index)];
+        storage->partition_ok = !g_partition_bad[static_cast<std::size_t>(index)];
+        *out = storage;
+        return {0};
+    }
+};
+class NCA {
+public:
+    struct Section {
+        s32 index{};
+        bool partition{};
+        bool opened{};
+        VirtualFile storage;
+        VirtualDir partition_fs;
+    };
+    void OpenSection(Section& section) const;
+    std::vector<VirtualFile> GetFiles() const;
+    std::vector<VirtualDir> GetSubdirectories() const;
+    VirtualFile GetRomFS() const;
+    VirtualDir GetExeFS() const;
+    VirtualDir GetLogoPartition() const;
+    mutable std::mutex sections_mutex;
+    mutable std::vector<Section> sections;
+    VirtualFile file{std::make_shared<FakeFile>()};
+    std::shared_ptr<NcaReader> base_reader;
+    std::shared_ptr<NcaReader> reader{std::make_shared<NcaReader>()};
+    Loader::ResultStatus status{Loader::ResultStatus::Success};
+};
+__OPEN__
+__FILES__
+__DIRS__
+__ROMFS__
+__EXEFS__
+__LOGO__
+int main() {
+    g_section_kind = {Kind::RomFs, Kind::ExeFS, Kind::Logo, Kind::RomFs, Kind::Other};
+    g_partition_bad = {false, false, false, false, true};
+    g_open.fail_section = 3;
+    NCA nca;
+    auto add = [&](s32 index, bool partition) {
+        auto& section = nca.sections.emplace_back();
+        section.index = index;
+        section.partition = partition;
+    };
+    add(0, false);
+    add(1, true);
+    add(2, true);
+    add(3, false);
+    add(4, true);
+    assert(g_open.calls == 0);
+    assert(!nca.sections[0].opened && !nca.sections[1].opened && !nca.sections[2].opened);
+    // ExeFS stops at the first ExeFS partition; later partitions stay closed.
+    const auto exefs = nca.GetExeFS();
+    assert(exefs && exefs->exefs && !exefs->logo);
+    assert(g_open.calls == 1 && (g_open.order == std::vector<s32>{1}));
+    assert(!nca.sections[0].opened && !nca.sections[2].opened);
+    assert(nca.GetExeFS() == exefs && g_open.calls == 1);
+    // Logo skips the already opened ExeFS and opens only the logo partition.
+    const auto logo = nca.GetLogoPartition();
+    assert(logo && logo->logo && !logo->exefs);
+    assert((g_open.order == std::vector<s32>{1, 2}));
+    assert(nca.GetLogoPartition() == logo && g_open.calls == 2);
+    // A partition whose storage opens but whose PFS is rejected is omitted, not fatal.
+    const auto dirs = nca.GetSubdirectories();
+    assert(dirs.size() == 2 && g_open.order.back() == 4);
+    assert(nca.sections[4].storage != nullptr && nca.sections[4].partition_fs == nullptr);
+    assert(dirs[0] == exefs && dirs[1] == logo);
+    // GetFiles opens only RomFS sections; a failed open is omitted and does not reopen.
+    const auto files = nca.GetFiles();
+    assert(files.size() == 1 && files[0] == nca.sections[0].storage);
+    assert(nca.sections[3].storage == nullptr && nca.sections[3].opened);
+    assert((g_open.order == std::vector<s32>{1, 2, 4, 0, 3}));
+    const int calls = g_open.calls;
+    assert(nca.GetRomFS() == nca.sections[0].storage);
+    assert(nca.GetExeFS() == exefs && nca.GetLogoPartition() == logo);
+    assert(nca.GetFiles().size() == 1 && nca.GetSubdirectories().size() == 2);
+    assert(g_open.calls == calls);
+    // A second RomFS after the failed one is returned when it opens.
+    NCA second;
+    g_open.order.clear();
+    g_open.fail_section = -1;
+    g_section_kind = {Kind::RomFs, Kind::RomFs};
+    auto& s0 = second.sections.emplace_back();
+    s0.index = 0;
+    auto& s1 = second.sections.emplace_back();
+    s1.index = 1;
+    const auto romfs = second.GetRomFS();
+    assert(romfs != nullptr && romfs == second.sections[1].storage);
+    assert((g_open.order == std::vector<s32>{0, 1}));
+    assert(second.GetFiles().size() == 2);
+    std::puts("NS2_NCA_LAZY_SECTIONS_HOST_PASS");
+    return 0;
+}
+'''
+for key in ("OPEN", "FILES", "DIRS", "ROMFS", "EXEFS", "LOGO"):
+    lot47_fixture = lot47_fixture.replace(f"__{key}__", lot47_methods[key.lower()])
+compile_and_run("nca-lazy-sections", lot47_fixture)
+
 for required in ("video_core/host1x/codecs/decoder.cpp",
                  "video_core/host1x/codecs/vp8.cpp"):
     assert required in overrides
@@ -4111,5 +4326,6 @@ for required in ("common/android/applets/software_keyboard.cpp",
     assert required in overrides
 
 assert overrides == sorted(set(overrides))
+assert "core/file_sys/content_archive.cpp" in overrides
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1 astc_batch_submit=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1 astc_batch_submit=1 nca_lazy_sections=1")

@@ -185,6 +185,7 @@ decoder_source = (root / "vendor/encore-active/eden/src/video_core/textures/astc
 decoder_start = decoder_source.index("void Decompress(std::span<const uint8_t> data,")
 decoder_end = decoder_source.index("\n} // namespace Tegra::Texture::ASTC", decoder_start)
 decoder = decoder_source[decoder_start:decoder_end]
+assert "DecompressBlockFast(blockPtr, block_width, block_height, uncompData);" in decoder
 depth_expr = re.search(r"const size_t depth_offset = [^;]+;", decoder).group()
 block_expr = re.search(r"const size_t block_index = [^;]+;", decoder).group()
 decoder_cpp = r"""
@@ -210,7 +211,7 @@ struct ThreadWorker {
 }
 Common::ThreadWorker worker;
 Common::ThreadWorker& GetThreadWorkers() { return worker; }
-void DecompressBlock(std::span<const u8,16> in, u32, u32, std::array<u32,144>& out) {
+void DecompressBlockFast(std::span<const u8,16> in, u32, u32, std::array<u32,144>& out) {
     out.fill(u32{in[0]} * 0x01010101u);
 }
 __DECODER__
@@ -260,7 +261,7 @@ with tempfile.TemporaryDirectory(prefix="eden-r428-decode-") as directory:
     src.write_text(decoder_cpp.replace("__DECODER__", decoder).replace("__DEPTH__", depth_expr).replace("__BLOCK__", block_expr))
     subprocess.run([cxx, "-std=c++20", "-O2", str(src), "-o", str(binary)], check=True, timeout=90)
     subprocess.run([str(binary)], check=True, timeout=90)
-print("R428 PASS: actual CPU ASTC dispatch addressing and preflight; block decoder/worker substituted")
+print("R428 PASS: actual CPU ASTC dispatch addressing and preflight; fast block decoder/worker substituted")
 
 # The pooled Vulkan allocation and cache lookup must use the same wide level.
 stage = (root / "vendor/encore-active/eden/src/video_core/renderer_vulkan/vk_staging_buffer_pool.cpp").read_text()

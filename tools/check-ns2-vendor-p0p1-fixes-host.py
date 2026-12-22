@@ -2100,9 +2100,15 @@ compressed_source = (SRC / "core/file_sys/fssystem/fssystem_compressed_storage.h
 assert "Result ReadDataStorage(void* buffer, size_t size, s64 offset) {" in compressed_source
 assert "R_UNLESS(m_data_storage->Read(static_cast<u8*>(buffer), size," in compressed_source
 assert "static_cast<size_t>(offset)) == size," in compressed_source
-assert "R_UNLESS(cur_size == 0, ResultUnexpectedInCompressedStorageD);" in compressed_source
+assert compressed_source.count("R_UNLESS(cur_size == 0, ResultUnexpectedInCompressedStorageD);") == 1
+assert (compressed_source.index("R_UNLESS(cur_size == 0, ResultUnexpectedInCompressedStorageD);") >
+        compressed_source.index("R_TRY(core.Read("))
 assert "const size_t storage_size = this->GetSize();" in compressed_source
 assert "const size_t read_size = std::min<size_t>(size, storage_size - offset);" in compressed_source
+texture_util_source = (SRC / "video_core/texture_cache/util.cpp").read_text()
+assert "const u64 guest_offset_x = static_cast<u64>(copy.image_offset.x) * bytes_per_block;" in texture_util_source
+assert "const u64 guest_offset_y = (static_cast<u64>(copy.image_offset.y) + line) * info.pitch;" in texture_util_source
+assert "u64{copy.image_offset." not in texture_util_source
 
 # --- Override manifest includes the newly differing translation units --------
 overrides = (ROOT / "vendor/encore-active/eden/tooling/active-tu-overrides.txt").read_text().splitlines()

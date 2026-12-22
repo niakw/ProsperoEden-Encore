@@ -1,0 +1,48 @@
+diff --git a/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h b/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
+index 2ee7e5fa4..2d816b6c6 100644
+--- a/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
++++ b/encore-active/eden/src/core/file_sys/fssystem/fssystem_compressed_storage.h
+@@ -655,12 +655,6 @@ private:
+                 R_TRY(PerformRequiredRead());
+             }
+ 
+-            // cur_size counts the bytes of the request not yet written: each step above takes
+-            // off only what it wrote into the buffer. The entries of a valid table cover the
+-            // request, so nothing is left. A malformed one can leave some (the pooled path keeps
+-            // an entry's sizes in u32s), and the read would then be counted in full.
+-            R_UNLESS(cur_size == 0, ResultUnexpectedInCompressedStorageD);
+-
+             R_SUCCEED();
+         }
+ 
+@@ -924,6 +918,12 @@ private:
+                     R_SUCCEED();
+                 }));
+ 
++            // cur_size counts the bytes of the request not yet written: each step above takes
++            // off only what it wrote into the buffer. The entries of a valid table cover the
++            // request, so nothing is left. A malformed one can leave some (the pooled path keeps
++            // an entry's sizes in u32s), and the read would then be counted in full.
++            R_UNLESS(cur_size == 0, ResultUnexpectedInCompressedStorageD);
++
+             R_SUCCEED();
+         }
+ 
+diff --git a/encore-active/eden/src/video_core/texture_cache/util.cpp b/encore-active/eden/src/video_core/texture_cache/util.cpp
+index f5686e29b..3e5cd8858 100644
+--- a/encore-active/eden/src/video_core/texture_cache/util.cpp
++++ b/encore-active/eden/src/video_core/texture_cache/util.cpp
+@@ -584,11 +584,11 @@ void SwizzlePitchLinearImage(Tegra::MemoryManager& gpu_memory, GPUVAddr gpu_addr
+ 
+     const u32 bytes_per_block = BytesPerBlock(info.format);
+     const u32 row_length = copy.image_extent.width * bytes_per_block;
+-    const u64 guest_offset_x = u64{copy.image_offset.x} * bytes_per_block;
++    const u64 guest_offset_x = static_cast<u64>(copy.image_offset.x) * bytes_per_block;
+ 
+     for (u32 line = 0; line < copy.image_extent.height; ++line) {
+         const u64 host_offset_y = u64{line} * info.pitch;
+-        const u64 guest_offset_y = (u64{copy.image_offset.y} + line) * info.pitch;
++        const u64 guest_offset_y = (static_cast<u64>(copy.image_offset.y) + line) * info.pitch;
+         const u64 guest_offset = guest_offset_x + guest_offset_y;
+         gpu_memory.WriteBlockUnsafe(gpu_addr + guest_offset, memory.data() + host_offset_y,
+                                     row_length);

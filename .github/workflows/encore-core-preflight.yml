@@ -318,6 +318,7 @@ jobs:
           python3 -B tools/check-ps5-pipeline-fairness.py
           python3 -B tools/check-upstream-texture-memory-r428.py
           python3 -B tools/check-texture-convert-volume-host.py
+          python3 -B tools/ns2/check_cpu_texture_simd_host.py
           python3 -B tools/check-ps5-image-pages-r433.py
           python3 -B tools/check-ps5-inline-texture-elision-host.py
           python3 -B tools/check-ps5-texture-unmap-elision-host.py

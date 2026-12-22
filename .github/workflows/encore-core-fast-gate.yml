@@ -258,6 +258,7 @@ on:
       - 'vendor/encore-active/eden/src/video_core/texture_cache/util.cpp'
       - 'vendor/encore-active/eden/src/audio_core/sink/sink_stream.cpp'
       - 'tools/check-texture-convert-volume-host.py'
+      - 'tools/ns2/check_cpu_texture_simd_host.py'
       - 'tools/check-audio-upmix-scratch-host.py'
       - 'headless/prosperoeden/pe/audio/stream_ring.hpp'
       - 'tools/check-ps5-launcher-audio-stream-ring-host.py'
@@ -517,6 +518,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B tools/check-texture-convert-volume-host.py
+          python3 -B tools/ns2/check_cpu_texture_simd_host.py
           python3 -B tools/check-audio-upmix-scratch-host.py
           python3 -B tools/check-ps5-launcher-audio-stream-ring-host.py
           python3 -B tools/check-ps5-audio-output-lock-scope-host.py

@@ -28,6 +28,7 @@ on:
       - 'tools/check-nvdec-eagain-owner-selection-host.py'
       - 'tools/check-ps5-active-texture-descriptor-host.py'
       - 'tools/check-texture-convert-volume-host.py'
+      - 'tools/ns2/check_cpu_texture_simd_host.py'
       - 'tools/check-fc27-f07-blit-pipeline-state-host.py'
       - 'tools/check-native-host1x-register-reentrant-host.py'
       - 'tools/vendor-eden-cpm.py'
@@ -65,6 +66,7 @@ on:
       - 'tools/check-nvdec-eagain-owner-selection-host.py'
       - 'tools/check-ps5-active-texture-descriptor-host.py'
       - 'tools/check-texture-convert-volume-host.py'
+      - 'tools/ns2/check_cpu_texture_simd_host.py'
       - 'tools/check-fc27-f07-blit-pipeline-state-host.py'
       - 'tools/check-native-host1x-register-reentrant-host.py'
       - 'tools/vendor-eden-cpm.py'
@@ -117,6 +119,7 @@ jobs:
           python3 -B tools/check-gpu-native-diagnostics.py
           python3 -B tools/check-ps5-active-texture-descriptor-host.py
           python3 -B tools/check-texture-convert-volume-host.py
+          python3 -B tools/ns2/check_cpu_texture_simd_host.py
           python3 -B tools/check-fc27-f07-blit-pipeline-state-host.py
       - name: Verify selected Fermi2D source parity and pitch layer C++ guards (ASan UBSan)
         run: |

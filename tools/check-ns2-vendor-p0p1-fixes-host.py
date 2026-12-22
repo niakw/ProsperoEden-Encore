@@ -3675,6 +3675,56 @@ int main() {
 '''.replace("__BODY__", silence_body)
 compile_and_run("audio-suspend-silence", silence_fixture)
 
+lot44_funcs = (SRC / "core/file_sys/common_funcs.h").read_text()
+lot44_fsp = (SRC / "core/hle/service/filesystem/fsp/fsp_srv.cpp").read_text()
+assert "Gets the Switch 1 counterpart of a Switch 2 title ID." in lot44_funcs
+switch1_body = section(lot44_funcs,
+    "[[nodiscard]] constexpr u64 GetSwitch1ApplicationID(u64 title_id) {",
+    "\n}\n", "lot44 GetSwitch1ApplicationID")
+assert "constexpr u64 platform_mask = 0xFF00000000000000;" in switch1_body
+assert "constexpr u64 switch2_platform = 0x0400000000000000;" in switch1_body
+assert "constexpr u64 switch1_platform = 0x0100000000000000;" in switch1_body
+assert "if ((title_id & platform_mask) != switch2_platform) {\n        return title_id;\n    }" in switch1_body
+assert "return (title_id & ~platform_mask) | switch1_platform;" in switch1_body
+switch1_fixture = r'''
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+using u64 = std::uint64_t;
+[[nodiscard]] constexpr u64 GetSwitch1ApplicationID(u64 title_id) {
+__BODY__
+}
+int main() {
+    static_assert(GetSwitch1ApplicationID(0x0400000000123000ULL) == 0x0100000000123000ULL);
+    static_assert(GetSwitch1ApplicationID(0x0100000000123000ULL) == 0x0100000000123000ULL);
+    static_assert(GetSwitch1ApplicationID(0x0000000000123000ULL) == 0x0000000000123000ULL);
+    static_assert(GetSwitch1ApplicationID(0x0400000000123FFFULL) == 0x0100000000123FFFULL);
+    assert(GetSwitch1ApplicationID(0x0400000000123000ULL) == 0x0100000000123000ULL);
+    assert(GetSwitch1ApplicationID(0x0100000000123000ULL) == 0x0100000000123000ULL);
+    assert(GetSwitch1ApplicationID(0x0000000000123000ULL) == 0x0000000000123000ULL);
+    std::puts("NS2_FSP_SWITCH1_MANUAL_HOST_PASS");
+}
+'''.replace("__BODY__", switch1_body)
+compile_and_run("fsp-switch1-manual", switch1_fixture)
+lot44_manual = section(lot44_fsp, "Result FSP_SRV::OpenFileSystemWithPatch(",
+                       "\n}\n", "lot44 OpenFileSystemWithPatch")
+assert "ASSERT(" not in lot44_manual.replace("// to terminate the entire PS5 emulator process with ASSERT().", "")
+assert "R_UNLESS(type == FileSystemProxyType::Manual, FileSys::ResultNotImplemented);" in lot44_manual
+assert "R_UNLESS(romfs_controller != nullptr, FileSys::ResultTargetNotFound);" in lot44_manual
+assert "constexpr auto manual_type = FileSys::ContentRecordType::HtmlDocument;" in lot44_manual
+assert lot44_manual.count("romfs_controller->OpenPatchedRomFS(") == 2
+assert "auto manual_romfs = romfs_controller->OpenPatchedRomFS(open_program_id, manual_type);" in lot44_manual
+assert "if (manual_romfs == nullptr &&\n        FileSys::GetBaseTitleID(open_program_id) ==\n            FileSys::GetBaseTitleID(system.GetApplicationProcessProgramID())) {" in lot44_manual
+assert "system.GetAppLoader().ReadManualRomFS(manual_romfs);" in lot44_manual
+assert "if (const u64 switch1_id = FileSys::GetSwitch1ApplicationID(open_program_id);\n        manual_romfs == nullptr && switch1_id != open_program_id) {" in lot44_manual
+assert "manual_romfs = romfs_controller->OpenPatchedRomFS(switch1_id, manual_type);" in lot44_manual
+assert "LOG_INFO(Service_FS, \"Using the manual of the Switch 1 application {:016X}\"," in lot44_manual
+assert lot44_manual.index("system.GetAppLoader().ReadManualRomFS(manual_romfs);") < lot44_manual.index("const u64 switch1_id")
+assert lot44_manual.index("const u64 switch1_id") < lot44_manual.index("const auto extracted_romfs =")
+assert "const auto extracted_romfs =\n        manual_romfs != nullptr ? FileSys::ExtractRomFS(manual_romfs) : nullptr;" in lot44_manual
+assert "if (extracted_romfs == nullptr) {\n        LOG_ERROR(Service_FS, \"No manual found for {:016X}\", open_program_id);\n        R_RETURN(FileSys::ResultTargetNotFound);\n    }" in lot44_manual
+assert lot44_manual.rstrip().endswith("R_SUCCEED();")
+
 for required in ("video_core/host1x/codecs/decoder.cpp",
                  "video_core/host1x/codecs/vp8.cpp"):
     assert required in overrides
@@ -3689,4 +3739,4 @@ for required in ("common/android/applets/software_keyboard.cpp",
 
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1")

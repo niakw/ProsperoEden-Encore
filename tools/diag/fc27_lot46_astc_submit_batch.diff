@@ -1,0 +1,101 @@
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.h b/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.h
+index 8e52fd194..6f4760509 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.h
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.h
+@@ -214,7 +214,8 @@ public:
+     ~ASTCDecoderPass();
+ 
+     // Explicit layer ranges record commands only; the staging owner must Finish
+-    // before releasing or reusing their input. A zero count retains legacy submission.
++    // before releasing or reusing their input. A zero count queues whole-image
++    // decodes for one host submit; TickFrame flushes the remaining batch.
+     void Assemble(Image& image, const StagingBufferRef& map,
+                   std::span<const VideoCommon::SwizzleParameters> swizzles, bool native_tiling,
+                   u32 first_layer = 0, u32 layer_count = 0);
+@@ -223,12 +224,19 @@ public:
+                         std::span<const VideoCommon::SwizzleParameters> swizzles,
+                         std::span<const u32> layers, bool native_tiling);
+ #endif
++    /// Submits decodes still sitting in the current command buffer. The present path already
++    /// submits that buffer, so this is a no-op once the frame has been flushed.
++    void FlushPending();
+ 
+ private:
++    void SubmitQueuedDecodes();
++
+     Scheduler& scheduler;
+     StagingBufferPool& staging_buffer_pool;
+     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
+     MemoryAllocator& memory_allocator;
++    u32 queued_decodes{};
++    size_t queued_bytes{};
+ };
+ 
+ class BlockLinearUnswizzle3DPass final : public ComputePass {
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass_cost.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass_cost.cpp
+index f7f3767e6..f5833ef1a 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass_cost.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass_cost.cpp
+@@ -51,6 +51,12 @@ namespace {
+ constexpr u32 ASTC_BINDING_INPUT_BUFFER = 0;
+ constexpr u32 ASTC_BINDING_OUTPUT_IMAGE = 1;
+ constexpr size_t ASTC_NUM_BINDINGS = 2;
++// Whole-image decodes record into the current command buffer. Their staging maps stay owned
++// until the GPU finishes that buffer's tick (IsFree), so several can share one submit; the
++// input is not reused while the tick is still current. Cap queued staging bytes so the
++// pool's retirement pass is not starved by unsubmitted maps.
++constexpr u32 ASTC_FLUSH_BATCH = 8;
++constexpr size_t MAX_QUEUED_ASTC_BYTES = size_t{16} << 20;
+ 
+ template <size_t size>
+ inline constexpr VkPushConstantRange COMPUTE_PUSH_CONSTANT_RANGE{
+@@ -665,9 +671,33 @@ void ASTCDecoderPass::Assemble(Image& image, const StagingBufferRef& map,
+     }
+     // Explicit layer batches are submitted and retired by the staging owner.
+     if (layer_count == 0) {
+-        auto timer = Eden::Performance::VulkanTimer(12);
+-        scheduler.Flush();
++        ++queued_decodes;
++        queued_bytes += map.mapped_span.size();
++        if (queued_decodes >= ASTC_FLUSH_BATCH || queued_bytes >= MAX_QUEUED_ASTC_BYTES) {
++            SubmitQueuedDecodes();
++        }
++    }
++}
++
++void ASTCDecoderPass::FlushPending() {
++    if (queued_decodes == 0) {
++        return;
+     }
++    // Present already called Scheduler::Flush on this command buffer. Another Flush would be
++    // empty; only the queue bookkeeping remains.
++    if (!scheduler.RecordedSinceSubmit()) {
++        queued_decodes = 0;
++        queued_bytes = 0;
++        return;
++    }
++    SubmitQueuedDecodes();
++}
++
++void ASTCDecoderPass::SubmitQueuedDecodes() {
++    queued_decodes = 0;
++    queued_bytes = 0;
++    auto timer = Eden::Performance::VulkanTimer(12);
++    scheduler.Flush();
+ }
+ 
+ #ifdef EDEN_NS2_ASTC_LAYER_DECODE
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp
+index 38445af11..0a66749cd 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp
+@@ -2406,6 +2406,9 @@ void TextureCacheRuntime::ReleaseMsaaScratchImage(VkImage image) {
+ }
+ 
+ void TextureCacheRuntime::TickFrame() {
++    if (astc_decoder_pass) {
++        astc_decoder_pass->FlushPending();
++    }
+     static constexpr u32 MAX_UNUSED_SCRATCH_FRAMES = 60;
+ #ifdef PS5_NATIVE
+     ++gpu_retire_frame;

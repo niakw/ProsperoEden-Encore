@@ -525,7 +525,6 @@ with tempfile.TemporaryDirectory(prefix="encore-f04-astc-range-") as folder:
 # Legacy whole-image behavior and the partial-dirty API remain unchanged.
 for name, legacy in (
     ("vk_compute_pass.cpp", "scheduler.Finish();"),
-    ("vk_compute_pass_cost.cpp", "scheduler.Flush();"),
 ):
     source=(base/name).read_text()
     method=function_body(source, "void ASTCDecoderPass::Assemble(")
@@ -533,6 +532,39 @@ for name, legacy in (
     gate=method.index("if (layer_count == 0)")
     assert gate < method.index(legacy), name
     assert legacy in method[gate:method.index("}",gate)], name
+
+# PS5-native whole-image decodes queue into the current command buffer and
+# share one host submit (Lichii #3707). TickFrame flushes whatever present did
+# not already submit.
+astc_source=(base/"vk_compute_pass_cost.cpp").read_text()
+assert "constexpr u32 ASTC_FLUSH_BATCH = 8;" in astc_source
+assert "constexpr size_t MAX_QUEUED_ASTC_BYTES = size_t{16} << 20;" in astc_source
+method=function_body(astc_source, "void ASTCDecoderPass::Assemble(")
+assert "scheduler.Flush();" not in method
+assert "scheduler.Finish();" not in method
+gate=method.index("if (layer_count == 0)")
+tail=method[gate:method.index("}",gate)]
+assert tail.index("++queued_decodes;")<tail.index("queued_bytes += map.mapped_span.size();")<tail.index("SubmitQueuedDecodes();")
+assert "if (queued_decodes >= ASTC_FLUSH_BATCH || queued_bytes >= MAX_QUEUED_ASTC_BYTES) {" in tail
+submit=function_body(astc_source, "void ASTCDecoderPass::SubmitQueuedDecodes(")
+assert submit.count("scheduler.Flush();")==1
+assert submit.index("queued_decodes = 0;")<submit.index("scheduler.Flush();")
+assert submit.index("queued_bytes = 0;")<submit.index("scheduler.Flush();")
+assert submit.index("VulkanTimer(12)")<submit.index("scheduler.Flush();")
+pending=function_body(astc_source, "void ASTCDecoderPass::FlushPending(")
+assert "scheduler.Flush();" not in pending
+assert "if (queued_decodes == 0) {" in pending
+assert pending.index("queued_decodes == 0")<pending.index("!scheduler.RecordedSinceSubmit()")<pending.index("SubmitQueuedDecodes();")
+assert pending.count("SubmitQueuedDecodes();")==1
+header=(base/"vk_compute_pass.h").read_text()
+for token in ("void FlushPending();", "void SubmitQueuedDecodes();",
+              "u32 queued_decodes{};", "size_t queued_bytes{};"):
+    assert header.count(token)==1, token
+runtime=(base/"vk_texture_cache_cost.cpp").read_text()
+tick=function_body(runtime, "void TextureCacheRuntime::TickFrame()")
+assert tick.count("astc_decoder_pass->FlushPending();")==1
+assert tick.index("if (astc_decoder_pass) {")<tick.index("astc_decoder_pass->FlushPending();")<tick.index("#ifdef PS5_NATIVE")
+print("F04_ASTC_BATCH_SUBMIT_SOURCE_PASS")
 cache=(video/"texture_cache"/"texture_cache.h").read_text()
 begin=cache.index("bool bounded_astc_upload = false;")
 end=cache.index("bounded_astc_upload = true;",begin)

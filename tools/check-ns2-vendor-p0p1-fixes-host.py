@@ -3986,6 +3986,118 @@ msaa_fixture = (msaa_fixture
     .replace("__HOST_EXTENT__", lot45_host_extent))
 compile_and_run("vulkan-msaa-samples", msaa_fixture)
 
+# --- Lichii #3707: whole-image ASTC decodes share one host submit ------------
+lot46_cp = (SRC / "video_core/renderer_vulkan/vk_compute_pass_cost.cpp").read_text()
+lot46_cp_h = (SRC / "video_core/renderer_vulkan/vk_compute_pass.h").read_text()
+lot46_tc = (SRC / "video_core/renderer_vulkan/vk_texture_cache_cost.cpp").read_text()
+assert "constexpr u32 ASTC_FLUSH_BATCH = 8;" in lot46_cp
+assert "constexpr size_t MAX_QUEUED_ASTC_BYTES = size_t{16} << 20;" in lot46_cp
+lot46_assemble = section(lot46_cp, "void ASTCDecoderPass::Assemble(", "\n}\n",
+                         "lot46 Assemble")
+assert "scheduler.Flush();" not in lot46_assemble
+assert "scheduler.Finish();" not in lot46_assemble
+lot46_tail = lot46_assemble[lot46_assemble.index("if (layer_count == 0) {"):]
+assert "++queued_decodes;" in lot46_tail
+assert "queued_bytes += map.mapped_span.size();" in lot46_tail
+assert "if (queued_decodes >= ASTC_FLUSH_BATCH || queued_bytes >= MAX_QUEUED_ASTC_BYTES) {" in lot46_tail
+assert (lot46_tail.index("++queued_decodes;") <
+        lot46_tail.index("queued_bytes += map.mapped_span.size();") <
+        lot46_tail.index("SubmitQueuedDecodes();"))
+lot46_pending = section(lot46_cp, "void ASTCDecoderPass::FlushPending() {\n", "\n}\n",
+                        "lot46 FlushPending")
+lot46_submit = section(lot46_cp, "void ASTCDecoderPass::SubmitQueuedDecodes() {\n", "\n}\n",
+                       "lot46 SubmitQueuedDecodes")
+assert lot46_submit.count("scheduler.Flush();") == 1
+assert lot46_submit.index("queued_decodes = 0;") < lot46_submit.index("scheduler.Flush();")
+assert lot46_submit.index("queued_bytes = 0;") < lot46_submit.index("scheduler.Flush();")
+assert lot46_submit.index("VulkanTimer(12)") < lot46_submit.index("scheduler.Flush();")
+assert "scheduler.Flush();" not in lot46_pending
+assert (lot46_pending.index("if (queued_decodes == 0) {") <
+        lot46_pending.index("!scheduler.RecordedSinceSubmit()") <
+        lot46_pending.index("SubmitQueuedDecodes();"))
+for token in ("void FlushPending();", "void SubmitQueuedDecodes();",
+              "u32 queued_decodes{};", "size_t queued_bytes{};"):
+    assert lot46_cp_h.count(token) == 1, token
+lot46_tick = section(lot46_tc, "void TextureCacheRuntime::TickFrame() {\n", "\n}\n",
+                     "lot46 TickFrame")
+assert lot46_tick.count("astc_decoder_pass->FlushPending();") == 1
+assert (lot46_tick.index("if (astc_decoder_pass) {") <
+        lot46_tick.index("astc_decoder_pass->FlushPending();") <
+        lot46_tick.index("#ifdef PS5_NATIVE"))
+
+lot46_fixture = r'''
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+using u32 = std::uint32_t;
+using size_t = std::size_t;
+constexpr u32 ASTC_FLUSH_BATCH = 8;
+constexpr size_t MAX_QUEUED_ASTC_BYTES = size_t{16} << 20;
+static unsigned timer_events{};
+struct Timer { explicit Timer(unsigned) {} ~Timer() { ++timer_events; } };
+namespace Eden::Performance { using VulkanTimer = Timer; }
+struct Scheduler {
+    u32 flushes{};
+    bool recorded{true};
+    bool RecordedSinceSubmit() const { return recorded; }
+    void Flush() { ++flushes; recorded = false; }
+};
+struct Pass {
+    Scheduler& scheduler;
+    u32 queued_decodes{};
+    size_t queued_bytes{};
+    void Queue(size_t bytes) {
+        ++queued_decodes;
+        queued_bytes += bytes;
+        if (queued_decodes >= ASTC_FLUSH_BATCH || queued_bytes >= MAX_QUEUED_ASTC_BYTES) {
+            SubmitQueuedDecodes();
+        }
+    }
+void FlushPending() {
+__PENDING__
+}
+void SubmitQueuedDecodes() {
+__SUBMIT__
+}
+};
+int main() {
+    Scheduler scheduler;
+    Pass pass{scheduler};
+    pass.FlushPending();
+    assert(scheduler.flushes == 0);
+    for (u32 i = 0; i < ASTC_FLUSH_BATCH - 1; ++i) pass.Queue(1024);
+    assert(scheduler.flushes == 0 && pass.queued_decodes == 7 && pass.queued_bytes == 7 * 1024);
+    pass.FlushPending();
+    assert(scheduler.flushes == 1 && pass.queued_decodes == 0 && pass.queued_bytes == 0);
+    pass.Queue(1024);
+    scheduler.recorded = false;
+    pass.FlushPending();
+    assert(scheduler.flushes == 1 && pass.queued_decodes == 0 && pass.queued_bytes == 0);
+    scheduler.recorded = true;
+    for (u32 i = 0; i < ASTC_FLUSH_BATCH; ++i) pass.Queue(4096);
+    assert(scheduler.flushes == 2 && pass.queued_decodes == 0 && pass.queued_bytes == 0);
+    scheduler.recorded = true;
+    pass.Queue(MAX_QUEUED_ASTC_BYTES);
+    assert(scheduler.flushes == 3 && pass.queued_decodes == 0 && pass.queued_bytes == 0);
+    pass.Queue(MAX_QUEUED_ASTC_BYTES - 1);
+    assert(scheduler.flushes == 3 && pass.queued_decodes == 1);
+    pass.Queue(1);
+    assert(scheduler.flushes == 4 && pass.queued_decodes == 0 && pass.queued_bytes == 0);
+    scheduler.recorded = true;
+    pass.Queue(1024);
+    pass.FlushPending();
+    assert(scheduler.flushes == 5 && pass.queued_decodes == 0 && pass.queued_bytes == 0);
+    pass.FlushPending();
+    assert(scheduler.flushes == 5);
+    std::puts("NS2_ASTC_BATCH_SUBMIT_HOST_PASS");
+}
+'''
+lot46_fixture = (lot46_fixture
+    .replace("__PENDING__", lot46_pending)
+    .replace("__SUBMIT__", lot46_submit))
+compile_and_run("vulkan-astc-batch-submit", lot46_fixture)
+
 for required in ("video_core/host1x/codecs/decoder.cpp",
                  "video_core/host1x/codecs/vp8.cpp"):
     assert required in overrides
@@ -4000,4 +4112,4 @@ for required in ("common/android/applets/software_keyboard.cpp",
 
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1 astc_batch_submit=1")

@@ -1,0 +1,27 @@
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_ctrl.h b/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_ctrl.h
+index e4bc7abee..856d44d02 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_ctrl.h
++++ b/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_ctrl.h
+@@ -40,7 +40,8 @@ bool WaitHostStalled(Tegra::Host1x::SyncpointManager& manager, u32 id, u32 value
+             unstall();
+         }
+     } unstaller{unstall};
+-    return manager.WaitHost(id, value, stop);
++    manager.WaitHost(id, value, stop);
++    return manager.IsReadyHost(id, value);
+ }
+ 
+ class nvhost_ctrl final : public nvdevice {
+diff --git a/encore-active/eden/src/video_core/texture_cache/texture_cache.h b/encore-active/eden/src/video_core/texture_cache/texture_cache.h
+index 47d932d35..f3b43ed05 100644
+--- a/encore-active/eden/src/video_core/texture_cache/texture_cache.h
++++ b/encore-active/eden/src/video_core/texture_cache/texture_cache.h
+@@ -26,7 +26,7 @@
+ #include <boost/container/small_vector.hpp>
+ 
+ #include "common/alignment.h"
+-#include "common/logging/log.h"
++#include "common/logging.h"
+ #include "common/scope_exit.h"
+ #include "common/settings.h"
+ #include "common/slot_vector.h"

@@ -97,6 +97,7 @@ A32_ICACHE_PREDECESSOR_GIT_BLOB = "8e3a224f19ecf1723c1036241787cb76761b117b"
 A32_CPU6_GIT_BLOB = "16d5c80ad9dfcdaad32ceb4b4925af80a76c6b29"
 A64_CPU6_GIT_BLOB = "90ef34cf1ce04ea2a199622beb4ac0a8c89cb128"
 A64_STACK_GUARD_GIT_BLOB = "260ef359b23943087eaa8e2f3b2b39f9fadd572e"
+A64_COMPILE_STALL_GATE_GIT_BLOB = "410f5a9bcdb6bcb87ebcc09949d5f4575c4e0938"
 SM_SOURCE_OWNER = "src/core/hle/service/sm/sm.cpp"
 SM_MAINTAINED_SOURCE = ACTIVE / SM_SOURCE_OWNER
 # c75c5437 is the exact canonical predecessor with HOS23 session capacity
@@ -450,7 +451,8 @@ def stage_source(destination: Path, expected: dict[str, tuple[bytes, bytes]], *,
                         raise RuntimeError("A32 CPU6/JIT successor shape drift")
             elif relative == A64_OWNER:
                 current_blob = git_blob_sha1(maintained_bytes)
-                if current_blob in (A64_CPU6_GIT_BLOB, A64_STACK_GUARD_GIT_BLOB):
+                if current_blob in (A64_CPU6_GIT_BLOB, A64_STACK_GUARD_GIT_BLOB,
+                                     A64_COMPILE_STALL_GATE_GIT_BLOB):
                     # Complete reviewed CPU6/JIT successor merged by vendor
                     # commit 5ddc3c41, plus the exact FC27 stack-guard
                     # successor. Exact blob identity is the admission
@@ -464,7 +466,8 @@ def stage_source(destination: Path, expected: dict[str, tuple[bytes, bytes]], *,
                     ):
                         if maintained_bytes.count(marker) != 1:
                             raise RuntimeError("A64 CPU6/JIT successor shape drift")
-                    if current_blob == A64_STACK_GUARD_GIT_BLOB:
+                    if current_blob in (A64_STACK_GUARD_GIT_BLOB,
+                                        A64_COMPILE_STALL_GATE_GIT_BLOB):
                         for marker in (
                             b'#include "core/arm/dynarmic/guest_stack_guard.h"',
                             b"bool DynarmicCallbacks64::HandleGuestStackGuard(",
@@ -474,6 +477,16 @@ def stage_source(destination: Path, expected: dict[str, tuple[bytes, bytes]], *,
                         ):
                             if maintained_bytes.count(marker) != 1:
                                 raise RuntimeError("A64 FC27 stack-guard successor shape drift")
+                    if current_blob == A64_COMPILE_STALL_GATE_GIT_BLOB:
+                        for marker in (
+                            b"void DynarmicCallbacks64::CompileBegin() {",
+                            b"gate->stalls.fetch_add(1, std::memory_order_acq_rel);",
+                            b"void ArmDynarmic64::RequestStallHalt() {",
+                            b"m_gate = &process->GetStallGate();",
+                            b"TranslateHaltReason(hr & ~StallHalt)",
+                        ):
+                            if maintained_bytes.count(marker) != 1:
+                                raise RuntimeError("A64 compile stall-gate successor shape drift")
                 else:
                     # N76 is a guarded, exact additive extension of the
                     # historical canonical A64 JIT source; keep accepting that

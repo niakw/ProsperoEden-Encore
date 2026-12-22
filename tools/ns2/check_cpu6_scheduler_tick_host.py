@@ -25,7 +25,7 @@ CMAKE=(ROOT/'headless/CMakeLists.txt').read_text()
 FILES=('hle/kernel/global_scheduler_context.cpp',
        'arm/dynarmic/arm_dynarmic_32.cpp',
        'arm/dynarmic/arm_dynarmic_64.cpp')
-CPU6_A64_REVIEWED_BLOB='260ef359b23943087eaa8e2f3b2b39f9fadd572e'
+CPU6_A64_REVIEWED_BLOB='410f5a9bcdb6bcb87ebcc09949d5f4575c4e0938'
 def blob_text(text:str)->str:
     raw=text.encode()
     return hashlib.sha1(b'blob '+str(len(raw)).encode()+b'\0'+raw).hexdigest()
@@ -132,15 +132,21 @@ def main()->None:
             actual=(out/'core'/name).read_text()
             maintained=(ROOT/'vendor/encore-active/eden/src/core'/name).read_text()
             if index==2 and blob_text(maintained)==CPU6_A64_REVIEWED_BLOB:
-                # Exact reviewed FC27 stack-guard successor on top of G11 + CPU6 ticks.
+                # Exact reviewed FC27 stack-guard and compile stall-gate successor
+                # on top of G11 + CPU6 ticks.
                 for marker in (
                     '#include "core/arm/dynarmic/guest_stack_guard.h"',
                     'bool DynarmicCallbacks64::HandleGuestStackGuard(',
                     'EDEN_GUEST_STACK_GUARD',
                     'm_parent.m_jit->HaltExecution(PrefetchAbort);',
                     'if (HandleGuestStackGuard(addr, size, type)) {',
+                    'void DynarmicCallbacks64::CompileBegin() {',
+                    'gate->stalls.fetch_add(1, std::memory_order_acq_rel);',
+                    'void ArmDynarmic64::RequestStallHalt() {',
+                    'm_gate = &process->GetStallGate();',
+                    'TranslateHaltReason(hr & ~StallHalt)',
                 ):
-                    assert marker in maintained, ('CPU6 A64 stack guard drift',marker)
+                    assert marker in maintained, ('CPU6 A64 compile gate drift',marker)
                 expected=maintained
             assert actual==expected==maintained,('static CPU6 owner parity',name)
             # Mutation control: a wrong pinned upstream byte must never pass

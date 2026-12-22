@@ -3587,6 +3587,82 @@ assert "nvmap_cleanup_prefix = \"std::vector<std::shared_ptr<NvMap::Handle>> NvM
 assert "std::vector<std::shared_ptr<Handle>> UnmapAllHandles(SessionId session_id);" in lot42_test
 assert "assert(released.size() == 4);" in lot42_test
 assert "assert(released_foreign.size() == 1);" in lot42_test
+lot43_renderer = (SRC / "audio_core/adsp/apps/audio_renderer/audio_renderer.cpp").read_text()
+lot43_renderer_h = (SRC / "audio_core/adsp/apps/audio_renderer/audio_renderer.h").read_text()
+lot43_command_buffer = (SRC / "audio_core/adsp/apps/audio_renderer/command_buffer.h").read_text()
+lot43_system = (SRC / "audio_core/renderer/system.cpp").read_text()
+lot43_process_h = (SRC / "core/hle/kernel/k_process.h").read_text()
+assert "void AudioRenderer::SetSuspended(s32 session_id) noexcept {" in lot43_renderer
+assert "command_buffers[session_id].suspended = true;" in lot43_renderer
+assert "buffer.suspended = false;" in lot43_renderer
+assert "void AudioRenderer::AppendSilence(Sink::SinkStream& stream) {" in lot43_renderer
+assert "stream.AppendBuffer(buffer, {samples.data(), TargetSampleCount * stream.GetSystemChannels()});" in lot43_renderer
+assert "if (stream.IsPaused()) {\n        stream.Start();\n    }" in lot43_renderer
+assert lot43_renderer.index("if (command_buffer.suspended) {") < lot43_renderer.index("if (command_buffer.buffer != 0) {")
+assert "streams[index]->WaitFreeSpace(stop_token);" in lot43_renderer
+assert "static void AppendSilence(Sink::SinkStream& stream);" in lot43_renderer_h
+assert "void SetSuspended(s32 session_id) noexcept;" in lot43_renderer_h
+assert "class SinkStream;" in lot43_renderer_h
+assert "bool suspended{}; ///< Output silence; the rest is unset" in lot43_command_buffer
+lot43_send = section(lot43_system, "void System::SendCommandToDsp() {", "\nu64 System::GenerateCommand(", "lot43 SendCommandToDsp")
+assert "if (remaining_command_count == 0 && process_handle->IsSuspended()) {" in lot43_send
+assert "audio_renderer.SetSuspended(session_id);" in lot43_send
+assert "adsp_rendered_event->Signal(core.Kernel());" in lot43_send
+assert lot43_send.index("if (remaining_command_count == 0 && process_handle->IsSuspended())") < lot43_send.index("u64 command_size{0};")
+assert "std::atomic<bool> m_is_suspended{};" in lot43_process_h
+assert "bool m_is_suspended : 1" not in lot43_process_h
+silence_body = section(lot43_renderer, "void AudioRenderer::AppendSilence(Sink::SinkStream& stream) {", "\n}\n", "lot43 AppendSilence")
+silence_fixture = r'''
+#include <array>
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <span>
+#include <vector>
+using u32 = std::uint32_t;
+using u64 = std::uint64_t;
+using s16 = std::int16_t;
+constexpr u32 TargetSampleCount = 240;
+constexpr u32 MaxChannels = 6;
+namespace Sink {
+struct SinkBuffer { u64 frames; u64 frames_played; u64 tag; bool consumed; };
+struct SinkStream {
+    bool paused{true};
+    u32 system_channels{6};
+    u32 append_calls{};
+    SinkBuffer last{};
+    std::vector<s16> samples;
+    void AppendBuffer(SinkBuffer& buffer, std::span<s16> input) {
+        ++append_calls;
+        last = buffer;
+        samples.assign(input.begin(), input.end());
+    }
+    bool IsPaused() const { return paused; }
+    void Start() { paused = false; }
+    u32 GetSystemChannels() const { return system_channels; }
+};
+}
+struct AudioRenderer { static void AppendSilence(Sink::SinkStream& stream); };
+void AudioRenderer::AppendSilence(Sink::SinkStream& stream) {
+__BODY__
+}
+int main() {
+    Sink::SinkStream paused;
+    AudioRenderer::AppendSilence(paused);
+    assert(paused.append_calls == 1 && paused.last.frames == TargetSampleCount);
+    assert(paused.last.frames_played == 0 && paused.last.tag == 0 && !paused.last.consumed);
+    assert(!paused.paused && paused.samples.size() == TargetSampleCount * 6);
+    for (const s16 sample : paused.samples) assert(sample == 0);
+    Sink::SinkStream stereo;
+    stereo.paused = false;
+    stereo.system_channels = 2;
+    AudioRenderer::AppendSilence(stereo);
+    assert(!stereo.paused && stereo.append_calls == 1 && stereo.samples.size() == TargetSampleCount * 2);
+    std::puts("NS2_AUDIO_SUSPEND_SILENCE_HOST_PASS");
+}
+'''.replace("__BODY__", silence_body)
+compile_and_run("audio-suspend-silence", silence_fixture)
+
 for required in ("video_core/host1x/codecs/decoder.cpp",
                  "video_core/host1x/codecs/vp8.cpp"):
     assert required in overrides
@@ -3601,4 +3677,4 @@ for required in ("common/android/applets/software_keyboard.cpp",
 
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1")

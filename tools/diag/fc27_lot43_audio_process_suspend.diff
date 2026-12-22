@@ -1,0 +1,144 @@
+diff --git a/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.cpp b/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.cpp
+index 528c30e55..61c82c0b8 100644
+--- a/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.cpp
++++ b/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <array>
+ #include <chrono>
++#include <span>
+ 
+ #include "audio_core/adsp/apps/audio_renderer/audio_renderer.h"
+ #include "audio_core/audio_core.h"
+@@ -107,9 +108,14 @@ void AudioRenderer::SetCommandBuffer(s32 session_id, CpuAddr buffer, u64 size, u
+     command_buffers[session_id].reset_buffer = reset;
+ }
+ 
++void AudioRenderer::SetSuspended(s32 session_id) noexcept {
++    command_buffers[session_id].suspended = true;
++}
++
+ void AudioRenderer::PostDSPClearCommandBuffer() noexcept {
+     for (auto& buffer : command_buffers) {
+         buffer.buffer = 0;
++        buffer.suspended = false;
+         buffer.size = 0;
+         buffer.reset_buffer = false;
+     }
+@@ -137,6 +143,20 @@ void AudioRenderer::CreateSinkStreams() {
+     }
+ }
+ 
++void AudioRenderer::AppendSilence(Sink::SinkStream& stream) {
++    std::array<s16, TargetSampleCount * MaxChannels> samples{};
++    Sink::SinkBuffer buffer{
++        .frames{TargetSampleCount},
++        .frames_played{0},
++        .tag{0},
++        .consumed{false},
++    };
++    stream.AppendBuffer(buffer, {samples.data(), TargetSampleCount * stream.GetSystemChannels()});
++    if (stream.IsPaused()) {
++        stream.Start();
++    }
++}
++
+ void AudioRenderer::Main(std::stop_token stop_token) {
+     Common::SetCurrentThreadName("DSP_AudioRenderer_Main");
+     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
+@@ -174,6 +194,15 @@ void AudioRenderer::Main(std::stop_token stop_token) {
+                 auto& command_buffer{command_buffers[index]};
+                 auto& command_list_processor{command_list_processors[index]};
+ 
++                // The process is suspended: silence, which also keeps the render thread's pace.
++                if (command_buffer.suspended) {
++                    if (index == 0) {
++                        streams[index]->WaitFreeSpace(stop_token);
++                    }
++                    AppendSilence(*streams[index]);
++                    continue;
++                }
++
+                 // Check this buffer is valid, as it may not be used.
+                 if (command_buffer.buffer != 0) {
+                     // If there are no remaining commands (from the previous list),
+diff --git a/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.h b/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.h
+index cced8a98a..627eb8b4f 100644
+--- a/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.h
++++ b/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/audio_renderer.h
+@@ -28,6 +28,7 @@ class KProcess;
+ namespace AudioCore {
+ namespace Sink {
+ class Sink;
++class SinkStream;
+ }
+ 
+ namespace ADSP::AudioRenderer {
+@@ -79,6 +80,8 @@ public:
+     void SetCommandBuffer(s32 session_id, CpuAddr buffer, u64 size, u64 time_limit,
+                           u64 applet_resource_user_id, Kernel::KProcess* process,
+                           bool reset) noexcept;
++    /// The session's process is suspended: output silence instead of a command list this time.
++    void SetSuspended(s32 session_id) noexcept;
+     u32 GetRemainCommandCount(s32 session_id) const noexcept;
+     void ClearRemainCommandCount(s32 session_id) noexcept;
+     u64 GetRenderingStartTick(s32 session_id) const noexcept;
+@@ -94,6 +97,8 @@ private:
+      */
+     void CreateSinkStreams();
+ 
++    static void AppendSilence(Sink::SinkStream& stream);
++
+     void PostDSPClearCommandBuffer() noexcept;
+ 
+     /// Core system
+diff --git a/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/command_buffer.h b/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/command_buffer.h
+index d6a721f34..75ac6564d 100644
+--- a/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/command_buffer.h
++++ b/encore-active/eden/src/audio_core/adsp/apps/audio_renderer/command_buffer.h
+@@ -20,6 +20,7 @@ struct CommandBuffer {
+     u64 applet_resource_user_id{};
+     Kernel::KProcess* process{};
+     bool reset_buffer{};
++    bool suspended{}; ///< Output silence; the rest is unset
+     // Set by the DSP
+     u32 remaining_command_count{};
+     u64 render_time_taken_us{};
+diff --git a/encore-active/eden/src/audio_core/renderer/system.cpp b/encore-active/eden/src/audio_core/renderer/system.cpp
+index 18b599752..c5ad24f1b 100644
+--- a/encore-active/eden/src/audio_core/renderer/system.cpp
++++ b/encore-active/eden/src/audio_core/renderer/system.cpp
+@@ -605,6 +605,13 @@ void System::SendCommandToDsp() {
+         if (active) {
+             terminate_event.Reset();
+             const auto remaining_command_count{audio_renderer.GetRemainCommandCount(session_id)};
++            // Suspended under a library applet: its voices hold where they are. Rendering on,
++            // looped ones droned for as long as the applet was open.
++            if (remaining_command_count == 0 && process_handle->IsSuspended()) {
++                audio_renderer.SetSuspended(session_id);
++                adsp_rendered_event->Signal(core.Kernel());
++                return;
++            }
+             u64 command_size{0};
+ 
+             if (remaining_command_count) {
+diff --git a/encore-active/eden/src/core/hle/kernel/k_process.h b/encore-active/eden/src/core/hle/kernel/k_process.h
+index dcb0a03c6..1e29a696d 100644
+--- a/encore-active/eden/src/core/hle/kernel/k_process.h
++++ b/encore-active/eden/src/core/hle/kernel/k_process.h
+@@ -131,13 +131,14 @@ private:
+     u32 m_version{};
+ 
+     std::atomic<u16> m_num_running_threads{};
++    /// Written under the scheduler lock; the audio renderer reads it without.
++    std::atomic<bool> m_is_suspended{};
+ 
+     bool m_is_signaled : 1 = false;
+     bool m_is_initialized : 1 = false;
+     bool m_is_application : 1 = false;
+     bool m_is_switch2 : 1 = false;
+     bool m_is_default_application_system_resource : 1 = false;
+-    bool m_is_suspended : 1 = false;
+     bool m_is_immortal : 1 = false;
+     bool m_is_handle_table_initialized : 1 = false;
+ 

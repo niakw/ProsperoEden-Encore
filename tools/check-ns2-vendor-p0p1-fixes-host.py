@@ -3625,7 +3625,19 @@ using s16 = std::int16_t;
 constexpr u32 TargetSampleCount = 240;
 constexpr u32 MaxChannels = 6;
 namespace Sink {
-struct SinkBuffer { u64 frames; u64 frames_played; u64 tag; bool consumed; };
+struct Word {
+    u64 value{};
+    constexpr Word() = default;
+    constexpr Word(u64 v) : value(v) {}
+    constexpr operator u64() const { return value; }
+};
+struct Flag {
+    bool value{};
+    constexpr Flag() = default;
+    constexpr Flag(bool v) : value(v) {}
+    constexpr operator bool() const { return value; }
+};
+struct SinkBuffer { Word frames; Word frames_played; Word tag; Flag consumed; };
 struct SinkStream {
     bool paused{true};
     u32 system_channels{6};

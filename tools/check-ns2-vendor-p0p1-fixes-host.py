@@ -3725,6 +3725,267 @@ assert "const auto extracted_romfs =\n        manual_romfs != nullptr ? FileSys:
 assert "if (extracted_romfs == nullptr) {\n        LOG_ERROR(Service_FS, \"No manual found for {:016X}\", open_program_id);\n        R_RETURN(FileSys::ResultTargetNotFound);\n    }" in lot44_manual
 assert lot44_manual.rstrip().endswith("R_SUCCEED();")
 
+lot45_gp = (SRC / "video_core/renderer_vulkan/vk_graphics_pipeline_cost.cpp").read_text()
+lot45_tc = (SRC / "video_core/renderer_vulkan/vk_texture_cache_cost.cpp").read_text()
+lot45_tc_h = (SRC / "video_core/renderer_vulkan/vk_texture_cache.h").read_text()
+lot45_rast_h = (SRC / "video_core/renderer_vulkan/vk_rasterizer.h").read_text()
+lot45_rast = (SRC / "video_core/renderer_vulkan/vulkan_rasterizer.cpp").read_text()
+lot45_draw = section(lot45_gp,
+    "bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,",
+    "\n}\n", "lot45 ConfigureDraw")
+assert "if (const Framebuffer* const framebuffer = DrawFramebuffer();" in lot45_draw
+assert "framebuffer && framebuffer->NumImages() > 0 &&" in lot45_draw
+assert "framebuffer->Samples() != MaxwellToVK::MsaaMode(key.state.msaa_mode)) {" in lot45_draw
+assert "static std::atomic<u32> logged{};" in lot45_draw
+assert "logged.fetch_add(1, std::memory_order_relaxed) < 8" in lot45_draw
+assert "LOG_WARNING(Render_Vulkan," in lot45_draw
+assert lot45_draw.index("DrawFramebuffer();") < lot45_draw.index("guest_descriptor_queue.UpdateCount()")
+assert "bool leaves_out_depth{};" in lot45_tc_h
+assert "[[nodiscard]] bool LeavesOutDepth() const noexcept {\n        return leaves_out_depth;\n    }" in lot45_tc_h
+assert "void ClearFramebuffer(Tegra::Engines::Maxwell3D::Regs& regs, u32 layer_count,\n                          const Framebuffer* framebuffer, bool use_color, bool use_depth,\n                          bool use_stencil);" in lot45_rast_h
+lot45_create = section(lot45_tc, "void Framebuffer::CreateFramebuffer(", "\n}\n",
+                       "lot45 CreateFramebuffer")
+assert "leaves_out_depth = false;" in lot45_create
+assert "const auto host_extent = [&](const ImageView& view) {" in lot45_create
+assert "VideoCommon::SamplesLog2(static_cast<int>(view.Samples()));" in lot45_create
+assert "const VkExtent2D color_extent = host_extent(*color_buffer);" in lot45_create
+assert "const bool depth_buffer_attachable = depth_buffer && depth_buffer->RenderTarget();" in lot45_create
+assert "const bool mixed_samples_target = IsMixedSamplesTarget(color_buffers, depth_buffer);" in lot45_create
+assert "const bool depth_samples_differ = depth_buffer_attachable && num_colors > 0 &&\n                                      depth_buffer->Samples() != samples &&\n                                      !mixed_samples_target;" in lot45_create
+assert "leaves_out_depth = depth_samples_differ;" in lot45_create
+assert "if (depth_samples_differ) {\n        static std::atomic<u32> logged{};" in lot45_create
+assert "logged.fetch_add(1, std::memory_order_relaxed) < 8" in lot45_create
+assert "if (depth_buffer_attachable && !depth_samples_differ) {\n        const VkExtent2D depth_extent = host_extent(*depth_buffer);" in lot45_create
+assert "if (IsMixedSamplesTarget(color_buffers, depth_buffer)) {\n        const VkExtent2D extent = clamp_extent(\n            {(std::min)(render_area.width, width), (std::min)(render_area.height, height)});\n        CreateMixedSamplesFramebuffer(runtime, color_buffers, attachments, renderpass_key,\n                                      layers, extent);\n        return;\n    }" in lot45_create
+assert "renderpass_key.depth_format = PixelFormat::Invalid;" in lot45_create
+assert lot45_create.index("leaves_out_depth = false;") < lot45_create.index("const auto host_extent")
+assert lot45_create.index("const VkExtent2D color_extent") < lot45_create.index("depth_samples_differ =")
+assert lot45_create.index("leaves_out_depth = depth_samples_differ;") < lot45_create.index("if (IsMixedSamplesTarget(color_buffers, depth_buffer))")
+assert "if (framebuffer->LeavesOutDepth() && (use_depth || use_stencil)) {" in lot45_rast
+assert "ClearFramebuffer(regs, layer_count, framebuffer, true, false, false);" in lot45_rast
+assert "ClearFramebuffer(regs, layer_count, texture_cache.GetFramebuffer(0), false, use_depth,\n                         use_stencil);" in lot45_rast
+assert "ClearFramebuffer(regs, layer_count, framebuffer, use_color, use_depth, use_stencil);" in lot45_rast
+assert lot45_rast.index("std::scoped_lock lock{texture_cache.mutex};") < lot45_rast.index("framebuffer->LeavesOutDepth()")
+assert lot45_rast.index("framebuffer->LeavesOutDepth()") < lot45_rast.index("void RasterizerVulkan::ClearFramebuffer(")
+lot45_samples_helper = (SRC / "video_core/texture_cache/samples_helper.h").read_text()
+lot45_samples_log2 = section(lot45_samples_helper,
+    "[[nodiscard]] inline std::pair<int, int> SamplesLog2(int num_samples) {",
+    "\n}\n", "lot45 SamplesLog2")
+lot45_lambda_start = lot45_tc.index("    const auto host_extent = [&](const ImageView& view) {")
+lot45_lambda_end = lot45_tc.index("\n    };", lot45_lambda_start) + len("\n    };")
+lot45_host_extent = lot45_tc[lot45_lambda_start:lot45_lambda_end]
+lot45_mixed_start = lot45_tc.index("static bool IsMixedSamplesTarget(")
+lot45_mixed_end = lot45_tc.index("\n}\n", lot45_mixed_start) + len("\n}\n")
+lot45_mixed_func = lot45_tc[lot45_mixed_start:lot45_mixed_end]
+lot45_decision_start = lot45_tc.index("    const bool depth_buffer_attachable =")
+lot45_decision_end = lot45_tc.index("    leaves_out_depth = depth_samples_differ;", lot45_decision_start) + len("    leaves_out_depth = depth_samples_differ;")
+lot45_decision = lot45_tc[lot45_decision_start:lot45_decision_end]
+lot45_skip_start = lot45_gp.index("    if (const Framebuffer* const framebuffer = DrawFramebuffer();")
+lot45_skip_end = lot45_gp.index("    if (guest_descriptor_queue.UpdateCount()", lot45_skip_start)
+lot45_skip = lot45_gp[lot45_skip_start:lot45_skip_end]
+lot45_clear_start = lot45_rast.index("    if (framebuffer->LeavesOutDepth() && (use_depth || use_stencil)) {")
+lot45_clear_end = lot45_rast.index("    ClearFramebuffer(regs, layer_count, framebuffer, use_color, use_depth, use_stencil);", lot45_clear_start) + len("    ClearFramebuffer(regs, layer_count, framebuffer, use_color, use_depth, use_stencil);")
+lot45_clear = lot45_rast[lot45_clear_start:lot45_clear_end]
+msaa_fixture = r'''
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <span>
+#include <utility>
+using u32 = std::uint32_t;
+enum VkSampleCountFlagBits : u32 {
+    VK_SAMPLE_COUNT_1_BIT = 1,
+    VK_SAMPLE_COUNT_2_BIT = 2,
+    VK_SAMPLE_COUNT_4_BIT = 4,
+    VK_SAMPLE_COUNT_8_BIT = 8,
+};
+struct VkExtent2D { u32 width{}; u32 height{}; };
+struct Resolution {
+    u32 scale{1};
+    u32 ScaleUp(u32 value) const { return value * scale; }
+};
+#define ASSERT_MSG(...) ((void)0)
+namespace VideoCommon {
+[[nodiscard]] inline std::pair<int, int> SamplesLog2(int num_samples) {
+__SAMPLES_LOG2_BODY__
+}
+}
+constexpr std::size_t NUM_RT = 8;
+struct ImageView {
+    bool rt{true};
+    VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
+    struct { u32 width{}; u32 height{}; } size;
+    bool RenderTarget() const { return rt; }
+    VkSampleCountFlagBits Samples() const { return samples; }
+};
+__MIXED_FUNC__
+struct DepthDecision {
+    bool attachable{};
+    bool mixed{};
+    bool differ{};
+    bool leaves_out{};
+};
+DepthDecision Decide(std::span<ImageView*, NUM_RT> color_buffers, const ImageView* depth_buffer,
+                     u32 num_colors, VkSampleCountFlagBits samples) {
+    bool leaves_out_depth = false;
+__DECISION__
+    return {depth_buffer_attachable, mixed_samples_target, depth_samples_differ, leaves_out_depth};
+}
+struct Framebuffer {
+    u32 images{1};
+    VkSampleCountFlagBits samples{VK_SAMPLE_COUNT_1_BIT};
+    bool leaves_out_depth{};
+    u32 NumImages() const { return images; }
+    VkSampleCountFlagBits Samples() const { return samples; }
+    bool LeavesOutDepth() const { return leaves_out_depth; }
+};
+struct PipelineKeyState { int msaa_mode{}; };
+struct PipelineKey { PipelineKeyState state; };
+PipelineKey key;
+namespace MaxwellToVK {
+VkSampleCountFlagBits MsaaMode(int mode) { return static_cast<VkSampleCountFlagBits>(mode); }
+}
+Framebuffer* g_framebuffer{};
+Framebuffer* DrawFramebuffer() { return g_framebuffer; }
+#define LOG_WARNING(...) ((void)0)
+bool DrawSamples() {
+__SKIP__
+    return true;
+}
+struct Regs {};
+struct TextureCacheMock {
+    Framebuffer color_fb;
+    Framebuffer depth_fb;
+    Framebuffer* GetFramebuffer(std::uint8_t slots = 0xff) {
+        return slots == 0xff ? &color_fb : &depth_fb;
+    }
+};
+struct ClearCall { const Framebuffer* fb{}; bool color{}; bool depth{}; bool stencil{}; };
+std::array<ClearCall, 4> calls{};
+u32 call_count{};
+void ClearFramebuffer(Regs&, u32, const Framebuffer* fb, bool color, bool depth, bool stencil) {
+    assert(call_count < calls.size());
+    calls[call_count++] = {fb, color, depth, stencil};
+}
+struct ClearHarness {
+    TextureCacheMock texture_cache;
+    Regs regs;
+    u32 layer_count{3};
+    bool use_color{};
+    bool use_depth{};
+    bool use_stencil{};
+    void Run() {
+        const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
+__CLEAR__
+    }
+};
+int main() {
+    ImageView view;
+    Resolution runtime_resolution;
+    const auto& resolution = runtime_resolution;
+    bool is_rescaled = false;
+__HOST_EXTENT__
+    view.size = {2560, 2560};
+    view.samples = VK_SAMPLE_COUNT_4_BIT;
+    VkExtent2D extent = host_extent(view);
+    assert(extent.width == 1280 && extent.height == 1280);
+    view.size = {1920, 1080};
+    view.samples = VK_SAMPLE_COUNT_1_BIT;
+    extent = host_extent(view);
+    assert(extent.width == 1920 && extent.height == 1080);
+    view.size = {0, 0};
+    extent = host_extent(view);
+    assert(extent.width == 1 && extent.height == 1);
+    view.size = {2560, 2560};
+    view.samples = VK_SAMPLE_COUNT_4_BIT;
+    is_rescaled = true;
+    runtime_resolution.scale = 2;
+    extent = host_extent(view);
+    assert(extent.width == 2560 && extent.height == 2560);
+
+    std::array<ImageView*, NUM_RT> colors{};
+    ImageView color1;
+    ImageView color4;
+    ImageView depth1;
+    ImageView depth2;
+    ImageView depth4;
+    color1.samples = VK_SAMPLE_COUNT_1_BIT;
+    color4.samples = VK_SAMPLE_COUNT_4_BIT;
+    depth1.samples = VK_SAMPLE_COUNT_1_BIT;
+    depth2.samples = VK_SAMPLE_COUNT_2_BIT;
+    depth4.samples = VK_SAMPLE_COUNT_4_BIT;
+    colors[0] = &color1;
+    DepthDecision decision = Decide(colors, &depth4, 1, VK_SAMPLE_COUNT_1_BIT);
+    assert(decision.mixed && !decision.differ && !decision.leaves_out);
+    colors[0] = &color4;
+    decision = Decide(colors, &depth1, 1, VK_SAMPLE_COUNT_4_BIT);
+    assert(!decision.mixed && decision.differ && decision.leaves_out);
+    decision = Decide(colors, &depth2, 1, VK_SAMPLE_COUNT_4_BIT);
+    assert(!decision.mixed && decision.differ && decision.leaves_out);
+    decision = Decide(colors, &depth4, 1, VK_SAMPLE_COUNT_4_BIT);
+    assert(!decision.mixed && !decision.differ && !decision.leaves_out);
+    colors[0] = nullptr;
+    decision = Decide(colors, &depth4, 0, VK_SAMPLE_COUNT_1_BIT);
+    assert(!decision.mixed && !decision.differ && !decision.leaves_out);
+
+    Framebuffer fb1;
+    fb1.samples = VK_SAMPLE_COUNT_1_BIT;
+    g_framebuffer = &fb1;
+    key.state.msaa_mode = VK_SAMPLE_COUNT_4_BIT;
+    assert(!DrawSamples());
+    key.state.msaa_mode = VK_SAMPLE_COUNT_1_BIT;
+    assert(DrawSamples());
+    fb1.images = 0;
+    key.state.msaa_mode = VK_SAMPLE_COUNT_4_BIT;
+    assert(DrawSamples());
+    g_framebuffer = nullptr;
+    assert(DrawSamples());
+
+    ClearHarness harness;
+    harness.texture_cache.color_fb.leaves_out_depth = true;
+    harness.use_color = true;
+    harness.use_depth = true;
+    harness.Run();
+    assert(call_count == 2);
+    assert(calls[0].fb == &harness.texture_cache.color_fb && calls[0].color &&
+           !calls[0].depth && !calls[0].stencil);
+    assert(calls[1].fb == &harness.texture_cache.depth_fb && !calls[1].color &&
+           calls[1].depth && !calls[1].stencil);
+    call_count = 0;
+    harness.use_depth = false;
+    harness.Run();
+    assert(call_count == 1 && calls[0].fb == &harness.texture_cache.color_fb &&
+           calls[0].color && !calls[0].depth && !calls[0].stencil);
+    call_count = 0;
+    harness.use_color = false;
+    harness.use_stencil = true;
+    harness.Run();
+    assert(call_count == 1 && calls[0].fb == &harness.texture_cache.depth_fb &&
+           !calls[0].color && !calls[0].depth && calls[0].stencil);
+    call_count = 0;
+    harness.texture_cache.color_fb.leaves_out_depth = false;
+    harness.use_color = true;
+    harness.use_depth = true;
+    harness.use_stencil = true;
+    harness.Run();
+    assert(call_count == 1 && calls[0].fb == &harness.texture_cache.color_fb &&
+           calls[0].color && calls[0].depth && calls[0].stencil);
+    std::puts("NS2_VULKAN_MSAA_SAMPLES_HOST_PASS");
+}
+'''
+msaa_fixture = (msaa_fixture
+    .replace("__SAMPLES_LOG2_BODY__", lot45_samples_log2)
+    .replace("__MIXED_FUNC__", lot45_mixed_func)
+    .replace("__DECISION__", lot45_decision)
+    .replace("__SKIP__", lot45_skip)
+    .replace("__CLEAR__", lot45_clear)
+    .replace("__HOST_EXTENT__", lot45_host_extent))
+compile_and_run("vulkan-msaa-samples", msaa_fixture)
+
 for required in ("video_core/host1x/codecs/decoder.cpp",
                  "video_core/host1x/codecs/vp8.cpp"):
     assert required in overrides
@@ -3739,4 +4000,4 @@ for required in ("common/android/applets/software_keyboard.cpp",
 
 assert overrides == sorted(set(overrides))
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1")

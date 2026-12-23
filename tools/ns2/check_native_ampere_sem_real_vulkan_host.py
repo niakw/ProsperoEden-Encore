@@ -42,6 +42,7 @@ fixture=r"""
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <chrono>
 #include <thread>
 #include <cstdlib>
@@ -127,7 +128,7 @@ public:
         Check(vkCreateDevice(physical,&dci,nullptr,&device)==VK_SUCCESS,"VkDevice");
         vkGetDeviceQueue(device,family,0,&queue);
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size=4;bi.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bi.size=16;bi.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
         Check(vkCreateBuffer(device,&bi,nullptr,&buffer)==VK_SUCCESS,"buffer");
         VkMemoryRequirements req{};
@@ -148,8 +149,10 @@ public:
         Check(vkAllocateMemory(device,&mai,nullptr,&memory)==VK_SUCCESS,"allocate");
         Check(vkBindBufferMemory(device,buffer,memory,0)==VK_SUCCESS,"bind");
         void* raw{};
-        Check(vkMapMemory(device,memory,0,4,0,&raw)==VK_SUCCESS,"map");
-        mapped=static_cast<u32*>(raw);*mapped=2;
+        Check(vkMapMemory(device,memory,0,16,0,&raw)==VK_SUCCESS,"map");
+        mapped=static_cast<u32*>(raw);
+        for(unsigned i=0;i<4;++i) mapped[i]=0;
+        mapped[0]=2;
         VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         cpci.queueFamilyIndex=family;
         cpci.flags=VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -161,9 +164,11 @@ public:
         VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         Check(vkCreateFence(device,&fi,nullptr,&fence)==VK_SUCCESS,"fence");
     }
-    u32 Get() const{return *mapped;}
+    u32 Get() const{return mapped[0];}
+    u32 GetWord(unsigned i) const{return mapped[i];}
     u32* Pointer() const{return mapped;}
-    void Set(u32 value){*mapped=value;}
+    void Set(u32 value){mapped[0]=value;}
+    void SetWord(unsigned i,u32 value){mapped[i]=value;}
     void FillAndRetire(u32 value) {
         Check(vkResetCommandBuffer(command,0)==VK_SUCCESS,"reset command");
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -214,11 +219,11 @@ struct MemoryManager {
     mutable u64 cpu_address{0x9000};
     mutable bool remap_during_read{};
     bool IsFullyMappedRange(GPUVAddr address,std::size_t bytes) const {
-        return mapped && address==0x1000 && bytes==4;
+        return mapped && address>=0x1000 && address-0x1000+bytes<=16;
     }
     std::optional<u64> GpuToCpuAddress(GPUVAddr address,std::size_t bytes) const {
         return cpu_alias && IsFullyMappedRange(address,bytes)
-            ?std::optional<u64>{cpu_address}:std::nullopt;
+            ?std::optional<u64>{cpu_address+(address-0x1000)}:std::nullopt;
     }
     template<class T> T Read(GPUVAddr address) const {
         if(fail_read)throw std::runtime_error("injected coherent read failure");
@@ -227,16 +232,16 @@ struct MemoryManager {
             cpu_address+=0x1000;
             remap_during_read=false;
         }
-        return static_cast<T>(guest.Get());
+        return static_cast<T>(guest.GetWord((address-0x1000)/4));
     }
     u32* GetPointer(GPUVAddr address) const {
         return cpu_alias && IsFullyMappedRange(address,sizeof(u32))
-            ?guest.Pointer():nullptr;
+            ?guest.Pointer()+(address-0x1000)/4:nullptr;
     }
     template<class T>void Write(GPUVAddr address,T value) {
-        if(!GetPointer(address))
+        if(!(cpu_alias && IsFullyMappedRange(address,sizeof(T))))
             throw std::runtime_error("guest semaphore backing revoked");
-        guest.Set(static_cast<u32>(value));
+        std::memcpy(guest.Pointer()+(address-0x1000)/4,&value,sizeof(T));
     }
 };
 namespace Eden {
@@ -288,9 +293,13 @@ struct FakeHost1x {
     const auto& GetSyncpointManager()const{return counters;}
 };
 struct FakeSystem {
+    struct Gpu { u64 GetTicks()const{return 0x123456789abcdef0ULL;} };
     FakeHost1x host{};
+    Gpu gpu{};
     auto& Host1x(){return host;}
     const auto& Host1x()const{return host;}
+    auto& GPU(){return gpu;}
+    const auto& GPU()const{return gpu;}
     bool powered{true}, shutting_down{};
     bool IsPoweredOn()const{return powered;}
     bool IsShuttingDown()const{return shutting_down;}
@@ -431,16 +440,48 @@ int main(int argc,char** argv) {
             assert(channel_a.pending_native_acquire && !channel_a.ResumeNativeAcquire(a));
             guest.Set(4);
             assert(channel_a.ResumeNativeAcquire(a));
+            // C76F 16-byte release (RELEASE_SIZE=0): payload u64 at +0 and
+            // timestamp u64 at +8, published only after real fence retirement.
+            channel_b.regs.reg_array[4]=0;
+            channel_b.regs.reg_array[5]=0x1008;
+            channel_b.regs.reg_array[6]=9;
+            bool span_refused=false;
+            try { channel_b.ProcessNativeSemaphoreExecute(b,2,true); }
+            catch(const std::runtime_error& error) {
+                span_refused=std::string_view{error.what()}.find(
+                    "invalid/unmapped GPU address")!=std::string_view::npos;
+            }
+            assert(span_refused);
+            channel_b.regs.reg_array[5]=0x1000;
+            channel_b.regs.reg_array[6]=0x12345678U;
+            guest.Set(4);
+            guest.SetWord(1,0xdeadbeefU);
+            guest.SetWord(2,0x11111111U);
+            guest.SetWord(3,0x22222222U);
+            const auto before16=gpu.queries;
+            channel_b.ProcessNativeSemaphoreExecute(b,2,true);
+            assert(gpu.queries==before16+1 && gpu.completion &&
+                   guest.Get()==4 && guest.GetWord(1)==0xdeadbeefU &&
+                   guest.GetWord(2)==0x11111111U &&
+                   guest.GetWord(3)==0x22222222U);
+            gpu.CompleteQueuedVulkanWork();
+            assert(guest.Get()==0x12345678U && guest.GetWord(1)==0);
+            const u64 stamp=u64{guest.GetWord(2)} |
+                            (u64{guest.GetWord(3)}<<32);
+            assert(stamp==0x123456789abcdef0ULL);
             const auto after_queries=gpu.queries;
-            for (const u32 control : {2U,0x10U,0U,3U}) {
+            for (const u32 control : {0x10U,0U,3U,0x80000002U}) {
                 bool refused=false;
                 try { channel_b.ProcessNativeSemaphoreExecute(b,control,true); }
                 catch(const std::runtime_error& error) {
-                    refused=std::string_view{error.what()}.find("unsupported control or 16-byte release")!=std::string_view::npos;
+                    refused=std::string_view{error.what()}.find(
+                        "unsupported control=")!=std::string_view::npos;
                 }
                 assert(refused);
             }
-            assert(gpu.queries==after_queries && !gpu.completion && guest.Get()==4 &&
+            assert(gpu.queries==after_queries && !gpu.completion &&
+                   guest.Get()==0x12345678U && guest.GetWord(1)==0 &&
+                   guest.GetWord(2)==0x9abcdef0U && guest.GetWord(3)==0x12345678U &&
                    !channel_b.pending_native_acquire);
             // Exact owner: the shim has NO RAM mapping. A pending wait must
             // observe retired values, never write or consume a recycled ID.
@@ -487,7 +528,8 @@ int main(int argc,char** argv) {
             assert(rejected(channel_a,a,2,"invalid or writable shim access"));
             channel_a.regs.reg_array[0x17]=2*4096;
             assert(rejected(channel_a,a,2,"shim counter not reserved"));
-            assert(gpu.queries==after_queries && !gpu.completion && guest.Get()==4);
+            assert(gpu.queries==after_queries && !gpu.completion &&
+                   guest.Get()==0x12345678U && guest.GetWord(1)==0);
             cleanup();
             std::puts("G10_REAL_NATIVE_SHIM_ACQUIRE_PASS retired_only=1 recycle_refused=1 read_only=1");
             std::puts("G10_REAL_NATIVE_SEM_GMMU_ADMISSION_PASS"

@@ -1,0 +1,507 @@
+diff --git a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+index 91f3f7cf1..226f73a3e 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
++++ b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+@@ -4344,6 +4344,29 @@ void IGraphicsSupervisor::CalculateFeatureImagePoolRequirements(HLERequestContex
+         ? CalculateFeatureImageRequirements(preference, packet[18])
+         : std::nullopt;
+     const Result result = request ? ResultSuccess : Kernel::ResultInvalidCombination;
++#ifdef PS5_NATIVE
++    // MKW calls GSV 1291 while its loading screen stalls. Report the exact
++    // observed request once per bounded call so a new format or count can be
++    // compared without logging every successful frame request.
++    static std::atomic<unsigned> feature_pool_reports{0};
++    const auto report_index =
++        feature_pool_reports.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (report_index <= 32 || (report_index & (report_index - 1)) == 0) {
++        std::fprintf(stderr,
++                     "EDEN_NS2_GSV_FEATURE_POOL n=%u cmd=%u words=%u pref="
++                     "%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x,"
++                     "%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x count=%u "
++                     "ok=%u size=%llx align=%llx\n",
++                     report_index, packet[0], packet[1],
++                     preference[0], preference[1], preference[2], preference[3],
++                     preference[4], preference[5], preference[6], preference[7],
++                     preference[8], preference[9], preference[10], preference[11],
++                     preference[12], preference[13], preference[14], preference[15],
++                     packet[18], static_cast<unsigned>(request.has_value()),
++                     static_cast<unsigned long long>(request ? request->size : 0),
++                     static_cast<unsigned long long>(request ? request->alignment : 0));
++    }
++#endif
+     IPC::ResponseBuilder rb{ctx, 6};
+     rb.Push(result.raw);
+     rb.Push(request ? static_cast<u32>(request->size) : 0u);
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/devices/nvmap.cpp b/encore-active/eden/src/core/hle/service/nvdrv/devices/nvmap.cpp
+index 608827d40..cb6bf6b0a 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/devices/nvmap.cpp
++++ b/encore-active/eden/src/core/hle/service/nvdrv/devices/nvmap.cpp
+@@ -5,7 +5,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <bit>
++#include <cstdio>
+ #include <cstring>
+ 
+ #include "common/alignment.h"
+@@ -164,6 +166,71 @@ NvResult nvmap::IocAlloc(IocAllocParams& params, DeviceFD fd) {
+         LOG_ERROR(Service_NVDRV,
+                   "EDEN_NVMAP_MAP_FAILED handle={:08X} addr={:X} size={:X}",
+                   params.handle, handle_description->address, handle_description->size);
++#ifdef PS5_NATIVE
++        // FC27 reports only the failed range. On the already-fatal path,
++        // capture the actual page-table blocks (bounded, no memory dump) so
++        // the next console log distinguishes Contains from mixed state,
++        // permission or attribute blocks without weakening the device lock.
++        static std::atomic<unsigned> map_failures{0};
++        const auto failure_index =
++            map_failures.fetch_add(1, std::memory_order_relaxed) + 1;
++        if (failure_index <= 8) {
++            const u64 range_start = handle_description->address;
++            const u64 range_size = handle_description->size;
++            const u64 range_limit = u64{1} << 63;
++            const bool range_end_ok = range_size <= range_limit - range_start;
++            const u64 range_end = range_end_ok ? range_start + range_size
++                                                : range_limit;
++            std::fprintf(stderr,
++                         "EDEN_NVMAP_MAP_FAILED_DETAIL n=%u handle=%08x addr=%llx "
++                         "size=%llx rc=0x%x contains=%u\n",
++                         failure_index, static_cast<unsigned>(params.handle),
++                         static_cast<unsigned long long>(range_start),
++                         static_cast<unsigned long long>(range_size),
++                         static_cast<unsigned>(map_result.raw),
++                         static_cast<unsigned>(process->GetPageTable().Contains(
++                             handle_description->address, handle_description->size)));
++            u64 cursor = range_start;
++            for (unsigned block_index = 0;
++                 block_index < 16 && cursor < range_end; ++block_index) {
++                Kernel::KMemoryInfo info{};
++                Svc::PageInfo page_info{};
++                const auto query = process->GetPageTable().QueryInfo(
++                    &info, &page_info, cursor);
++                if (query.IsError()) {
++                    std::fprintf(stderr,
++                                 "EDEN_NVMAP_MAP_BLOCK n=%u idx=%u addr=%llx rc=0x%x\n",
++                                 failure_index, block_index,
++                                 static_cast<unsigned long long>(cursor),
++                                 static_cast<unsigned>(query.raw));
++                    break;
++                }
++                std::fprintf(stderr,
++                             "EDEN_NVMAP_MAP_BLOCK n=%u idx=%u addr=%llx size=%llx "
++                             "state=0x%x perm=0x%x attr=0x%x orig_perm=0x%x "
++                             "use=%u ipc=%u\n",
++                             failure_index, block_index,
++                             static_cast<unsigned long long>(info.m_address),
++                             static_cast<unsigned long long>(info.m_size),
++                             static_cast<unsigned>(info.m_state),
++                             static_cast<unsigned>(info.m_permission),
++                             static_cast<unsigned>(info.m_attribute),
++                             static_cast<unsigned>(info.m_original_permission),
++                             static_cast<unsigned>(info.m_device_use_count),
++                             static_cast<unsigned>(info.m_ipc_lock_count));
++                const u64 block_end = info.GetEndAddress();
++                if (block_end <= cursor) break;
++                cursor = block_end;
++            }
++            if (cursor < range_end) {
++                std::fprintf(stderr,
++                             "EDEN_NVMAP_MAP_BLOCK n=%u truncated next=%llx end=%llx\n",
++                             failure_index,
++                             static_cast<unsigned long long>(cursor),
++                             static_cast<unsigned long long>(range_end));
++            }
++        }
++#endif
+         {
+             std::scoped_lock lock(handle_description->mutex);
+             handle_description->allocated = false;
+diff --git a/encore-active/eden/src/video_core/engines/native_ampere_semaphore.h b/encore-active/eden/src/video_core/engines/native_ampere_semaphore.h
+index c10f04db2..15841d9a4 100644
+--- a/encore-active/eden/src/video_core/engines/native_ampere_semaphore.h
++++ b/encore-active/eden/src/video_core/engines/native_ampere_semaphore.h
+@@ -18,8 +18,9 @@ namespace Tegra::Engines::NativeSemaphore {
+ }
+ // Translate the legacy operation into the existing SEM_EXECUTE comparator.
+ // ACQ_GEQ uses wrapping signed subtraction, not strict unsigned GEQ.
+-// Only 4-byte releases can use the current strict word retirement owner;
+-// never truncate a 16-byte payload/timestamp or execute an unknown reduction.
++// RELEASE_SIZE (bit 24) selects the published layout: 1 is the existing
++// single-word release, 0 is the 16-byte payload/timestamp release. Both
++// use the strict retirement owner; never execute an unknown reduction.
+ [[nodiscard]] constexpr std::optional<std::uint32_t> DecodeLegacyControl(
+     std::uint32_t control) noexcept {
+     constexpr std::uint32_t op_mask = 0x1fU;
+@@ -33,13 +34,17 @@ namespace Tegra::Engines::NativeSemaphore {
+         if (control & ~(op_mask | acquire_switch)) return std::nullopt;
+         return (control & op_mask) == 1 ? 0U : (control & op_mask) == 4 ? 3U : 4U;
+     case 2:
+-        if (!(control & release_size) ||
+-            (control & ~(op_mask | release_wfi | release_size))) return std::nullopt;
++        if (control & ~(op_mask | release_wfi | release_size)) return std::nullopt;
+         return 1U;
+     default:
+         return std::nullopt;
+     }
+ }
++// C76F RELEASE_SIZE=0: four words, payload u64 at +0 and timestamp u64 at +8.
++[[nodiscard]] constexpr bool IsLegacyRelease16Byte(
++    std::uint32_t control) noexcept {
++    return (control & 0x1fU) == 2U && (control & (1U << 24)) == 0;
++}
+ [[nodiscard]] constexpr bool IsAddressAdmissible(std::uint64_t address) noexcept {
+     return address < (std::uint64_t{1} << 49) && !(address & 3U) &&
+            address <= (std::uint64_t{1} << 49) - sizeof(std::uint32_t);
+diff --git a/encore-active/eden/src/video_core/engines/puller.cpp b/encore-active/eden/src/video_core/engines/puller.cpp
+index bf20b64ec..3888c01f1 100644
+--- a/encore-active/eden/src/video_core/engines/puller.cpp
++++ b/encore-active/eden/src/video_core/engines/puller.cpp
+@@ -721,14 +721,19 @@ void Puller::ProcessNativeSemaphoreExecute(DmaPusher& dma_pusher, u32 control,
+     const auto legacy_operation = legacy_trigger
+         ? NativeSemaphore::DecodeLegacyControl(control) : std::optional<u32>{};
+     if (legacy_trigger && !legacy_operation) {
+-        dma_pusher.FailNativeSubmission(
+-            "Ampere SEMAPHORED: unsupported control or 16-byte release");
++        char detail[96];
++        std::snprintf(detail, sizeof(detail),
++                      "Ampere SEMAPHORED: unsupported control=0x%x", control);
++        dma_pusher.FailNativeSubmission(detail);
+     }
+     const GPUVAddr address = legacy_trigger
+         ? NativeSemaphore::LegacyAddress(regs.reg_array[4], regs.reg_array[5])
+         : NativeSemaphore::Address(regs.reg_array[0x18], regs.reg_array[0x17]);
+     const u32 value = regs.reg_array[legacy_trigger ? 6 : 0x19];
+     const u32 operation = legacy_trigger ? *legacy_operation : control & 7U;
++    const bool legacy_16byte = legacy_trigger &&
++        NativeSemaphore::IsLegacyRelease16Byte(control);
++    const size_t access_size = legacy_16byte ? 16U : sizeof(u32);
+     if (NativeShimContains(dma_pusher, address)) {
+         const auto id = NativeShimId(dma_pusher, address);
+         if (!id || !NativeSemaphore::AcquireReady(operation, 0, value).has_value())
+@@ -766,9 +771,15 @@ void Puller::ProcessNativeSemaphoreExecute(DmaPusher& dma_pusher, u32 control,
+     }
+     // A valid 49-bit number is not necessarily a mapped GMMU word. Do not
+     // queue a RELEASE or acknowledge a pending ACQUIRE against a freed VA.
+-    // GPU-only pages are allowed: this checks GMMU residency, not a CPU alias.
+-    if (!NativeSemaphore::IsAddressAdmissible(address) ||
+-        !dma_pusher.memory_manager.IsFullyMappedRange(address, sizeof(u32))) {
++    // A 16-byte release needs its full payload/timestamp span resident and
++    // inside the 49-bit GMMU range. GPU-only pages are allowed: this checks
++    // GMMU residency, not a CPU alias.
++    constexpr u64 native_limit = u64{1} << 49;
++    const bool address_admissible =
++        NativeSemaphore::IsAddressAdmissible(address) &&
++        access_size <= native_limit - address;
++    if (!address_admissible ||
++        !dma_pusher.memory_manager.IsFullyMappedRange(address, access_size)) {
+         char detail[192];
+         std::snprintf(detail, sizeof(detail),
+                       "Ampere SEM_EXECUTE: invalid/unmapped GPU address=0x%llx method=0x%x control=0x%x shim=0x%llx stride=0x%x",
+@@ -783,7 +794,7 @@ void Puller::ProcessNativeSemaphoreExecute(DmaPusher& dma_pusher, u32 control,
+         // alone is insufficient: without an alias that owner silently
+         // drops the report. Fail the native channel instead of pretending
+         // a guest semaphore RELEASE was submitted.
+-        if (!dma_pusher.memory_manager.GpuToCpuAddress(address, sizeof(u32))) {
++        if (!dma_pusher.memory_manager.GpuToCpuAddress(address, access_size)) {
+             dma_pusher.FailNativeSubmission("Ampere SEM_EXECUTE: release has no CPU backing");
+         }
+         // QueryCacheBase retains a raw CPU pointer until fence retirement.
+@@ -794,8 +805,11 @@ void Puller::ProcessNativeSemaphoreExecute(DmaPusher& dma_pusher, u32 control,
+         auto& registry = Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance();
+         const auto ticket = registry.CaptureTicket(&dma_pusher.channel_state);
+         const auto* const backing = dma_pusher.memory_manager.GetPointer(address);
++        const auto* const timestamp_backing = legacy_16byte
++            ? dma_pusher.memory_manager.GetPointer(address + sizeof(u64)) : nullptr;
+         if (!ticket || !ticket->process || !ticket->generation ||
+-            !ticket->channel_generation || !backing) {
++            !ticket->channel_generation || !backing ||
++            (legacy_16byte && !timestamp_backing)) {
+             dma_pusher.FailNativeSubmission("Ampere SEM_EXECUTE: release owner unavailable");
+         }
+         const auto* const channel = &dma_pusher.channel_state;
+@@ -816,7 +830,7 @@ void Puller::ProcessNativeSemaphoreExecute(DmaPusher& dma_pusher, u32 control,
+         auto& process_registry =
+             Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();
+         const auto release_device =
+-            dma_pusher.memory_manager.GpuToCpuAddress(address, sizeof(u32));
++            dma_pusher.memory_manager.GpuToCpuAddress(address, access_size);
+         if (!release_device ||
+             !process_registry.BeginGpuSemaphoreRelease(
+                 process_ticket, address, *release_device)) {
+@@ -825,7 +839,8 @@ void Puller::ProcessNativeSemaphoreExecute(DmaPusher& dma_pusher, u32 control,
+         }
+         if (!QueueNativeSemaphoreRelease(dma_pusher, process_ticket, address, *release_device,
+             [channel, memory, ticket = *ticket, process_ticket, address,
+-             value, backing, mirror, mirror_backing,
++             value, backing, timestamp_backing, mirror, mirror_backing,
++             legacy_16byte, access_size, core = &dma_pusher.system,
+              release_device = *release_device] {
+                 auto& process_registry =
+                     Service::Nvidia::Devices::NativeGpuProcessRegistry::Instance();
+@@ -839,14 +854,25 @@ void Puller::ProcessNativeSemaphoreExecute(DmaPusher& dma_pusher, u32 control,
+                     // Retired channels are not permitted to publish a
+                     // completion into the replacement process's guest RAM.
+                     if (!current.IsCurrent(channel, ticket)) return;
+-                    if (!memory->IsFullyMappedRange(address, sizeof(u32)) ||
++                    if (!memory->IsFullyMappedRange(address, access_size) ||
+                         memory->GetPointer(address) != backing ||
++                        (legacy_16byte &&
++                         memory->GetPointer(address + sizeof(u64)) !=
++                             timestamp_backing) ||
+                         (mirror &&
+                          (!memory->IsFullyMappedRange(*mirror, sizeof(u32)) ||
+                           memory->GetPointer(*mirror) != mirror_backing))) {
+                         throw std::runtime_error(
+                             "Ampere SEM_EXECUTE: release backing changed after GPU submit");
+                     }
++                    if (legacy_16byte) {
++                        // C76F 16-byte release: timestamp u64 at +8, then the
++                        // payload u64 at +0 (high word cleared), matching the
++                        // validated HasTimeout layout and Turing ordering.
++                        const u64 timestamp = core->GPU().GetTicks();
++                        memory->Write<u64>(address + sizeof(u64), timestamp);
++                        memory->Write<u64>(address, static_cast<u64>(value));
++                    }
+                     if (!PublishNativeSemaphoreWord(
+                             *memory, process_ticket, address, mirror, false,
+                             [value](u32) { return value; })) {
+@@ -1510,6 +1536,17 @@ void Puller::CallNative3D(DmaPusher& pusher, u32 method,
+             // index once in the existing fatal message. The invoked macro
+             // number (e.g. 0xe18) is NOT necessarily the emitted method.
+             // No instruction words or guest memory contents are logged.
++            if (cause == "data RAM read out of bounds" ||
++                cause == "data RAM write out of bounds") {
++                if (written >= 0 && static_cast<std::size_t>(written) < detail.size()) {
++                    std::snprintf(detail.data() + written, detail.size() - written,
++                                  " op=%u lane=%u x=%x y=%x sa=%u sb=%u imm=%x",
++                                  outcome.failure_op, outcome.failure_lane,
++                                  outcome.failure_x, outcome.failure_y,
++                                  outcome.failure_src_a, outcome.failure_src_b,
++                                  outcome.failure_imm);
++                }
++            }
+             if (rejected_emitted_method != ~u32{0} && written >= 0 &&
+                 static_cast<std::size_t>(written) < detail.size()) {
+                 std::snprintf(detail.data() + written, detail.size() - written,
+@@ -1716,12 +1753,23 @@ void Puller::CallNativeCompute(DmaPusher& pusher, u32 method,
+                           ? std::string_view{"unspecified MME rejection"}
+                           : result.error;
+             std::array<char, 256> detail{};
+-            std::snprintf(detail.data(), detail.size(),
+-                          "compute MME interpreter or register access rejected: "
+-                          "cause=%.*s macro=0x%x pc=0x%x consumed=%zu/%zu",
+-                          static_cast<int>((std::min)(cause.size(), std::size_t{96})),
+-                          cause.data(), native_compute_macro_method, result.pc,
+-                          result.consumed, native_compute_parameters.size());
++            const int written = std::snprintf(
++                detail.data(), detail.size(),
++                "compute MME interpreter or register access rejected: "
++                "cause=%.*s macro=0x%x pc=0x%x consumed=%zu/%zu",
++                static_cast<int>((std::min)(cause.size(), std::size_t{96})),
++                cause.data(), native_compute_macro_method, result.pc,
++                result.consumed, native_compute_parameters.size());
++            if ((cause == "data RAM read out of bounds" ||
++                 cause == "data RAM write out of bounds") &&
++                written >= 0 && static_cast<std::size_t>(written) < detail.size()) {
++                std::snprintf(detail.data() + written, detail.size() - written,
++                              " op=%u lane=%u x=%x y=%x sa=%u sb=%u imm=%x",
++                              result.failure_op, result.failure_lane,
++                              result.failure_x, result.failure_y,
++                              result.failure_src_a, result.failure_src_b,
++                              result.failure_imm);
++            }
+             fail(detail.data());
+             return;
+         }
+diff --git a/encore-active/eden/src/video_core/macro_turing.h b/encore-active/eden/src/video_core/macro_turing.h
+index cc30ac119..35c15d994 100644
+--- a/encore-active/eden/src/video_core/macro_turing.h
++++ b/encore-active/eden/src/video_core/macro_turing.h
+@@ -37,6 +37,16 @@ public:
+         Word loop_last{};
+         std::array<Word, 2> pc_ops{};
+         std::array<Word, 2> pc_immediates{};
++        // Fatal-only ALU detail for the first rejected operation. This keeps
++        // the reason bounded while exposing the computed operands of a data
++        // RAM bounds failure (for example macro 0xe08 PC 0xf DWRITE).
++        Word failure_op{};
++        Word failure_lane{};
++        Word failure_src_a{};
++        Word failure_src_b{};
++        Word failure_imm{};
++        Word failure_x{};
++        Word failure_y{};
+     };
+ 
+     // One instruction's fields, decoded once and reused while its words stay the same (macro
+@@ -99,6 +109,8 @@ public:
+         std::array<Word, 24> regs{};
+         Word initialized{}, carry{}, method{}, increment{};
+         Word pc = start, loop_count{}, loop_start{}, loop_end{};
++        Word failure_op{}, failure_lane{}, failure_src_a{}, failure_src_b{};
++        Word failure_imm{}, failure_x{}, failure_y{};
+         std::size_t consumed{};
+         bool end_next{}, stopped{};
+         std::string_view error;
+@@ -219,7 +231,12 @@ public:
+                     }
+                     break;
+                 case 30:
+-                    if (x >= active_dram->size()) { fail("data RAM read out of bounds"); break; }
++                    if (x >= active_dram->size()) {
++                        failure_op = d.op[lane]; failure_lane = lane;
++                        failure_src_a = d.src_a[lane]; failure_src_b = d.src_b[lane];
++                        failure_imm = imm; failure_x = x; failure_y = y;
++                        fail("data RAM read out of bounds"); break;
++                    }
+                     value = (*active_dram)[x];
+                     if (std::ranges::find(data_ram_writes, x, &DataRamAccess::first) != data_ram_writes.end()) {
+                         reread_data_ram = true;
+@@ -227,7 +244,12 @@ public:
+                     data_ram_reads.emplace_back(x, value);
+                     break;
+                 case 31:
+-                    if (x >= active_dram->size()) { fail("data RAM write out of bounds"); break; }
++                    if (x >= active_dram->size()) {
++                        failure_op = d.op[lane]; failure_lane = lane;
++                        failure_src_a = d.src_a[lane]; failure_src_b = d.src_b[lane];
++                        failure_imm = imm; failure_x = x; failure_y = y;
++                        fail("data RAM write out of bounds"); break;
++                    }
+                     if constexpr (!std::is_same_v<BeforeDramWrite, std::nullptr_t>)
+                         before_dram_write();
+                     (*active_dram)[x] = y;
+@@ -283,7 +305,15 @@ public:
+             }
+             return rejected;
+         }
+-        return {false, pc, consumed, error};
++        Result rejected{false, pc, consumed, error};
++        rejected.failure_op = failure_op;
++        rejected.failure_lane = failure_lane;
++        rejected.failure_src_a = failure_src_a;
++        rejected.failure_src_b = failure_src_b;
++        rejected.failure_imm = failure_imm;
++        rejected.failure_x = failure_x;
++        rejected.failure_y = failure_y;
++        return rejected;
+     }
+ 
+     using DataRam = std::array<Word, 0xc00>;
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.cpp
+index 2c21c98fc..4a496b4f0 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.cpp
+@@ -45,6 +45,12 @@ namespace {
+ constexpr u32 ASTC_BINDING_INPUT_BUFFER = 0;
+ constexpr u32 ASTC_BINDING_OUTPUT_IMAGE = 1;
+ constexpr size_t ASTC_NUM_BINDINGS = 2;
++// Whole-image decodes record into the current command buffer. Their staging maps stay owned
++// until the GPU finishes that buffer's tick (IsFree), so several can share one submit; the
++// input is not reused while the tick is still current. Cap queued staging bytes so the
++// pool's retirement pass is not starved by unsubmitted maps.
++constexpr u32 ASTC_FLUSH_BATCH = 8;
++constexpr size_t MAX_QUEUED_ASTC_BYTES = size_t{16} << 20;
+ 
+ template <size_t size>
+ inline constexpr VkPushConstantRange COMPUTE_PUSH_CONSTANT_RANGE{
+@@ -659,8 +665,32 @@ void ASTCDecoderPass::Assemble(Image& image, const StagingBufferRef& map,
+     }
+     // Explicit layer batches are retired by the staging owner before reuse.
+     if (layer_count == 0) {
+-        scheduler.Finish();
++        ++queued_decodes;
++        queued_bytes += map.mapped_span.size();
++        if (queued_decodes >= ASTC_FLUSH_BATCH || queued_bytes >= MAX_QUEUED_ASTC_BYTES) {
++            SubmitQueuedDecodes();
++        }
++    }
++}
++
++void ASTCDecoderPass::FlushPending() {
++    if (queued_decodes == 0) {
++        return;
+     }
++    // Present already called Scheduler::Flush on this command buffer. Another Flush would be
++    // empty; only the queue bookkeeping remains.
++    if (!scheduler.RecordedSinceSubmit()) {
++        queued_decodes = 0;
++        queued_bytes = 0;
++        return;
++    }
++    SubmitQueuedDecodes();
++}
++
++void ASTCDecoderPass::SubmitQueuedDecodes() {
++    queued_decodes = 0;
++    queued_bytes = 0;
++    scheduler.Flush();
+ }
+ 
+ constexpr u32 BL3D_BINDING_INPUT_BUFFER  = 0;
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+index 9002a9352..90b135932 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+@@ -1024,7 +1024,21 @@ void TextureCacheRuntime::Finish() {
+ }
+ 
+ StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool deferred) {
+-    return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
++    try {
++        return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
++    } catch (const vk::Exception& e) {
++        const bool out_of_memory = e.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
++                                   e.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY;
++        // Batched ASTC decodes keep their staging maps in the open tick, which
++        // the pool's recovery (#1993) cannot reclaim. Submit them here, before
++        // the next upload, and retry. Only on this path: a submit from inside
++        // the pool could land mid-draw (#1993).
++        if (!out_of_memory || !astc_decoder_pass) {
++            throw;
++        }
++        astc_decoder_pass->FlushPending();
++        return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
++    }
+ }
+ 
+ StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {
+@@ -1911,6 +1925,9 @@ void TextureCacheRuntime::ReleaseMsaaScratchImage(VkImage image) {
+ }
+ 
+ void TextureCacheRuntime::TickFrame() {
++    if (astc_decoder_pass) {
++        astc_decoder_pass->FlushPending();
++    }
+     static constexpr u32 MAX_UNUSED_SCRATCH_FRAMES = 60;
+     std::erase_if(msaa_scratch_images, [this](MsaaScratchImage& scratch) {
+         if (!scheduler.IsFree(scratch.tick)) {
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp
+index 74daef952..bd0afaafb 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache_cost.cpp
+@@ -1168,7 +1168,21 @@ void TextureCacheRuntime::RetireGpuImageView(ImageView&& view) {
+ #endif
+ 
+ StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool deferred) {
+-    return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
++    try {
++        return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
++    } catch (const vk::Exception& e) {
++        const bool out_of_memory = e.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
++                                   e.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY;
++        // Batched ASTC decodes keep their staging maps in the open tick, which
++        // the pool's recovery (#1993) cannot reclaim. Submit them here, before
++        // the next upload, and retry. Only on this path: a submit from inside
++        // the pool could land mid-draw (#1993).
++        if (!out_of_memory || !astc_decoder_pass) {
++            throw;
++        }
++        astc_decoder_pass->FlushPending();
++        return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
++    }
+ }
+ 
+ StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {

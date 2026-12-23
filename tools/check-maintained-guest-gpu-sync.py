@@ -2712,7 +2712,26 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                 "ProcessCommands(std::span<const CommandHeader>{"
             )
             assert 'throw std::runtime_error("Native GPFIFO command unmapped at GPU fetch")' not in actual_owner
-        elif path == "dma_pusher.cpp" and git_blob(actual_owner) in {"5cf42158c7cc4462bc9a12a18b482cbd6de20bf8", "861e85c5edf0fe0f1a15f2a5ad47a84d4eb0452c", "76eb30a7e58f17852069a05e2c12cd3c6521967f"}:
+        elif path == "dma_pusher.cpp" and git_blob(actual_owner) in {"5cf42158c7cc4462bc9a12a18b482cbd6de20bf8", "861e85c5edf0fe0f1a15f2a5ad47a84d4eb0452c", "76eb30a7e58f17852069a05e2c12cd3c6521967f", "5844017fe15693a7cb70dc9f187378454545872b"}:
+            if git_blob(actual_owner) == "5844017fe15693a7cb70dc9f187378454545872b":
+                # Reviewed successor carried by the Fermi2D/voice/RomFS lots:
+                # keep the live native GPFIFO resume cursor and parked-method
+                # replay guards without relaxing the historical oracle.
+                for token in (
+                    "bool DmaPusher::ResumeNativeAcquire() {",
+                    "if (HasPendingNativeAcquire())",
+                    "ProcessCommands(commands.subspan(command_resume_offset));",
+                    "command_resume_offset = offset_before + index;",
+                    "parked_methods.clear();",
+                    "NativeGpfifoFetchMapped(",
+                    'FailNativeSubmission("Native GPFIFO prefetch resume cursor invalid");',
+                    'FailNativeSubmission("Native GPFIFO entry shortened during acquire");',
+                    "const bool native_channel =",
+                ):
+                    assert token in actual_owner, token
+                assert actual_owner.count(
+                    'FailNativeSubmission("Native GPFIFO method on unbound subchannel")'
+                ) == 2
             if git_blob(actual_owner) == "861e85c5edf0fe0f1a15f2a5ad47a84d4eb0452c":
                 assert "rasterizer->ReleaseFences(true);" in actual_owner
             if git_blob(actual_owner) == "76eb30a7e58f17852069a05e2c12cd3c6521967f":
@@ -2747,9 +2766,14 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             assert actual_owner.count(
                 'FailNativeSubmission("Native GPFIFO method on unbound subchannel")'
             ) == 2
-            assert actual_owner.index("NativeGpfifoFetchMapped(") < actual_owner.index(
-                "ProcessCommands(headers);"
-            )
+            if git_blob(actual_owner) == "5844017fe15693a7cb70dc9f187378454545872b":
+                assert actual_owner.index("NativeGpfifoFetchMapped(") < actual_owner.index(
+                    "ProcessCommands(submitted.subspan(command_resume_offset));"
+                )
+            else:
+                assert actual_owner.index("NativeGpfifoFetchMapped(") < actual_owner.index(
+                    "ProcessCommands(headers);"
+                )
             assert 'throw std::runtime_error("Native GPFIFO command unmapped at GPU fetch")' not in actual_owner
         elif path == "engines/puller.cpp" and git_blob(actual_owner) in {
             "17ba34e29be0db060ff7315e9eaae119cd181773",
@@ -2758,14 +2782,33 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             "0c8d079f93107b2ce1655ad4ce6350b236050413",
             "290cdb77f0c965e529b11845faa27c3cba289c51",
             "bf20b64ecfb7f729db04afc39d276594d01b74b6",
+            "3888c01f16cd3cbcffa4dc43422d7fe3b9522e03",
         }:
-            if git_blob(actual_owner) == "bf20b64ecfb7f729db04afc39d276594d01b74b6":
+            if git_blob(actual_owner) in {
+                "bf20b64ecfb7f729db04afc39d276594d01b74b6",
+                "3888c01f16cd3cbcffa4dc43422d7fe3b9522e03",
+            }:
                 # QMD V03_00 release formats: skip only an undecodable slot
                 # and retire four-word payload fences instead of failing the
                 # whole native worker (EglantinePS5 Orbitals #400).
                 for token in ("const bool four_words = (flags >> 30) == 0;",
                               "VideoCommon::QueryPropertiesFlags::HasTimeout",
                               'if (error == "unsupported QMD release format")'):
+                    assert token in actual_owner, token
+            if git_blob(actual_owner) == "3888c01f16cd3cbcffa4dc43422d7fe3b9522e03":
+                # C76F SEMAPHORED RELEASE_SIZE=0: full 16-byte payload u64 at
+                # +0 and timestamp u64 at +8 under strict Vulkan retirement;
+                # unknown controls keep their exact control diagnostic.
+                for token in (
+                    "NativeSemaphore::IsLegacyRelease16Byte(control)",
+                    "const size_t access_size = legacy_16byte ? 16U : sizeof(u32);",
+                    "IsFullyMappedRange(address, access_size)",
+                    "memory->GetPointer(address + sizeof(u64))",
+                    "memory->Write<u64>(address + sizeof(u64), timestamp)",
+                    "memory->Write<u64>(address, static_cast<u64>(value))",
+                    "Ampere SEMAPHORED: unsupported control=0x%x",
+                    "outcome.failure_x, outcome.failure_y",
+                ):
                     assert token in actual_owner, token
             if git_blob(actual_owner) == "290cdb77f0c965e529b11845faa27c3cba289c51":
                 # Diagnostic-only successor: the unreserved shim failure text

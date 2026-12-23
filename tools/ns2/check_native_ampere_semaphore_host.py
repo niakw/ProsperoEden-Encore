@@ -77,7 +77,16 @@ assert "pending_native_acquire = PendingNativeAcquire{" in native_acquire
 assert "observed.cpu_address" in native_acquire
 assert "ReadCoherentNativeSemaphore(dma_pusher, address)" in native_acquire
 assert "release has no CPU backing" in native_acquire
-assert native_acquire.index("GpuToCpuAddress(address, sizeof(u32))") < native_acquire.index(
+assert "is_fullyMappedRange" not in native_acquire
+assert "IsLegacyRelease16Byte(control)" in native_acquire
+assert "const size_t access_size = legacy_16byte ? 16U : sizeof(u32);" in native_acquire
+assert "IsFullyMappedRange(address, access_size)" in native_acquire
+assert "memory->GetPointer(address + sizeof(u64))" in native_acquire
+assert "memory->Write<u64>(address + sizeof(u64), timestamp)" in native_acquire
+assert "memory->Write<u64>(address, static_cast<u64>(value))" in native_acquire
+assert "Unsupported control=0x%x" not in native_acquire
+assert "Ampere SEMAPHORED: unsupported control=0x%x" in puller
+assert native_acquire.index("GpuToCpuAddress(address, access_size)") < native_acquire.index(
     "QueueNativeSemaphoreRelease(")
 assert "memory->GetPointer(address) != backing" in native_acquire
 assert "current.IsCurrent(channel, ticket)" in native_acquire
@@ -158,9 +167,14 @@ int main() {
   assert(DecodeLegacyControl(4)==3 && DecodeLegacyControl(8)==4);
   assert(AcquireReady(*DecodeLegacyControl(4),0,0xffffffffU)==true);
   assert(AcquireReady(*DecodeLegacyControl(4),0xffffffffU,0)==false);
+  assert(DecodeLegacyControl(2)==1);
+  assert(DecodeLegacyControl(0x00100002)==1);
   assert(DecodeLegacyControl(0x01000002)==1);
   assert(DecodeLegacyControl(0x01100002)==1);
-  assert(!DecodeLegacyControl(2) && !DecodeLegacyControl(0x01000010));
+  assert(IsLegacyRelease16Byte(2) && IsLegacyRelease16Byte(0x00100002));
+  assert(!IsLegacyRelease16Byte(0x01000002));
+  assert(!IsLegacyRelease16Byte(0x01000001));
+  assert(!DecodeLegacyControl(0x01000010));
   assert(!DecodeLegacyControl(0) && !DecodeLegacyControl(3));
   assert(!DecodeLegacyControl(0x01000001) && !DecodeLegacyControl(0x80000002));
 }

@@ -1,0 +1,80 @@
+diff --git a/encore-active/eden/src/video_core/engines/draw_manager.cpp b/encore-active/eden/src/video_core/engines/draw_manager.cpp
+index 738024ada..5b105d603 100644
+--- a/encore-active/eden/src/video_core/engines/draw_manager.cpp
++++ b/encore-active/eden/src/video_core/engines/draw_manager.cpp
+@@ -57,6 +57,32 @@ void Maxwell3D::DrawManager::ProcessMethodCall(Maxwell3D& maxwell3d, u32 method,
+         DrawArrayInstanced(maxwell3d, maxwell3d.regs.vertex_array_instance_subsequent.topology.Value(), maxwell3d.regs.vertex_array_instance_subsequent.start.Value(), maxwell3d.regs.vertex_array_instance_subsequent.count.Value(), true);
+         break;
+     }
++    // Turing/Ampere inline draw triggers (0x026C index count, 0x0274 vertex
++    // count). mode bit 9 selects explicit instancing from inline_draw.
++    case MAXWELL3D_REG_INDEX(inline_draw.index_count): {
++        const u32 instances = (maxwell3d.regs.inline_draw.mode & 0x200) != 0
++                                  ? maxwell3d.regs.inline_draw.instance_count
++                                  : 1U;
++        if (argument != 0 && instances != 0) {
++            maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
++            DrawIndex(maxwell3d, maxwell3d.regs.draw.topology,
++                      maxwell3d.regs.inline_draw.index_first, argument,
++                      maxwell3d.regs.global_base_vertex_index,
++                      maxwell3d.regs.global_base_instance_index, instances);
++        }
++        break;
++    }
++    case MAXWELL3D_REG_INDEX(inline_draw.vertex_count): {
++        const u32 instances = (maxwell3d.regs.inline_draw.mode & 0x200) != 0
++                                  ? maxwell3d.regs.inline_draw.instance_count
++                                  : 1U;
++        if (argument != 0 && instances != 0) {
++            DrawArray(maxwell3d, maxwell3d.regs.draw.topology,
++                      maxwell3d.regs.inline_draw.vertex_first, argument,
++                      maxwell3d.regs.global_base_instance_index, instances);
++        }
++        break;
++    }
+     case MAXWELL3D_REG_INDEX(draw_texture.src_y0): {
+         DrawTexture(maxwell3d);
+         break;
+diff --git a/encore-active/eden/src/video_core/engines/maxwell_3d.cpp b/encore-active/eden/src/video_core/engines/maxwell_3d.cpp
+index 3b4e6be10..1b3e8b6b8 100644
+--- a/encore-active/eden/src/video_core/engines/maxwell_3d.cpp
++++ b/encore-active/eden/src/video_core/engines/maxwell_3d.cpp
+@@ -158,6 +158,8 @@ bool Maxwell3D::IsMethodExecutable(u32 method) {
+     case MAXWELL3D_REG_INDEX(inline_index_4x8.index0):
+     case MAXWELL3D_REG_INDEX(vertex_array_instance_first):
+     case MAXWELL3D_REG_INDEX(vertex_array_instance_subsequent):
++    case MAXWELL3D_REG_INDEX(inline_draw.index_count):
++    case MAXWELL3D_REG_INDEX(inline_draw.vertex_count):
+     case MAXWELL3D_REG_INDEX(draw_texture.src_y0):
+     case MAXWELL3D_REG_INDEX(wait_for_idle):
+     case MAXWELL3D_REG_INDEX(shadow_ram_control):
+diff --git a/encore-active/eden/src/video_core/engines/maxwell_3d.h b/encore-active/eden/src/video_core/engines/maxwell_3d.h
+index ff749af70..228318968 100644
+--- a/encore-active/eden/src/video_core/engines/maxwell_3d.h
++++ b/encore-active/eden/src/video_core/engines/maxwell_3d.h
+@@ -2637,7 +2637,16 @@ public:
+                 GeometryShaderDmFifo gs_dm_fifo;                                       ///< 0x0214
+                 L2CacheControl l2_cache_control;                                       ///< 0x0218
+                 InvalidateShaderCache invalidate_shader_cache;                         ///< 0x021C
+-                INSERT_PADDING_BYTES_NOINIT(0xA8);
++                INSERT_PADDING_BYTES_NOINIT(0x40);
++                struct {
++                    u32 mode;                                                          ///< 0x0260
++                    u32 instance_count;                                                ///< 0x0264
++                    u32 index_first;                                                   ///< 0x0268
++                    u32 index_count;                                                   ///< 0x026C
++                    u32 vertex_first;                                                  ///< 0x0270
++                    u32 vertex_count;                                                  ///< 0x0274
++                } inline_draw;                                                         ///< 0x0260
++                INSERT_PADDING_BYTES_NOINIT(0x50);
+                 SyncInfo sync_info;                                                    ///< 0x02C8
+                 INSERT_PADDING_BYTES_NOINIT(0x4);
+                 u32 prim_circular_buffer_throttle;                                     ///< 0x02D0
+@@ -3338,6 +3347,7 @@ ASSERT_REG_POSITION(mandated_early_z, 0x0210);
+ ASSERT_REG_POSITION(gs_dm_fifo, 0x0214);
+ ASSERT_REG_POSITION(l2_cache_control, 0x0218);
+ ASSERT_REG_POSITION(invalidate_shader_cache, 0x021C);
++ASSERT_REG_POSITION(inline_draw, 0x0260);
+ ASSERT_REG_POSITION(sync_info, 0x02C8);
+ ASSERT_REG_POSITION(prim_circular_buffer_throttle, 0x02D0);
+ ASSERT_REG_POSITION(flush_invalidate_rop_mini_cache, 0x02D4);

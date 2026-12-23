@@ -1,0 +1,71 @@
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/devices/ioctl_serialization.h b/encore-active/eden/src/core/hle/service/nvdrv/devices/ioctl_serialization.h
+index fb508e191..7a772e93e 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/devices/ioctl_serialization.h
++++ b/encore-active/eden/src/core/hle/service/nvdrv/devices/ioctl_serialization.h
+@@ -94,23 +94,40 @@ NvResult WrapGeneric(F&& callable, std::span<const u8> input, std::span<const u8
+     NvResult result = callable(fixed, var_args, inl_in_var_args, inl_out_var_args);
+ 
+     // Copy outputs.
++    size_t output_written = 0;
+     if constexpr (HasFixedArg) {
+         if (output.size() > 0) {
+-            std::memcpy(output.data(), &fixed, (std::min)(output.size(), sizeof(FixedArg)));
++            output_written = (std::min)(output.size(), sizeof(FixedArg));
++            std::memcpy(output.data(), &fixed, output_written);
+         }
+     }
+ 
+     if constexpr (HasVarArg) {
+         if (num_var_args > 0 && output.size() > var_offset) {
+             const size_t max_var_size = output.size() - var_offset;
+-            std::memcpy(output.data() + var_offset, var_args.data(), (std::min)(max_var_size, num_var_args * sizeof(VarArg)));
++            const size_t var_written = (std::min)(max_var_size, num_var_args * sizeof(VarArg));
++            std::memcpy(output.data() + var_offset, var_args.data(), var_written);
++            output_written = var_offset + var_written;
++        }
++    }
++
++    // Never leak stale caller bytes past the structs actually written. Switch 2
++    // ioctls copy these outputs verbatim into guest memory and validate the
++    // trailing fields, so every unwritten byte is explicitly zeroed.
++    if constexpr (HasFixedArg || HasVarArg) {
++        if (output_written < output.size()) {
++            std::memset(output.data() + output_written, 0, output.size() - output_written);
+         }
+     }
+ 
+     // Copy inline outputs.
+     if constexpr (HasInlOutVarArg) {
+-        if (num_inl_out_var_args > 0) {
+-            std::memcpy(inline_output.data(), inl_out_var_args.data(), num_inl_out_var_args * sizeof(InlOutVarArg));
++        const size_t inl_written = num_inl_out_var_args * sizeof(InlOutVarArg);
++        if (inl_written > 0) {
++            std::memcpy(inline_output.data(), inl_out_var_args.data(), inl_written);
++        }
++        if (inl_written < inline_output.size()) {
++            std::memset(inline_output.data() + inl_written, 0, inline_output.size() - inl_written);
+         }
+     }
+ 
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/devices/native_gpu_characteristics.h b/encore-active/eden/src/core/hle/service/nvdrv/devices/native_gpu_characteristics.h
+index b906e237d..1b851855b 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/devices/native_gpu_characteristics.h
++++ b/encore-active/eden/src/core/hle/service/nvdrv/devices/native_gpu_characteristics.h
+@@ -126,6 +126,17 @@ inline std::array<u8, Size> MakeNativeGpuCharacteristics(
+     }
+     const u32_le subcontext_count{NativeGpuSubcontextCount};
+     std::memcpy(result.data() + 0xb4, &subcontext_count, sizeof(subcontext_count));
++    // GA10F preemption modes: graphics WFI/GFXP at 0xb8, compute WFI/CTA/CILP
++    // at 0xbc. The Switch 2 Vulkan driver validates SetPreemptionModes against
++    // these fields during vkCreateDevice and aborts channel creation when they
++    // are missing. Both 0xd0 and 0xd8 replies carry them; the rest of the tail
++    // stays zero-initialised.
++    const u32_le graphics_preemption_modes{0x3U}; // WFI | GFXP
++    const u32_le compute_preemption_modes{0x7U};  // WFI | CTA | CILP
++    std::memcpy(result.data() + 0xb8, &graphics_preemption_modes,
++                sizeof(graphics_preemption_modes));
++    std::memcpy(result.data() + 0xbc, &compute_preemption_modes,
++                sizeof(compute_preemption_modes));
+     return result;
+ }
+ 

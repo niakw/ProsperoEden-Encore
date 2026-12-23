@@ -66,6 +66,16 @@ int main() {
         // gate 0x84f39c80 tests adapter+0x169 bit 0 = flags bit 8.
         assert((inline_output[0x51]&1U)==1U);
         assert(le32(output.data()+0x10+0xb4)==64);
+        // GA10F preemption modes: graphics WFI|GFXP at 0xb8, compute
+        // WFI|CTA|CILP at 0xbc; the rest of the tail stays zero.
+        assert(le32(output.data()+0x10+0xb8)==3);
+        assert(le32(output.data()+0x10+0xbc)==7);
+        assert(le32(inline_output.data()+0xb8)==3);
+        assert(le32(inline_output.data()+0xbc)==7);
+        for (size_t off=0xc0; off<size; ++off) {
+            assert(output[0x10+off]==0);
+            assert(inline_output[off]==0);
+        }
         // SDK 0x84f39da0 (after 0x84f390b0 maps reply+0x70 -> adapter+0x14c
         // and reply+0x76 -> adapter+0x140) requires the GPU level >= 0x1f and
         // the channel level >= 0x20 for the 0xD0 and 0xD8 replies alike.

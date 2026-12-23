@@ -122,6 +122,15 @@ BOOST_DOCS_DEPENDABOT_DELTA = {
     "files": 59798,
     "bytes": 550709825,
 }
+# Vendor a0129575 (#212) and c00f3da8 (#213) Dependabot npm_and_yarn updates
+# change only six Boost docs package metadata files. Compared with vendor
+# 990143072, compiled/runtime Boost sources are untouched; approve the exact
+# resulting whole-tree digest alongside the earlier reviewed snapshots.
+BOOST_DOCS_DEPENDABOT_GROUP_DELTA = {
+    "sha256": "9840dcbc30dc337176e277d44fc19f9142b5295c0abc34279dc345f555e579a6",
+    "files": 59798,
+    "bytes": 550695735,
+}
 # Vendor 8b4ab46 / 4f9481a / 45dc0f0 tighten the archived docs-only
 # isomorphic-git override to exact 1.44.13 and synchronize URL's lockfile.
 # Comparison from the previously audited 24b8556 tree to final vendor
@@ -171,6 +180,7 @@ def check():
                (observed == reviewed[1] or
                 (name == 'boost' and
                  (observed == BOOST_DOCS_DEPENDABOT_DELTA or
+                  observed == BOOST_DOCS_DEPENDABOT_GROUP_DELTA or
                   observed == BOOST_DOCS_DETERMINISTIC_OVERRIDE_DELTA))))
    if approved:
     security_verified.add(name)

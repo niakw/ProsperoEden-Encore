@@ -28,6 +28,7 @@ integrated_dma = selected_sha(native) in {
     "d083d3298b3fb11373d7a7fc164a42ba92bdb2b5",
     "1fe0b4f25d6f4bbd24406e2f929868151d32c133",
     "da2acd340cab33fed66a0dfe526f915b15c4bc4d",
+    "ef508714d40493139642b3a401435ff652becf23",
 }
 if selected_sha(native) == "cb40e4c0de66f8f9d5f6126e6cf898fabacd8805":
     import re
@@ -40,6 +41,7 @@ if selected_sha(native) in {
     "d083d3298b3fb11373d7a7fc164a42ba92bdb2b5",
     "1fe0b4f25d6f4bbd24406e2f929868151d32c133",
     "da2acd340cab33fed66a0dfe526f915b15c4bc4d",
+    "ef508714d40493139642b3a401435ff652becf23",
 }:
     # Exact reviewed GOB3D successors use the same authenticated
     # source decoder; the new per-side Z arguments are not present in
@@ -54,6 +56,7 @@ if selected_sha(native) in {
         "d083d3298b3fb11373d7a7fc164a42ba92bdb2b5": 9,
         "1fe0b4f25d6f4bbd24406e2f929868151d32c133": 9,
         "da2acd340cab33fed66a0dfe526f915b15c4bc4d": 9,
+        "ef508714d40493139642b3a401435ff652becf23": 9,
     }[selected_sha(native)]
     # Remapped B0B5 reads layers through regs.src/dst_params;
     # the six other DMA paths use local source/destination parameter aliases.
@@ -387,7 +390,8 @@ if integrated_dma:
     assert "const u64 delta = magnitude * (rows - 1);" in selected_numeric
     assert "bytes > MAX_ADDRESS - base - delta" in selected_numeric
     if selected_sha(native) in {"1fe0b4f25d6f4bbd24406e2f929868151d32c133",
-                             "da2acd340cab33fed66a0dfe526f915b15c4bc4d"}:
+                             "da2acd340cab33fed66a0dfe526f915b15c4bc4d",
+                             "ef508714d40493139642b3a401435ff652becf23"}:
         begin = native.index("constexpr bool DmaVolumeLinearRows(")
         end = native.index("// MemoryManager::CopyBlock is an individual-row transfer", begin)
         assert begin < end and "return true;" in native[begin:end]
@@ -422,7 +426,8 @@ int main() {
 }
 """.replace("__SELECTED_NUMERIC__", selected_numeric)
     if selected_sha(native) in {"1fe0b4f25d6f4bbd24406e2f929868151d32c133",
-                             "da2acd340cab33fed66a0dfe526f915b15c4bc4d"}:
+                             "da2acd340cab33fed66a0dfe526f915b15c4bc4d",
+                             "ef508714d40493139642b3a401435ff652becf23"}:
         cpp = cpp.replace("int main() {", """int main() {
     u64 rows{};
     for (u32 h = 0; h <= 9; ++h)

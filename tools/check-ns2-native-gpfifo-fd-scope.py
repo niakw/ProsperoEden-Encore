@@ -163,6 +163,10 @@ assert submit.index("native_channel_registry.Bind(") < submit.index("AttachFault
 assert "const u32 increment = native\n        ? native_plan->increment_total" in submit
 assert "const u32 native_completion = native_plan ? native_plan->completion_count : 0;" in submit
 assert "u32{params.fence.value}" in submit
+# FC27 lot58: the legacy fence wait must skip unallocated syncpoints instead
+# of synthesizing a wait that can never complete, and log bounded fields.
+assert "if (!syncpoint_manager.IsSyncpointAllocated(params.fence.id))" in submit
+assert "SubmitGPFIFO waiting on unallocated syncpoint id=" in submit
 required_header = (
     "NvResult AllocateObjectContext(IoctlAllocObjCtx& params, DeviceFD fd);",
     "NvResult SubmitGPFIFOImpl(IoctlSubmitGpfifo& params, Tegra::CommandList&& entries, DeviceFD fd);",

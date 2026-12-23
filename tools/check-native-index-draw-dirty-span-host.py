@@ -45,6 +45,18 @@ for method, next_method in methods:
         assert inline.index("draw_state.inline_index_draw_indexes.clear();") < inline.rindex(
             "maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;")
     expected = expected.replace(old, new)
+# FC27 lot59: reviewed Turing/Ampere inline draw trigger dispatch.
+inline_anchor = "    case MAXWELL3D_REG_INDEX(draw_texture.src_y0): {"
+inline_begin = "    // Turing/Ampere inline draw triggers"
+assert pinned.count(inline_anchor) == 1
+assert native.count(inline_begin) == 1
+inline_block = native[native.index(inline_begin):native.index(inline_anchor)]
+assert "case MAXWELL3D_REG_INDEX(inline_draw.index_count):" in inline_block
+assert "case MAXWELL3D_REG_INDEX(inline_draw.vertex_count):" in inline_block
+assert "maxwell3d.regs.inline_draw.mode & 0x200" in inline_block
+assert inline_block.count("DrawIndex(maxwell3d, maxwell3d.regs.draw.topology,") == 1
+assert inline_block.count("DrawArray(maxwell3d, maxwell3d.regs.draw.topology,") == 1
+expected = expected.replace(inline_anchor, inline_block + inline_anchor, 1)
 assert expected == native, "Unexpected change outside the three reviewed draw entrypoints"
 
 program = r"""

@@ -1,0 +1,16 @@
+diff --git a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+index 226f73a3e..6404b78e0 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
++++ b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+@@ -338,8 +338,9 @@ private:
+         if (sample <= 32 || (sample & (sample - 1)) == 0) {
+ #ifdef PS5_NATIVE
+             std::fprintf(stderr,
+-                "EDEN_NS2_SYNCPT_QUERY sample=%u id=%u guest=%llu retired=%u\n",
+-                sample, syncpoint, static_cast<unsigned long long>(value),
++                "EDEN_NS2_SYNCPT_QUERY sample=%llu id=%u guest=%llu retired=%u\n",
++                static_cast<unsigned long long>(sample), syncpoint,
++                static_cast<unsigned long long>(value),
+                 syncpoint < HostSyncpoints
+                     ? system.Host1x().GetSyncpointManager().GetHostSyncpointValue(syncpoint)
+                     : 0U);

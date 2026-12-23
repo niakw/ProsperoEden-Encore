@@ -226,6 +226,12 @@ Current `main` has since evolved: common NS1/NS2 loader and firmware/key discove
 
 **Workflow semantics:** ordinary `main` pushes skip the native build; deliberate `workflow_dispatch` or an explicit `[full-build]` marker is required. Source preflight, Core fast gate, NS2 research guards, the 17-contract P1/P2 exit check, the P0–P4 host matrix and R09 host tests have **different scopes**. A `skipped` build, green host shard or uploaded public test kit cannot be presented as a new PS5 build. [Read the step-by-step workflow and post-R1 inventory](docs/RELEASE_BASELINE_WORKFLOW_AUDIT_2026-11-09.md).
 
+## Changes in Encore R457
+
+- Native PS5 candidate for firmware 13.60; package metadata and checksums are bound to the compiled source SHA.
+- Includes NS1/NS2 runtime integration, launcher GL/Vulkan handoff, opt-in daily backgrounds and R09 research sources; see the architecture and audit registers for scope and limits.
+- A successful build does not establish gameplay or console stability; console results are tracked separately.
+
 ## Changes in Encore R1
 
 - A firmware-13.60-focused native port with a redesigned launcher, controller-first UX and one-session Safe Launch.

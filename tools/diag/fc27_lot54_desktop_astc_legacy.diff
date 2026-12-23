@@ -1,0 +1,88 @@
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.cpp
+index 4a496b4f0..2c21c98fc 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_compute_pass.cpp
+@@ -45,12 +45,6 @@ namespace {
+ constexpr u32 ASTC_BINDING_INPUT_BUFFER = 0;
+ constexpr u32 ASTC_BINDING_OUTPUT_IMAGE = 1;
+ constexpr size_t ASTC_NUM_BINDINGS = 2;
+-// Whole-image decodes record into the current command buffer. Their staging maps stay owned
+-// until the GPU finishes that buffer's tick (IsFree), so several can share one submit; the
+-// input is not reused while the tick is still current. Cap queued staging bytes so the
+-// pool's retirement pass is not starved by unsubmitted maps.
+-constexpr u32 ASTC_FLUSH_BATCH = 8;
+-constexpr size_t MAX_QUEUED_ASTC_BYTES = size_t{16} << 20;
+ 
+ template <size_t size>
+ inline constexpr VkPushConstantRange COMPUTE_PUSH_CONSTANT_RANGE{
+@@ -665,32 +659,8 @@ void ASTCDecoderPass::Assemble(Image& image, const StagingBufferRef& map,
+     }
+     // Explicit layer batches are retired by the staging owner before reuse.
+     if (layer_count == 0) {
+-        ++queued_decodes;
+-        queued_bytes += map.mapped_span.size();
+-        if (queued_decodes >= ASTC_FLUSH_BATCH || queued_bytes >= MAX_QUEUED_ASTC_BYTES) {
+-            SubmitQueuedDecodes();
+-        }
+-    }
+-}
+-
+-void ASTCDecoderPass::FlushPending() {
+-    if (queued_decodes == 0) {
+-        return;
++        scheduler.Finish();
+     }
+-    // Present already called Scheduler::Flush on this command buffer. Another Flush would be
+-    // empty; only the queue bookkeeping remains.
+-    if (!scheduler.RecordedSinceSubmit()) {
+-        queued_decodes = 0;
+-        queued_bytes = 0;
+-        return;
+-    }
+-    SubmitQueuedDecodes();
+-}
+-
+-void ASTCDecoderPass::SubmitQueuedDecodes() {
+-    queued_decodes = 0;
+-    queued_bytes = 0;
+-    scheduler.Flush();
+ }
+ 
+ constexpr u32 BL3D_BINDING_INPUT_BUFFER  = 0;
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+index 90b135932..9002a9352 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_texture_cache.cpp
+@@ -1024,21 +1024,7 @@ void TextureCacheRuntime::Finish() {
+ }
+ 
+ StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(size_t size, bool deferred) {
+-    try {
+-        return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
+-    } catch (const vk::Exception& e) {
+-        const bool out_of_memory = e.GetResult() == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+-                                   e.GetResult() == VK_ERROR_OUT_OF_HOST_MEMORY;
+-        // Batched ASTC decodes keep their staging maps in the open tick, which
+-        // the pool's recovery (#1993) cannot reclaim. Submit them here, before
+-        // the next upload, and retry. Only on this path: a submit from inside
+-        // the pool could land mid-draw (#1993).
+-        if (!out_of_memory || !astc_decoder_pass) {
+-            throw;
+-        }
+-        astc_decoder_pass->FlushPending();
+-        return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
+-    }
++    return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);
+ }
+ 
+ StagingBufferRef TextureCacheRuntime::DownloadStagingBuffer(size_t size, bool deferred) {
+@@ -1925,9 +1911,6 @@ void TextureCacheRuntime::ReleaseMsaaScratchImage(VkImage image) {
+ }
+ 
+ void TextureCacheRuntime::TickFrame() {
+-    if (astc_decoder_pass) {
+-        astc_decoder_pass->FlushPending();
+-    }
+     static constexpr u32 MAX_UNUSED_SCRATCH_FRAMES = 60;
+     std::erase_if(msaa_scratch_images, [this](MsaaScratchImage& scratch) {
+         if (!scheduler.IsFree(scratch.tick)) {

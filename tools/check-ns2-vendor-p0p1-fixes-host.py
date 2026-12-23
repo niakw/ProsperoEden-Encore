@@ -4131,15 +4131,17 @@ lot53_tc_desktop = (SRC / "video_core/renderer_vulkan/vk_texture_cache.cpp").rea
 lot53_upload_desktop = section(lot53_tc_desktop,
                                "StagingBufferRef TextureCacheRuntime::UploadStagingBuffer(",
                                "\n}\n", "lot53 desktop UploadStagingBuffer")
-assert "catch (const vk::Exception& e)" in lot53_upload_desktop
-assert "astc_decoder_pass->FlushPending();" in lot53_upload_desktop
+assert "catch (const vk::Exception& e)" not in lot53_upload_desktop
+assert "return staging_buffer_pool.Request(size, MemoryUsage::Upload, deferred);" in lot53_upload_desktop
 lot53_tick_desktop = section(lot53_tc_desktop, "void TextureCacheRuntime::TickFrame() {\n",
                              "\n}\n", "lot53 desktop TickFrame")
-assert "astc_decoder_pass->FlushPending();" in lot53_tick_desktop
+assert "astc_decoder_pass->FlushPending();" not in lot53_tick_desktop
 lot53_cp_desktop = (SRC / "video_core/renderer_vulkan/vk_compute_pass.cpp").read_text()
-assert "constexpr u32 ASTC_FLUSH_BATCH = 8;" in lot53_cp_desktop
-assert "void ASTCDecoderPass::FlushPending()" in lot53_cp_desktop
-assert "void ASTCDecoderPass::SubmitQueuedDecodes()" in lot53_cp_desktop
+lot53_assemble_desktop = section(lot53_cp_desktop, "void ASTCDecoderPass::Assemble(",
+                                 "\n}\n", "lot53 desktop ASTC Assemble")
+assert "scheduler.Finish();" in lot53_assemble_desktop
+assert "ASTC_FLUSH_BATCH" not in lot53_cp_desktop
+assert "SubmitQueuedDecodes" not in lot53_cp_desktop
 lot53_nvmap = (SRC / "core/hle/service/nvdrv/devices/nvmap.cpp").read_text()
 for token in ("EDEN_NVMAP_MAP_FAILED_DETAIL", "EDEN_NVMAP_MAP_BLOCK",
               "process->GetPageTable().QueryInfo(",

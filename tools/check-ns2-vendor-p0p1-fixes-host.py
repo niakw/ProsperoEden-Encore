@@ -4963,6 +4963,35 @@ assert "WriteRegister(regs.reg_array, method, method_argument);" in dma_cpp
 assert "SyncLegacyOrigins(regs.reg_array);" in dma_cpp
 assert "src_operand.origin_x = regs.src_origin_x;" in dma_cpp
 assert "dst_operand.origin_y = regs.dst_origin_y;" in dma_cpp
+
+# FC27 lot62: MME 12-bit data-RAM tag mask, NS2-only inline draw gate, and
+# GSV 1291 chat required-buffer sizing with the matching GSV 1211 shape.
+lot62_macro = (SRC / "video_core/macro_turing.h").read_text()
+for token in ("const Word index = x & 0xfffU;",
+              "const Word index = x & 0xfffU;",
+              "value = (*active_dram)[index];",
+              "(*active_dram)[index] = y;",
+              "data_ram_writes.emplace_back(index, y);"):
+    assert token in lot62_macro, token
+lot62_maxwell = (SRC / "video_core/engines/maxwell_3d.cpp").read_text()
+lot62_gate = section(lot62_maxwell,
+    "    default:\n        // Inline draw triggers exist on the NS2 (Turing/Ampere) 0xC797",
+    "        draw_manager.ProcessMethodCall(*this, method, argument);",
+    "lot62 inline draw gate")
+for token in ("MAXWELL3D_REG_INDEX(inline_draw.index_count)",
+              "MAXWELL3D_REG_INDEX(inline_draw.vertex_count)",
+              "CaptureGraphicsTicket(this)", "EDEN_NS1_INLINE_DRAW_IGNORED"):
+    assert token in lot62_gate, token
+lot62_layout = (SRC / "core/hle/service/am/service/native_image_layout.h").read_text()
+for token in ("CalculateChatRequiredBufferRequirements(",
+              "preference[0] == 0 && preference[1] == 1 &&",
+              "return NativeImageRequirements{total, 0x1000};"):
+    assert token in lot62_layout, token
+lot62_gsv = (SRC / "core/hle/service/am/service/graphics_supervisor.cpp").read_text()
+for token in ("ctx.GetCommand() == 1291",
+              "CalculateChatRequiredBufferRequirements(preference, packet[18])",
+              "video_preference[1] = 5;", "layout->gpu_layout_code = 5;"):
+    assert token in lot62_gsv, token
 assert "const u32 base_x = convert(image_operand.OriginX());" in tc_h
 assert "const u32 base_y = image_operand.OriginY();" in tc_h
 

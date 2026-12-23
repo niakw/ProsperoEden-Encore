@@ -501,6 +501,32 @@ int main(){
     feature_req=CalculateFeatureImageRequirements(feature,0);
     require(feature_req && feature_req->size==32768,
             "feature sizing follows SDK zero-count minimum-one convention");
+    // Observed MKW GSV 1291 (nn::chat::gsv::CalculateRequiredBufferMemory)
+    // request: words {0,1,0x00d7017f,0,0,...}, count 3. The real server pads
+    // 384x216 to 384x256, spaces images by 8 KiB and fixes alignment at 4 KiB.
+    std::array<u32,16> chat_required{};
+    chat_required[1]=1;
+    chat_required[2]=(215U<<16)|383U;
+    auto chat_req=CalculateChatRequiredBufferRequirements(chat_required,3);
+    require(chat_req && chat_req->size==0x120000 && chat_req->alignment==0x1000,
+            "observed MKW chat GSV 1291 required-buffer size and alignment");
+    chat_required[6]=0x38;
+    require(!CalculateChatRequiredBufferRequirements(chat_required,3),
+            "GSV 1291 chat shape refuses extra format words");
+    chat_required={};
+    chat_req=CalculateChatRequiredBufferRequirements(chat_required,2);
+    require(chat_req && chat_req->size==0x4000 && chat_req->alignment==0x1000,
+            "GSV 1291 all-zero preference uses SDK padded minimum geometry");
+    require(!CalculateChatRequiredBufferRequirements(chat_required,0),
+            "GSV 1291 chat shape rejects zero count");
+    std::array<u32,16> chat_video{};
+    chat_video[1]=5;
+    chat_video[2]=(215U<<16)|383U;
+    const auto chat_layout=CalculateNativeVideoImageLayout(chat_video,3);
+    require(chat_layout && chat_layout->image_bytes==0x60000 &&
+            chat_layout->image_stride==0x60000 &&
+            chat_layout->total_bytes==0x120000,
+            "GSV 1211 RGBA kind 5 chat pool matches GSV 1291 sizing");
 
     // Sparse NVGPU MMU ABI and mapping lifetime, sourced from latest pinned NS2.
     N::NativeSparseRemapEntry entry{};

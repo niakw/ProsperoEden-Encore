@@ -1,0 +1,188 @@
+diff --git a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+index 6404b78e0..5a2cbf7e2 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
++++ b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+@@ -135,10 +135,29 @@ static std::optional<NativeVideoImageLayout> CalculateChatCameraImageLayout(
+     // MKW 1.8.0 asks for three 384x216 local-camera images with format 0x38.
+     // This is a block-linear four-byte image in nn::chat::gsv, not one of
+     // the decoder-pool pitch-linear formats handled by command 911.
+-    if (preference.size() != 16 || count == 0 || count > NativeVideoPoolLedger::MaxImages ||
+-        preference[6] != 0x38) {
++    if (preference.size() != 16 || count == 0 || count > NativeVideoPoolLedger::MaxImages) {
+         return {};
+     }
++    // GSV 1211 also receives the SDK's preference-less chat pool shape
++    // (word 0 zero, word 1 kind 1, word 3 zero, words 4..15 zero). The real
++    // server maps it to RGBA kind 5 before creating the image pool.
++    if (preference[6] != 0x38) {
++        const bool chat_pool_shape =
++            preference[0] == 0 && preference[1] == 1 && preference[3] == 0 &&
++            std::all_of(preference.begin() + 4, preference.end(),
++                        [](u32 word) { return word == 0; });
++        if (!chat_pool_shape) return {};
++        std::array<u32, 16> video_preference{};
++        video_preference[1] = 5;
++        video_preference[2] = preference[2];
++        auto layout = CalculateNativeVideoImageLayout(video_preference, count);
++        if (!layout) return {};
++        layout->native_gpu_layout = true;
++        layout->gpu_layout_code = 5;
++        layout->block_height_log2 = 7;
++        layout->pitch_gobs = layout->row_bytes / 64;
++        return layout;
++    }
+     const u64 width = (preference[2] & 0xffffU) + 1;
+     const u64 height = (preference[2] >> 16) + 1;
+     const u32 requested_block_log2 = preference[4];
+@@ -4341,9 +4360,13 @@ void IGraphicsSupervisor::DestroyNativeImage(HLERequestContext& ctx) {
+ void IGraphicsSupervisor::CalculateFeatureImagePoolRequirements(HLERequestContext& ctx) {
+     const auto* packet = ctx.CommandBuffer();
+     const std::span<const u32> preference{packet + 2, 16};
+-    const auto request = packet[1] == 17
+-        ? CalculateFeatureImageRequirements(preference, packet[18])
+-        : std::nullopt;
++    std::optional<NativeImageRequirements> request;
++    if (packet[1] == 17) {
++        request = CalculateFeatureImageRequirements(preference, packet[18]);
++        if (!request && ctx.GetCommand() == 1291) {
++            request = CalculateChatRequiredBufferRequirements(preference, packet[18]);
++        }
++    }
+     const Result result = request ? ResultSuccess : Kernel::ResultInvalidCombination;
+ #ifdef PS5_NATIVE
+     // MKW calls GSV 1291 while its loading screen stalls. Report the exact
+diff --git a/encore-active/eden/src/core/hle/service/am/service/native_image_layout.h b/encore-active/eden/src/core/hle/service/am/service/native_image_layout.h
+index 914ef72ff..1a1e41fee 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/native_image_layout.h
++++ b/encore-active/eden/src/core/hle/service/am/service/native_image_layout.h
+@@ -168,6 +168,38 @@ inline std::optional<NativeImageRequirements> CalculateFeatureImageRequirements(
+     return NativeImageRequirements{image_size * count, alignment};
+ }
+ 
++// nn::chat::gsv::CalculateRequiredBufferMemory (GSV 1291) uses a distinct
++// preference-less wire shape: either an all-zero preference or first u64
++// 0x100000000 with word 3 zero and words 4..15 zero. The real server pads the
++// dimensions to a 16-pixel width and 128-row height, uses four bytes per
++// pixel, 8 KiB image spacing for pools and a fixed 4 KiB alignment.
++inline std::optional<NativeImageRequirements> CalculateChatRequiredBufferRequirements(
++    std::span<const u32> preference, u32 requested_count) {
++    if (preference.size() != 16 || requested_count == 0) return std::nullopt;
++    const bool all_zero = std::all_of(preference.begin(), preference.end(),
++                                      [](u32 word) { return word == 0; });
++    const bool chat_shape = preference[0] == 0 && preference[1] == 1 &&
++                            preference[3] == 0 &&
++                            std::all_of(preference.begin() + 4, preference.end(),
++                                        [](u32 word) { return word == 0; });
++    if (!all_zero && !chat_shape) return std::nullopt;
++    const u64 width = (preference[2] & 0xfff0U) + 0x10U;
++    const u64 height = ((preference[2] >> 16) & 0xff80U) + 0x80U;
++    const u64 pixels = width * height;
++    if ((pixels >> 32) != 0 || (static_cast<u32>(pixels) >> 30) != 0)
++        return std::nullopt;
++    const u64 bytes = pixels << 2;
++    const u64 image = std::max<u64>(bytes, 0x1000);
++    const u64 stride = (image + 0x1FFF) & ~u64{0x1FFF};
++    if (requested_count > 1 &&
++        u64{requested_count - 1} >
++            (static_cast<u64>(std::numeric_limits<u32>::max()) - image) / stride)
++        return std::nullopt;
++    const u64 total = u64{requested_count - 1} * stride + image;
++    if (total > std::numeric_limits<u32>::max()) return std::nullopt;
++    return NativeImageRequirements{total, 0x1000};
++}
++
+ // 429/430 maintain real NVMap-backed image reference ownership. The ledger
+ // does not allocate VkImage, translate shaders or present any guest frame.
+ struct NativeImageRecord {
+diff --git a/encore-active/eden/src/video_core/engines/maxwell_3d.cpp b/encore-active/eden/src/video_core/engines/maxwell_3d.cpp
+index 1b3e8b6b8..dc7810ab7 100644
+--- a/encore-active/eden/src/video_core/engines/maxwell_3d.cpp
++++ b/encore-active/eden/src/video_core/engines/maxwell_3d.cpp
+@@ -4,6 +4,8 @@
+ // SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
++#include <atomic>
++#include <cstdio>
+ #include <cstring>
+ #include <optional>
+ #include "common/assert.h"
+@@ -435,6 +437,25 @@ void Maxwell3D::ProcessMethodCall(u32 method, u32 argument, u32 nonshadow_argume
+     case MAXWELL3D_REG_INDEX(tiled_cache_barrier):
+         return rasterizer->TiledCacheBarrier();
+     default:
++        // Inline draw triggers exist on the NS2 (Turing/Ampere) 0xC797
++        // graphics class. On NS1 Maxwell those offsets are reserved padding;
++        // a stray write there must not emit a draw or change existing titles.
++        if ((method == MAXWELL3D_REG_INDEX(inline_draw.index_count) ||
++             method == MAXWELL3D_REG_INDEX(inline_draw.vertex_count)) &&
++            !Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()
++                 .CaptureGraphicsTicket(this)) {
++#ifdef PS5_NATIVE
++            static std::atomic<unsigned> ns1_inline_reports{0};
++            const unsigned report =
++                ns1_inline_reports.fetch_add(1, std::memory_order_relaxed) + 1;
++            if (report <= 8 || (report & (report - 1)) == 0) {
++                std::fprintf(stderr,
++                             "EDEN_NS1_INLINE_DRAW_IGNORED n=%u method=0x%x value=0x%x\n",
++                             report, method, argument);
++            }
++#endif
++            return;
++        }
+         draw_manager.ProcessMethodCall(*this, method, argument);
+         break;
+     }
+diff --git a/encore-active/eden/src/video_core/macro_turing.h b/encore-active/eden/src/video_core/macro_turing.h
+index c6906005b..9fb118ef0 100644
+--- a/encore-active/eden/src/video_core/macro_turing.h
++++ b/encore-active/eden/src/video_core/macro_turing.h
+@@ -230,21 +230,27 @@ public:
+                         }
+                     }
+                     break;
+-                case 30:
+-                    if (x >= active_dram->size()) {
++                case 30: {
++                    // The MME data RAM decodes only the low 12 address bits.
++                    // Native SDK macros pass tag bits (for example 0x01000000)
++                    // which the RAM ignores; keep failure_x as the raw address.
++                    const Word index = x & 0xfffU;
++                    if (index >= active_dram->size()) {
+                         failure_op = d.op[lane]; failure_lane = lane;
+                         failure_src_a = d.src_a[lane]; failure_src_b = d.src_b[lane];
+                         failure_imm = imm; failure_x = x; failure_y = y;
+                         fail("data RAM read out of bounds"); break;
+                     }
+-                    value = (*active_dram)[x];
+-                    if (std::ranges::find(data_ram_writes, x, &DataRamAccess::first) != data_ram_writes.end()) {
++                    value = (*active_dram)[index];
++                    if (std::ranges::find(data_ram_writes, index, &DataRamAccess::first) != data_ram_writes.end()) {
+                         reread_data_ram = true;
+                     }
+-                    data_ram_reads.emplace_back(x, value);
++                    data_ram_reads.emplace_back(index, value);
+                     break;
+-                case 31:
+-                    if (x >= active_dram->size()) {
++                }
++                case 31: {
++                    const Word index = x & 0xfffU;
++                    if (index >= active_dram->size()) {
+                         failure_op = d.op[lane]; failure_lane = lane;
+                         failure_src_a = d.src_a[lane]; failure_src_b = d.src_b[lane];
+                         failure_imm = imm; failure_x = x; failure_y = y;
+@@ -252,10 +258,11 @@ public:
+                     }
+                     if constexpr (!std::is_same_v<BeforeDramWrite, std::nullptr_t>)
+                         before_dram_write();
+-                    (*active_dram)[x] = y;
+-                    data_ram_writes.emplace_back(x, y);
++                    (*active_dram)[index] = y;
++                    data_ram_writes.emplace_back(index, y);
+                     break;
+                 }
++                }
+                 alu[lane] = value;
+                 if (d.dst[lane] < 24) { regs[d.dst[lane]] = value; initialized |= 1U << d.dst[lane]; }
+                 else if (d.dst[lane] != 24) fail("invalid destination register");

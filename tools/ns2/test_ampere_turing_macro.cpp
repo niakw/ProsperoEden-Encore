@@ -56,6 +56,34 @@ static std::array<W,3> DataRamInsn(W opcode,W address,W payload,
     if(end) set(0,1,1);
     return {bits[2],bits[1],bits[0]};
 }
+static std::array<W,3> LoadRegInsn(W reg,W value) {
+    std::array<W,3> bits{};
+    const auto set=[&](unsigned low,unsigned width,W data){
+        for(unsigned bit=0;bit<width;++bit)
+            if(data & (1u<<bit))
+                bits[(low+bit)/32] |= W{1}<<((low+bit)%32);
+    };
+    set(10,5,0); // ADD reg, imm0, 0
+    set(15,5,reg); set(20,5,25); set(25,5,24);
+    set(30,16,value);
+    set(46,5,0); set(51,5,24); set(56,5,24); set(61,5,24);
+    return {bits[2],bits[1],bits[0]};
+}
+static std::array<W,3> DataRamWideInsn(W opcode,W address,W src_b,bool end,bool emit) {
+    std::array<W,3> bits{};
+    const auto set=[&](unsigned low,unsigned width,W data){
+        for(unsigned bit=0;bit<width;++bit)
+            if(data & (1u<<bit))
+                bits[(low+bit)/32] |= W{1}<<((low+bit)%32);
+    };
+    set(10,5,opcode);
+    set(15,5,24); set(20,5,27); set(25,5,src_b);
+    set(30,16,address >> 16); set(66,16,address & 0xffff);
+    set(46,5,0); set(51,5,24); set(56,5,24); set(61,5,24);
+    if(emit) {set(82,3,6);set(85,4,1);}
+    if(end) set(0,1,1);
+    return {bits[2],bits[1],bits[0]};
+}
 static std::array<W,3> RegisterReadInsn(W index) {
     std::array<W,3> bits{};
     const auto set=[&](unsigned low,unsigned width,W data){
@@ -547,6 +575,37 @@ int main(){
                                   [](W,W){return true;},
                                   [&]{++snapshots_requested;});
     assert(result.success && snapshots_requested==2 && callback_ram[0x27]==0x43);
+
+    // Ampere MME decodes only the low 12 address bits of the data RAM.
+    // DKB (x=0x01000809) and Pokopia (x=0x0100060d) carry tag bits above
+    // the index; the old full-32-bit check rejected both macros.
+    {
+        Tegra::TuringMacroInterpreter wide_macro;
+        Tegra::TuringMacroInterpreter::DataRam wide_ram{};
+        wide_macro.active_dram = &wide_ram;
+        wide_ram[0x60d] = 0x1234;
+        code.clear(); emitted.clear(); fifo.clear();
+        Append(code,DataRamWideInsn(30,0x0100060dU,24,true,true));
+        Append(code,Insn(0,0,false,false,false));
+        result=wide_macro.Execute(std::span<const W>{code},0,fifo,read,emit);
+        assert(result.success && emitted.size()==1 &&
+               emitted[0].first==0x60d && emitted[0].second==0x1234);
+        // A tagged DWRITE writes the masked index using a loaded payload.
+        code.clear(); emitted.clear();
+        Append(code,LoadRegInsn(0,0x99));
+        Append(code,DataRamWideInsn(31,0x0100060dU,0,false,false));
+        Append(code,DataRamInsn(30,0x60d,0x230,true,true));
+        Append(code,Insn(0,0,false,false,false));
+        result=wide_macro.Execute(std::span<const W>{code},0,fifo,read,emit);
+        assert(result.success && wide_ram[0x60d]==0x99 &&
+               emitted.size()==1 && emitted[0].first==0x230 && emitted[0].second==0x99);
+        // A real out-of-range 12-bit index still fails with the raw address.
+        code.clear(); emitted.clear();
+        Append(code,DataRamWideInsn(30,0x01000c00U,24,true,false));
+        result=wide_macro.Execute(std::span<const W>{code},0,fifo,read,emit);
+        assert(!result.success && result.error=="data RAM read out of bounds" &&
+               result.failure_x==0x01000c00U);
+    }
 
     // A native DMA_READ mutates channel DRAM, so it must snapshot before
     // a later unsupported method rejects the entire staged macro.

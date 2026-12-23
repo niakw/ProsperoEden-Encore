@@ -616,4 +616,35 @@ int main(){
     out_of_range=false;
     result=macro.Execute(std::span<const W>(code),0,fifo,checked_read,checked_emit);
     assert(out_of_range && !result.success && emitted.empty());
+
+    // Ampere MME_DMA_REDUCTION (method 0x15a): bits 2:0 select the op, bits
+    // 5:4 select signed format (1=signed), bit 8 selects a 64-bit scalar.
+    {
+        using U32 = std::uint32_t;
+        using S32 = std::int32_t;
+        using U64 = std::uint64_t;
+        using S64 = std::int64_t;
+        // ADD unsigned / signed use wrapping two's complement.
+        assert((I::ApplyDmaReduction<U32, S32>(0, 0xfffffff0u, 0x20u) == 0x10u));
+        assert((I::ApplyDmaReduction<U32, S32>(0, U32(-5), U32(3)) == U32(-2)));
+        // MIN and MAX: unsigned vs signed operand ordering differs.
+        assert((I::ApplyDmaReduction<U32, S32>(1, 10u, 20u) == 10u));
+        assert((I::ApplyDmaReduction<U32, S32>(2, 10u, 20u) == 20u));
+        assert((I::ApplyDmaReduction<U32, S32>(1 | (1u << 4), U32(-1), 5u) == U32(-1)));
+        assert((I::ApplyDmaReduction<U32, S32>(2 | (1u << 4), U32(-1), 5u) == 5u));
+        // INC/DEC wrap at the operand bound (saturating counter).
+        assert((I::ApplyDmaReduction<U32, S32>(3, 4u, 5u) == 5u));
+        assert((I::ApplyDmaReduction<U32, S32>(3, 5u, 5u) == 0u));
+        assert((I::ApplyDmaReduction<U32, S32>(4, 0u, 5u) == 5u));
+        assert((I::ApplyDmaReduction<U32, S32>(4, 5u, 5u) == 4u));
+        assert((I::ApplyDmaReduction<U32, S32>(4, 6u, 5u) == 5u));
+        // Bitwise ops and the 64-bit path.
+        assert((I::ApplyDmaReduction<U32, S32>(5, 0xf0u, 0x3cu) == 0x30u));
+        assert((I::ApplyDmaReduction<U32, S32>(6, 0xf0u, 0x0fu) == 0xffu));
+        assert((I::ApplyDmaReduction<U32, S32>(7, 0xf0u, 0xffu) == 0x0fu));
+        assert((I::ApplyDmaReduction<U64, S64>(0 | (1u << 8),
+                                               U64(0xfffffffffffffffeULL), U64(4)) == 2ULL));
+        assert((I::ApplyDmaReduction<U64, S64>(2 | (1u << 4) | (1u << 8),
+                                               U64(-7), U64(2)) == 2ULL));
+    }
 }

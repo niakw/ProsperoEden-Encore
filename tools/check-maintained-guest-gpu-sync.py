@@ -2783,10 +2783,12 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             "290cdb77f0c965e529b11845faa27c3cba289c51",
             "bf20b64ecfb7f729db04afc39d276594d01b74b6",
             "3888c01f16cd3cbcffa4dc43422d7fe3b9522e03",
+            "fd99f6c6a5ab946f43df2555956869ec9d24e565",
         }:
             if git_blob(actual_owner) in {
                 "bf20b64ecfb7f729db04afc39d276594d01b74b6",
                 "3888c01f16cd3cbcffa4dc43422d7fe3b9522e03",
+                "fd99f6c6a5ab946f43df2555956869ec9d24e565",
             }:
                 # QMD V03_00 release formats: skip only an undecodable slot
                 # and retire four-word payload fences instead of failing the
@@ -2794,6 +2796,23 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                 for token in ("const bool four_words = (flags >> 30) == 0;",
                               "VideoCommon::QueryPropertiesFlags::HasTimeout",
                               'if (error == "unsupported QMD release format")'):
+                    assert token in actual_owner, token
+            if git_blob(actual_owner) == "fd99f6c6a5ab946f43df2555956869ec9d24e565":
+                # Ampere MME DMA write/reduction/sync (0x159/0x15a/0x15c) on
+                # the native 3D MME path. Guest writes and DRAM stay staged
+                # until the whole macro validates; unknown DMA spans fail
+                # closed before any guest memory is touched.
+                for token in (
+                    "constexpr u32 DmaWrite = 0x159;",
+                    "constexpr u32 DmaReduction = 0x15a;",
+                    "constexpr u32 DmaSync = 0x15c;",
+                    "MME DMA write guest range unmapped",
+                    "MME DMA reduction guest range unmapped",
+                    "MME DMA write guest mapping changed",
+                    "Tegra::TuringMacroInterpreter::ApplyDmaReduction<u64, s64>",
+                    "Tegra::TuringMacroInterpreter::ApplyDmaReduction<u32, s32>",
+                    "pusher.memory_manager.WriteBlock(",
+                ):
                     assert token in actual_owner, token
             if git_blob(actual_owner) == "3888c01f16cd3cbcffa4dc43422d7fe3b9522e03":
                 # C76F SEMAPHORED RELEASE_SIZE=0: full 16-byte payload u64 at

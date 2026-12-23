@@ -4146,8 +4146,10 @@ lot53_nvmap = (SRC / "core/hle/service/nvdrv/devices/nvmap.cpp").read_text()
 for token in ("EDEN_NVMAP_MAP_FAILED_DETAIL", "EDEN_NVMAP_MAP_BLOCK",
               "process->GetPageTable().QueryInfo(",
               "process->GetPageTable().Contains(",
+              "Kernel::Svc::PageInfo page_info{};",
               "block_index < 16 && cursor < range_end"):
     assert token in lot53_nvmap, token
+assert "                Svc::PageInfo page_info{};" not in lot53_nvmap
 lot53_sem = (SRC / "video_core/engines/native_ampere_semaphore.h").read_text()
 for token in ("IsLegacyRelease16Byte", "(control & 0x1fU) == 2U",
               "(control & (1U << 24)) == 0"):

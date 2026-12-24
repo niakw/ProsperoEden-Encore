@@ -1,0 +1,60 @@
+diff --git a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+index 67c070306..55229e3f5 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
++++ b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+@@ -340,6 +340,16 @@ private:
+         const auto wait = GraphicsSupervisorProtocol::DecodeSyncpointWait(
+             std::span<const u32>{w, IPC::COMMAND_BUFFER_LENGTH});
+         if (!wait) {
++#ifdef PS5_NATIVE
++            {
++                static std::atomic<u32> reject_trace{};
++                const auto n = reject_trace.fetch_add(1, std::memory_order_relaxed) + 1;
++                if (n <= 32 || (n & (n - 1)) == 0)
++                    std::fprintf(stderr,
++                        "EDEN_NS2_SYNCPT_WAIT_REJECT count=%u words=%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X\n",
++                        n, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++            }
++#endif
+             IPC::ResponseBuilder rb{ctx, 2};
+             rb.Push(Kernel::ResultInvalidCombination.raw);
+             return;
+@@ -359,9 +369,9 @@ private:
+                     syncpoint < Tegra::Host1x::SyncpointManager::NativeSyncpointCount;
+                 std::fprintf(stderr,
+                     "EDEN_NS2_SYNCPT_WAIT slot=%u id=%u target=%llu wide=%u "
+-                    "guest=%u host=%u native=%llu count=%u\n",
++                    "mode=%08X guest=%u host=%u native=%llu count=%u\n",
+                     slot, syncpoint, static_cast<unsigned long long>(value),
+-                    unsigned(wait->wide),
++                    unsigned(wait->wide), wait->mode,
+                     host_id ? trace_manager.GetGuestSyncpointValue(syncpoint) : 0U,
+                     host_id ? trace_manager.GetHostSyncpointValue(syncpoint) : 0U,
+                     native_id
+diff --git a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor_protocol.h b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor_protocol.h
+index 9400d19a9..7ec872888 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor_protocol.h
++++ b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor_protocol.h
+@@ -145,13 +145,19 @@ struct SyncpointWait {
+     u32 id;
+     u64 threshold;
+     bool wide;
++    u32 mode;
+ };
+ 
+ inline std::optional<SyncpointWait> DecodeSyncpointWait(std::span<const u32> packet) {
+-    if (packet.size() < 7 || packet[0] != 0xd9 || packet[1] != 5 ||
+-        (packet[6] & 0xff) > 1) return {};
++    if (packet.size() < 7 || packet[0] != 0xd9 || packet[1] != 5) return {};
++    // The SDK puts wait flags in the upper mode bits (decoder handles use
++    // 0x300) and selects the comparison in the low byte. Do not reject modes
++    // above 1: both upstream nx2 implementations treat them as wrapping
++    // 32-bit waits, and rejecting them returned E801 to Donkey Kong Bananza.
++    const u32 mode = packet[6];
+     return SyncpointWait{packet[2], ~packet[3],
+-                        u64{packet[4]} | (u64{packet[5]} << 32), bool(packet[6] & 0xff)};
++                        u64{packet[4]} | (u64{packet[5]} << 32),
++                        (mode & 0xff) == 1, mode};
+ }
+ 
+ inline bool IsSyncpointWaitSatisfied(u32 current, u64 threshold, bool wide) {

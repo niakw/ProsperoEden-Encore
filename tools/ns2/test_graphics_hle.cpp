@@ -384,6 +384,20 @@ int main(){
     auto wait=P::DecodeSyncpointWait(sync);
     require(wait && wait->slot==3 && wait->id==9 && wait->threshold==123 && !wait->wide,
             "syncpoint packet decoding");
+    auto mode2=sync; mode2[6]=2;
+    auto parsed2=P::DecodeSyncpointWait(mode2);
+    require(parsed2 && !parsed2->wide && parsed2->mode==2,
+            "non-one wait modes stay accepted as wrapping comparisons");
+    auto flagged=sync; flagged[6]=0x300;
+    auto parsed3=P::DecodeSyncpointWait(flagged);
+    require(parsed3 && !parsed3->wide && parsed3->mode==0x300,
+            "decoder wait mode flags stay accepted without wide comparison");
+    auto widemode=sync; widemode[6]=0x101;
+    auto parsed4=P::DecodeSyncpointWait(widemode);
+    require(parsed4 && parsed4->wide,
+            "wait mode low byte 1 keeps the wide comparison");
+    auto badprefix=sync; badprefix[0]=0xd8;
+    require(!P::DecodeSyncpointWait(badprefix),"syncpoint prefix validation");
     require(P::IsSyncpointWaitSatisfied(124,123,false),"modular syncpoint satisfied");
     require(!P::IsSyncpointWaitSatisfied(122,123,false),"modular syncpoint pending");
     require(!P::IsSyncpointWaitSatisfied(1,0x100000001ULL,true),

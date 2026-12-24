@@ -2786,6 +2786,7 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             "fd99f6c6a5ab946f43df2555956869ec9d24e565",
                         "87e1fbbf799a9429688fb79004e72aabd7962d15",
             "3b57b2eabf48706d18bf3440275da307713609e5",
+            "c7590569abefc66529db63b4d8738d7e2627c25e",
         }: 
             if git_blob(actual_owner) in {
                 "bf20b64ecfb7f729db04afc39d276594d01b74b6",
@@ -2815,6 +2816,14 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                     "const bool sample = n <= 32 || (n & (n - 1)) == 0;",
                     "EDEN_NS2_COMPUTE_PREPARE_REJECTED count=%u attempt=%u",
                     "EDEN_NS2_COMPUTE_DISPATCH count=%u accepted=%u reject=%u",
+                ):
+                    assert token in actual_owner, token
+            if git_blob(actual_owner) == "c7590569abefc66529db63b4d8738d7e2627c25e":
+                # Lot71 diagnostics: include block and shared memory bytes
+                # on native compute dispatch rejections.
+                for token in (
+                    "EDEN_NS2_COMPUTE_DISPATCH count=%u accepted=%u reject=%u program=%llx grid=%u,%u,%u block=%u,%u,%u shared=%u",
+                    "launch->block[0], launch->block[1], launch->block[2],",
                 ):
                     assert token in actual_owner, token
             if git_blob(actual_owner) == "fd99f6c6a5ab946f43df2555956869ec9d24e565":

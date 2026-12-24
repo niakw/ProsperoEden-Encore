@@ -4964,15 +4964,17 @@ assert "SyncLegacyOrigins(regs.reg_array);" in dma_cpp
 assert "src_operand.origin_x = regs.src_origin_x;" in dma_cpp
 assert "dst_operand.origin_y = regs.dst_origin_y;" in dma_cpp
 
-# FC27 lot62: MME 12-bit data-RAM tag mask, NS2-only inline draw gate, and
-# GSV 1291 chat required-buffer sizing with the matching GSV 1211 shape.
+# FC27 lot62: NS2-only inline draw gate and GSV feature-pool sizing with the
+# matching GSV 1211 shape. Lot64 restored upstream MME raw data-RAM indexes
+# (no speculative 12-bit tag mask; the mask had hidden the lot63 lane bug as
+# a wrong in-range write).
 lot62_macro = (SRC / "video_core/macro_turing.h").read_text()
-for token in ("const Word index = x & 0xfffU;",
-              "const Word index = x & 0xfffU;",
-              "value = (*active_dram)[index];",
-              "(*active_dram)[index] = y;",
-              "data_ram_writes.emplace_back(index, y);"):
+for token in ("value = (*active_dram)[x];",
+              "(*active_dram)[x] = y;",
+              "data_ram_writes.emplace_back(x, y);"):
     assert token in lot62_macro, token
+assert "const Word index = x & 0xfffU;" not in lot62_macro
+assert "failure_x = x; failure_y = y;" in lot62_macro
 # FC27 lot63: both TU104 ALU lanes read their source operands before either
 # destination commits; a per-lane read let ALU0's new R5 corrupt lane 1 DWRITE.
 lot63_macro = (SRC / "video_core/macro_turing.h").read_text()
@@ -4993,14 +4995,24 @@ for token in ("MAXWELL3D_REG_INDEX(inline_draw.index_count)",
     assert token in lot62_gate, token
 lot62_layout = (SRC / "core/hle/service/am/service/native_image_layout.h").read_text()
 for token in ("CalculateChatRequiredBufferRequirements(",
-              "preference[0] == 0 && preference[1] == 1 &&",
-              "return NativeImageRequirements{total, 0x1000};"):
+              "return CalculateNativeImageSizingRequirements(preference, requested_count);"):
     assert token in lot62_layout, token
 lot62_gsv = (SRC / "core/hle/service/am/service/graphics_supervisor.cpp").read_text()
-for token in ("ctx.GetCommand() == 1291",
+for token in ("if (!request) {",
               "CalculateChatRequiredBufferRequirements(preference, packet[18])",
               "video_preference[1] = 5;", "layout->gpu_layout_code = 5;"):
     assert token in lot62_gsv, token
+assert "ctx.GetCommand() == 1291" not in lot62_gsv.split(
+    "void IGraphicsSupervisor::CalculateFeatureImagePoolRequirements(", 1)[1].split(
+    "static std::optional<NativeImageRequirements> ParseNativeImageSizingRequest(", 1)[0]
+lot62_puller = (SRC / "video_core/engines/puller.cpp").read_text()
+for token in ("overlay_staged_guest_writes =",
+              "staged_cbuf_writes.Apply(\n",
+              "overlay_staged_guest_writes(source, bytes,",
+              "overlay_staged_guest_writes(\n"):
+    assert token in lot62_puller, token
+assert lot62_puller.index("overlay_staged_guest_writes =\n") < lot62_puller.index(
+    "overlay_staged_guest_writes(source, bytes,")
 assert "const u32 base_x = convert(image_operand.OriginX());" in tc_h
 assert "const u32 base_y = image_operand.OriginY();" in tc_h
 

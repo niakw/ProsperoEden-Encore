@@ -1,0 +1,190 @@
+diff --git a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+index 5a2cbf7e2..88d04cdf2 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
++++ b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+@@ -4363,7 +4363,7 @@ void IGraphicsSupervisor::CalculateFeatureImagePoolRequirements(HLERequestContex
+     std::optional<NativeImageRequirements> request;
+     if (packet[1] == 17) {
+         request = CalculateFeatureImageRequirements(preference, packet[18]);
+-        if (!request && ctx.GetCommand() == 1291) {
++        if (!request) {
+             request = CalculateChatRequiredBufferRequirements(preference, packet[18]);
+         }
+     }
+diff --git a/encore-active/eden/src/core/hle/service/am/service/native_image_layout.h b/encore-active/eden/src/core/hle/service/am/service/native_image_layout.h
+index 1a1e41fee..bf07b2902 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/native_image_layout.h
++++ b/encore-active/eden/src/core/hle/service/am/service/native_image_layout.h
+@@ -168,36 +168,17 @@ inline std::optional<NativeImageRequirements> CalculateFeatureImageRequirements(
+     return NativeImageRequirements{image_size * count, alignment};
+ }
+ 
+-// nn::chat::gsv::CalculateRequiredBufferMemory (GSV 1291) uses a distinct
+-// preference-less wire shape: either an all-zero preference or first u64
+-// 0x100000000 with word 3 zero and words 4..15 zero. The real server pads the
+-// dimensions to a 16-pixel width and 128-row height, uses four bytes per
+-// pixel, 8 KiB image spacing for pools and a fixed 4 KiB alignment.
++// nn::chat::gsv::CalculateRequiredBufferMemory (GSV 1291) and the common
++// feature pool commands (391/691/891/1691) use Lichii/Eglantine's
++// Nx2CalculateImageLayout contract: 4 Bpp (8 for RGBA16F), 64-byte pitch and
++// 128-row blocks when preference[4]/[5] are absent, count max(1,count), and
++// alignment max(4 KiB, 64 * block rows). For the observed MKW 384x216 count=3
++// request (words {0,1,0x00d7017f,0,...}) that is size 0x120000, alignment
++// 0x2000. Keep the strict format whitelist in CalculateFeatureImageRequirements
++// for creation paths; these pool-size commands are sizing-only.
+ inline std::optional<NativeImageRequirements> CalculateChatRequiredBufferRequirements(
+     std::span<const u32> preference, u32 requested_count) {
+-    if (preference.size() != 16 || requested_count == 0) return std::nullopt;
+-    const bool all_zero = std::all_of(preference.begin(), preference.end(),
+-                                      [](u32 word) { return word == 0; });
+-    const bool chat_shape = preference[0] == 0 && preference[1] == 1 &&
+-                            preference[3] == 0 &&
+-                            std::all_of(preference.begin() + 4, preference.end(),
+-                                        [](u32 word) { return word == 0; });
+-    if (!all_zero && !chat_shape) return std::nullopt;
+-    const u64 width = (preference[2] & 0xfff0U) + 0x10U;
+-    const u64 height = ((preference[2] >> 16) & 0xff80U) + 0x80U;
+-    const u64 pixels = width * height;
+-    if ((pixels >> 32) != 0 || (static_cast<u32>(pixels) >> 30) != 0)
+-        return std::nullopt;
+-    const u64 bytes = pixels << 2;
+-    const u64 image = std::max<u64>(bytes, 0x1000);
+-    const u64 stride = (image + 0x1FFF) & ~u64{0x1FFF};
+-    if (requested_count > 1 &&
+-        u64{requested_count - 1} >
+-            (static_cast<u64>(std::numeric_limits<u32>::max()) - image) / stride)
+-        return std::nullopt;
+-    const u64 total = u64{requested_count - 1} * stride + image;
+-    if (total > std::numeric_limits<u32>::max()) return std::nullopt;
+-    return NativeImageRequirements{total, 0x1000};
++    return CalculateNativeImageSizingRequirements(preference, requested_count);
+ }
+ 
+ // 429/430 maintain real NVMap-backed image reference ownership. The ledger
+diff --git a/encore-active/eden/src/video_core/engines/puller.cpp b/encore-active/eden/src/video_core/engines/puller.cpp
+index fd99f6c6a..26987969f 100644
+--- a/encore-active/eden/src/video_core/engines/puller.cpp
++++ b/encore-active/eden/src/video_core/engines/puller.cpp
+@@ -1318,6 +1318,29 @@ void Puller::CallNative3D(DmaPusher& pusher, u32 method,
+             std::vector<u32> words;
+         };
+         std::vector<StagedGuestWrite> staged_guest_writes;
++        // Overlay guest bytes written earlier in this macro onto a read/modify
++        // buffer. Lichii commits MME_DMA_WRITE immediately, so a later DMA_READ
++        // or DMA_REDUCTION in the same macro observes those words; staging must
++        // preserve that ordering without publishing memory before validation.
++        const auto overlay_staged_guest_writes =
++            [&](GPUVAddr base, std::size_t byte_count, u8* destination) {
++                for (const auto& staged : staged_guest_writes) {
++                    for (std::size_t i = 0; i < staged.words.size(); ++i) {
++                        const GPUVAddr word_address =
++                            staged.address + GPUVAddr{i} * sizeof(u32);
++                        for (std::size_t b = 0; b < sizeof(u32); ++b) {
++                            const GPUVAddr at = word_address + GPUVAddr{b};
++                            if (at < base)
++                                continue;
++                            const GPUVAddr offset = at - base;
++                            if (offset >= byte_count)
++                                continue;
++                            destination[static_cast<std::size_t>(offset)] =
++                                static_cast<u8>(staged.words[i] >> (b * 8));
++                        }
++                    }
++                }
++            };
+         const auto mme_dma_effect =
+             [&](u32 address, u32 count, std::vector<u32>& fifo,
+                 Tegra::NativeAmpereMacroState::DataRam& dram,
+@@ -1421,22 +1444,12 @@ void Puller::CallNative3D(DmaPusher& pusher, u32 method,
+                     }
+                     std::array<u32, 2> current{};
+                     pusher.memory_manager.ReadBlock(dest, current.data(), bytes);
+-                    // Preserve same-macro read-after-write against DMA writes
+-                    // staged earlier in this invocation.
+-                    auto* const current_bytes = reinterpret_cast<u8*>(current.data());
+-                    for (const auto& staged : staged_guest_writes) {
+-                        for (std::size_t i = 0; i < staged.words.size(); ++i) {
+-                            const GPUVAddr word_address =
+-                                staged.address + GPUVAddr{i} * sizeof(u32);
+-                            for (std::size_t b = 0; b < sizeof(u32); ++b) {
+-                                const GPUVAddr at = word_address + GPUVAddr{b};
+-                                if (at < dest || at >= dest + GPUVAddr{bytes})
+-                                    continue;
+-                                current_bytes[static_cast<std::size_t>(at - dest)] =
+-                                    static_cast<u8>(staged.words[i] >> (b * 8));
+-                            }
+-                        }
+-                    }
++                    // Preserve same-macro read-after-write against CBUF and DMA
++                    // writes staged earlier in this invocation.
++                    staged_cbuf_writes.Apply(
++                        dest, std::span<u32>{current.data(), bytes / sizeof(u32)});
++                    overlay_staged_guest_writes(
++                        dest, bytes, reinterpret_cast<u8*>(current.data()));
+                     const u32 ram = staged_read(DataRamAddress);
+                     StagedGuestWrite write{dest, {}};
+                     if (is_64) {
+@@ -1534,6 +1547,10 @@ void Puller::CallNative3D(DmaPusher& pusher, u32 method,
+                 // CBUF words emitted earlier in this invocation, without
+                 // exposing any of them to actual GPU memory before commit.
+                 staged_cbuf_writes.Apply(source, std::span<u32>{data.data(), words});
++                // Lichii commits MME_DMA_WRITE immediately; preserve a later
++                // DMA_READ seeing the guest words staged earlier in this macro.
++                overlay_staged_guest_writes(source, bytes,
++                                            reinterpret_cast<u8*>(data.data()));
+                 if (address == DmaReadFifoed) {
+                     fifo.insert(fifo.end(), data.begin(), data.begin() + words);
+                 } else if (ram < dram.size()) {
+diff --git a/encore-active/eden/src/video_core/macro_turing.h b/encore-active/eden/src/video_core/macro_turing.h
+index 278866145..d86b08893 100644
+--- a/encore-active/eden/src/video_core/macro_turing.h
++++ b/encore-active/eden/src/video_core/macro_turing.h
+@@ -238,27 +238,21 @@ public:
+                         }
+                     }
+                     break;
+-                case 30: {
+-                    // The MME data RAM decodes only the low 12 address bits.
+-                    // Native SDK macros pass tag bits (for example 0x01000000)
+-                    // which the RAM ignores; keep failure_x as the raw address.
+-                    const Word index = x & 0xfffU;
+-                    if (index >= active_dram->size()) {
++                case 30:
++                    if (x >= active_dram->size()) {
+                         failure_op = d.op[lane]; failure_lane = lane;
+                         failure_src_a = d.src_a[lane]; failure_src_b = d.src_b[lane];
+                         failure_imm = imm; failure_x = x; failure_y = y;
+                         fail("data RAM read out of bounds"); break;
+                     }
+-                    value = (*active_dram)[index];
+-                    if (std::ranges::find(data_ram_writes, index, &DataRamAccess::first) != data_ram_writes.end()) {
++                    value = (*active_dram)[x];
++                    if (std::ranges::find(data_ram_writes, x, &DataRamAccess::first) != data_ram_writes.end()) {
+                         reread_data_ram = true;
+                     }
+-                    data_ram_reads.emplace_back(index, value);
++                    data_ram_reads.emplace_back(x, value);
+                     break;
+-                }
+-                case 31: {
+-                    const Word index = x & 0xfffU;
+-                    if (index >= active_dram->size()) {
++                case 31:
++                    if (x >= active_dram->size()) {
+                         failure_op = d.op[lane]; failure_lane = lane;
+                         failure_src_a = d.src_a[lane]; failure_src_b = d.src_b[lane];
+                         failure_imm = imm; failure_x = x; failure_y = y;
+@@ -266,11 +260,10 @@ public:
+                     }
+                     if constexpr (!std::is_same_v<BeforeDramWrite, std::nullptr_t>)
+                         before_dram_write();
+-                    (*active_dram)[index] = y;
+-                    data_ram_writes.emplace_back(index, y);
++                    (*active_dram)[x] = y;
++                    data_ram_writes.emplace_back(x, y);
+                     break;
+                 }
+-                }
+                 alu[lane] = value;
+                 if (d.dst[lane] < 24) { regs[d.dst[lane]] = value; initialized |= 1U << d.dst[lane]; }
+                 else if (d.dst[lane] != 24) fail("invalid destination register");

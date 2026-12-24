@@ -502,23 +502,26 @@ int main(){
     require(feature_req && feature_req->size==32768,
             "feature sizing follows SDK zero-count minimum-one convention");
     // Observed MKW GSV 1291 (nn::chat::gsv::CalculateRequiredBufferMemory)
-    // request: words {0,1,0x00d7017f,0,0,...}, count 3. The real server pads
-    // 384x216 to 384x256, spaces images by 8 KiB and fixes alignment at 4 KiB.
+    // request: words {0,1,0x00d7017f,0,0,...}, count 3. Lichii/Eglantine's
+    // Nx2CalculateImageLayout pads 384x216 to 384x256 (128-row blocks) and
+    // uses max(4 KiB, 64 * block rows) = 8 KiB alignment.
     std::array<u32,16> chat_required{};
     chat_required[1]=1;
     chat_required[2]=(215U<<16)|383U;
     auto chat_req=CalculateChatRequiredBufferRequirements(chat_required,3);
-    require(chat_req && chat_req->size==0x120000 && chat_req->alignment==0x1000,
+    require(chat_req && chat_req->size==0x120000 && chat_req->alignment==0x2000,
             "observed MKW chat GSV 1291 required-buffer size and alignment");
     chat_required[6]=0x38;
-    require(!CalculateChatRequiredBufferRequirements(chat_required,3),
-            "GSV 1291 chat shape refuses extra format words");
+    chat_req=CalculateChatRequiredBufferRequirements(chat_required,3);
+    require(chat_req && chat_req->size==0x120000 && chat_req->alignment==0x2000,
+            "GSV 1291 pool sizing treats 0x38 as four bytes per pixel");
     chat_required={};
     chat_req=CalculateChatRequiredBufferRequirements(chat_required,2);
-    require(chat_req && chat_req->size==0x4000 && chat_req->alignment==0x1000,
-            "GSV 1291 all-zero preference uses SDK padded minimum geometry");
-    require(!CalculateChatRequiredBufferRequirements(chat_required,0),
-            "GSV 1291 chat shape rejects zero count");
+    require(chat_req && chat_req->size==0x4000 && chat_req->alignment==0x2000,
+            "GSV 1291 all-zero preference uses SDK minimum geometry");
+    chat_req=CalculateChatRequiredBufferRequirements(chat_required,0);
+    require(chat_req && chat_req->size==0x2000 && chat_req->alignment==0x2000,
+            "GSV 1291 zero count uses the SDK minimum-one convention");
     std::array<u32,16> chat_video{};
     chat_video[1]=5;
     chat_video[2]=(215U<<16)|383U;

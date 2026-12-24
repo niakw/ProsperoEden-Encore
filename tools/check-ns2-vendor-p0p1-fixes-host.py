@@ -4973,6 +4973,15 @@ for token in ("const Word index = x & 0xfffU;",
               "(*active_dram)[index] = y;",
               "data_ram_writes.emplace_back(index, y);"):
     assert token in lot62_macro, token
+# FC27 lot63: both TU104 ALU lanes read their source operands before either
+# destination commits; a per-lane read let ALU0's new R5 corrupt lane 1 DWRITE.
+lot63_macro = (SRC / "video_core/macro_turing.h").read_text()
+assert "const Word x = get(d.src_a[lane], lane);" not in lot63_macro
+for token in ("std::array<Word, 2> xs{}, ys{};",
+              "xs[lane] = get(d.src_a[lane], lane);",
+              "ys[lane] = get(d.src_b[lane], lane);",
+              "const Word x = xs[lane], y = ys[lane];"):
+    assert token in lot63_macro, token
 lot62_maxwell = (SRC / "video_core/engines/maxwell_3d.cpp").read_text()
 lot62_gate = section(lot62_maxwell,
     "    default:\n        // Inline draw triggers exist on the NS2 (Turing/Ampere) 0xC797",

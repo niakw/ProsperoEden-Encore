@@ -1,0 +1,68 @@
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp b/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp
+index dec9d0952..a21023783 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp
+@@ -136,6 +136,7 @@ NativeCaptureResult CaptureNativeShader(
+         if (opcode == 0x958 || (opcode == 0x949 && !read_cbuf)) {
+             result.status = NativeCaptureStatus::UnresolvedIndirectBranch;
+             result.first_error_offset = header_bytes + index * static_cast<u32>(sizeof(Instruction));
++            result.failed_lowering_instruction = inst.words;
+             return result;
+         }
+         saw_indirect |= opcode == 0x949;
+@@ -143,6 +144,7 @@ NativeCaptureResult CaptureNativeShader(
+         if (observed == ProgramCaptureState::Result::InvalidTarget) {
+             result.status = NativeCaptureStatus::InvalidBranch;
+             result.first_error_offset = header_bytes + index * static_cast<u32>(sizeof(Instruction));
++            result.failed_lowering_instruction = inst.words;
+             return result;
+         }
+         native.push_back(inst);
+@@ -223,6 +225,7 @@ NativeCaptureResult CaptureNativeShader(
+                             NativeCaptureStatus::UnresolvedIndirectBranch;
+                         result.first_error_offset = header_bytes +
+                             index * static_cast<u32>(sizeof(Instruction));
++                        result.failed_lowering_instruction = inst.words;
+                         return result;
+                     }
+                     native = std::move(code_code);
+@@ -237,6 +240,7 @@ NativeCaptureResult CaptureNativeShader(
+                             NativeCaptureStatus::UnresolvedIndirectBranch;
+                         result.first_error_offset = header_bytes +
+                             index * static_cast<u32>(sizeof(Instruction));
++                        result.failed_lowering_instruction = inst.words;
+                         return result;
+                     }
+                     with_header = bool(header_table);
+@@ -253,6 +257,7 @@ NativeCaptureResult CaptureNativeShader(
+                     result.status = NativeCaptureStatus::UnresolvedIndirectBranch;
+                     result.first_error_offset =
+                         header_bytes + index * static_cast<u32>(sizeof(Instruction));
++                    result.failed_lowering_instruction = inst.words;
+                     return result;
+                 }
+                 source.clear();
+@@ -272,6 +277,7 @@ NativeCaptureResult CaptureNativeShader(
+                         *resolved, result.image, origin)) {
+                     result.status = NativeCaptureStatus::TranslationFailed;
+                     result.image = {};
++                    result.failed_lowering_instruction = inst.words;
+                     return result;
+                 }
+                 // A 4-KiB read-ahead cannot prove that the source bytes
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.h b/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.h
+index f063578f4..38bc6c83b 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.h
+@@ -35,8 +35,9 @@ struct NativeCaptureResult {
+     NativeCaptureStatus status{NativeCaptureStatus::InvalidInput};
+     u32 captured_native_bytes{};
+     u32 first_error_offset{};
+-    // Original, already captured instruction only for a precise lowering
+-    // failure. No second GMMU read and no claim for mapping/replay failures.
++    // Original, already captured instruction for a precise capture or
++    // lowering failure. No second GMMU read and no claim for mapping/replay
++    // failures.
+     std::optional<std::array<u32, 4>> failed_lowering_instruction{};
+     MaxwellShaderImage image{};
+     // Immutable original QMD program bytes kept until Vulkan dispatch.

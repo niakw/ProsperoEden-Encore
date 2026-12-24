@@ -749,6 +749,9 @@ int main() {
         compute_brx.base,Read,&compute_brx);
     Require(compute_legacy.status==NativeCaptureStatus::UnresolvedIndirectBranch &&
             compute_legacy.first_error_offset==3*16 &&
+            compute_legacy.failed_lowering_instruction.has_value() &&
+            (*compute_legacy.failed_lowering_instruction)[0]==
+                (pred_true|0x949U|(6U<<24)) &&
             compute_legacy.image.code.empty(),
             "compute BRX without authenticated CBUF callback remains fail-closed");
 

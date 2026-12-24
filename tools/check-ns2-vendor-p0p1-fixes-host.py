@@ -5019,5 +5019,20 @@ assert lot62_puller.index("overlay_staged_guest_writes =\n") < lot62_puller.inde
     "overlay_staged_guest_writes(source, bytes,")
 assert "const u32 base_x = convert(image_operand.OriginX());" in tc_h
 assert "const u32 base_y = image_operand.OriginY();" in tc_h
+lot66_gsv = (SRC / "core/hle/service/am/service/graphics_supervisor.cpp").read_text()
+for token in ("PlayerDisplayIndex(name)", "m_player_refs[*player]",
+              "m_player_notes[*player]", "c->player_display=player;",
+              "c->player_display.reset();"):
+    assert token in lot66_gsv, token
+lot66_info = (SRC / "video_core/texture_cache/image_info.h").read_text()
+assert "inline TICEntry TextureViewHeader(TICEntry entry, bool native)" in lot66_info
+lot66_tc = (SRC / "video_core/texture_cache/texture_cache.h").read_text()
+for token in ("TextureViewHeader(raw_config, native)", "PixelFormat::Invalid"):
+    assert token in lot66_tc, token
+for name in ("vulkan_rasterizer.cpp", "vk_rasterizer_deferred.cpp"):
+    rasterizer = (SRC / "video_core/renderer_vulkan" / name).read_text()
+    for token in ("EDEN_NS2_COMPUTE_NATIVE_REJECT line={}",
+                  "NativeComputeReject(__LINE__)"):
+        assert token in rasterizer, (name, token)
 
 print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1 astc_batch_submit=1 nca_lazy_sections=1 compile_stall_gate=1 ns2_narrow_global_loads=1 ns2_video_ready_tick=1 storage_view_swizzle=1 dma_full_surface_copy=1 cpu_astc_sse41=1 cpu_bcn_sse41=1 native_build_fix=1 runtime_regressions=1")

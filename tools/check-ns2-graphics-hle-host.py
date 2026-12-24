@@ -143,6 +143,11 @@ def main()->int:
         'GetDisplayResolution(&width, &height, *m_display)',
         'return Kernel::ResultInvalidCombination;',
         'return m_display && m_vi ? ResultSuccess : Kernel::ResultInvalidState;',
+        'PlayerDisplayIndex(name)',
+        'm_player_refs[*player]',
+        'm_player_notes[*player]',
+        'c->player_display=player;',
+        '!c->player_display&&',
     ):
         assert evidence in text, "Missing fail-closed VI2 payload owner: " + evidence
     # ioctl offset and buffer_offset are s64; the mapped address is u64.

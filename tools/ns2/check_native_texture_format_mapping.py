@@ -123,10 +123,11 @@ for filename in (
     assert source.index("tables.SameRegisters(") < source.index(
         "tables.MatchesSnapshot("), filename
     assert "Shader::Ampere::NativeQmdContiguousGpuSpan(" in source, filename
-    assert "const VideoCommon::ImageInfo info{tic};" in source, filename
+    assert "VideoCommon::TextureViewHeader(" in source, filename
+    assert "const VideoCommon::ImageInfo info{view_tic};" in source, filename
     admission = source.split("[this](const Tegra::Texture::TICEntry& tic) {", 1)[1]
     assert admission.index("PixelFormat::Invalid)") < admission.index(
-        "const VideoCommon::ImageInfo info{tic};"), filename
+        "const VideoCommon::ImageInfo info{view_tic};"), filename
     assert "if (native_images.size() + native_texels.size() !=" in source
 
 # Legacy NS1 still uses its own 40-bit verification. It is not silently
@@ -143,16 +144,18 @@ overlay = vendor / "encore-active/eden/src/video_core/texture_cache"
 header = (overlay / "texture_cache_base.h").read_text()
 impl = (overlay / "texture_cache.h").read_text()
 upstream_header = (vendor / "sources/eden/src/video_core/texture_cache/texture_cache_base.h").read_text()
-backport_header = (vendor / "encore-active/eden/src/video_core/texture_cache/texture_cache_base.h").read_text()
 native_gate = "#ifdef PS5_NATIVE"
 for sym in ("AcquireNativeImageView", "AcquireNativeSampler"):
     assert sym in header and sym in impl, sym
-    assert sym not in upstream_header and sym not in backport_header, sym
+    assert sym not in upstream_header, sym
 assert native_gate + "\n    // An already authenticated native TIC/TSC record" in header
 assert native_gate + "\n// NS2 and NS1 use one TextureCache channel map" in impl
 assert "channel_state->image_views.try_emplace(descriptor)" in impl
 assert "slot_images[view.image_id].flags & ImageFlagBits::Remapped" in impl
 assert "CreateImageView(descriptor)" in impl
+assert "inline TICEntry TextureViewHeader(TICEntry entry, bool native)" in (
+    overlay / "image_info.h").read_text()
+assert "const TICEntry config = TextureViewHeader(raw_config, native);" in impl
 assert "PrepareImageView(pair->second, false, false)" in impl
 assert "ResolveNativePinnedImage(" in impl
 assert "slot_image_views.contains(id)" in impl
@@ -174,7 +177,7 @@ for path in (
         "return Shader::Ampere::NativeQmdContiguousGpuSpan(", 1)[0]
     assert "layer_offset > u32_limit" in start, path
     assert "u64{info.layer_stride} * info.resources.layers > u32_limit" in start, path
-    assert "if (!bytes || bytes < minimum_bytes) return false;" in start, path
+    assert "if (!bytes || bytes < minimum_bytes) return NativeComputeReject(__LINE__);" in start, path
     assert "VideoCommon::CalculateGuestSizeInBytes(info)" in start, path
 print("NS2_NATIVE_TIC_U32_LAYOUT_BOUNDS_PASS no_truncated_view_offset=1")
 

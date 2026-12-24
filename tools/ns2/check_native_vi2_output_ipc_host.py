@@ -36,6 +36,7 @@ members = {
     "Encoding": method("    void Encoding(HLERequestContext& ctx) {"),
     "Limit": method("    void Limit(HLERequestContext& ctx) {"),
     "Event": method("    void Event(HLERequestContext& ctx) {"),
+    "Player": method("    static std::optional<size_t> PlayerDisplayIndex(u64 name) {"),
     "Open": method("    void Open(HLERequestContext& ctx) {"),
     "Close": method("    void Close(HLERequestContext& ctx) {"),
     "Signal": method("    void Signal(u32 bit) {"),
@@ -178,6 +179,8 @@ public:
     std::optional<u64> m_display{};
     std::optional<u32> m_display_notification{};
     u32 m_slots{}, m_refs{};
+    std::array<u32,3> m_player_refs{};
+    std::array<u32,3> m_player_notes{};
     std::vector<Client> m_clients{};
     int kernel{};
     FakeContext m_context{};
@@ -188,6 +191,7 @@ public:
 __NOTIFICATIONLIMIT__
 __LIMIT__
 __EVENT__
+__PLAYER__
 __OPEN__
 __CLOSE__
 __SIGNAL__
@@ -342,7 +346,44 @@ int main() {
     display.Close(ctx);
     assert(ctx.reply[0]==Kernel::ResultNotFound.raw && !display.m_notes[0] &&
            !display.m_event->signaled);
-    std::puts("H04_REAL_VI2_IPC_OWNER_PASS maxres=2 encoding=0x14 notification_limit=31 event_slot_max=7 move=1 copy=1 move_oom_rollback=1");
+    // player1..player3 open detached GameShare displays: no VI default
+    // display is opened, and each player has its own reference count and
+    // notification index. The no-flags 101 request (flags word absent = 0)
+    // is accepted as upstream ns2_gsv.cpp does.
+    const u32 opens_before=real_vi.opens;
+    ctx.words.fill(0);
+    ctx.words[0]=0x75; ctx.words[1]=3;
+    ctx.words[2]=0x79616c70; ctx.words[3]=0x00317265; // "player1"
+    display.Open(ctx);
+    assert(ctx.reply[0]==0 && display.m_player_refs[0]==1 &&
+           display.m_player_notes[0]==0 && display.m_player_refs[1]==0 &&
+           !display.m_display && real_vi.opens==opens_before);
+    ctx.words[4]=1024; display.Open(ctx);
+    assert(ctx.reply[0]==Kernel::ResultInvalidCombination.raw &&
+           display.m_player_refs[0]==1);
+    ctx.words[4]=0; display.Open(ctx);
+    assert(ctx.reply[0]==0 && display.m_player_refs[0]==2);
+    ctx.words[4]=5;
+    ctx.words[2]=0x79616c70; ctx.words[3]=0x00327265; // "player2"
+    display.Open(ctx);
+    assert(ctx.reply[0]==0 && display.m_player_refs[1]==1 &&
+           display.m_player_notes[1]==5 && display.m_player_refs[0]==2);
+    ctx.words[2]=0x79616c70; ctx.words[3]=0x00347265; // "player4"
+    display.Open(ctx);
+    assert(ctx.reply[0]==Kernel::ResultInvalidCombination.raw);
+    ctx.words[2]=0x79616c70; ctx.words[3]=0x00317265; // "player1"
+    ctx.words[0]=0x76; ctx.words[1]=2;
+    display.Close(ctx);
+    assert(ctx.reply[0]==0 && display.m_player_refs[0]==1 &&
+           !display.m_notes[0] && !display.m_event->signaled);
+    display.Close(ctx);
+    assert(ctx.reply[0]==0 && display.m_player_refs[0]==0 &&
+           display.m_notes[0]==(1U<<0) && display.m_event->signaled);
+    display.m_notes.fill(0); display.m_event->signaled=false;
+    display.Close(ctx);
+    assert(ctx.reply[0]==Kernel::ResultNotFound.raw && !display.m_notes[0] &&
+           !display.m_event->signaled);
+    std::puts("H04_REAL_VI2_IPC_OWNER_PASS maxres=2 encoding=0x14 notification_limit=31 event_slot_max=7 move=1 copy=1 move_oom_rollback=1 player_display=1");
 }
 """
 for key, value in members.items():

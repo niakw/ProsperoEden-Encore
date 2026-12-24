@@ -2784,8 +2784,9 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             "bf20b64ecfb7f729db04afc39d276594d01b74b6",
             "3888c01f16cd3cbcffa4dc43422d7fe3b9522e03",
             "fd99f6c6a5ab946f43df2555956869ec9d24e565",
-            "87e1fbbf799a9429688fb79004e72aabd7962d15",
-        }:
+                        "87e1fbbf799a9429688fb79004e72aabd7962d15",
+            "3b57b2eabf48706d18bf3440275da307713609e5",
+        }: 
             if git_blob(actual_owner) in {
                 "bf20b64ecfb7f729db04afc39d276594d01b74b6",
                 "3888c01f16cd3cbcffa4dc43422d7fe3b9522e03",
@@ -2805,6 +2806,15 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                 for token in (
                     "const bool sample = n <= 32 || (n & (n - 1)) == 0;",
                     "EDEN_NS2_COMPUTE_PREPARE",
+                ):
+                    assert token in actual_owner, token
+            if git_blob(actual_owner) == "3b57b2eabf48706d18bf3440275da307713609e5":
+                # Lot68 diagnostics: report prepare and dispatch rejections
+                # to stderr under PS5_NATIVE with separate bounded counts.
+                for token in (
+                    "const bool sample = n <= 32 || (n & (n - 1)) == 0;",
+                    "EDEN_NS2_COMPUTE_PREPARE_REJECTED count=%u attempt=%u",
+                    "EDEN_NS2_COMPUTE_DISPATCH count=%u accepted=%u reject=%u",
                 ):
                     assert token in actual_owner, token
             if git_blob(actual_owner) == "fd99f6c6a5ab946f43df2555956869ec9d24e565":

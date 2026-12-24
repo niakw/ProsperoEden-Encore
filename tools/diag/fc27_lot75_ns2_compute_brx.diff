@@ -1,0 +1,224 @@
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp b/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp
+index 1a8969df9..dec9d0952 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp
+@@ -209,21 +209,42 @@ NativeCaptureResult CaptureNativeShader(
+                     return std::pair{std::move(candidate_code),
+                                      std::move(candidate)};
+                 };
+-                auto [header_code, header_table] = attempt(
+-                    CaptureIndirectValueOrigin::GraphicsHeader);
+-                auto [code_code, code_table] = attempt(
+-                    CaptureIndirectValueOrigin::NativeCode);
+-                if (bool(header_table) == bool(code_table)) {
+-                    result.status = NativeCaptureStatus::UnresolvedIndirectBranch;
+-                    result.first_error_offset =
+-                        header_bytes + index * static_cast<u32>(sizeof(Instruction));
+-                    return result;
++                bool with_header = false;
++                std::optional<CaptureIndirectResult> resolved;
++                if (compute) {
++                    // Compute starts at the QMD program address with no
++                    // 0x80 graphics header. Only code-relative jump-table
++                    // entries are defined; never reinterpret them as
++                    // header-relative and never guess an origin.
++                    auto [code_code, code_table] = attempt(
++                        CaptureIndirectValueOrigin::NativeCode);
++                    if (!code_table) {
++                        result.status =
++                            NativeCaptureStatus::UnresolvedIndirectBranch;
++                        result.first_error_offset = header_bytes +
++                            index * static_cast<u32>(sizeof(Instruction));
++                        return result;
++                    }
++                    native = std::move(code_code);
++                    resolved = std::move(code_table);
++                } else {
++                    auto [header_code, header_table] = attempt(
++                        CaptureIndirectValueOrigin::GraphicsHeader);
++                    auto [code_code, code_table] = attempt(
++                        CaptureIndirectValueOrigin::NativeCode);
++                    if (bool(header_table) == bool(code_table)) {
++                        result.status =
++                            NativeCaptureStatus::UnresolvedIndirectBranch;
++                        result.first_error_offset = header_bytes +
++                            index * static_cast<u32>(sizeof(Instruction));
++                        return result;
++                    }
++                    with_header = bool(header_table);
++                    auto& selected = with_header ? header_table : code_table;
++                    resolved = std::move(selected);
++                    native = with_header ? std::move(header_code)
++                                         : std::move(code_code);
+                 }
+-                const bool with_header = bool(header_table);
+-                auto resolved = with_header ? std::move(header_table)
+-                                            : std::move(code_table);
+-                native = with_header ? std::move(header_code)
+-                                     : std::move(code_code);
+                 const auto origin = with_header
+                     ? CaptureIndirectValueOrigin::GraphicsHeader
+                     : CaptureIndirectValueOrigin::NativeCode;
+@@ -503,4 +524,14 @@ NativeCaptureResult CaptureNativeComputeShader(
+         static_cast<u32>(Shader::Stage::Compute), read, context, cache, true,
+         nullptr, nullptr);
+ }
++
++NativeCaptureResult CaptureNativeComputeShaderChecked(
++    u64 gpu_program_address, GuestShaderRead read, void* context,
++    GuestCbufRead read_cbuf, void* cbuf_context,
++    NativeTranslationCache* cache) {
++    if (!read_cbuf) return {};
++    return CaptureNativeShader(gpu_program_address,
++        static_cast<u32>(Shader::Stage::Compute), read, context, cache, true,
++        read_cbuf, cbuf_context);
++}
+ } // namespace Shader::Ampere
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.h b/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.h
+index b9c1f9d12..f063578f4 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.h
+@@ -73,4 +73,13 @@ struct NativeCaptureResult {
+ [[nodiscard]] NativeCaptureResult CaptureNativeComputeShader(
+     u64 gpu_program_address, GuestShaderRead read, void* context,
+     NativeTranslationCache* cache = nullptr);
++
++// Headerless Ampere compute with verified QMD CBUF words. BRX jump-table
++// entries require both mapping-checked native shader reads and authenticated
++// compute CBUF memory; the original entrypoint stays fail-closed without this
++// callback.
++[[nodiscard]] NativeCaptureResult CaptureNativeComputeShaderChecked(
++    u64 gpu_program_address, GuestShaderRead read, void* context,
++    GuestCbufRead read_cbuf, void* cbuf_context,
++    NativeTranslationCache* cache = nullptr);
+ } // namespace Shader::Ampere
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h b/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+index b01da1bf4..d307fce70 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_to_maxwell.h
+@@ -5139,6 +5139,11 @@ inline LoweredProgram LowerToMaxwell(std::span<const Instruction> code,
+                   std::ranges::none_of(relocations, [index](const Relocation& relocation) {
+                       return relocation.target > index;
+                   })))) {
++                // The canonical BRX self-branch closes capture without a real
++                // successor. Emit a terminating EXIT so this native
++                // instruction owns a lowered Maxwell word; the source map
++                // may not point past the emitted stream.
++                if (has_indirect_branch) emit(0xe30000000000000fULL);
+                 return finish(index);
+             }
+             relocations.push_back({static_cast<u32>(result.instructions.size()), target / 16});
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h b/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h
+index 6830f13c9..5027fbcbe 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h
+@@ -1201,6 +1201,52 @@ struct NativeQmdTextureTables {
+     }
+ };
+ 
++// Authenticated QMD CBUF word reader for BRX jump tables. It applies the
++// same bounded 49-bit GMMU and 64-KiB window rules as ReadCbufValue, and
++// returns nullopt instead of throwing across the capture callback. Only the
++// eight real QMD3 banks exist; root tables 24..31 are not compute CBUFs.
++[[nodiscard]] inline std::optional<u32> ReadNativeQmdComputeCbuf(
++    const Tegra::NativeComputeLaunch& launch, NativeQmdRead read,
++    void* context, u32 index, u32 offset) noexcept {
++    if (!read || index >= launch.constant_buffers.size() || (offset & 3U) ||
++        offset > 0x10000U - sizeof(u32))
++        return std::nullopt;
++    const auto& cbuf = launch.constant_buffers[index];
++    if (!cbuf.enabled || !cbuf.size || offset > cbuf.size ||
++        sizeof(u32) > cbuf.size - offset)
++        return std::nullopt;
++    constexpr u64 limit = u64{1} << 49;
++    if (cbuf.gpu_address >= limit ||
++        offset > limit - cbuf.gpu_address ||
++        sizeof(u32) > limit - cbuf.gpu_address - offset)
++        return std::nullopt;
++    try {
++        u32 value{};
++        if (!read(context, cbuf.gpu_address + offset, &value, sizeof(value)))
++            return std::nullopt;
++        return value;
++    } catch (const std::exception&) {
++        return std::nullopt;
++    }
++}
++
++// Callback context for CaptureNativeComputeShaderChecked in the renderers
++// and the captured-QMD compiler.
++struct NativeQmdComputeCbufCapture {
++    const Tegra::NativeComputeLaunch* launch{};
++    NativeQmdRead read{};
++    void* context{};
++};
++
++[[nodiscard]] inline std::optional<u32> ReadNativeQmdComputeCaptureCbuf(
++    void* context, u32 bank, u32 offset) {
++    const auto* const owner =
++        static_cast<const NativeQmdComputeCbufCapture*>(context);
++    if (!owner || !owner->launch) return std::nullopt;
++    return ReadNativeQmdComputeCbuf(*owner->launch, owner->read,
++                                    owner->context, bank, offset);
++}
++
+ class NativeQmdComputeEnvironment final : public Shader::Environment {
+ public:
+     NativeQmdComputeEnvironment(
+diff --git a/encore-active/eden/src/video_core/ns2_shader_spirv_compile.cpp b/encore-active/eden/src/video_core/ns2_shader_spirv_compile.cpp
+index 2c76a5d3f..7bc8af0bc 100644
+--- a/encore-active/eden/src/video_core/ns2_shader_spirv_compile.cpp
++++ b/encore-active/eden/src/video_core/ns2_shader_spirv_compile.cpp
+@@ -105,8 +105,12 @@ Shader::Ampere::NativeSpirvResult CompileCapturedNs2QmdComputeSpirvWithResources
+         auto native = std::make_unique<Shader::Ampere::NativeQmdComputeEnvironment>(
+             launch, ReadNs2GpuShader, &memory, std::move(texture_metadata));
+         auto* const resource_owner = native.get();
+-        auto captured = Shader::Ampere::CaptureNativeComputeShader(
+-            launch.program_address, ReadNs2GpuShader, &memory, cache);
++        Shader::Ampere::NativeQmdComputeCbufCapture cbuf_capture{
++            &launch, ReadNs2GpuShader, &memory};
++        auto captured = Shader::Ampere::CaptureNativeComputeShaderChecked(
++            launch.program_address, ReadNs2GpuShader, &memory,
++            Shader::Ampere::ReadNativeQmdComputeCaptureCbuf, &cbuf_capture,
++            cache);
+         if (!registry.IsCurrent(*session))
+             return {NativeSpirvStatus::InactiveSession, {}};
+         if (!captured.Ready())
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer_deferred.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer_deferred.cpp
+index f7542b82d..6b83f9346 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer_deferred.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer_deferred.cpp
+@@ -1102,9 +1102,12 @@ bool RasterizerVulkan::DispatchNativeCompute(const Tegra::NativeComputeLaunch& l
+     auto cache = registry.AcquireComputeTranslationCache(kepler_compute, *ticket);
+     if (!cache) return NativeComputeReject(__LINE__);
+     try {
+-        auto captured = Shader::Ampere::CaptureNativeComputeShader(
++        Shader::Ampere::NativeQmdComputeCbufCapture cbuf_capture{
++            &launch, VideoCommon::ReadNs2GpuShader, gpu_memory};
++        auto captured = Shader::Ampere::CaptureNativeComputeShaderChecked(
+             launch.program_address, VideoCommon::ReadNs2GpuShader,
+-            gpu_memory, cache.get());
++            gpu_memory, Shader::Ampere::ReadNativeQmdComputeCaptureCbuf,
++            &cbuf_capture, cache.get());
+         if (!captured.Ready() || !registry.IsComputeCurrent(kepler_compute, *ticket)) {
+ #ifdef PS5_NATIVE
+             static std::atomic<u32> capture_rejects{};
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
+index 7ac886bd7..40d71365d 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
+@@ -1784,9 +1784,12 @@ bool RasterizerVulkan::DispatchNativeCompute(const Tegra::NativeComputeLaunch& l
+     auto cache = registry.AcquireComputeTranslationCache(kepler_compute, *ticket);
+     if (!cache) return NativeComputeReject(__LINE__);
+     try {
+-        auto captured = Shader::Ampere::CaptureNativeComputeShader(
++        Shader::Ampere::NativeQmdComputeCbufCapture cbuf_capture{
++            &launch, VideoCommon::ReadNs2GpuShader, gpu_memory};
++        auto captured = Shader::Ampere::CaptureNativeComputeShaderChecked(
+             launch.program_address, VideoCommon::ReadNs2GpuShader,
+-            gpu_memory, cache.get());
++            gpu_memory, Shader::Ampere::ReadNativeQmdComputeCaptureCbuf,
++            &cbuf_capture, cache.get());
+         if (!captured.Ready() || !registry.IsComputeCurrent(kepler_compute, *ticket)) {
+ #ifdef PS5_NATIVE
+             static std::atomic<u32> capture_rejects{};

@@ -280,7 +280,8 @@ constexpr size_t MaxOpenFiles = 8192;
     raster=read('vendor/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp')
     require('virtual bool DispatchNativeCompute(const Tegra::NativeComputeLaunch&)' in header and
             'bool RasterizerVulkan::DispatchNativeCompute(' in raster and
-            'CaptureNativeComputeShader(' in raster and
+            'CaptureNativeComputeShaderChecked(' in raster and
+            'ReadNativeQmdComputeCaptureCbuf' in raster and
             'if (!captured.Ready()' in raster and
             'configure_file("${EDEN_NS2_RASTERIZER_INTERFACE}"' in CMAKE and
             'EDEN_NS2_NATIVE_VULKAN' not in CMAKE,

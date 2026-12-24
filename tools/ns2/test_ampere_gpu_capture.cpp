@@ -452,7 +452,9 @@ int main() {
     };
     const auto tail_reader=[&](u32 index)->std::optional<Instruction> {
         if (index<5 || index>9) return {};
-        if (index==9) return Instruction{{pred_true|0x94d,0,exit_true,0}};
+        // BRX captures close on the canonical self-branch, not an EXIT,
+        // because a jump-table target may still follow the earlier EXIT.
+        if (index==9) return Instruction{{pred_true|0x947,0xfffffff0u,0x0383ffffu,0}};
         return Instruction{{pred_true|0x918,0,0,0}};
     };
     auto extended_source=source_motif;
@@ -584,7 +586,7 @@ int main() {
     Push(brx_memory.data,pred_true|0x949U|(6U<<24),0xffffffc0U,0x0383ffffU);
     Push(brx_memory.data,pred_true|0x94dU,0,exit_true);
     for(u32 i=0;i<4;++i) Push(brx_memory.data,pred_true|0x918U);
-    Push(brx_memory.data,pred_true|0x94dU,0,exit_true);
+    Push(brx_memory.data,pred_true|0x947U,0xfffffff0U,0x0383ffffU);
     brx_memory.mapped_bytes=brx_memory.data.size();
     // A canonical IMNMX clamp-to-zero also encodes a valid ONE-entry
     // indirect CBUF table. The original two-entry minimum erroneously
@@ -648,7 +650,7 @@ int main() {
     auto ambiguous_memory=brx_memory;
     for (u32 i=10;i<19;++i)
         Push(ambiguous_memory.data,pred_true|0x918U);
-    Push(ambiguous_memory.data,pred_true|0x94dU,0,exit_true);
+    Push(ambiguous_memory.data,pred_true|0x947U,0xfffffff0U,0x0383ffffU);
     ambiguous_memory.mapped_bytes=ambiguous_memory.data.size();
     for(u32 i=0;i<stable_cbuf.entries.size();++i)
         stable_cbuf.entries[i]=i&1 ? 0x110U : 0x100U;
@@ -702,6 +704,53 @@ int main() {
             changed_header.image.code.empty() &&
             modified_header.watch_hits>=2,
             "BRX rechecks graphics SPH bytes before image publication");
+
+    // Headerless compute BRX uses the same verified jump-table snapshot,
+    // but only code-relative targets exist: there is no 0x80 graphics SPH.
+    // The original compute entrypoint stays fail-closed without CBUF words.
+    MappedMemory compute_brx{};
+    Push(compute_brx.data,pred_true|0x817U|(4U<<16),15U,0x03800000U);
+    Push(compute_brx.data,pred_true|0x819U|(5U<<16)|(4U<<24),2U,0x000006ffU);
+    Push(compute_brx.data,pred_true|0xb82U|(6U<<16)|(5U<<24),
+         (7U<<22)|(0xffc0U<<6),0x00000800U);
+    Push(compute_brx.data,pred_true|0x949U|(6U<<24),0xffffffc0U,0x0383ffffU);
+    Push(compute_brx.data,pred_true|0x94dU,0,exit_true);
+    for(u32 i=0;i<4;++i) Push(compute_brx.data,pred_true|0x918U);
+    Push(compute_brx.data,pred_true|0x947U,0xfffffff0U,0x0383ffffU);
+    compute_brx.mapped_bytes=compute_brx.data.size();
+    CbufFixture compute_cbuf{};
+    for(u32 i=0;i<compute_cbuf.entries.size();++i)
+        compute_cbuf.entries[i]=i&1 ? 9U*16U : 1U*16U;
+    const auto compute_checked=CaptureNativeComputeShaderChecked(
+        compute_brx.base,Read,&compute_brx,ReadCheckedCbuf,&compute_cbuf);
+    Require(compute_checked.Ready() &&
+            compute_checked.captured_native_bytes==10*sizeof(Instruction) &&
+            compute_checked.image.ValidForCompiler() &&
+            compute_checked.image.native_stage==
+                static_cast<u32>(Shader::Stage::Compute) &&
+            compute_checked.image.TranslateNativeAddress(8*16).has_value() &&
+            compute_cbuf.reads>=3*compute_cbuf.entries.size(),
+            "checked compute BRX captures code-relative table and lowers dispatch");
+    compute_cbuf.missing=true;
+    const auto compute_missing=CaptureNativeComputeShaderChecked(
+        compute_brx.base,Read,&compute_brx,ReadCheckedCbuf,&compute_cbuf);
+    Require(!compute_missing.Ready() && compute_missing.image.code.empty(),
+            "compute BRX refuses missing QMD CBUF mapping");
+    compute_cbuf.missing=false;
+    compute_cbuf.entries[1]=0x91U;
+    const auto compute_bad=CaptureNativeComputeShaderChecked(
+        compute_brx.base,Read,&compute_brx,ReadCheckedCbuf,&compute_cbuf);
+    Require(!compute_bad.Ready() && compute_bad.image.code.empty(),
+            "compute BRX refuses misaligned native PC target");
+    Require(!CaptureNativeComputeShaderChecked(
+                compute_brx.base,Read,&compute_brx,nullptr,&compute_cbuf).Ready(),
+            "compute BRX refuses null authenticated CBUF callback");
+    const auto compute_legacy=CaptureNativeComputeShader(
+        compute_brx.base,Read,&compute_brx);
+    Require(compute_legacy.status==NativeCaptureStatus::UnresolvedIndirectBranch &&
+            compute_legacy.first_error_offset==3*16 &&
+            compute_legacy.image.code.empty(),
+            "compute BRX without authenticated CBUF callback remains fail-closed");
 
     mem.data.resize(0x80);
     Push(mem.data,pred_true|0xfff);

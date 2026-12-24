@@ -2784,6 +2784,7 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
             "bf20b64ecfb7f729db04afc39d276594d01b74b6",
             "3888c01f16cd3cbcffa4dc43422d7fe3b9522e03",
             "fd99f6c6a5ab946f43df2555956869ec9d24e565",
+            "87e1fbbf799a9429688fb79004e72aabd7962d15",
         }:
             if git_blob(actual_owner) in {
                 "bf20b64ecfb7f729db04afc39d276594d01b74b6",
@@ -2796,6 +2797,15 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                 for token in ("const bool four_words = (flags >> 30) == 0;",
                               "VideoCommon::QueryPropertiesFlags::HasTimeout",
                               'if (error == "unsupported QMD release format")'):
+                    assert token in actual_owner, token
+            if git_blob(actual_owner) == "87e1fbbf799a9429688fb79004e72aabd7962d15":
+                # Lot67 native QMD3 diagnostics: sample the first 32 prepare
+                # attempts instead of 4; dispatch and rejection policy are
+                # unchanged and stay covered by the generic markers below.
+                for token in (
+                    "const bool sample = n <= 32 || (n & (n - 1)) == 0;",
+                    "EDEN_NS2_COMPUTE_PREPARE",
+                ):
                     assert token in actual_owner, token
             if git_blob(actual_owner) == "fd99f6c6a5ab946f43df2555956869ec9d24e565":
                 # Ampere MME DMA write/reduction/sync (0x159/0x15a/0x15c) on

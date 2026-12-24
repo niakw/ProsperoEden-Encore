@@ -280,6 +280,37 @@ int main() {
 
     // Low alignment bits, oversized mask, non-integral constant base,
     // overflow, a second dynamic addition, and non-atomic 32x2 fail closed.
+    // Runtime-bounded admission: a genuine dynamic U32 offset is accepted
+    // only on the runtime-enabled collector and marked for the SPIR-V live
+    // CBUF size guard. A misaligned immediate is still rejected.
+    {
+        Shader::ObjectPool<Shader::IR::Inst> pool{8};
+        Shader::IR::Block block{pool};
+        Shader::IR::Program ir{};
+        ir.stage=Shader::Stage::Compute;
+        ir.blocks.push_back(&block);
+        ir.info.storage_buffers_descriptors.push_back(
+            {.cbuf_index=0,.cbuf_offset=0x310,.count=1,.is_written=true});
+        block.AppendNewInst(Opcode::GetRegister,{Value{Shader::IR::Reg::R12}});
+        const Value dynamic{&block.back()};
+        block.AppendNewInst(Opcode::StorageAtomicIAdd32,
+            {Value{u32{0}},dynamic,Value{u32{1}}});
+        assert(!CollectNativeQmdAtomicSpans(ir));
+        const auto runtime_spans=CollectNativeQmdAtomicSpans(ir,true);
+        assert(runtime_spans && runtime_spans->size()==1);
+        const NativeAtomicSpan expected_runtime{0,0,4,true};
+        assert(runtime_spans->front()==expected_runtime);
+
+        Shader::IR::Block bad_block{pool};
+        Shader::IR::Program bad{};
+        bad.stage=Shader::Stage::Compute;
+        bad.blocks.push_back(&bad_block);
+        bad.info.storage_buffers_descriptors.push_back(
+            {.cbuf_index=0,.cbuf_offset=0x310,.count=1,.is_written=true});
+        bad_block.AppendNewInst(Opcode::StorageAtomicIAdd32,
+            {Value{u32{0}},Value{u32{1}},Value{u32{1}}});
+        assert(!CollectNativeQmdAtomicSpans(bad,true));
+    }
     CheckMaskedAtomic(Opcode::StorageAtomicIAdd32,0,0x3e,false);
     CheckMaskedAtomic(Opcode::StorageAtomicIAdd64,0,0x3c,false);
     CheckMaskedAtomic(Opcode::StorageAtomicIAdd32,0,0xfffffffcU,false);
@@ -434,8 +465,17 @@ int main() {
     mutated[0].bytes=60;
     assert(!NativeQmdAtomicSpansFitBindings(
         std::array{NativeAtomicSpan{0,60,4}},mutated));
+    {
+        struct RuntimeBinding { u64 gpu_address; u64 bytes; bool known_size; bool is_written; };
+        const std::array runtime_ok{RuntimeBinding{0x100000,4,true,true}};
+        assert(NativeQmdAtomicSpansFitBindings(
+            std::array{NativeAtomicSpan{0,0,4,true}},runtime_ok));
+        const std::array runtime_short{RuntimeBinding{0x100000,3,true,true}};
+        assert(!NativeQmdAtomicSpansFitBindings(
+            std::array{NativeAtomicSpan{0,0,4,true}},runtime_short));
+    }
     std::puts("P2_3_NATIVE_ATOMIC_SPAN_REAL_IR_PASS static=1 "
-              "dynamic_unbounded_rejected=1 aligned_and_max_admitted=1 "
+              "dynamic_unbounded_rejected=1 runtime_dynamic_bounded=1 aligned_and_max_admitted=1 "
               "aligned_base_plus_and=1 shifted_mask_index=1 "
               "shifted_mask_plus_base=1 bitfield_unsigned_extract=1 "
               "extract_invalid_ranges_refused=1 checked_u32_no_wrap=1 "

@@ -435,7 +435,47 @@ static void CheckNativeGlobalAtomicPointer(
     live_bindings[0].gpu_address=0x100002;
     assert(!fits()); // GMMU base alignment matters, too
 }
+static void CheckSplitExtractPointer() {
+    // A real Maxwell LDC.64 splits the CBUF address into two registers via
+    // CompositeExtractU32x2; L(reg) then rebuilds the U64 pair. NativeAtomic
+    // must recognise that exact form without relying on constant folding.
+    Shader::ObjectPool<Shader::IR::Inst> pool{24};
+    Shader::IR::Block block{pool};
+    Shader::IR::Program program{};
+    program.stage = Shader::Stage::Compute;
+    program.blocks.push_back(&block);
+    program.info.constant_buffer_mask = 1;
+    program.info.constant_buffer_descriptors.push_back({0, 1});
+    program.info.constant_buffer_used_sizes[0] = 0x340;
+    program.info.nvn_buffer_base = 0x310;
+    program.info.nvn_buffer_used.set(0);
+    program.info.storage_buffers_descriptors.push_back({
+        .cbuf_index = 0, .cbuf_offset = 0x310, .count = 1, .is_written = true});
+    block.AppendNewInst(Opcode::GetCbufU32x2, {Value{u32{0}}, Value{u32{0x310}}});
+    const Value vector{&block.back()};
+    block.AppendNewInst(Opcode::CompositeExtractU32x2, {vector, Value{u32{0}}});
+    const Value low{&block.back()};
+    block.AppendNewInst(Opcode::CompositeExtractU32x2, {vector, Value{u32{1}}});
+    const Value high{&block.back()};
+    block.AppendNewInst(Opcode::CompositeConstructU32x2, {low, high});
+    block.AppendNewInst(Opcode::PackUint2x32, {Value{&block.back()}});
+    const Value pointer{&block.back()};
+    block.AppendNewInst(Opcode::IAdd64, {pointer, Value{u64{4}}});
+    block.AppendNewInst(Opcode::GlobalAtomicIAdd32,
+        {Value{&block.back()}, Value{u32{1}}});
+    assert(Shader::Ampere::NativeAtomic::Rewrite(program));
+    bool found = false;
+    for (const auto& inst : block.Instructions()) {
+        if (inst.GetOpcode() != Opcode::StorageAtomicIAdd32) continue;
+        found = true;
+        assert(inst.Arg(0).IsImmediate() && inst.Arg(0).U32() == 0);
+        assert(inst.Arg(1).IsImmediate() && inst.Arg(1).U32() == 4);
+    }
+    assert(found);
+}
+
 int main() {
+    CheckSplitExtractPointer();
     // P2.3: actual native global memory OpAccessChain must never start
     // inside a valid SSBO if the last byte falls outside it. The old
     // SPIR-V check accepted such 8/16-byte accesses and silently floored

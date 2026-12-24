@@ -65,6 +65,8 @@ def main():
             ROOT / "vendor/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp",
         "backend/spirv/emit_spirv_image.cpp":
             ROOT / "vendor/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_image.cpp",
+        "backend/spirv/emit_spirv_memory.cpp":
+            ROOT / "vendor/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_memory.cpp",
     }
     mesh_owners = (
         "backend/spirv/emit_spirv_barriers.cpp",

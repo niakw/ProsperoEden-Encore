@@ -677,6 +677,72 @@ static void VerifyRealGlobalCasSpirv(const std::string& prefix, bool wide = fals
 }
 
 // Real reflection and SPIR-V emission for an exchange which is the only
+// Native QMD3 compute storage atomics with a dynamic U32 byte offset read
+// the live CBUF descriptor size word and skip the atomic unless the access
+// fits and is aligned. The emitted module must pass spirv-val.
+static void VerifyNativeStorageAtomicRuntimeBoundsSpirv(const std::string& prefix) {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    ObjectPool<IR::Inst> pool{32};
+    IR::Block block{pool};
+    IR::Program program{};
+    program.stage=Stage::Compute;
+    program.workgroup_size={1,1,1};
+    program.blocks.push_back(&block);
+    program.post_order_blocks.push_back(&block);
+    auto& node=program.syntax_list.emplace_back();
+    node.type=IR::AbstractSyntaxNode::Type::Block;
+    node.data.block=&block;
+    program.syntax_list.emplace_back().type=IR::AbstractSyntaxNode::Type::Return;
+    auto& info=program.info;
+    info.used_storage_buffer_types=IR::Type::U32;
+    info.used_constant_buffer_types=IR::Type::U32;
+    info.constant_buffer_descriptors.push_back({.index=2,.count=1});
+    info.constant_buffer_used_sizes[2]=0x100;
+    info.storage_buffers_descriptors.push_back(
+        {.cbuf_index=2,.cbuf_offset=0x20,.count=1,.is_written=true});
+    const auto emit=[&](Opcode op,std::initializer_list<Value> args) {
+        block.AppendNewInst(op,args);
+        return Value{&block.back()};
+    };
+    const auto dynamic_offset=emit(Opcode::IAdd32,{Value{0U},Value{4U}});
+    emit(Opcode::StorageAtomicIAdd32,{Value{0U},dynamic_offset,Value{1U}});
+    Profile profile{};
+    profile.supported_spirv=0x00010500;
+    profile.support_descriptor_aliasing=true;
+    profile.unified_descriptor_binding=true;
+    profile.min_ssbo_alignment=4;
+    Backend::Bindings bindings{};
+    std::vector<u32> words;
+    {
+        const Shader::Ampere::NativeSpirvCbufBoundsScope scope{};
+        words=Backend::SPIRV::EmitSPIRV(profile,RuntimeInfo{},program,bindings);
+    }
+    Require(words.size()>5 && words[0]==0x07230203U,
+            "runtime-bounded storage atomic SPIR-V missing");
+    u32 atomics{},phis{},selections{},conditional{};
+    for (size_t i=5;i<words.size();) {
+        const u32 n=words[i]>>16;
+        Require(n && n<=words.size()-i,"malformed runtime-bounded atomic module");
+        const auto op=static_cast<spv::Op>(words[i]&0xffffU);
+        atomics+=op==spv::Op::OpAtomicIAdd;
+        phis+=op==spv::Op::OpPhi;
+        selections+=op==spv::Op::OpSelectionMerge;
+        conditional+=op==spv::Op::OpBranchConditional;
+        i+=n;
+    }
+    Require(atomics==1 && phis>=1 && selections>=1 && conditional>=1,
+            "dynamic storage atomic lacks runtime CBUF size guard");
+    std::ofstream file{prefix+"-storage-atomic-runtime-bounds.spv",
+                       std::ios::binary|std::ios::trunc};
+    Require(bool(file),"cannot create runtime-bounded atomic SPIR-V");
+    file.write(reinterpret_cast<const char*>(words.data()),
+               static_cast<std::streamsize>(words.size()*sizeof(u32)));
+    Require(bool(file),"cannot write runtime-bounded atomic SPIR-V");
+    std::puts("REAL_STORAGE_ATOMIC_RUNTIME_BOUNDS_SPIRV_PASS");
+}
+
 // 64-bit SSBO atomic. The lowered variants must not use undeclared aliases.
 static void VerifyStorageAtomicExchange64Spirv(const std::string& prefix) {
     using namespace Shader;
@@ -5037,6 +5103,7 @@ int main(int argc,char** argv) {
     VerifyRealGlobalCasSpirv(argv[1]);
     VerifyRealGlobalCasSpirv(argv[1], true);
     VerifyRealGlobalCasSpirv(argv[1], true, true);
+    VerifyNativeStorageAtomicRuntimeBoundsSpirv(argv[1]);
     VerifyStorageAtomicExchange64Spirv(argv[1]);
     VerifyRealFloatCasSpirv(argv[1]);
     VerifyRealTaskMeshSpirv(argv[1]);

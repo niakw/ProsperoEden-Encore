@@ -8,9 +8,9 @@ import sys
 import tempfile
 
 root=Path(__file__).resolve().parents[2]
-ir=root/'vendor/sources/eden/src/shader_recompiler/frontend/ir'
+ir=root/'vendor/encore-active/eden/src/shader_recompiler/frontend/ir'
 files=[root/'tools/ns2/test_native_qmd_direct_cbuf.cpp'] + [
-    ir/(name+'.cpp') for name in ('basic_block','microinstruction','opcodes','value')]
+    ir/(name+'.cpp') for name in ('basic_block','microinstruction','opcodes','type','value')]
 fmt=root/'build-ns2-a64/fmt/include'
 if not (fmt/'fmt/core.h').exists():fmt=root/'vendor/sources/fmt/include'
 includes=[fmt,root/'vendor/encore-active/eden/src',

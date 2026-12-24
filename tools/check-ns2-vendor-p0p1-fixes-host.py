@@ -4995,12 +4995,16 @@ for token in ("MAXWELL3D_REG_INDEX(inline_draw.index_count)",
     assert token in lot62_gate, token
 lot62_layout = (SRC / "core/hle/service/am/service/native_image_layout.h").read_text()
 for token in ("CalculateChatRequiredBufferRequirements(",
-              "return CalculateNativeImageSizingRequirements(preference, requested_count);"):
+              "return CalculateNativeImageSizingRequirements(preference, requested_count);",
+              "CalculateChatVideoImageLayout(",
+              "chat_pool_shape ? 5U : preference[1]",
+              "chat_pool_shape ? 9U : 8U"):
     assert token in lot62_layout, token
 lot62_gsv = (SRC / "core/hle/service/am/service/graphics_supervisor.cpp").read_text()
 for token in ("if (!request) {",
               "CalculateChatRequiredBufferRequirements(preference, packet[18])",
-              "video_preference[1] = 5;", "layout->gpu_layout_code = 5;"):
+              "CalculateChatVideoImageLayout(preference, count)",
+              "std::max<u32>(packet[18], 1U)"):
     assert token in lot62_gsv, token
 assert "ctx.GetCommand() == 1291" not in lot62_gsv.split(
     "void IGraphicsSupervisor::CalculateFeatureImagePoolRequirements(", 1)[1].split(

@@ -530,6 +530,44 @@ int main(){
             chat_layout->image_stride==0x60000 &&
             chat_layout->total_bytes==0x120000,
             "GSV 1211 RGBA kind 5 chat pool matches GSV 1291 sizing");
+    const auto chat_all_zero=CalculateChatVideoImageLayout(chat_required,2);
+    require(chat_all_zero && chat_all_zero->native_gpu_layout &&
+            chat_all_zero->image_bytes==0x2000 &&
+            chat_all_zero->total_bytes==0x4000 &&
+            chat_all_zero->gpu_layout_code==0 && chat_all_zero->cpu_kind==8 &&
+            chat_all_zero->block_height_log2==7 && chat_all_zero->pitch_gobs==1,
+            "GSV 1211 all-zero preference matches Nx2CalculateImageLayout");
+    chat_required[1]=1;
+    const auto chat_pool_shape=CalculateChatVideoImageLayout(chat_required,2);
+    require(chat_pool_shape && chat_pool_shape->gpu_layout_code==5 &&
+            chat_pool_shape->cpu_kind==9 && chat_pool_shape->total_bytes==0x4000,
+            "GSV 1211 observed preference-less chat pool keeps RGBA kind 5");
+    chat_required[2]=(215U<<16)|383U;
+    chat_required[6]=0x38;
+    const auto chat_camera=CalculateChatVideoImageLayout(chat_required,3);
+    require(chat_camera && chat_camera->native_gpu_layout &&
+            chat_camera->image_bytes==0x60000 &&
+            chat_camera->image_stride==0x60000 &&
+            chat_camera->total_bytes==0x120000 &&
+            chat_camera->cpu_kind==8 && chat_camera->block_height_log2==7 &&
+            chat_camera->pitch_gobs==24,
+            "GSV 1211 MKW 0x38 camera pool matches GSV 1291 sizing");
+    const auto chat_zero_count=CalculateChatVideoImageLayout(chat_required,0);
+    require(chat_zero_count && chat_zero_count->total_bytes==0x60000,
+            "GSV 1211 zero count uses the SDK minimum-one convention");
+    std::array<u32,16> chat_fp16{};
+    chat_fp16[2]=(215U<<16)|383U;
+    chat_fp16[6]=5;
+    const auto fp16_chat=CalculateChatVideoImageLayout(chat_fp16,1);
+    require(fp16_chat && fp16_chat->image_bytes==0xc0000 &&
+            fp16_chat->pitch_gobs==48,
+            "GSV 1211 format 5 uses eight bytes per pixel like Lichii sizing");
+    std::array<u32,16> chat_unaligned{};
+    chat_unaligned[2]=0; chat_unaligned[4]=3; chat_unaligned[5]=1;
+    const auto small_chat=CalculateChatVideoImageLayout(chat_unaligned,2);
+    require(small_chat && small_chat->image_bytes==512 &&
+            small_chat->total_bytes==1024,
+            "GSV 1211 keeps exact Nx2CalculateImageLayout size without rounding");
 
     // Sparse NVGPU MMU ABI and mapping lifetime, sourced from latest pinned NS2.
     N::NativeSparseRemapEntry entry{};

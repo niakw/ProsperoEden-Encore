@@ -597,6 +597,14 @@ def main()->int:
     assert 'second_reply = image->offset;' in video_map
     assert 'second_reply = address + size - 1;' in video_map
     assert 'descriptor[5] &= 0xffffffff00000000ULL;' in video_map
+    assert video_map.index('descriptor[5] &= 0xffffffff00000000ULL;') < video_map.index(
+        'second_reply = image->offset;')
+    for snippet in ('CalculateChatVideoImageLayout(',
+                    'std::max<u64>(requested_count, 1)',
+                    'preference[6] == 5 ? 8 : 4',
+                    'chat_pool_shape ? 5U : preference[1]'):
+        assert snippet in layout_h, 'Missing Lichii/Eglantine chat layout contract: ' + snippet
+    assert 'std::max<u32>(packet[18], 1U)' in text
 
     assert '{423, &IGraphicsSupervisor::BindNativeGpuMemory' in text
     for snippet in (

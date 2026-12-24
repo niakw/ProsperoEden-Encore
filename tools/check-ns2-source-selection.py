@@ -232,7 +232,8 @@ constexpr size_t MaxOpenFiles = 8192;
     require('class INativeChatGsvSession final' in supervisor and
             'class INativeCameraSession final' in supervisor and
             'CalculateChatCameraImageLayout' in supervisor and
-            'preference[6] != 0x38' in supervisor and 'ctx.AddMoveObject(client)' in supervisor,
+            'CalculateChatVideoImageLayout(preference, count)' in supervisor and
+            'ctx.AddMoveObject(client)' in supervisor,
             'MKW GameChat session/image-pool contract incomplete')
     font=read('vendor/encore-active/eden/src/core/hle/service/ns/platform_service_manager.cpp')
     font_merge=read('vendor/encore-active/eden/src/core/hle/service/ns/font_merge.cpp')

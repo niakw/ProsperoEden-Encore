@@ -3124,16 +3124,17 @@ static void VerifyHandleLoadBoundaries() {
 // An unmodelled handle operation must never let the static tracker descend
 // into an operand and publish an unrelated CBUF word. A supported draw-time
 // expression (UClamp32) must use an explicit handle program; an expression
-// no program can represent (FindUMsb32) must reject the shader. Draw-time
-// handle programs have no static TIC type, pixel format, or CBUF stride, so
-// sampled/image reads must reject instead of assuming Color2D/A8B8G8R8/size-8,
-// while a texel buffer fetch needs neither TIC type nor format and still works.
+// no program can represent (FindUMsb32) must reject the shader. Sampled reads
+// keep provisional metadata from the declared instruction type (floating-point,
+// instruction MSAA/depth flags); the draw-time TIC guard validates the live TIC
+// before any view is bound. Image queries and storage images still reject at
+// compile time, while a texel buffer fetch keeps accepting as a Buffer.
 static void VerifyUnsupportedHandleFailClosed() {
     using namespace Shader;
     using IR::Opcode;
     using IR::Value;
     for (bool native : {false,true}) {
-        for (u32 mode=0;mode<5;++mode) {
+        for (u32 mode=0;mode<7;++mode) {
             ObjectPool<IR::Inst> pool{96};
             IR::Block block{pool};
             IR::Program program{};
@@ -3162,6 +3163,11 @@ static void VerifyUnsupportedHandleFailClosed() {
                 const Value shifted=emit(Opcode::ShiftLeftLogical32,{addr,Value{2U}});
                 handle=emit(Opcode::GetCbufU32,{Value{0U},shifted});
             }
+            const auto has_program=[&](const auto& desc) {
+                return desc.handle_program!=~0U && desc.count==1 &&
+                       desc.handle_program<program.info.handle_programs.size() &&
+                       !program.info.handle_programs[desc.handle_program].empty();
+            };
             if (mode==0) {
                 const auto icoords=emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
                 block.AppendNewInst(Opcode::BindlessImageFetch,
@@ -3170,15 +3176,25 @@ static void VerifyUnsupportedHandleFailClosed() {
                 flags.type.Assign(TextureType::Buffer);
                 block.back().SetFlags(flags);
                 Optimization::TexturePass(env,program,host);
-                const bool covered = [&] {
-                    const auto& descs=program.info.texture_buffer_descriptors;
-                    if (descs.size()!=1) return false;
-                    const auto& d=descs[0];
-                    return d.handle_program!=~0U && d.count==1 &&
-                           d.handle_program<program.info.handle_programs.size() &&
-                           !program.info.handle_programs[d.handle_program].empty();
-                }();
-                Require(covered, "supported texel buffer clamp handle did not use a draw-time program");
+                const auto& descs=program.info.texture_buffer_descriptors;
+                Require(descs.size()==1 && has_program(descs[0]) &&
+                            program.info.texture_descriptors.empty(),
+                        "supported texel buffer clamp handle did not use a draw-time program");
+            } else if (mode==2 || mode==4) {
+                const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+                block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                                    {handle,coords,Value{},Value{}});
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(TextureType::Color2D);
+                block.back().SetFlags(flags);
+                Optimization::TexturePass(env,program,host);
+                const auto& descs=program.info.texture_descriptors;
+                Require(descs.size()==1 && has_program(descs[0]) &&
+                            descs[0].cbuf_index==0 && descs[0].cbuf_offset==0 &&
+                            descs[0].type==TextureType::Color2D && !descs[0].is_depth &&
+                            !descs[0].is_multisample && !descs[0].is_integer &&
+                            program.info.texture_buffer_descriptors.empty(),
+                        "supported sampled clamp handle lost its provisional declared metadata");
             } else if (mode==3) {
                 const auto icoords=emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
                 block.AppendNewInst(Opcode::BindlessImageRead,{handle,icoords});
@@ -3193,6 +3209,35 @@ static void VerifyUnsupportedHandleFailClosed() {
                 }
                 Require(rejected && program.info.image_descriptors.empty(),
                         "draw-time handle image read assumed a fixed pixel format");
+            } else if (mode==5) {
+                const auto icoords=emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
+                block.AppendNewInst(Opcode::BindlessImageFetch,
+                                    {handle,icoords,Value{},Value{},Value{}});
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(TextureType::Color1D);
+                block.back().SetFlags(flags);
+                Optimization::TexturePass(env,program,host);
+                const auto& descs=program.info.texture_descriptors;
+                Require(descs.size()==1 && has_program(descs[0]) &&
+                            descs[0].type==TextureType::Color1D && !descs[0].is_depth &&
+                            !descs[0].is_multisample && !descs[0].is_integer &&
+                            program.info.texture_buffer_descriptors.empty(),
+                        "declared 1D fetch handle did not keep its declared type");
+            } else if (mode==6) {
+                block.AppendNewInst(Opcode::BindlessImageQueryDimensions,
+                                    {handle,Value{0U},Value{false}});
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(TextureType::Color2D);
+                block.back().SetFlags(flags);
+                bool rejected{};
+                try { Optimization::TexturePass(env,program,host); }
+                catch (const std::exception& e) {
+                    rejected = std::string(e.what()).find(
+                        "Texture type is unknown for a draw-time handle program") != std::string::npos;
+                }
+                Require(rejected && program.info.texture_descriptors.empty() &&
+                            program.info.texture_buffer_descriptors.empty(),
+                        "draw-time handle dimension query assumed a fixed TIC type");
             } else {
                 const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
                 block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
@@ -3206,8 +3251,6 @@ static void VerifyUnsupportedHandleFailClosed() {
                     const std::string message=e.what();
                     if (mode==1) {
                         rejected = message.find("Unsupported bindless handle operation") != std::string::npos;
-                    } else if (mode==2) {
-                        rejected = message.find("Texture type is unknown for a draw-time handle program") != std::string::npos;
                     } else {
                         rejected = message.find("Unsupported bindless handle CBUF offset") != std::string::npos ||
                                    DrawTimeUnknownRejection(e);
@@ -3218,7 +3261,7 @@ static void VerifyUnsupportedHandleFailClosed() {
             }
         }
     }
-    std::puts("REAL_UNSUPPORTED_HANDLE_FAIL_CLOSED_PASS NS1_NS2=1 program=1 rejected=4");
+    std::puts("REAL_UNSUPPORTED_HANDLE_FAIL_CLOSED_PASS NS1_NS2=1 program=4 rejected=3");
 }
 
 // A global memory access with no trackable SSBO declaration must reject the

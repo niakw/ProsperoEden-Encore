@@ -3109,6 +3109,64 @@ static void VerifyHandleLoadBoundaries() {
     std::puts("REAL_HANDLE_LOAD_BOUNDARIES_PASS NS1_NS2=1 rejected=12 program=12 supported=6");
 }
 
+// An unmodelled handle operation must never let the static tracker descend
+// into an operand and publish an unrelated CBUF word. A supported draw-time
+// expression (UClamp32) must use an explicit handle program; an expression
+// no program can represent (FindUMsb32) must reject the shader.
+static void VerifyUnsupportedHandleFailClosed() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (bool native : {false,true}) {
+        for (u32 mode=0;mode<2;++mode) {
+            ObjectPool<IR::Inst> pool{96};
+            IR::Block block{pool};
+            IR::Program program{};
+            program.stage=Stage::Fragment;
+            program.blocks.push_back(&block);
+            program.post_order_blocks.push_back(&block);
+            SyntheticSource env{Stage::Fragment,native};
+            env.texture_type=TextureType::Color2D;
+            HostTranslateInfo host{};
+            host.max_per_stage_descriptor_sampled_images=64;
+            host.max_descriptor_set_sampled_images=64;
+            host.max_per_stage_descriptor_samplers=64;
+            host.max_descriptor_set_samplers=64;
+            host.max_per_stage_resources=64;
+            const auto emit=[&](Opcode op,std::initializer_list<Value> args) {
+                block.AppendNewInst(op,args);
+                return Value{&block.back()};
+            };
+            const auto word=emit(Opcode::GetCbufU32,{Value{0U},Value{64U}});
+            const Value handle = mode==0
+                ? emit(Opcode::UClamp32,{word,Value{0U},Value{0xffffU}})
+                : emit(Opcode::FindUMsb32,{word});
+            const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                                {handle,coords,Value{},Value{}});
+            IR::TextureInstInfo flags{};
+            flags.type.Assign(TextureType::Color2D);
+            block.back().SetFlags(flags);
+            if (mode==0) {
+                Optimization::TexturePass(env,program,host);
+                Require(program.info.texture_descriptors.size()==1 &&
+                        DrawTimeHandleProgram(program.info),
+                        "supported clamp handle did not use a draw-time program");
+            } else {
+                bool rejected{};
+                try { Optimization::TexturePass(env,program,host); }
+                catch (const std::exception& e) {
+                    rejected = std::string(e.what()).find(
+                        "Unsupported bindless handle operation") != std::string::npos;
+                }
+                Require(rejected && program.info.texture_descriptors.empty(),
+                        "unsupported handle expression published an operand word");
+            }
+        }
+    }
+    std::puts("REAL_UNSUPPORTED_HANDLE_FAIL_CLOSED_PASS NS1_NS2=1 program=1 rejected=1");
+}
+
 static void VerifyImmediateTextureHandles() {
     using namespace Shader;
     using IR::Opcode;
@@ -5156,6 +5214,7 @@ int main(int argc,char** argv) {
     VerifyMultiplicativeTextureStride();
     VerifyPairedStorageHandles();
     VerifyHandleLoadBoundaries();
+    VerifyUnsupportedHandleFailClosed();
     VerifyBoundTextureBankBoundaries();
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();

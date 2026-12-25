@@ -104,6 +104,45 @@ stop_at_memory_bool=(
 receipt_active=active.read_bytes()
 assert receipt_active.count(stop_at_memory_bool)==1
 receipt_active=receipt_active.replace(stop_at_memory_bool, stop_at_memory_old, 1)
+# Reviewed lot82 fail-closed SSBO tracking: reverse only this delta before
+# the exact pre-fail-closed receipts. Untracked global accesses now reject.
+for newer, older in (
+    (b"    if (!low_addr_info) {\n"
+     b"        throw NotImplementedException(\"Storage buffer failed to track low address\");\n"
+     b"    }\n",
+     b"    if (!low_addr_info) {\n"
+     b"        // Failed to track the low address, use NVN fallbacks\n"
+     b"        return;\n"
+     b"    }\n"),
+    (b"        if (!storage_buffer) {\n"
+     b"            throw NotImplementedException(\"Storage buffer failed to track\");\n"
+     b"        }\n",
+     b"        if (!storage_buffer) {\n"
+     b"            // If that also fails, use NVN fallbacks\n"
+     b"            if (info.tracking_warnings++ < 4) {\n"
+     b"                LOG_WARNING(Shader, \"Storage buffer failed to track, using global memory fallbacks\");\n"
+     b"            }\n"
+     b"            return;\n"
+     b"        }\n"),
+    (b"    const std::optional<LowAddrInfo> low_addr{TrackLowAddress(&inst)};\n"
+     b"    if (!low_addr) {\n"
+     b"        throw NotImplementedException(\"Storage buffer offset low address could not be tracked\");\n"
+     b"    }\n"
+     b"    offset = low_addr->value;\n"
+     b"    if (low_addr->imm_offset != 0) {\n"
+     b"        offset = ir.IAdd(offset, ir.Imm32(low_addr->imm_offset));\n"
+     b"    }\n",
+     b"    if (const std::optional<LowAddrInfo> low_addr{TrackLowAddress(&inst)}) {\n"
+     b"        offset = low_addr->value;\n"
+     b"        if (low_addr->imm_offset != 0) {\n"
+     b"            offset = ir.IAdd(offset, ir.Imm32(low_addr->imm_offset));\n"
+     b"        }\n"
+     b"    } else {\n"
+     b"        offset = ir.UConvert(32, IR::U64{inst.Arg(0)});\n"
+     b"    }\n"),
+):
+    assert receipt_active.count(newer)==1, newer
+    receipt_active=receipt_active.replace(newer, older, 1)
 # Reviewed lot77 diagnostic throttle: bound storage-buffer fallback warnings
 # per shader pass. Reverse only this delta before the exact dual-vertex budget
 # receipt, which requires the reviewed pre-throttle blob byte for byte.
@@ -138,8 +177,12 @@ assert historical_blob(active, (
     (b"    base.requires_coherent_global_memory |= source.requires_coherent_global_memory;\n", b""),
 ), source=historical_active)=="91f8b99278624d6dfb10bbc45531cf9301ef112c"
 live_source=active.read_text()
-assert live_source.count("info.tracking_warnings++ < 4") == 2
+assert live_source.count("info.tracking_warnings++ < 4") == 1
 assert live_source.count("u32 tracking_warnings{};") == 1
+assert 'throw NotImplementedException("Storage buffer failed to track low address");' in live_source
+assert 'throw NotImplementedException("Storage buffer failed to track");' in live_source
+assert 'throw NotImplementedException("Storage buffer offset low address could not be tracked");' in live_source
+assert "UConvert(32, IR::U64{inst.Arg(0)})" not in live_source
 assert blob(pinned)=="4ce1ff6c19c4937855d4460a515aec6a8a1e07e0"
 
 # R23 #58 already stages the maintained BFS header. This integration must

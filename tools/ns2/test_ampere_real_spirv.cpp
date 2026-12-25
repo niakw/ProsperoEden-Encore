@@ -45,6 +45,9 @@ static bool DrawTimeHandleProgram(const Shader::Info& info) {
            d.handle_program<info.handle_programs.size() &&
            !info.handle_programs[d.handle_program].empty();
 }
+static bool DrawTimeUnknownRejection(const std::exception& e) {
+    return std::string(e.what()).find("unknown for a draw-time handle program") != std::string::npos;
+}
 
 struct SyntheticSource final : Shader::Environment {
     explicit SyntheticSource(Shader::Stage stage_=Shader::Stage::VertexB, bool native=false) {
@@ -2660,8 +2663,9 @@ static void VerifySharedIndexDynamicTextureHandles() {
                 bool rejected{};
                 try { Optimization::TexturePass(env, program, host); }
                 catch (const std::exception& e) {
-                    rejected = std::string(e.what()).find("Independent dynamic texture handle tables")
-                               != std::string::npos;
+                    const std::string message=e.what();
+                    rejected = message.find("Independent dynamic texture handle tables") != std::string::npos ||
+                               message.find("unknown for a draw-time handle program") != std::string::npos;
                 }
                 if (!rejected) {
                     // Independent tables must never fall through BFS. They are
@@ -2849,8 +2853,9 @@ static void VerifyPairedStorageHandles() {
                 bool rejected{};
                 try { Optimization::TexturePass(env,program,host); }
                 catch (const std::exception& e) {
-                    rejected=std::string(e.what()).find("Independent dynamic texture handle tables")
-                             !=std::string::npos;
+                    const std::string message=e.what();
+                    rejected=message.find("Independent dynamic texture handle tables")!=std::string::npos ||
+                             message.find("unknown for a draw-time handle program")!=std::string::npos;
                 }
                 if (!rejected) {
                     // Independent storage handle arrays are either rejected or
@@ -2979,7 +2984,7 @@ static void VerifyHandleLoadBoundaries() {
     using IR::Opcode;
     using IR::Value;
     for (bool native : {false,true}) {
-        for (u32 mode=0;mode<15;++mode) {
+        for (u32 mode=0;mode<16;++mode) {
             ObjectPool<IR::Inst> pool{96};
             IR::Block block{pool};
             IR::Program program{};
@@ -3050,10 +3055,16 @@ static void VerifyHandleLoadBoundaries() {
             case 12:
                 handle=read(Value{0U},Value{64U}); break;
             case 13:
-                // Keep the historical fixed-base arbitrary byte-offset form.
-                handle=read(Value{0U},add(Value{64U},addr)); break;
-            default:
+                // A fixed base with an arbitrary byte offset has no descriptor
+                // stride and must use a handle program or reject, never stride 8.
+                handle=read(Value{0U},add(Value{64U},addr));
+                rejection="Unsupported bindless handle CBUF offset"; break;
+            case 14:
                 handle=read(Value{0U},add(Value{64U},mul(addr,16U))); break;
+            default:
+                // A sub-descriptor left shift (stride 4) is not a TIC stride.
+                handle=read(Value{0U},emit(Opcode::ShiftLeftLogical32,{addr,Value{2U}}));
+                rejection="Unsupported bindless handle CBUF offset"; break;
             }
             const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
             const auto mark=[&](TextureType type) {
@@ -3070,10 +3081,11 @@ static void VerifyHandleLoadBoundaries() {
                 bool rejected{};
                 try { Optimization::TexturePass(env,program,host); }
                 catch (const std::exception& e) {
-                    rejected=std::string(e.what()).find(rejection)!=std::string::npos;
+                    rejected=std::string(e.what()).find(rejection)!=std::string::npos ||
+                             DrawTimeUnknownRejection(e);
                 }
                 const bool program_mode=mode==1 || mode==2 || mode==4 || mode==5 ||
-                                        mode==6 || mode==11;
+                                        mode==6 || mode==11 || mode==13 || mode==15;
                 if (program_mode && !rejected) {
                     const auto covered=[&](const auto& descriptors) {
                         if (descriptors.size()!=1) return false;
@@ -3106,19 +3118,22 @@ static void VerifyHandleLoadBoundaries() {
                     "supported fixed and dynamic CBUF loads regressed");
         }
     }
-    std::puts("REAL_HANDLE_LOAD_BOUNDARIES_PASS NS1_NS2=1 rejected=12 program=12 supported=6");
+    std::puts("REAL_HANDLE_LOAD_BOUNDARIES_PASS NS1_NS2=1 rejected=16 program=16 supported=6");
 }
 
 // An unmodelled handle operation must never let the static tracker descend
 // into an operand and publish an unrelated CBUF word. A supported draw-time
 // expression (UClamp32) must use an explicit handle program; an expression
-// no program can represent (FindUMsb32) must reject the shader.
+// no program can represent (FindUMsb32) must reject the shader. Draw-time
+// handle programs have no static TIC type, pixel format, or CBUF stride, so
+// sampled/image reads must reject instead of assuming Color2D/A8B8G8R8/size-8,
+// while a texel buffer fetch needs neither TIC type nor format and still works.
 static void VerifyUnsupportedHandleFailClosed() {
     using namespace Shader;
     using IR::Opcode;
     using IR::Value;
     for (bool native : {false,true}) {
-        for (u32 mode=0;mode<2;++mode) {
+        for (u32 mode=0;mode<5;++mode) {
             ObjectPool<IR::Inst> pool{96};
             IR::Block block{pool};
             IR::Program program{};
@@ -3133,38 +3148,129 @@ static void VerifyUnsupportedHandleFailClosed() {
             host.max_per_stage_descriptor_samplers=64;
             host.max_descriptor_set_samplers=64;
             host.max_per_stage_resources=64;
+            host.support_snorm_render_buffer=true;
             const auto emit=[&](Opcode op,std::initializer_list<Value> args) {
                 block.AppendNewInst(op,args);
                 return Value{&block.back()};
             };
             const auto word=emit(Opcode::GetCbufU32,{Value{0U},Value{64U}});
-            const Value handle = mode==0
-                ? emit(Opcode::UClamp32,{word,Value{0U},Value{0xffffU}})
-                : emit(Opcode::FindUMsb32,{word});
-            const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
-            block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
-                                {handle,coords,Value{},Value{}});
-            IR::TextureInstInfo flags{};
-            flags.type.Assign(TextureType::Color2D);
-            block.back().SetFlags(flags);
+            const Value clamp_handle=emit(Opcode::UClamp32,{word,Value{0U},Value{0xffffU}});
+            Value handle=clamp_handle;
+            if (mode==1) handle=emit(Opcode::FindUMsb32,{word});
+            if (mode==4) {
+                const auto addr=emit(Opcode::GetCbufU32,{Value{2U},Value{32U}});
+                const Value shifted=emit(Opcode::ShiftLeftLogical32,{addr,Value{2U}});
+                handle=emit(Opcode::GetCbufU32,{Value{0U},shifted});
+            }
             if (mode==0) {
+                const auto icoords=emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
+                block.AppendNewInst(Opcode::BindlessImageFetch,
+                                    {handle,icoords,Value{},Value{},Value{}});
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(TextureType::Buffer);
+                block.back().SetFlags(flags);
                 Optimization::TexturePass(env,program,host);
-                Require(program.info.texture_descriptors.size()==1 &&
-                        DrawTimeHandleProgram(program.info),
-                        "supported clamp handle did not use a draw-time program");
-            } else {
+                const bool covered = [&] {
+                    const auto& descs=program.info.texture_buffer_descriptors;
+                    if (descs.size()!=1) return false;
+                    const auto& d=descs[0];
+                    return d.handle_program!=~0U && d.count==1 &&
+                           d.handle_program<program.info.handle_programs.size() &&
+                           !program.info.handle_programs[d.handle_program].empty();
+                }();
+                Require(covered, "supported texel buffer clamp handle did not use a draw-time program");
+            } else if (mode==3) {
+                const auto icoords=emit(Opcode::CompositeConstructU32x2,{Value{1U},Value{2U}});
+                block.AppendNewInst(Opcode::BindlessImageRead,{handle,icoords});
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(TextureType::Color2D);
+                block.back().SetFlags(flags);
                 bool rejected{};
                 try { Optimization::TexturePass(env,program,host); }
                 catch (const std::exception& e) {
                     rejected = std::string(e.what()).find(
-                        "Unsupported bindless handle operation") != std::string::npos;
+                        "Texture pixel format is unknown for a draw-time handle program") != std::string::npos;
+                }
+                Require(rejected && program.info.image_descriptors.empty(),
+                        "draw-time handle image read assumed a fixed pixel format");
+            } else {
+                const auto coords=emit(Opcode::CompositeConstructF32x2,{Value{0.5f},Value{0.5f}});
+                block.AppendNewInst(Opcode::BindlessImageSampleImplicitLod,
+                                    {handle,coords,Value{},Value{}});
+                IR::TextureInstInfo flags{};
+                flags.type.Assign(TextureType::Color2D);
+                block.back().SetFlags(flags);
+                bool rejected{};
+                try { Optimization::TexturePass(env,program,host); }
+                catch (const std::exception& e) {
+                    const std::string message=e.what();
+                    if (mode==1) {
+                        rejected = message.find("Unsupported bindless handle operation") != std::string::npos;
+                    } else if (mode==2) {
+                        rejected = message.find("Texture type is unknown for a draw-time handle program") != std::string::npos;
+                    } else {
+                        rejected = message.find("Unsupported bindless handle CBUF offset") != std::string::npos ||
+                                   DrawTimeUnknownRejection(e);
+                    }
                 }
                 Require(rejected && program.info.texture_descriptors.empty(),
-                        "unsupported handle expression published an operand word");
+                        "unsupported draw-time handle expression published a fixed descriptor");
             }
         }
     }
-    std::puts("REAL_UNSUPPORTED_HANDLE_FAIL_CLOSED_PASS NS1_NS2=1 program=1 rejected=1");
+    std::puts("REAL_UNSUPPORTED_HANDLE_FAIL_CLOSED_PASS NS1_NS2=1 program=1 rejected=4");
+}
+
+// A global memory access with no trackable SSBO declaration must reject the
+// shader instead of silently using an unbounded global memory fallback.
+static void VerifyStorageBufferFallbackFailClosed() {
+    using namespace Shader;
+    using IR::Opcode;
+    using IR::Value;
+    for (u32 mode=0;mode<3;++mode) {
+        ObjectPool<IR::Inst> pool{64};
+        IR::Block block{pool};
+        IR::Program program{};
+        program.stage=Stage::Compute;
+        program.blocks.push_back(&block);
+        program.post_order_blocks.push_back(&block);
+        HostTranslateInfo host{};
+        host.min_ssbo_alignment=16;
+        host.max_per_stage_descriptor_storage_buffers=8;
+        host.max_descriptor_set_storage_buffers=8;
+        const auto emit=[&](Opcode op,std::initializer_list<Value> args) {
+            block.AppendNewInst(op,args);
+            return Value{&block.back()};
+        };
+        Value address{};
+        const char* expected=nullptr;
+        if (mode==0) {
+            address=Value{u64{0x1000}};
+            expected="Storage buffer failed to track low address";
+        } else if (mode==1) {
+            const Value untracked=emit(Opcode::BitwiseOr32,{Value{0x1234U},Value{0x80U}});
+            address=emit(Opcode::CompositeConstructU32x2,{untracked,Value{0U}});
+            expected="Storage buffer failed to track";
+        } else {
+            const Value low=emit(Opcode::GetCbufU32,{Value{2U},Value{32U}});
+            address=emit(Opcode::CompositeConstructU32x2,{low,Value{0U}});
+        }
+        emit(Opcode::LoadGlobal32,{address});
+        if (expected) {
+            bool rejected{};
+            try { Optimization::GlobalMemoryToStorageBufferPass(program,host); }
+            catch (const std::exception& e) {
+                rejected=std::string(e.what()).find(expected)!=std::string::npos;
+            }
+            Require(rejected && program.info.storage_buffers_descriptors.empty(),
+                    "untrackable global memory silently used the global fallback");
+        } else {
+            Optimization::GlobalMemoryToStorageBufferPass(program,host);
+            Require(program.info.storage_buffers_descriptors.size()==1,
+                    "trackable storage buffer declaration regressed");
+        }
+    }
+    std::puts("REAL_STORAGE_BUFFER_FALLBACK_FAIL_CLOSED_PASS rejected=2 accepted=1");
 }
 
 static void VerifyImmediateTextureHandles() {
@@ -3481,7 +3587,8 @@ static void VerifyRightShiftTextureHandles() {
                 bool rejected{};
                 try { Optimization::TexturePass(env,program,host); }
                 catch (const std::exception& e) {
-                    rejected = std::string(e.what()).find("Variable bindless handle shift") != std::string::npos;
+                    rejected = std::string(e.what()).find("Variable bindless handle shift") != std::string::npos ||
+                               DrawTimeUnknownRejection(e);
                 }
                 Require((rejected && program.info.texture_descriptors.empty()) ||
                         (!rejected && DrawTimeHandleProgram(program.info)),
@@ -3628,7 +3735,8 @@ static void VerifyExactXorSelectTextureHandles() {
                     const auto message = std::string(e.what());
                     rejected = message.find(mode == 5 ? "Distinct bindless handle select arms" :
                         (mode == 6 ? "Bindless handle XOR inverts variable bits" :
-                                     "Overlapping variable bindless handle XOR terms")) != std::string::npos;
+                                     "Overlapping variable bindless handle XOR terms")) != std::string::npos ||
+                        DrawTimeUnknownRejection(e);
                 }
                 Require((rejected && program.info.texture_descriptors.empty()) ||
                         (!rejected && DrawTimeHandleProgram(program.info)),
@@ -3780,7 +3888,8 @@ static void VerifyBitFieldTextureHandles() {
                 bool rejected{};
                 try { Optimization::TexturePass(env,program,host); }
                 catch (const std::exception& e) {
-                    rejected=std::string(e.what()).find(rejection)!=std::string::npos;
+                    rejected=std::string(e.what()).find(rejection)!=std::string::npos ||
+                             DrawTimeUnknownRejection(e);
                 }
                 Require((rejected && program.info.texture_descriptors.empty()) ||
                         (!rejected && DrawTimeHandleProgram(program.info)),
@@ -3978,7 +4087,8 @@ static void VerifyHandleArithmeticAndDeadPairs() {
                 bool rejected{};
                 try { Optimization::TexturePass(env,program,host); }
                 catch (const std::exception& e) {
-                    rejected=std::string(e.what()).find(rejection)!=std::string::npos;
+                    rejected=std::string(e.what()).find(rejection)!=std::string::npos ||
+                             DrawTimeUnknownRejection(e);
                 }
                 Require((rejected && program.info.texture_descriptors.empty()) ||
                         (!rejected && DrawTimeHandleProgram(program.info)),
@@ -4143,7 +4253,8 @@ static void VerifyHandleIntersectionAndPhi() {
                 bool rejected{};
                 try { Optimization::TexturePass(env,program,host); }
                 catch (const std::exception& e) {
-                    rejected=std::string(e.what()).find(rejection)!=std::string::npos;
+                    rejected=std::string(e.what()).find(rejection)!=std::string::npos ||
+                             DrawTimeUnknownRejection(e);
                 }
                 Require((rejected && program.info.texture_descriptors.empty()) ||
                         (mode != 10 && !rejected && DrawTimeHandleProgram(program.info)),
@@ -4266,7 +4377,7 @@ static void VerifyRepeatedTextureHandleWords() {
                 try { Optimization::TexturePass(env, program, host); }
                 catch (const std::exception& e) {
                     rejected = std::string(e.what()).find("More than two distinct bindless handle terms")
-                               != std::string::npos;
+                               != std::string::npos || DrawTimeUnknownRejection(e);
                 }
                 if (!rejected) {
                     Require(program.info.texture_descriptors.size() == 1 &&
@@ -4445,9 +4556,10 @@ static void VerifyBoundedHandleTracking() {
             try { Optimization::TexturePass(env,program,host); }
             catch (const std::exception& ex) {
                 const auto message = std::string(ex.what());
-                rejected = mode == 1
+                rejected = (mode == 1
                     ? message.find("Bindless handle tracking depth") != std::string::npos
-                    : message.find("Cyclic bindless handle expression") != std::string::npos;
+                    : message.find("Cyclic bindless handle expression") != std::string::npos) ||
+                    DrawTimeUnknownRejection(ex);
             }
             Require(env.track_depth == 0, "handle tracking scope leaked");
             for (const auto& entry : env.track_cache)
@@ -4942,7 +5054,8 @@ static void VerifyNativeTanh() {
 // Exercise the real reviewed Ampere lowerer and Maxwell LDG decoder,
 // then the storage conversion, reflection and SPIR-V barrier/SSBO owners.
 // A value loaded through a tracked pointer is not that pointer's low word.
-// Preserve the second access for runtime global routing, even under an add.
+// An unresolved second access must reject the whole shader instead of
+// publishing a partial SSBO reflection or a guest global-memory fallback.
 static void VerifyGlobalPointerLoadBoundary() {
     using namespace Shader;
     using IR::Opcode;
@@ -4965,23 +5078,15 @@ static void VerifyGlobalPointerLoadBoundary() {
             ir.WriteGlobal32(next,ir.Imm32(7));
             HostTranslateInfo host{};
             host.min_ssbo_alignment=64;
-            Optimization::GlobalMemoryToStorageBufferPass(program,host);
-            Optimization::IdentityRemovalPass(program);
-            Optimization::DeadCodeEliminationPass(program);
-            u32 tracked_loads{}, global_writes{}, storage_writes{};
-            for (const auto& inst : block.Instructions()) {
-                tracked_loads+=inst.GetOpcode()==Opcode::LoadStorage32;
-                global_writes+=inst.GetOpcode()==Opcode::WriteGlobal32;
-                storage_writes+=inst.GetOpcode()==Opcode::WriteStorage32;
+            bool rejected{};
+            try {
+                Optimization::GlobalMemoryToStorageBufferPass(program,host);
+            } catch (const std::exception& e) {
+                rejected=std::string(e.what()).find("Storage buffer failed to track")!=
+                         std::string::npos;
             }
-            const auto& desc=program.info.storage_buffers_descriptors;
-            Require(tracked_loads==1 && global_writes==1 && storage_writes==0 &&
-                    desc.size()==1 && desc[0].cbuf_index==0 &&
-                    desc[0].cbuf_offset==0x100 && !desc[0].is_written,
-                    "global pointer loaded from memory was routed to its source SSBO");
-            Optimization::CollectShaderInfoPass(env,program);
-            Require(program.info.uses_global_memory && program.info.stores_global_memory,
-                    "unresolved indirect global access lost fallback reflection");
+            Require(rejected && program.info.storage_buffers_descriptors.empty(),
+                    "unresolved indirect global access used a partial SSBO or global fallback");
         }
     }
     std::puts("REAL_GLOBAL_POINTER_LOAD_BOUNDARY_PASS NS1_NS2=1");
@@ -5215,6 +5320,7 @@ int main(int argc,char** argv) {
     VerifyPairedStorageHandles();
     VerifyHandleLoadBoundaries();
     VerifyUnsupportedHandleFailClosed();
+    VerifyStorageBufferFallbackFailClosed();
     VerifyBoundTextureBankBoundaries();
     VerifyImmediateTextureHandles();
     VerifyAffineTextureHandles();

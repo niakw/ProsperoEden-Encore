@@ -1,0 +1,755 @@
+diff --git a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+index ec1f9fc9f..4ffd442d5 100644
+--- a/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
++++ b/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp
+@@ -1681,6 +1681,16 @@ private:
+         std::fputs("EDEN_HOST_FRAME stage=vi2_present_enter\n", stderr);
+ #endif
+         const auto* p=ctx.CommandBuffer();Result result=Kernel::ResultInvalidCombination;
++#ifdef PS5_NATIVE
++        {
++            static std::atomic<u32> present_trace{};
++            const auto n = present_trace.fetch_add(1, std::memory_order_relaxed) + 1;
++            if (n <= 8 || (n & (n - 1)) == 0)
++                std::fprintf(stderr,
++                    "EDEN_NS2_PRESENT count=%u args=%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X\n",
++                    n, p[0], p[1], p[2], p[4], p[5], p[6], p[7], p[8]);
++        }
++#endif
+         u64 mask{};
+         std::array<u32,4> dependency{};
+         if(p[0]==0xf5&&p[1]==24){
+@@ -1722,10 +1732,35 @@ private:
+                                 (fence==~u32{0}||
+                                  nv.GetSyncpointManager().IsSyncpointAllocated(fence))){
+                                 if (fence != ~u32{0}) {
++                                    // Donkey Kong Bananza's GPU channels wait for
++                                    // each other every frame. Returning early and
++                                    // waiting for the previous frame lets the
++                                    // emulator run one frame ahead of the guest;
++                                    // the guest then rewrites command memory that
++                                    // is still being read and stalls its own
++                                    // channels. Always wait for this frame there
++                                    // (Eglantine: wait for each of DKB's frames).
++                                    const bool wait_this_frame =
++                                        system.GetApplicationProcessProgramID() ==
++                                        0x040074A01BF12000ULL;
+                                     const bool current_ready =
+                                         WaitForPresentFence(
+-                                            fence, p[24], true);
+-                                    if (!current_ready &&
++                                            fence, p[24], !wait_this_frame);
++#ifdef PS5_NATIVE
++                                    {
++                                        static std::atomic<u32> present_waits{};
++                                        const auto n = present_waits.fetch_add(
++                                            1, std::memory_order_relaxed) + 1;
++                                        if (n <= 16 || (n & (n - 1)) == 0 ||
++                                            (!current_ready && n <= 64))
++                                            std::fprintf(stderr,
++                                                "EDEN_NS2_PRESENT_WAIT count=%u fence=%u value=%u ready=%u this=%u\n",
++                                                n, fence, p[24],
++                                                static_cast<unsigned>(current_ready),
++                                                static_cast<unsigned>(wait_this_frame));
++                                    }
++#endif
++                                    if (!current_ready && !wait_this_frame &&
+                                         c->previous_present_fence_id !=
+                                             ~u32{0}) {
+                                         static_cast<void>(
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h b/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h
+index 5027fbcbe..dfe35b15e 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h
+@@ -120,6 +120,44 @@ struct NativeQmdResourcePlan {
+         return true;
+     }
+ 
++// Optional diagnostic detail for BuildResourcePlan failures. Only filled when
++// the caller passes a pointer; no behavior change for production callers.
++struct NativeQmdPlanDiagnostic {
++    const char* reason{"none"};
++    u32 shader_mask{};
++    u32 declared_mask{};
++    u32 enabled_mask{};
++    u32 bank{};
++    u32 offset{};
++    u32 cbuf_size{};
++    u32 cbuf_used{};
++    u32 cbuf_enabled{};
++    u32 desc_index{};
++    u32 desc_count{};
++    u32 descriptor_count{};
++    u32 storage_slots{};
++    u32 image_slots{};
++    u32 nvn_used{};
++    u32 nvn_base{};
++    u32 cbuf_indirect{};
++    u32 uses_global{};
++    u32 stores_global{};
++    u32 routes_ok{};
++    u32 has_uniform_bank{};
++    u32 has_used_slot{};
++    u32 known_size{};
++    u32 is_written{};
++    u32 unknown_index{0xffffffffU};
++    u32 record_lo{};
++    u32 record_hi{};
++    u32 record_bytes{};
++    u32 record_tag{};
++    u32 unknown_lo{};
++    u32 unknown_hi{};
++    u32 unknown_bytes{};
++    u32 unknown_tag{};
++};
++
+     // Images still require a real pinned TextureCache owner. Unknown
+     // SSBO lengths remain unsupported; indirect CBUFs require genuine QMD3 banks. Global memory is
+     // admitted ONLY through the reflected, bounded SSBO layout below.
+@@ -1366,29 +1404,78 @@ public:
+     }
+ 
+     [[nodiscard]] std::optional<NativeQmdResourcePlan> BuildResourcePlan(
+-        const Shader::Info& shader_info) {
++        const Shader::Info& shader_info,
++        NativeQmdPlanDiagnostic* diagnostic = nullptr) {
+         constexpr u64 gpu_limit = u64{1} << 49;
+         NativeQmdResourcePlan result{};
++        if (diagnostic) {
++            *diagnostic = {};
++            diagnostic->shader_mask = shader_info.constant_buffer_mask;
++            diagnostic->cbuf_indirect = shader_info.uses_cbuf_indirect;
++            diagnostic->uses_global = shader_info.uses_global_memory;
++            diagnostic->stores_global = shader_info.stores_global_memory;
++            diagnostic->storage_slots =
++                static_cast<u32>(shader_info.storage_buffers_descriptors.size());
++            diagnostic->image_slots = static_cast<u32>(
++                shader_info.texture_buffer_descriptors.size() +
++                shader_info.image_buffer_descriptors.size() +
++                shader_info.texture_descriptors.size() +
++                shader_info.image_descriptors.size());
++            diagnostic->nvn_used =
++                static_cast<u32>(shader_info.nvn_buffer_used.to_ulong());
++            diagnostic->nvn_base = shader_info.nvn_buffer_base;
++            for (std::size_t i = 0; i < launch.constant_buffers.size(); ++i) {
++                if (launch.constant_buffers[i].enabled)
++                    diagnostic->enabled_mask |= u32{1} << i;
++            }
++        }
++        u32 declared_banks{};
++        const auto fail = [&](const char* reason) {
++            if (diagnostic) {
++                diagnostic->reason = reason;
++                diagnostic->declared_mask = declared_banks;
++            }
++            return std::optional<NativeQmdResourcePlan>{};
++        };
+         // The native QMD carries exactly 8 CBUFs; Maxwell's synthetic
+         // SPIR-V metadata can address up to 18, but those extra bindings
+         // cannot be silently redirected to a Switch 1 constant buffer.
+-        if ((shader_info.constant_buffer_mask & ~u32{0xff}) != 0 ||
+-            (shader_info.uses_cbuf_indirect &&
+-             !shader_info.constant_buffer_mask))
+-            return std::nullopt;
+-        u32 declared_banks{};
++        if ((shader_info.constant_buffer_mask & ~u32{0xff}) != 0)
++            return fail("cbuf_mask_above_8");
++        if (shader_info.uses_cbuf_indirect &&
++            !shader_info.constant_buffer_mask)
++            return fail("indirect_without_mask");
+         for (const auto& desc : shader_info.constant_buffer_descriptors) {
++            if (diagnostic) {
++                diagnostic->desc_index = desc.index;
++                diagnostic->desc_count = desc.count;
++                diagnostic->descriptor_count = 1;
++            }
+             if (!desc.count || desc.index >= launch.constant_buffers.size() ||
+                 desc.count > launch.constant_buffers.size() - desc.index)
+-                return std::nullopt;
++                return fail("cbuf_descriptor_range");
+             for (u32 i = 0; i < desc.count; ++i) {
+                 const auto index = desc.index + i;
+                 const u32 bit = u32{1} << index;
+                 const auto& cbuf = launch.constant_buffers[index];
+-                if ((declared_banks & bit) || !cbuf.enabled || !cbuf.size ||
+-                    shader_info.constant_buffer_used_sizes[index] > cbuf.size ||
+-                    shader_info.constant_buffer_used_sizes[index] > 0x10000U)
+-                    return std::nullopt;
++                if (diagnostic) {
++                    diagnostic->bank = index;
++                    diagnostic->offset = 0;
++                    diagnostic->cbuf_size = cbuf.size;
++                    diagnostic->cbuf_used =
++                        shader_info.constant_buffer_used_sizes[index];
++                    diagnostic->cbuf_enabled = cbuf.enabled ? 1U : 0U;
++                }
++                if (declared_banks & bit)
++                    return fail("cbuf_duplicate_bank");
++                if (!cbuf.enabled)
++                    return fail("cbuf_bank_disabled");
++                if (!cbuf.size)
++                    return fail("cbuf_bank_empty");
++                if (shader_info.constant_buffer_used_sizes[index] > cbuf.size)
++                    return fail("cbuf_used_exceeds_size");
++                if (shader_info.constant_buffer_used_sizes[index] > 0x10000U)
++                    return fail("cbuf_used_above_64k");
+                 declared_banks |= bit;
+                 // Vulkan UBO range must not expose more than the hardware
+                 // 64-KiB shader CBUF window, even if QMD reserves more VA.
+@@ -1399,13 +1486,25 @@ public:
+         // A required shader bank without a matching CBUF descriptor cannot
+         // be bound. Reject instead of accepting a partial layout.
+         if (shader_info.constant_buffer_mask != declared_banks)
+-            return std::nullopt;
++            return fail("cbuf_mask_mismatch");
+         // Shader SSBO descriptors are 16-byte records inside the QMD CBUF
+-        // (target VA low, target VA high, packed length, tag). The maintained
++        // (target VA low, target VA high, length, tag). The maintained
+         // BufferCache uses that exact guest descriptor layout. Read the same
+         // words through our 49-bit, mapping-checked QMD Compute Environment.
+         try {
++            u32 storage_desc_index{};
+             for (const auto& desc : shader_info.storage_buffers_descriptors) {
++                if (diagnostic) {
++                    diagnostic->desc_index = storage_desc_index++;
++                    diagnostic->desc_count = desc.count;
++                    diagnostic->descriptor_count = 2;
++                    diagnostic->bank = desc.cbuf_index;
++                    diagnostic->offset = desc.cbuf_offset;
++                    diagnostic->cbuf_size =
++                        desc.cbuf_index < launch.constant_buffers.size()
++                            ? launch.constant_buffers[desc.cbuf_index].size
++                            : 0U;
++                }
+                 // Flatten 16-byte native QMD3 SSBO arrays in reflection order.
+                 // Reject truncated CBUFs and flattened layouts beyond reflection capacity.
+                 if (!desc.count || result.storage_buffers.size() > kNativeQmdStorageSlots ||
+@@ -1413,25 +1512,44 @@ public:
+                     desc.cbuf_index >= launch.constant_buffers.size() ||
+                     (desc.cbuf_offset & 3U) ||
+                     desc.cbuf_offset > 0x10000U - 16U * desc.count)
+-                    return std::nullopt;
++                    return fail("storage_descriptor_invalid");
+                 for (u32 index = 0; index < desc.count; ++index) {
+                     const u32 offset = desc.cbuf_offset + index * 16U;
+                     const auto record = ReadStorageDescriptor(desc.cbuf_index, offset);
+                     const u32 lo = record[0], hi = record[1];
+                     const u32 bytes = record[2], tag = record[3];
++                    if (diagnostic) {
++                        diagnostic->offset = offset;
++                        diagnostic->record_lo = lo;
++                        diagnostic->record_hi = hi;
++                        diagnostic->record_bytes = bytes;
++                        diagnostic->record_tag = tag;
++                    }
+                     if ((hi & ~u32{0x1ffff}) != 0)
+-                        return std::nullopt;
++                        return fail("storage_hi_invalid");
+                     const u64 target = (u64{hi} << 32) | lo;
+-                    if (target >= gpu_limit || (bytes && bytes > gpu_limit - target))
+-                        return std::nullopt;
++                    if (target >= gpu_limit)
++                        return fail("storage_target_invalid");
++                    if (bytes && bytes > gpu_limit - target)
++                        return fail("storage_bytes_invalid");
+                     const bool known_size = tag == 0 && bytes != 0;
++                    if (!known_size) {
++                        if (diagnostic && diagnostic->unknown_index == 0xffffffffU) {
++                            diagnostic->unknown_index =
++                                static_cast<u32>(result.storage_buffers.size());
++                            diagnostic->unknown_lo = lo;
++                            diagnostic->unknown_hi = hi;
++                            diagnostic->unknown_bytes = bytes;
++                            diagnostic->unknown_tag = tag;
++                        }
++                        result.requires_memory_layout = true;
++                    }
+                     result.storage_buffers.push_back(
+                         {target, known_size ? bytes : 0U, desc.is_written, known_size});
+-                    result.requires_memory_layout |= !known_size;
+                 }
+             }
+         } catch (const std::exception&) {
+-            return std::nullopt;
++            return fail("storage_descriptor_read_exception");
+         }
+         // P2.2: read reflected texture handle WORDS through this generation's
+         // authenticated, 49-bit QMD CBUF, in the SAME descriptor order as
+@@ -1441,16 +1559,26 @@ public:
+         // validates formats, mappings, sampler state and GPU lifetime.
+         const auto capture_images = [&](const auto& descriptors,
+                                         NativeQmdImageKind kind) -> bool {
++            const auto image_fail = [&](const char* why) {
++                if (diagnostic) diagnostic->reason = why;
++                return false;
++            };
+             for (const auto& desc : descriptors) {
+                 constexpr u32 max_handles = 256; // preflight resource budget
+                 const bool immediate = desc.cbuf_index == Shader::IMMEDIATE_HANDLE_CBUF_INDEX;
++                if (diagnostic) {
++                    diagnostic->descriptor_count = 3;
++                    diagnostic->bank = desc.cbuf_index;
++                    diagnostic->desc_count = desc.count;
++                    diagnostic->offset = desc.cbuf_offset;
++                }
+                 if (!desc.count ||
+                     result.image_handles.size() > max_handles ||
+                     desc.count > max_handles - result.image_handles.size() ||
+                     desc.size_shift >= 32 || !Shader::ValidTextureHandleShift(desc.shift_left) ||
+                     (immediate ? (desc.count != 1 || desc.shift_left != 0 || desc.primary_mask != ~0U || desc.literal_bits != 0)
+                                : (desc.cbuf_offset & 3U) != 0))
+-                    return false;
++                    return image_fail("image_descriptor_invalid");
+                 using Descriptor = std::decay_t<decltype(desc)>;
+                 constexpr bool has_pair =
+                     std::is_same_v<Descriptor, Shader::TextureDescriptor> ||
+@@ -1464,13 +1592,13 @@ public:
+                         (desc.secondary_is_dynamic && !separate) ||
+                         (separate && (!Shader::ValidTextureHandleShift(desc.secondary_shift_left) ||
+                                       (desc.secondary_cbuf_offset & 3U))))
+-                        return false;
++                        return image_fail("image_secondary_invalid");
+                 }
+                 for (u32 index = 0; index < desc.count; ++index) {
+                     const u64 stride = u64{index} << desc.size_shift;
+                     const u64 first = u64{desc.cbuf_offset} + stride;
+                     if (!immediate && first > 0x10000U - sizeof(u32))
+-                        return false;
++                        return image_fail("image_offset_invalid");
+                     NativeQmdImageHandle record{};
+                     record.kind = kind;
+                     // The raw literal is not a GPU address. It still enters
+@@ -1487,7 +1615,7 @@ public:
+                             // Use the full 64-bit stride before CBUF bounds.
+                             const u64 second = Shader::SecondaryTextureHandleOffset(desc, stride);
+                             if (second > 0x10000U - sizeof(u32))
+-                                return false;
++                                return image_fail("image_secondary_offset_invalid");
+                             record.secondary_word = ReadCbufValue(
+                                 desc.secondary_cbuf_index, static_cast<u32>(second)) & desc.secondary_mask;
+                             record.secondary_shift = desc.secondary_shift_left;
+@@ -1502,17 +1630,24 @@ public:
+             return true;
+         };
+         try {
+-            if (!capture_images(shader_info.texture_buffer_descriptors,
+-                                NativeQmdImageKind::TextureBuffer) ||
+-                !capture_images(shader_info.image_buffer_descriptors,
+-                                NativeQmdImageKind::ImageBuffer) ||
+-                !capture_images(shader_info.texture_descriptors,
+-                                NativeQmdImageKind::SampledTexture) ||
+-                !capture_images(shader_info.image_descriptors,
+-                                NativeQmdImageKind::StorageImage))
+-                return std::nullopt;
++            const auto capture_all = [&] {
++                return capture_images(shader_info.texture_buffer_descriptors,
++                                      NativeQmdImageKind::TextureBuffer) &&
++                       capture_images(shader_info.image_buffer_descriptors,
++                                      NativeQmdImageKind::ImageBuffer) &&
++                       capture_images(shader_info.texture_descriptors,
++                                      NativeQmdImageKind::SampledTexture) &&
++                       capture_images(shader_info.image_descriptors,
++                                      NativeQmdImageKind::StorageImage);
++            };
++            if (!capture_all()) {
++                const char* why =
++                    (diagnostic && std::strcmp(diagnostic->reason, "none") != 0)
++                        ? diagnostic->reason : "image_capture_failed";
++                return fail(why);
++            }
+         } catch (const std::exception&) {
+-            return std::nullopt; // unmapped/truncated CBUF must not dispatch
++            return fail("image_handle_exception"); // unmapped/truncated CBUF must not dispatch
+         }
+         result.requires_tic_tsc = !result.image_handles.empty();
+         result.uses_global_memory = shader_info.uses_global_memory ||
+@@ -1520,8 +1655,80 @@ public:
+         // Plan construction cannot know the host device alignment. One-byte
+         // alignment here proves reflected descriptor order and actual sizes;
+         // ConfigureNative checks the real Vulkan alignment before binding.
+-        if (!NativeQmdGlobalMemoryLayoutMatches(shader_info, result, 1))
+-            return std::nullopt;
++        if (!NativeQmdGlobalMemoryLayoutMatches(shader_info, result, 1)) {
++            const char* why = "global_layout_mismatch";
++            bool has_uniform_bank = false;
++            bool has_used_slot = false;
++            if (!result.uses_global_memory) {
++                why = "global_flag_mismatch";
++            } else if (shader_info.storage_buffers_descriptors.empty()) {
++                why = "global_no_descriptors";
++            } else if (shader_info.storage_buffers_descriptors.size() >
++                       shader_info.nvn_buffer_used.size()) {
++                why = "global_descriptor_count";
++            } else if (shader_info.storage_buffers_descriptors.size() !=
++                       result.storage_buffers.size()) {
++                why = "global_plan_count";
++            } else if (result.requires_memory_layout) {
++                why = "global_unknown_size";
++            } else if (!Shader::HasCompleteNvnStorageRoutes(shader_info)) {
++                why = "global_routes";
++            } else {
++                for (std::size_t i = 0;
++                     i < shader_info.storage_buffers_descriptors.size(); ++i) {
++                    const auto& desc = shader_info.storage_buffers_descriptors[i];
++                    const auto& storage = result.storage_buffers[i];
++                    if (diagnostic) {
++                        diagnostic->desc_index = static_cast<u32>(i);
++                        diagnostic->bank = desc.cbuf_index;
++                        diagnostic->offset = desc.cbuf_offset;
++                        diagnostic->known_size = storage.known_size ? 1U : 0U;
++                        diagnostic->is_written = storage.is_written ? 1U : 0U;
++                    }
++                    if (!storage.known_size || !storage.bytes ||
++                        !storage.gpu_address) {
++                        why = "global_storage_empty";
++                        break;
++                    }
++                    if (shader_info.stores_global_memory && !storage.is_written) {
++                        why = "global_storage_not_written";
++                        break;
++                    }
++                    if (desc.count != 1) {
++                        why = "global_descriptor_singleton";
++                        break;
++                    }
++                    if (!Shader::IsNvnStorageBufferUsed(shader_info, desc))
++                        continue;
++                    if ((desc.cbuf_offset & 7U) ||
++                        desc.cbuf_offset > 0x10000U - 16U) {
++                        why = "global_storage_offset";
++                        break;
++                    }
++                    has_uniform_bank = false;
++                    for (const auto& cbuf : result.uniform_buffers) {
++                        if (cbuf.qmd_index == desc.cbuf_index &&
++                            desc.cbuf_offset + 16U <= cbuf.bytes)
++                            has_uniform_bank = true;
++                    }
++                    if (!has_uniform_bank) {
++                        why = "global_no_uniform_bank";
++                        break;
++                    }
++                    has_used_slot = true;
++                }
++                if (std::strcmp(why, "global_layout_mismatch") == 0 &&
++                    !has_used_slot)
++                    why = "global_no_used_slot";
++            }
++            if (diagnostic) {
++                diagnostic->routes_ok =
++                    Shader::HasCompleteNvnStorageRoutes(shader_info) ? 1U : 0U;
++                diagnostic->has_uniform_bank = has_uniform_bank ? 1U : 0U;
++                diagnostic->has_used_slot = has_used_slot ? 1U : 0U;
++            }
++            return fail(why);
++        }
+         result.global_layout_resolved = result.uses_global_memory;
+         return result;
+     }
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
+index 8c2ac903e..b6bbaac94 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/global_memory_to_storage_buffer_pass.cpp
+@@ -63,6 +63,10 @@ struct StorageInfo {
+     std::unordered_map<const IR::Inst*, std::optional<StorageBufferAddr>> unbiased_tracks;
+     std::unordered_set<const IR::Inst*> biased_exhausted;
+     std::unordered_set<const IR::Inst*> unbiased_exhausted;
++    // A large native shader can reach tens of thousands of global memory
++    // instructions. Log the first few fallbacks only; one warning per
++    // instruction flooded console logs and slowed shader compilation.
++    u32 tracking_warnings{};
+ };
+ 
+ /// Returns true when the instruction is a global memory instruction
+@@ -438,11 +442,15 @@ void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info)
+             cached_track(nullptr, info.unbiased_tracks, info.unbiased_exhausted);
+         if (!storage_buffer) {
+             // If that also fails, use NVN fallbacks
+-            LOG_WARNING(Shader, "Storage buffer failed to track, using global memory fallbacks");
++            if (info.tracking_warnings++ < 4) {
++                LOG_WARNING(Shader, "Storage buffer failed to track, using global memory fallbacks");
++            }
+             return;
+         }
+-        LOG_WARNING(Shader, "Storage buffer tracked without bias, index {} offset {}",
+-                    storage_buffer->index, storage_buffer->offset);
++        if (info.tracking_warnings++ < 4) {
++            LOG_WARNING(Shader, "Storage buffer tracked without bias, index {} offset {}",
++                        storage_buffer->index, storage_buffer->offset);
++        }
+     }
+     // Collect storage buffer and the instruction
+     if (IsGlobalMemoryWrite(inst)) {
+diff --git a/encore-active/eden/src/video_core/engines/puller.cpp b/encore-active/eden/src/video_core/engines/puller.cpp
+index c7590569a..41962d572 100644
+--- a/encore-active/eden/src/video_core/engines/puller.cpp
++++ b/encore-active/eden/src/video_core/engines/puller.cpp
+@@ -539,6 +539,19 @@ static std::optional<u32> NativeShimId(const DmaPusher& pusher, GPUVAddr address
+     return static_cast<u32>(offset / stride);
+ }
+ 
++#ifdef PS5_NATIVE
++static void LogNativeAcquirePark(u64 address, u32 value, u32 operation,
++                                 u32 observed, bool shim) {
++    static std::atomic<u32> parks{};
++    const auto n = parks.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (n <= 16 || (n & (n - 1)) == 0)
++        std::fprintf(stderr,
++            "EDEN_NS2_ACQUIRE_PARK count=%u addr=0x%llx want=%u seen=%u op=%u shim=%u\n",
++            n, static_cast<unsigned long long>(address), value, observed,
++            operation, shim ? 1U : 0U);
++}
++#endif
++
+ bool Puller::PendingNativeAcquireHasGpuProducer(
+     const DmaPusher& dma_pusher) const {
+     if (!pending_native_acquire) return false;
+@@ -763,6 +776,9 @@ void Puller::ProcessNativeSemaphoreExecute(DmaPusher& dma_pusher, u32 control,
+         if (*NativeSemaphore::AcquireReady(operation, observed, value)) {
+             dma_pusher.NoteNativeAcquireResolved(false);
+         } else {
++#ifdef PS5_NATIVE
++            LogNativeAcquirePark(address, value, operation, observed, true);
++#endif
+             pending_native_acquire = PendingNativeAcquire{
+                 address, value, operation, 0, ticket->process, ticket->generation,
+                 ticket->channel_generation, epoch, *id};
+@@ -951,6 +967,9 @@ void Puller::ProcessNativeSemaphoreExecute(DmaPusher& dma_pusher, u32 control,
+     if (!*ready) {
+         // Do not advance past an unfulfilled GPU wait. DMA retains the
+         // current command cursor and the scheduler can run other channels.
++#ifdef PS5_NATIVE
++        LogNativeAcquirePark(address, value, operation, observed.value, false);
++#endif
+         pending_native_acquire = PendingNativeAcquire{
+             address, value, operation, observed.cpu_address,
+             acquire_ticket->process, acquire_ticket->generation,
+diff --git a/encore-active/eden/src/video_core/gpu_thread.cpp b/encore-active/eden/src/video_core/gpu_thread.cpp
+index 4869d021e..14ffc280a 100644
+--- a/encore-active/eden/src/video_core/gpu_thread.cpp
++++ b/encore-active/eden/src/video_core/gpu_thread.cpp
+@@ -22,6 +22,14 @@ namespace Eden { bool LoadingTick(VideoCore::RendererBase&, bool idle); }
+ #include "video_core/gpu_thread.h"
+ #include "video_core/host1x/host1x.h"
+ #include "video_core/renderer_base.h"
++#ifdef PS5_NATIVE
++#include <array>
++#include <chrono>
++#include "core/hle/kernel/k_light_lock.h"
++#include "core/hle/kernel/k_process.h"
++#include "core/hle/kernel/k_scheduler.h"
++#include "core/hle/kernel/k_thread.h"
++#endif
+ 
+ namespace VideoCommon::GPUThread {
+ 
+@@ -31,6 +39,57 @@ ThreadManager::ThreadManager(Core::System& system_)
+ 
+ ThreadManager::~ThreadManager() { Stop(); }
+ 
++#ifdef PS5_NATIVE
++namespace {
++struct GuestWaitSnapshot {
++    u64 id{};
++    u64 pc{}, lr{}, sp{};
++    unsigned state{}, reason{};
++};
++
++// Bounded, read-only guest thread snapshot for a GPU worker that has had no
++// work for 12 seconds. Copy under the process/scheduler locks, log outside
++// them. Symbolize PCs offline with the build's ELF, as with crash reports.
++void DumpGuestThreads(Core::System& system, unsigned completed,
++                      unsigned dispatches, bool pending_native) {
++    auto* process = system.ApplicationProcess();
++    if (!process) return;
++    std::array<GuestWaitSnapshot, 64> snapshot{};
++    std::size_t total = 0;
++    std::size_t count = 0;
++    {
++        Kernel::KScopedLightLock list_lock{process->GetListLock()};
++        Kernel::KScopedSchedulerLock scheduler_lock{system.Kernel()};
++        using Reason = Kernel::ThreadWaitReasonForDebugging;
++        for (const auto& thread : process->GetThreadList()) {
++            ++total;
++            if (count == snapshot.size()) continue;
++            const auto reason = thread.GetState() == Kernel::ThreadState::Waiting
++                ? thread.GetWaitReasonForDebugging() : Reason::None;
++            const auto& thread_context = thread.GetContext();
++            snapshot[count++] = {
++                thread.GetThreadId(), thread_context.pc, thread_context.lr,
++                thread_context.sp, static_cast<unsigned>(thread.GetRawState()),
++                static_cast<unsigned>(reason)};
++        }
++    }
++    std::fprintf(stderr,
++        "EDEN_GPU_IDLE_DUMP completed=%u dispatches=%u pending_native=%u "
++        "total=%zu captured=%zu reason_enum=0:none,1:sleep,2:ipc,3:sync,4:condvar,5:arbitration,6:suspended\n",
++        completed, dispatches, pending_native ? 1U : 0U, total, count);
++    for (std::size_t i = 0; i < count; ++i) {
++        const auto& t = snapshot[i];
++        std::fprintf(stderr,
++            "EDEN_GPU_IDLE_THREAD tid=%llu state=%#x reason=%u pc=%#llx lr=%#llx sp=%#llx\n",
++            static_cast<unsigned long long>(t.id), t.state, t.reason,
++            static_cast<unsigned long long>(t.pc),
++            static_cast<unsigned long long>(t.lr),
++            static_cast<unsigned long long>(t.sp));
++    }
++}
++} // namespace
++#endif
++
+ void ThreadManager::RunWorker(VideoCore::RendererBase& renderer, Core::Frontend::GraphicsContext& context, Tegra::Control::Scheduler& scheduler) {
+     const auto stop_token = stop_source.get_token();
+     t_is_worker_thread = true;
+@@ -43,6 +102,23 @@ void ThreadManager::RunWorker(VideoCore::RendererBase& renderer, Core::Frontend:
+         auto current_context = context.Acquire();
+         unsigned completed_gpu_commands = 0;
+         unsigned dispatches = 0;
++#ifdef PS5_NATIVE
++        auto last_activity = std::chrono::steady_clock::now();
++        unsigned idle_dumps = 0;
++        const auto note_activity = [&] {
++            last_activity = std::chrono::steady_clock::now();
++            idle_dumps = 0;
++        };
++        const auto maybe_dump_idle = [&](bool pending_native) {
++            const auto now = std::chrono::steady_clock::now();
++            if (now - last_activity >= std::chrono::seconds{12} && idle_dumps < 4) {
++                DumpGuestThreads(system, completed_gpu_commands, dispatches,
++                                 pending_native);
++                ++idle_dumps;
++                last_activity = now;
++            }
++        };
++#endif
+         CommandDataContainer next;
+         while (!stop_token.stop_requested()) {
+             if (scheduler.HasPendingNativeChannels()) {
+@@ -52,6 +128,7 @@ void ThreadManager::RunWorker(VideoCore::RendererBase& renderer, Core::Frontend:
+                 if (!state.queue.TryPop(next)) {
+                     renderer.ReadRasterizer()->CommitSyncOperations();
+ #ifdef PS5_NATIVE
++                    maybe_dump_idle(true);
+                     Eden::LoadingTick(renderer, true);
+ #endif
+                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
+@@ -71,12 +148,21 @@ void ThreadManager::RunWorker(VideoCore::RendererBase& renderer, Core::Frontend:
+                     // No later command can retire unfenced SyncOperation
+                     // releases while the whole GPU queue is asleep.
+                     renderer.ReadRasterizer()->CommitSyncOperations();
++#ifdef PS5_NATIVE
++                    maybe_dump_idle(false);
++                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
++                    continue;
++#else
+                     state.queue.PopWait(next, stop_token);
++#endif
+                 }
+             }
+             if (stop_token.stop_requested()) {
+                 break;
+             }
++#ifdef PS5_NATIVE
++            note_activity();
++#endif
+             if (auto* submit_list = std::get_if<SubmitListCommand>(&next.data)) {
+                 const auto count = ++dispatches;
+                 ::Eden::PublishGpuSubmissionSample(count);
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer_deferred.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer_deferred.cpp
+index 6b83f9346..f50e4e3d3 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer_deferred.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_rasterizer_deferred.cpp
+@@ -1160,9 +1160,42 @@ bool RasterizerVulkan::DispatchNativeCompute(const Tegra::NativeComputeLaunch& l
+             }
+             return NativeComputeReject(__LINE__);
+         }
+-        auto resources = resource_owner->BuildResourcePlan(*compiled.info);
+-        if (!resources || !registry.IsComputeCurrent(kepler_compute, *ticket))
++        Shader::Ampere::NativeQmdPlanDiagnostic plan_diag{};
++        auto resources = resource_owner->BuildResourcePlan(*compiled.info, &plan_diag);
++        const bool compute_current =
++            registry.IsComputeCurrent(kepler_compute, *ticket);
++        if (!resources || !compute_current) {
++#ifdef PS5_NATIVE
++            static std::atomic<u32> plan_rejects{};
++            const auto n = plan_rejects.fetch_add(1, std::memory_order_relaxed) + 1;
++            if (n <= 16 || (n & (n - 1)) == 0)
++                std::fprintf(stderr,
++                    "EDEN_NS2_COMPUTE_PLAN_REJECT count=%u resources=%u current=%u "
++                    "reason=%s mask=%02x declared=%02x enabled=%02x indirect=%u "
++                    "kind=%u desc=%u+%u bank=%u off=%u cbuf_size=%u cbuf_used=%u "
++                    "cbuf_enabled=%u storage=%u images=%u nvn=%04x/%04x routes=%u "
++                    "uniform=%u used_slot=%u known=%u written=%u "
++                    "rec=%08x,%08x,%08x,%08x unk=%u:%08x,%08x,%08x,%08x\n",
++                    n, resources ? 1U : 0U, compute_current ? 1U : 0U,
++                    resources ? "none" : plan_diag.reason,
++                    plan_diag.shader_mask, plan_diag.declared_mask,
++                    plan_diag.enabled_mask, plan_diag.cbuf_indirect,
++                    plan_diag.descriptor_count, plan_diag.desc_index,
++                    plan_diag.desc_count, plan_diag.bank, plan_diag.offset,
++                    plan_diag.cbuf_size, plan_diag.cbuf_used,
++                    plan_diag.cbuf_enabled, plan_diag.storage_slots,
++                    plan_diag.image_slots, plan_diag.nvn_used,
++                    plan_diag.nvn_base, plan_diag.routes_ok,
++                    plan_diag.has_uniform_bank, plan_diag.has_used_slot,
++                    plan_diag.known_size, plan_diag.is_written,
++                    plan_diag.record_lo, plan_diag.record_hi,
++                    plan_diag.record_bytes, plan_diag.record_tag,
++                    plan_diag.unknown_index, plan_diag.unknown_lo,
++                    plan_diag.unknown_hi, plan_diag.unknown_bytes,
++                    plan_diag.unknown_tag);
++#endif
+             return NativeComputeReject(__LINE__);
++        }
+         // The production Vulkan path must enforce the SAME authenticated
+         // atomic byte extents as the captured-QMD compiler. A successful
+         // SPIR-V module alone does not prove a dynamic atomic stays within
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
+index 40d71365d..0df632333 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
+@@ -1842,9 +1842,42 @@ bool RasterizerVulkan::DispatchNativeCompute(const Tegra::NativeComputeLaunch& l
+             }
+             return NativeComputeReject(__LINE__);
+         }
+-        auto resources = resource_owner->BuildResourcePlan(*compiled.info);
+-        if (!resources || !registry.IsComputeCurrent(kepler_compute, *ticket))
++        Shader::Ampere::NativeQmdPlanDiagnostic plan_diag{};
++        auto resources = resource_owner->BuildResourcePlan(*compiled.info, &plan_diag);
++        const bool compute_current =
++            registry.IsComputeCurrent(kepler_compute, *ticket);
++        if (!resources || !compute_current) {
++#ifdef PS5_NATIVE
++            static std::atomic<u32> plan_rejects{};
++            const auto n = plan_rejects.fetch_add(1, std::memory_order_relaxed) + 1;
++            if (n <= 16 || (n & (n - 1)) == 0)
++                std::fprintf(stderr,
++                    "EDEN_NS2_COMPUTE_PLAN_REJECT count=%u resources=%u current=%u "
++                    "reason=%s mask=%02x declared=%02x enabled=%02x indirect=%u "
++                    "kind=%u desc=%u+%u bank=%u off=%u cbuf_size=%u cbuf_used=%u "
++                    "cbuf_enabled=%u storage=%u images=%u nvn=%04x/%04x routes=%u "
++                    "uniform=%u used_slot=%u known=%u written=%u "
++                    "rec=%08x,%08x,%08x,%08x unk=%u:%08x,%08x,%08x,%08x\n",
++                    n, resources ? 1U : 0U, compute_current ? 1U : 0U,
++                    resources ? "none" : plan_diag.reason,
++                    plan_diag.shader_mask, plan_diag.declared_mask,
++                    plan_diag.enabled_mask, plan_diag.cbuf_indirect,
++                    plan_diag.descriptor_count, plan_diag.desc_index,
++                    plan_diag.desc_count, plan_diag.bank, plan_diag.offset,
++                    plan_diag.cbuf_size, plan_diag.cbuf_used,
++                    plan_diag.cbuf_enabled, plan_diag.storage_slots,
++                    plan_diag.image_slots, plan_diag.nvn_used,
++                    plan_diag.nvn_base, plan_diag.routes_ok,
++                    plan_diag.has_uniform_bank, plan_diag.has_used_slot,
++                    plan_diag.known_size, plan_diag.is_written,
++                    plan_diag.record_lo, plan_diag.record_hi,
++                    plan_diag.record_bytes, plan_diag.record_tag,
++                    plan_diag.unknown_index, plan_diag.unknown_lo,
++                    plan_diag.unknown_hi, plan_diag.unknown_bytes,
++                    plan_diag.unknown_tag);
++#endif
+             return NativeComputeReject(__LINE__);
++        }
+         // The production Vulkan path must enforce the SAME authenticated
+         // atomic byte extents as the captured-QMD compiler. A successful
+         // SPIR-V module alone does not prove a dynamic atomic stays within

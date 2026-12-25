@@ -2649,7 +2649,21 @@ static void VerifySharedIndexDynamicTextureHandles() {
                     rejected = std::string(e.what()).find("Independent dynamic texture handle tables")
                                != std::string::npos;
                 }
-                Require(rejected, "independent TIC/TSC tables must not fall through BFS");
+                if (!rejected) {
+                    // Independent tables must never fall through BFS. They are
+                    // either rejected or emitted as an explicit draw-time handle
+                    // program over the live guest words.
+                    const u32 binding{first->Flags<IR::TextureInstInfo>()
+                                          .descriptor_index.Value()};
+                    Require(binding < program.info.texture_descriptors.size(),
+                            "independent TIC/TSC tables must not fall through BFS");
+                    const auto& desc{program.info.texture_descriptors[binding]};
+                    Require(desc.handle_program != ~0U && !desc.has_secondary &&
+                                desc.count == 1 &&
+                                desc.handle_program < program.info.handle_programs.size() &&
+                                !program.info.handle_programs[desc.handle_program].empty(),
+                            "independent TIC/TSC tables must not fall through BFS");
+                }
                 continue;
             }
             auto* reversed = sample(emit(Opcode::BitwiseOr32, {rhs, lhs}));

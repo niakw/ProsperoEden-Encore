@@ -133,7 +133,9 @@ body = puller.read_text()
 assert body.count('pusher.rasterizer->DispatchNativeCompute(*launch)') == 1
 assert 'CaptureNativeComputeShader(' not in body
 assert 'EDEN_NS2_COMPUTE_SHADER_CAPTURE' not in body
-assert 'if (sample && (!mapped || !release_targets_mapped))' in body
+assert 'if (!mapped || !release_targets_mapped) {' in body
+assert 'EDEN_NS2_COMPUTE_PREPARE_REJECTED count=%u attempt=%u mapped=%u release_targets=%u program=%llx' in body
+assert 'EDEN_NS2_COMPUTE_DISPATCH count=%u accepted=%u reject=%u program=%llx' in body
 abi = r/'vendor/encore-active/eden/src'
 native_flags = [
     flags[0], '-I'+str(abi), '-I'+str(r/'headless'),

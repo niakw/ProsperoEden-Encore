@@ -434,6 +434,25 @@ int main() {
     indirect_one.constant_buffer_descriptors.push_back({0, 1});
     indirect_one.constant_buffer_used_sizes[0] = 0x10000U;
     assert(!env.BuildResourcePlan(indirect_one));
+    // MKW: a direct static-offset shader with one dynamic CBUF load carries
+    // the conservative 64 KiB marker. Only its proven static footprint must
+    // fit the 16-byte QMD CBUF; indirect banks stay strict.
+    Shader::Info dynamic_marker{};
+    dynamic_marker.constant_buffer_mask = 1;
+    dynamic_marker.constant_buffer_descriptors.push_back({0, 1});
+    dynamic_marker.constant_buffer_used_sizes[0] = 0x10000U;
+    dynamic_marker.constant_buffer_static_used_sizes[0] = 16;
+    const auto dynamic_plan = env.BuildResourcePlan(dynamic_marker);
+    assert(dynamic_plan && dynamic_plan->uniform_buffers.size() == 1 &&
+           dynamic_plan->uniform_buffers[0].bytes == 16);
+    dynamic_marker.constant_buffer_static_used_sizes[0] = 17;
+    assert(!env.BuildResourcePlan(dynamic_marker));
+    dynamic_marker.constant_buffer_static_used_sizes[0] = 16;
+    dynamic_marker.constant_buffer_used_sizes[0] = 0x10001U;
+    assert(!env.BuildResourcePlan(dynamic_marker));
+    dynamic_marker.constant_buffer_used_sizes[0] = 0x10000U;
+    dynamic_marker.uses_cbuf_indirect = true;
+    assert(!env.BuildResourcePlan(dynamic_marker));
     auto wide_launch = *decoded;
     wide_launch.constant_buffers[0].size = 0x10000U;
     NativeQmdComputeEnvironment wide_env{
@@ -705,6 +724,29 @@ int main() {
                sparse_global_plan->storage_buffers[1].gpu_address);
         assert(Shader::Ampere::NativeQmdGlobalMemoryLayoutMatches(
             sparse_global, *sparse_global_plan, 64));
+        // Direct low-offset QMD3 SSBO (DKB/Pokopia) with an empty NVN mask.
+        auto direct_global = stores_only;
+        direct_global.uses_global_memory = true;
+        direct_global.stores_global_memory = true;
+        direct_global.nvn_buffer_used.reset();
+        direct_global.storage_buffers_descriptors.clear();
+        direct_global.storage_buffers_descriptors.push_back({0, 0x20, 1, true});
+        direct_global.constant_buffer_used_sizes[0] = 0x30;
+        for (u32 i = 0; i < 4; ++i)
+            store_memory.words[0x20 / sizeof(u32) + i] = memory.words[i];
+        const auto direct_plan = store_env.BuildResourcePlan(direct_global);
+        assert(direct_plan && direct_plan->global_layout_resolved &&
+               direct_plan->storage_buffers.size() == 1);
+        assert(Shader::Ampere::NativeQmdGlobalMemoryLayoutMatches(
+            direct_global, *direct_plan, 64));
+        assert(Shader::IsDirectNativeQmdStorageBinding(direct_global, 0));
+        assert(Shader::HasCompleteNativeQmdStorageRoutes(direct_global));
+        auto short_direct = direct_global;
+        short_direct.constant_buffer_used_sizes[0] = 0x20;
+        assert(!store_env.BuildResourcePlan(short_direct));
+        auto masked_direct = direct_global;
+        masked_direct.nvn_buffer_used.set(0);
+        assert(!store_env.BuildResourcePlan(masked_direct));
         auto short_global_bank = *sparse_global_plan;
         short_global_bank.uniform_buffers[0].bytes = 0x34f;
         assert(!Shader::Ampere::NativeQmdGlobalMemoryLayoutMatches(

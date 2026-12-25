@@ -634,12 +634,68 @@ int main() {
     Check(Opcode::GetCbufU32,1,0,1,3,false,false,false,0);
     Check(Opcode::GetCbufU32,0,0,1,1,true,false,false,0);
     Check(Opcode::GetCbufU32,0,0,1,0,false,false,false,0);
+    // A dynamic offset widens `used_sizes` to 64 KiB but must not hide the
+    // static CBUF footprint used by the direct MKW planner path.
+    {
+        Shader::ObjectPool<Shader::IR::Inst> pool{16};
+        Shader::IR::Block block{pool};
+        Shader::IR::Program program{};
+        program.stage = Shader::Stage::Compute;
+        program.blocks.push_back(&block);
+        program.info.constant_buffer_mask = 1;
+        program.info.constant_buffer_descriptors.push_back({0, 1});
+        block.AppendNewInst(Opcode::GetCbufU32,
+                            {Value{u32{0}}, Value{u32{0x20}}});
+        block.AppendNewInst(Opcode::IAdd32, {Value{u32{0}}, Value{u32{4}}});
+        const Value dynamic_offset{&block.back()};
+        block.AppendNewInst(Opcode::GetCbufU32,
+                            {Value{u32{0}}, dynamic_offset});
+        assert(Shader::Ampere::NormalizeNativeQmdIndirectCbufIR(program, 1));
+        assert(program.info.constant_buffer_used_sizes[0] == 0x10000U);
+        assert(program.info.constant_buffer_static_used_sizes[0] == 0x30U);
+    }
     // P2.3: execute the REAL post-translation QMD3 atomic admission.
     // The shared SPIR-V emitter fails on unresolved GlobalAtomic, and
     // silently substitutes non-atomic loads/stores for U32x2 or unsupported
     // U64 atomics. Only reflected, writable native storage slots are safe.
     CheckNativeAtomicSlotOrder(false, true);
     CheckNativeAtomicSlotOrder(true, false);
+    // Direct low-offset QMD3 SSBOs without an NVN slot mask (Pokopia):
+    // singleton records at CBUF0+0x20/0x30 must admit non-atomic and atomic
+    // storage operations. An unrelated live NVN mask still blocks a direct
+    // record because its slot has no reflected route.
+    CheckNativeAtomic(Opcode::StorageAtomicIAdd32, true, true, true, false,
+                      true, true, false, 0x20, 0, true, true, true, 0x310);
+    CheckNativeAtomic(Opcode::StorageAtomicIAdd32, false, true, true, true,
+                      true, true, false, 0x20, 0, true, true, true, 0x310);
+    CheckNativeAtomic(Opcode::StorageAtomicIAdd32, false, false, true, false,
+                      true, true, false, 0x20, 0, true, true, true, 0x310);
+    CheckNativeAtomic(Opcode::StorageAtomicIAdd32, false, true, true, false,
+                      true, true, false, 0x318, 0, true, true, true, 0x310);
+    {
+        Shader::ObjectPool<Shader::IR::Inst> pool{16};
+        Shader::IR::Block block{pool};
+        Shader::IR::Program program{};
+        program.stage = Shader::Stage::Compute;
+        program.blocks.push_back(&block);
+        program.info.constant_buffer_mask = 1;
+        program.info.constant_buffer_descriptors.push_back({0, 1});
+        program.info.constant_buffer_used_sizes[0] = 0x40;
+        program.info.nvn_buffer_base = 0x310;
+        program.info.storage_buffers_descriptors.push_back({0, 0x20, 1, true});
+        program.info.storage_buffers_descriptors.push_back({0, 0x30, 1, true});
+        assert(!program.info.nvn_buffer_used.any());
+        block.AppendNewInst(Opcode::StorageAtomicIAdd32,
+                            {Value{u32{1}}, Value{u32{4}}, Value{u32{1}}});
+        assert(Shader::Ampere::NativeQmdAtomicStorageIRAdmissible(
+            program, Shader::Profile{}));
+        assert(Shader::IsDirectNativeQmdStorageBinding(program.info, 0));
+        assert(Shader::HasCompleteNativeQmdStorageRoutes(program.info));
+        // Duplicate direct records make routing ambiguous and fail closed.
+        program.info.storage_buffers_descriptors.push_back({0, 0x20, 1, true});
+        assert(!Shader::Ampere::NativeQmdAtomicStorageIRAdmissible(
+            program, Shader::Profile{}));
+    }
     // A register-computed U64 byte offset must not reach a U32 SPIR-V
     // storage access chain, even though it is not a literal immediate.
     CheckNativeAtomic(Opcode::StorageAtomicIAdd32, false, true, true, true,

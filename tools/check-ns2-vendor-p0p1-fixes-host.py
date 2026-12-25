@@ -2566,6 +2566,8 @@ f2i_range_fixture = r'''
 #include <utility>
 using f32 = float;
 using f64 = double;
+using s8 = std::int8_t;
+using u8 = std::uint8_t;
 using s16 = std::int16_t;
 using s32 = std::int32_t;
 using s64 = std::int64_t;
@@ -2643,6 +2645,10 @@ __CLAMP_FN__
     assert(!at && out == -32768.0f);
     run(DestFormat::I16, false, inf, out, at);
     assert(!at && out == 65535.0f);
+    run(DestFormat::I8, true, inf, out, at);
+    assert(!at && out == 127.0f);
+    run(DestFormat::I8, false, inf, out, at);
+    assert(!at && out == 255.0f);
     f64 double_limit{};
     run(DestFormat::I64, true, 0.0f, out, at);
     double_limit = 0x1.fffffffffffffp62;

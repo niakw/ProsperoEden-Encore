@@ -57,6 +57,9 @@ int main() {
     code[0x50/8]=0xf0f800000007000fULL;
     code[0x58/8]=0xef98000000070100ULL;
     assert(!NativeProgramAddress(code,16));
+    // Table validation (BuildMaxwellShaderImage) checks only that the map
+    // entry resolves; the barrier rejection stays only for computed branches.
+    assert(NativeProgramAddress(code,16,false)==std::optional<std::uint32_t>{0x58});
     code[code.size()-2]=65537;
     assert(!NativeProgramAddress(code,0));
     code[code.size()-2]=3;

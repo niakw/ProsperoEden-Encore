@@ -473,6 +473,20 @@ assert historical_blob(active_ctx, (
      b"            }\n"
      b"        }\n"
      b"    }\n", b""),
+    # Reverse the reviewed lot82d direct-QMD compute SSBO route delta
+    # to keep the historical FC27 context blob intact.
+    (b"    if (Shader::Ampere::NativeSpirvCbufBoundsActive() && program.stage == Stage::Compute) {\n"
+     b"        for (const auto& desc : info.storage_buffers_descriptors) {\n",
+     b"    if (Shader::Ampere::NativeSpirvCbufBoundsActive() && program.stage == Stage::Compute) {\n"
+     b"        if (info.storage_buffers_descriptors.size() > info.nvn_buffer_used.size()) {\n"
+     b"            throw NotImplementedException(\"Native global memory SSBO selector exceeds routing mask\");\n"
+     b"        }\n"
+     b"        for (const auto& desc : info.storage_buffers_descriptors) {\n"),
+    (b"        if (!HasCompleteNativeQmdStorageRoutes(info)) {\n",
+     b"        if (!HasCompleteNvnStorageRoutes(info)) {\n"),
+    (b"            if (!IsNvnStorageBufferUsed(info, ssbo) &&\n"
+     b"                !IsDirectNativeQmdStorageBinding(info, static_cast<u32>(index))) {\n",
+     b"            if (!IsNvnStorageBufferUsed(info, ssbo)) {\n"),
 ), source=historical_ctx)=="f79a26724b750363917ea447f3c0e2748f9c96bd"
 assert blob(pinned_ctx)=="ef1f3f2ee83d3d44a571c03f19399dbe0697dd7e"
 
@@ -520,8 +534,9 @@ assert "desc.cbuf_index != 0" in info_header
 assert "desc.cbuf_offset - info.nvn_buffer_base" in info_header
 assert "info.nvn_buffer_used.test(slot)" in info_header
 assert "IsNvnStorageBufferUsed(info, ssbo)" in ctx_text
+assert "IsDirectNativeQmdStorageBinding(info, static_cast<u32>(index))" in ctx_text
 assert "program.stage == Stage::Compute" in ctx_text
-assert "HasCompleteNvnStorageRoutes(info)" in ctx_text
+assert "HasCompleteNativeQmdStorageRoutes(info)" in ctx_text
 
 # Reviewed current dual-vertex stage merge: both sets of local descriptor
 # indices must be joined and remapped before dead-code elimination.

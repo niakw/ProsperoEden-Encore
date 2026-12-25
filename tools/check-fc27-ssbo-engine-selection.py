@@ -102,6 +102,70 @@ stop_at_memory_bool=(
     b"    return BreadthFirstSearchPruned(value, pred, exhausted, stop_at_memory_or_bool);"
 )
 receipt_active=active.read_bytes()
+# Reviewed Bananza native graphics global fallback: reverse only this delta
+# before the lot82 fail-closed receipts below. Native Compute and NS1 keep
+# their exact fail-closed tracking behavior.
+for newer, older in (
+    (b'#include "shader_recompiler/frontend/ampere/native_indirect_cbuf.h"\n',
+     b''),
+    (b"    // Native graphics shaders can dereference pointers loaded from a storage\n"
+     b"    // buffer table. Leave those accesses on the SPIR-V global fallback instead\n"
+     b"    // of rejecting the whole graphics pipeline; native Compute keeps its\n"
+     b"    // fail-closed tracking contract.\n"
+     b"    u32 native_graphics_fallbacks{};\n",
+     b""),
+    (b"void LeaveNativeGraphicsGlobal(StorageInfo& info, const IR::Inst& inst) {\n"
+     b"    if (info.native_graphics_fallbacks++ < 8) {\n"
+     b"        LOG_WARNING(Shader, \"Native graphics global memory opcode {} kept on fallback\",\n"
+     b"                    static_cast<u32>(inst.GetOpcode()));\n"
+     b"    }\n"
+     b"}\n\n"
+     b"/// Collects the storage buffer used by a global memory instruction and the instruction itself\n"
+     b"void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info,\n"
+     b"                           bool native_graphics) {\n",
+     b"/// Collects the storage buffer used by a global memory instruction and the instruction itself\n"
+     b"void CollectStorageBuffers(IR::Block& block, IR::Inst& inst, StorageInfo& info) {\n"),
+    (b"    if (!low_addr_info) {\n"
+     b"        if (native_graphics) {\n"
+     b"            LeaveNativeGraphicsGlobal(info, inst);\n"
+     b"            return;\n"
+     b"        }\n"
+     b"        throw NotImplementedException(\"Storage buffer failed to track low address\");\n"
+     b"    }\n",
+     b"    if (!low_addr_info) {\n"
+     b"        throw NotImplementedException(\"Storage buffer failed to track low address\");\n"
+     b"    }\n"),
+    (b"        if (!storage_buffer) {\n"
+     b"            if (native_graphics) {\n"
+     b"                LeaveNativeGraphicsGlobal(info, inst);\n"
+     b"                return;\n"
+     b"            }\n"
+     b"            throw NotImplementedException(\"Storage buffer failed to track\");\n"
+     b"        }\n",
+     b"        if (!storage_buffer) {\n"
+     b"            throw NotImplementedException(\"Storage buffer failed to track\");\n"
+     b"        }\n"),
+    (b"    const bool native_graphics =\n"
+     b"        Shader::Ampere::NativeSpirvCbufBoundsActive() && program.stage != Stage::Compute;\n"
+     b"    for (IR::Block* const block : program.post_order_blocks) {\n"
+     b"        for (IR::Inst& inst : block->Instructions()) {\n"
+     b"            if (!IsGlobalMemory(inst)) {\n"
+     b"                continue;\n"
+     b"            }\n"
+     b"            CollectStorageBuffers(*block, inst, info, native_graphics);\n"
+     b"        }\n"
+     b"    }\n",
+     b"    for (IR::Block* const block : program.post_order_blocks) {\n"
+     b"        for (IR::Inst& inst : block->Instructions()) {\n"
+     b"            if (!IsGlobalMemory(inst)) {\n"
+     b"                continue;\n"
+     b"            }\n"
+     b"            CollectStorageBuffers(*block, inst, info);\n"
+     b"        }\n"
+     b"    }\n"),
+):
+    assert receipt_active.count(newer)==1, newer
+    receipt_active=receipt_active.replace(newer, older, 1)
 assert receipt_active.count(stop_at_memory_bool)==1
 receipt_active=receipt_active.replace(stop_at_memory_bool, stop_at_memory_old, 1)
 # Reviewed lot82 fail-closed SSBO tracking: reverse only this delta before

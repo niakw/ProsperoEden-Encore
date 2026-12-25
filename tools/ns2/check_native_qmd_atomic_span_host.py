@@ -20,6 +20,8 @@ assert 'const auto atomic_spans = CollectNativeQmdAtomicSpans(ir, true);' in bri
 assert 'NativeStorageAtomicGuarded' in emitter
 assert 'OpPhi(result_type, value, then_label, skipped, else_label)' in emitter
 assert 'runtime_bounded' in atomic_owner
+assert 'runtime_guarded' in atomic_owner
+assert '!span.runtime_guarded' in atomic_owner
 assert 'NativeQmdAtomicSpansFitBindings(' in gpu_owner
 assert 'NativeQmdAtomicMaximumByteOffset(offset, width)' in atomic_owner
 assert 'addition->GetOpcode() != Shader::IR::Opcode::IAdd32' in atomic_owner

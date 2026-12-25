@@ -129,6 +129,7 @@ static void CheckMaskedAtomic(Opcode op, u32 slot, u32 mask, bool expected,
     if (expected) {
         const u32 bound = shift_after_mask ? mask << shift_by : mask;
         assert(spans->size()==1 && spans->front().binding==slot &&
+               spans->front().runtime_guarded &&
                spans->front().offset==
                   (add_after_mask ? bound + addend : bound));
     }
@@ -187,6 +188,7 @@ static void CheckExtractAtomic(Opcode op, u32 bit_offset, u32 bit_count,
         const u32 bound=(bit_count==32 ? 0xffffffffU
                                      : (u32{1}<<bit_count)-1U);
         assert(got->size()==1 && got->front().binding==0 &&
+               got->front().runtime_guarded &&
                got->front().offset==(bound<<shift)+base);
     }
 }
@@ -298,7 +300,7 @@ int main() {
         assert(!CollectNativeQmdAtomicSpans(ir));
         const auto runtime_spans=CollectNativeQmdAtomicSpans(ir,true);
         assert(runtime_spans && runtime_spans->size()==1);
-        const NativeAtomicSpan expected_runtime{0,0,4,true};
+        const NativeAtomicSpan expected_runtime{0,0,4,true,true};
         assert(runtime_spans->front()==expected_runtime);
 
         Shader::IR::Block bad_block{pool};
@@ -369,8 +371,12 @@ int main() {
            base_shifted64->front().offset == 64);
     auto region68=real_bindings;
     region68[0].bytes=68;
+    // Masked offsets are runtime-guarded by the emitted SPIR-V live size
+    // check. Their static maximum stays diagnostic metadata, not a refusal.
     assert(NativeQmdAtomicSpansFitBindings(*base_shifted32,region68));
-    assert(!NativeQmdAtomicSpansFitBindings(*base_shifted64,region68));
+    assert(NativeQmdAtomicSpansFitBindings(*base_shifted64,region68));
+    assert(!NativeQmdAtomicSpansFitBindings(
+        std::array{NativeAtomicSpan{0,64,8}},region68));
     region68[0].bytes=72;
     assert(NativeQmdAtomicSpansFitBindings(*base_shifted32,region68));
     assert(NativeQmdAtomicSpansFitBindings(*base_shifted64,region68));
@@ -391,6 +397,8 @@ int main() {
     assert(NativeQmdAtomicSpansFitBindings(*shifted64,real_bindings));
     auto shifted_buffer=real_bindings;
     shifted_buffer[0].bytes=67;
+    assert(NativeQmdAtomicSpansFitBindings(*shifted_with_base,shifted_buffer));
+    shifted_buffer[0].bytes=3;
     assert(!NativeQmdAtomicSpansFitBindings(*shifted_with_base,shifted_buffer));
     shifted_buffer[0].bytes=68;
     assert(NativeQmdAtomicSpansFitBindings(*shifted_with_base,shifted_buffer));
@@ -406,18 +414,33 @@ int main() {
            extracted_with_base->front().offset==64);
     assert(NativeQmdAtomicSpansFitBindings(*extracted32,real_bindings));
     assert(NativeQmdAtomicSpansFitBindings(*extracted64,real_bindings));
-    assert(!NativeQmdAtomicSpansFitBindings(*extracted_with_base,real_bindings));
+    assert(NativeQmdAtomicSpansFitBindings(*extracted_with_base,real_bindings));
     auto extracted_buffer=real_bindings;
     extracted_buffer[0].bytes=68;
     assert(NativeQmdAtomicSpansFitBindings(*extracted_with_base,extracted_buffer));
     extracted_buffer[0].bytes=63;
+    assert(NativeQmdAtomicSpansFitBindings(*extracted32,extracted_buffer));
+    extracted_buffer[0].bytes=3;
     assert(!NativeQmdAtomicSpansFitBindings(*extracted32,extracted_buffer));
 
     auto short_resource=real_bindings;
     short_resource[0].bytes=63;
-    assert(!NativeQmdAtomicSpansFitBindings(*masked32,short_resource));
+    assert(NativeQmdAtomicSpansFitBindings(*masked32,short_resource));
     short_resource[0].bytes=60;
+    assert(NativeQmdAtomicSpansFitBindings(*masked64,short_resource));
+    short_resource[0].bytes=7;
     assert(!NativeQmdAtomicSpansFitBindings(*masked64,short_resource));
+    // DKB-shaped case: a masked dynamic index whose worst-case bound is far
+    // larger than the live buffer still fits because the SPIR-V guard skips
+    // any runtime offset beyond the CBUF descriptor size. The identical
+    // immediate offset has no guard and must still fail closed.
+    auto tiny_resource=real_bindings;
+    tiny_resource[0].bytes=8;
+    assert(NativeQmdAtomicSpansFitBindings(*masked32,tiny_resource));
+    assert(!NativeQmdAtomicSpansFitBindings(
+        std::array{NativeAtomicSpan{0,60,4}},tiny_resource));
+    tiny_resource[0].bytes=3;
+    assert(!NativeQmdAtomicSpansFitBindings(*masked32,tiny_resource));
     prove({{0,60,8}},false); // last word leaves buffer
     prove({{1,4,8}},false);  // last word leaves small binding
     prove({{0,2,4}},false);  // alignment cannot silently floor index
@@ -465,6 +488,11 @@ int main() {
     mutated[0].bytes=60;
     assert(!NativeQmdAtomicSpansFitBindings(
         std::array{NativeAtomicSpan{0,60,4}},mutated));
+    assert(NativeQmdAtomicSpansFitBindings(
+        std::array{NativeAtomicSpan{0,60,4,false,true}},mutated));
+    mutated[0].bytes=3;
+    assert(!NativeQmdAtomicSpansFitBindings(
+        std::array{NativeAtomicSpan{0,60,4,false,true}},mutated));
     {
         struct RuntimeBinding { u64 gpu_address; u64 bytes; bool known_size; bool is_written; };
         const std::array runtime_ok{RuntimeBinding{0x100000,4,true,true}};
@@ -480,5 +508,6 @@ int main() {
               "shifted_mask_plus_base=1 bitfield_unsigned_extract=1 "
               "extract_invalid_ranges_refused=1 checked_u32_no_wrap=1 "
               "atomic_gmmu_base_alignment=1 guest_va_49=1 "
-              "dynamic_live_size_proved=1 stale_size_refused=1");
+              "dynamic_live_size_proved=1 stale_size_refused=1 "
+              "runtime_guarded_dynamic_fits=1 immediate_oob_refused=1");
 }

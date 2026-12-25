@@ -410,7 +410,8 @@ static void CheckNativeGlobalAtomicPointer(
     assert(spans && spans->size() == 1);
     assert((*spans)[0].binding == 0 &&
            (*spans)[0].offset == (dynamic_offset ? dynamic_mask : displacement) &&
-           (*spans)[0].width == (wide ? 8U : 4U));
+           (*spans)[0].width == (wide ? 8U : 4U) &&
+           (*spans)[0].runtime_guarded == dynamic_offset);
     struct LiveBinding {
         u64 gpu_address;
         u64 bytes;
@@ -424,8 +425,16 @@ static void CheckNativeGlobalAtomicPointer(
         std::span<const Shader::Ampere::NativeAtomicSpan>{spans->data(),spans->size()},live_bindings); };
     assert(fits()); // exact length, includes the final atomic byte
     live_bindings[0].bytes--;
-    assert(!fits()); // NEVER submit an atomic one byte out of range
-    live_bindings[0].bytes++;
+    if (dynamic_offset) {
+        // The emitted SPIR-V live CBUF-size guard rejects any runtime
+        // offset beyond this smaller live buffer, so the binding can be
+        // shorter than the masked worst-case bound but not shorter than one
+        // atomic word.
+        assert(fits());
+        live_bindings[0].bytes = static_cast<u64>(wide ? 8U : 4U) - 1U;
+    }
+    assert(!fits()); // NEVER bind less than one full atomic word
+    live_bindings[0].bytes = minimum_live_bytes;
     live_bindings[0].known_size=false;
     assert(!fits()); // unknown live GMMU length is not a proof
     live_bindings[0].known_size=true;

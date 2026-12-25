@@ -691,6 +691,14 @@ int main() {
             program, Shader::Profile{}));
         assert(Shader::IsDirectNativeQmdStorageBinding(program.info, 0));
         assert(Shader::HasCompleteNativeQmdStorageRoutes(program.info));
+        // A non-immediate CBUF0 read conservatively sets all NVN slot bits;
+        // it must not turn valid direct routes into a false rejection.
+        auto dynamic_mask = program;
+        dynamic_mask.info.nvn_buffer_used.set();
+        dynamic_mask.info.nvn_buffer_dynamic = true;
+        assert(Shader::HasCompleteNativeQmdStorageRoutes(dynamic_mask.info));
+        assert(Shader::Ampere::NativeQmdAtomicStorageIRAdmissible(
+            dynamic_mask, Shader::Profile{}));
         // Duplicate direct records make routing ambiguous and fail closed.
         program.info.storage_buffers_descriptors.push_back({0, 0x20, 1, true});
         assert(!Shader::Ampere::NativeQmdAtomicStorageIRAdmissible(

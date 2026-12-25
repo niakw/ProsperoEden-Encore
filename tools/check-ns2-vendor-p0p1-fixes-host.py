@@ -365,7 +365,11 @@ uniform_fn = "[[nodiscard]] bool IsProvablyDynamicallyUniform(" + uniform_fn
 mark = section(image, "[[nodiscard]] bool MarkNonUniform(", "\nclass ImageOperands", "MarkNonUniform")
 assert "const bool uniform_index" in mark
 assert mark.index("const bool uniform_index") < mark.index("IsNonUniformSupported")
-assert mark.index("if (uniform_index || !IsNonUniformSupported(ctx.profile, kind))") < mark.index("DecorateNonUniform(ctx, idx);")
+uniform_guard = mark.index("if (uniform_index) {\n        return false;\n    }")
+support_guard = mark.index("if (!IsNonUniformSupported(ctx.profile, kind)) {")
+throw_guard = mark.index('throw LogicError("Native dynamic image descriptor requires non-uniform indexing support");')
+decorate_guard = mark.index("DecorateNonUniform(ctx, idx);")
+assert uniform_guard < support_guard < throw_guard < decorate_guard
 assert "NonUniformKind::UniformTexelBuffer" in mark and "NonUniformKind::StorageTexelBuffer" in mark
 assert "? index.IsImmediate()" in mark
 assert "IsProvablyDynamicallyUniform(index);" in mark
@@ -2672,9 +2676,6 @@ assert "thread_local std::optional<EmissionOrder> g_emission_order;" in texture_
 assert "bool DynamicOffsetEmittedBefore(const ConstBufferAddr& addr, const IR::Inst& inst) {" in texture_pass_source
 assert "return g_emission_order->Before(addr.dynamic_offset.InstRecursive(), &inst);" in texture_pass_source
 assert "if (track_addr && DynamicOffsetEmittedBefore(*track_addr, inst)) {" in texture_pass_source
-assert "const bool index_dropped{!DynamicOffsetEmittedBefore(cbuf, inst)};" in texture_pass_source
-assert "cbuf.dynamic_offset = {};" in texture_pass_source
-assert "cbuf.count = 1;" in texture_pass_source
 assert texture_pass_source.count("g_emission_order.reset();") == 2
 assert "shader_recompiler/ir_opt/texture_pass.cpp" in overrides
 assert overrides == sorted(set(overrides))

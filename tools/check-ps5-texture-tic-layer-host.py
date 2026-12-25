@@ -52,6 +52,7 @@ using ImageViewId=u32;
 constexpr ImageViewId NULL_IMAGE_VIEW_ID=0;
 #define ASSERT(x) assert(x)
 enum class ImageType { Buffer, Texture };
+enum class PixelFormat { Invalid, RGBA8Unorm };
 enum class ImageViewFlagBits : u32 { Strong=1 };
 enum class ImageFlagBits : u32 { Strong=1 };
 struct Flags {
@@ -63,13 +64,27 @@ struct TICEntry {
     u32 layer{};
     u32 stride{};
     ImageType type=ImageType::Texture;
+    PixelFormat format=PixelFormat::RGBA8Unorm;
+    u32 layer_base_0_2{};
+    u32 layer_base_3_7{};
+    u32 layer_base_8_10{};
     GPUVAddr Address() const {return address;}
     u32 BaseLayer() const {return layer;}
 };
+inline TICEntry TextureViewHeader(TICEntry entry,bool native) {
+    if(native) {
+        entry.layer_base_0_2=0;
+        entry.layer_base_3_7=0;
+        entry.layer_base_8_10=0;
+    }
+    return entry;
+}
 struct ImageInfo {
+    PixelFormat format;
     ImageType type;
     u32 layer_stride{};
-    explicit ImageInfo(const TICEntry& tic):type(tic.type),layer_stride(tic.stride){}
+    explicit ImageInfo(const TICEntry& tic)
+        :format(tic.format),type(tic.type),layer_stride(tic.stride){}
 };
 struct ImageViewInfo {
     u32 layer{};
@@ -94,7 +109,13 @@ struct ViewTable {
     }
     ImageViewBase& operator[](ImageViewId id) {return items.at(id);}
 };
+struct GpuMemory {
+    bool native=false;
+    bool UsesNativeTiling() const {return native;}
+};
 template<class P> struct TextureCache {
+    GpuMemory gpu_mem{};
+    GpuMemory* gpu_memory=&gpu_mem;
     Runtime runtime{};
     ViewTable slot_image_views{};
     std::array<ImageBase,8> slot_images{};

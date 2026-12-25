@@ -3918,8 +3918,13 @@ apply_reviewed_delta(
     return image_view_id;
 }
 ''',
-    '''ImageViewId TextureCache<P>::CreateImageView(const TICEntry& config) {
+    '''ImageViewId TextureCache<P>::CreateImageView(const TICEntry& raw_config) {
+    const bool native = gpu_memory->UsesNativeTiling();
+    const TICEntry config = TextureViewHeader(raw_config, native);
     const ImageInfo info(config);
+    if (info.format == PixelFormat::Invalid) {
+        return NULL_IMAGE_VIEW_ID;
+    }
     if (info.type == ImageType::Buffer) {
         const ImageViewInfo view_info(config, 0);
         return slot_image_views.insert(runtime, info, view_info, config.Address());

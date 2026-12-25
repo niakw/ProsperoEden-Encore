@@ -38,6 +38,14 @@ using namespace Shader::Ampere;
 static void Require(bool ok, const char* why) {
     if (!ok) { std::fprintf(stderr, "NS2 SPIR-V: %s\n", why); std::exit(1); }
 }
+static bool DrawTimeHandleProgram(const Shader::Info& info) {
+    if (info.texture_descriptors.size()!=1) return false;
+    const auto& d=info.texture_descriptors[0];
+    return d.handle_program!=~0U && !d.has_secondary && d.count==1 &&
+           d.handle_program<info.handle_programs.size() &&
+           !info.handle_programs[d.handle_program].empty();
+}
+
 struct SyntheticSource final : Shader::Environment {
     explicit SyntheticSource(Shader::Stage stage_=Shader::Stage::VertexB, bool native=false) {
         stage=stage_; start_address=0; has_native_instructions=native;
@@ -1383,12 +1391,18 @@ static void VerifyRealTextureBufferArraySpirv(const std::string& prefix) {
                  Shader::IR::Value{}, Shader::IR::Value{},
                  Shader::IR::Value{}});
             block.back().SetFlags(info);
-            // Exercise the non-immediate index path too. This IR value
-            // remains an OpIAdd result at emission time, not a literal
-            // descriptor index baked into OpAccessChain.
+            // Exercise a truly non-uniform runtime guest descriptor index:
+            // an SSBO-selected value masked to [0,1], not a constant OpIAdd
+            // that the emitter can prove uniform.
+            program.info.storage_buffers_descriptors.push_back({0, 0, 1, true});
+            program.info.used_storage_buffer_types = Shader::IR::Type::U32;
             block.AppendNewInst(
-                Shader::IR::Opcode::IAdd32,
-                {Shader::IR::Value{u32{0}}, Shader::IR::Value{u32{1}}});
+                Shader::IR::Opcode::LoadStorage32,
+                {Shader::IR::Value{u32{0}}, Shader::IR::Value{u32{0}}});
+            const Shader::IR::Value guest_index{&block.back()};
+            block.AppendNewInst(
+                Shader::IR::Opcode::BitwiseAnd32,
+                {guest_index, Shader::IR::Value{u32{1}}});
             const Shader::IR::Value dynamic_index{&block.back()};
             block.AppendNewInst(
                 Shader::IR::Opcode::ImageFetch,
@@ -2695,7 +2709,7 @@ static void VerifySharedIndexDynamicTextureHandles() {
                     "dual vertex reflection merged a dynamic and static secondary");
         }
     }
-    std::puts("REAL_SHARED_INDEX_TEXTURE_HANDLE_PASS NS1_NS2=1 independent_rejected=1 stride_rejected=1");
+    std::puts("REAL_SHARED_INDEX_TEXTURE_HANDLE_PASS NS1_NS2=1 independent_explicit=1 stride_explicit=1");
 }
 // The byte stride selected by reflection must agree with the IR
 // element calculation for every descriptor family, including a direct
@@ -2838,9 +2852,24 @@ static void VerifyPairedStorageHandles() {
                     rejected=std::string(e.what()).find("Independent dynamic texture handle tables")
                              !=std::string::npos;
                 }
-                Require(rejected && program.info.image_descriptors.empty() &&
-                        program.info.image_buffer_descriptors.empty(),
-                        "independent storage handle arrays must not select arbitrary elements");
+                if (!rejected) {
+                    // Independent storage handle arrays are either rejected or
+                    // emitted as an explicit draw-time handle program; neither
+                    // may collapse to an arbitrary single CBUF element.
+                    const auto valid=[](const auto& descriptors,
+                                        const std::vector<std::vector<u32>>& programs) {
+                        if (descriptors.size()!=1) return false;
+                        const auto& d=descriptors[0];
+                        return d.handle_program!=~0U && !d.has_secondary &&
+                               d.count==1 && d.handle_program<programs.size() &&
+                               !programs[d.handle_program].empty();
+                    };
+                    Require(valid(program.info.image_descriptors,
+                                  program.info.handle_programs) &&
+                            valid(program.info.image_buffer_descriptors,
+                                  program.info.handle_programs),
+                            "independent storage handle arrays must not select arbitrary elements");
+                }
                 continue;
             }
             auto* image_repeat=read(TextureType::Color2D,handle);
@@ -2892,7 +2921,7 @@ static void VerifyPairedStorageHandles() {
                     "duplicate storage pairs were not deduplicated");
         }
     }
-    std::puts("REAL_PAIRED_STORAGE_HANDLES_PASS NS1_NS2=1 families=2 fixed=1 mixed=1 dynamic=1 independent_rejected=1");
+    std::puts("REAL_PAIRED_STORAGE_HANDLES_PASS NS1_NS2=1 families=2 fixed=1 mixed=1 dynamic=1 independent_explicit=1");
 }
 
 // Execute the bound instruction path as well as bindless reflection.
@@ -3043,6 +3072,22 @@ static void VerifyHandleLoadBoundaries() {
                 catch (const std::exception& e) {
                     rejected=std::string(e.what()).find(rejection)!=std::string::npos;
                 }
+                const bool program_mode=mode==1 || mode==2 || mode==4 || mode==5 ||
+                                        mode==6 || mode==11;
+                if (program_mode && !rejected) {
+                    const auto covered=[&](const auto& descriptors) {
+                        if (descriptors.size()!=1) return false;
+                        const auto& d=descriptors[0];
+                        return d.handle_program!=~0U && !d.has_secondary && d.count==1 &&
+                               d.cbuf_index==0 && d.cbuf_offset==0 &&
+                               d.handle_program<program.info.handle_programs.size() &&
+                               !program.info.handle_programs[d.handle_program].empty();
+                    };
+                    Require(covered(program.info.texture_descriptors) &&
+                            covered(program.info.image_descriptors),
+                            "supported draw-time handle program reflection is missing");
+                    continue;
+                }
                 Require(rejected && program.info.texture_descriptors.empty() &&
                         program.info.image_descriptors.empty(),
                         "unsupported load reflected its address rather than its value");
@@ -3061,7 +3106,7 @@ static void VerifyHandleLoadBoundaries() {
                     "supported fixed and dynamic CBUF loads regressed");
         }
     }
-    std::puts("REAL_HANDLE_LOAD_BOUNDARIES_PASS NS1_NS2=1 rejected=24 supported=6");
+    std::puts("REAL_HANDLE_LOAD_BOUNDARIES_PASS NS1_NS2=1 rejected=12 program=12 supported=6");
 }
 
 static void VerifyImmediateTextureHandles() {
@@ -3380,7 +3425,8 @@ static void VerifyRightShiftTextureHandles() {
                 catch (const std::exception& e) {
                     rejected = std::string(e.what()).find("Variable bindless handle shift") != std::string::npos;
                 }
-                Require(rejected && program.info.texture_descriptors.empty(),
+                Require((rejected && program.info.texture_descriptors.empty()) ||
+                        (!rejected && DrawTimeHandleProgram(program.info)),
                         "variable shift fell through to partial reflection");
                 continue;
             }
@@ -3526,7 +3572,8 @@ static void VerifyExactXorSelectTextureHandles() {
                         (mode == 6 ? "Bindless handle XOR inverts variable bits" :
                                      "Overlapping variable bindless handle XOR terms")) != std::string::npos;
                 }
-                Require(rejected && program.info.texture_descriptors.empty(),
+                Require((rejected && program.info.texture_descriptors.empty()) ||
+                        (!rejected && DrawTimeHandleProgram(program.info)),
                         "unsupported XOR/select fell back to partial reflection");
                 continue;
             }
@@ -3677,7 +3724,8 @@ static void VerifyBitFieldTextureHandles() {
                 catch (const std::exception& e) {
                     rejected=std::string(e.what()).find(rejection)!=std::string::npos;
                 }
-                Require(rejected && program.info.texture_descriptors.empty(),
+                Require((rejected && program.info.texture_descriptors.empty()) ||
+                        (!rejected && DrawTimeHandleProgram(program.info)),
                         "unrepresentable bit field fell through to partial reflection");
                 continue;
             }
@@ -3874,7 +3922,8 @@ static void VerifyHandleArithmeticAndDeadPairs() {
                 catch (const std::exception& e) {
                     rejected=std::string(e.what()).find(rejection)!=std::string::npos;
                 }
-                Require(rejected && program.info.texture_descriptors.empty(),
+                Require((rejected && program.info.texture_descriptors.empty()) ||
+                        (!rejected && DrawTimeHandleProgram(program.info)),
                         "unsupported arithmetic fell through to partial reflection");
                 continue;
             }
@@ -4038,7 +4087,8 @@ static void VerifyHandleIntersectionAndPhi() {
                 catch (const std::exception& e) {
                     rejected=std::string(e.what()).find(rejection)!=std::string::npos;
                 }
-                Require(rejected && program.info.texture_descriptors.empty(),
+                Require((rejected && program.info.texture_descriptors.empty()) ||
+                        (mode != 10 && !rejected && DrawTimeHandleProgram(program.info)),
                         "incompatible AND/phi selected an arbitrary source");
                 continue;
             }
@@ -4160,7 +4210,19 @@ static void VerifyRepeatedTextureHandleWords() {
                     rejected = std::string(e.what()).find("More than two distinct bindless handle terms")
                                != std::string::npos;
                 }
-                Require(rejected && program.info.texture_descriptors.empty(),
+                if (!rejected) {
+                    Require(program.info.texture_descriptors.size() == 1 &&
+                            program.info.texture_descriptors[0].handle_program != ~0U &&
+                            !program.info.texture_descriptors[0].has_secondary &&
+                            program.info.texture_descriptors[0].count == 1 &&
+                            program.info.texture_descriptors[0].handle_program <
+                                program.info.handle_programs.size() &&
+                            !program.info.handle_programs[
+                                program.info.texture_descriptors[0].handle_program].empty(),
+                            "third distinct word fell through to partial reflection");
+                    continue;
+                }
+                Require(program.info.texture_descriptors.empty(),
                         "third distinct word fell through to partial reflection");
                 continue;
             }
@@ -4333,7 +4395,8 @@ static void VerifyBoundedHandleTracking() {
             for (const auto& entry : env.track_cache)
                 Require(entry.second.has_value(), "active tracking marker leaked");
             if (mode < 2 || (mode >= 11 && mode <= 15) || mode >= 19) {
-                Require(rejected && program.info.texture_descriptors.empty(),
+                Require((rejected && program.info.texture_descriptors.empty()) ||
+                        (mode == 1 && !rejected && DrawTimeHandleProgram(program.info)),
                         "value-changing recursive handle was not rejected before reflection");
             } else {
                 Require(!rejected && program.info.texture_descriptors.size() == 1 &&

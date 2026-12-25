@@ -2787,7 +2787,8 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                         "87e1fbbf799a9429688fb79004e72aabd7962d15",
             "3b57b2eabf48706d18bf3440275da307713609e5",
             "c7590569abefc66529db63b4d8738d7e2627c25e",
-        }: 
+            "2f186df66763ef0b0a1c2d296c27ad8cf632a7a2",
+        }:
             if git_blob(actual_owner) in {
                 "bf20b64ecfb7f729db04afc39d276594d01b74b6",
                 "3888c01f16cd3cbcffa4dc43422d7fe3b9522e03",
@@ -2818,6 +2819,32 @@ for kind, name in (("dma", "dma_pusher"), ("puller", "engines/puller")):
                     "EDEN_NS2_COMPUTE_DISPATCH count=%u accepted=%u reject=%u",
                 ):
                     assert token in actual_owner, token
+            if git_blob(actual_owner) == "2f186df66763ef0b0a1c2d296c27ad8cf632a7a2":
+                # Reviewed successor: the four-word QMD V03_00 release now
+                # queues its real GPU producer reservation through the strict
+                # Query retirement and records provenance only when the
+                # retired payload matches the guest request. This keeps
+                # channel parking from being mistaken for CPU blocking.
+                assert actual_owner.count("if (four_words) {") == 1
+                four_word_branch = actual_owner.split("if (four_words) {", 1)[1].split(
+                    "        const auto mirror =", 1)[0]
+                for token in (
+                    "BeginGpuSemaphoreRelease(",
+                    "pusher.rasterizer->Query(",
+                    "QueueNativeSemaphoreRelease(pusher, process_ticket, addr, *release_device,",
+                    "Native QMD3 four-word release backing revoked after GPU submission",
+                    "const u32 observed = memory->Read<u32>(addr);",
+                    "if (observed == payload) {",
+                    "RecordGpuSemaphoreValue(",
+                    "EndGpuSemaphoreRelease(",
+                ):
+                    assert token in four_word_branch, token
+                assert four_word_branch.index("BeginGpuSemaphoreRelease(") < (
+                    four_word_branch.index("pusher.rasterizer->Query(")
+                )
+                assert four_word_branch.index("pusher.rasterizer->Query(") < (
+                    four_word_branch.index("QueueNativeSemaphoreRelease(pusher, process_ticket, addr, *release_device,")
+                )
             if git_blob(actual_owner) == "c7590569abefc66529db63b4d8738d7e2627c25e":
                 # Lot71 diagnostics: include block and shared memory bytes
                 # on native compute dispatch rejections.

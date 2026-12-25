@@ -40,6 +40,7 @@ native_pending_wait = """            if (scheduler.HasPendingNativeChannels()) {
                 if (!state.queue.TryPop(next)) {
                     renderer.ReadRasterizer()->CommitSyncOperations();
 #ifdef PS5_NATIVE
+                    maybe_dump_idle(true);
                     Eden::LoadingTick(renderer, true);
 #endif
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -59,9 +60,19 @@ native_pending_wait = """            if (scheduler.HasPendingNativeChannels()) {
                     // No later command can retire unfenced SyncOperation
                     // releases while the whole GPU queue is asleep.
                     renderer.ReadRasterizer()->CommitSyncOperations();
+#ifdef PS5_NATIVE
+                    maybe_dump_idle(false);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+#else
                     state.queue.PopWait(next, stop_token);
+#endif
                 }
             }"""
+# The PS5 idle branch polls instead of blocking so a silent GPU queue can
+# dump the parked guest threads after 12 s. Keep the diagnostic bounded.
+assert 'EDEN_GPU_IDLE_DUMP completed=%u' in (root / 'vendor/encore-active/eden/src/video_core/gpu_thread.cpp').read_text()
+assert "now - last_activity >= std::chrono::seconds{12} && idle_dumps < 4" in (root / 'vendor/encore-active/eden/src/video_core/gpu_thread.cpp').read_text()
 # The native build requires both renderers; the common GPU owner is selected by the GL branch.
 cmake = (root / "headless/CMakeLists.txt").read_text()
 assert 'set(EDEN_MAINTAINED_G21_GPU "${EDEN_G21_GPU_ROOT}/gpu_gl_native.cpp")' in cmake

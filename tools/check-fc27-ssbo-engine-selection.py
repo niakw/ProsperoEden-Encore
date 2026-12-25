@@ -104,6 +104,29 @@ stop_at_memory_bool=(
 receipt_active=active.read_bytes()
 assert receipt_active.count(stop_at_memory_bool)==1
 receipt_active=receipt_active.replace(stop_at_memory_bool, stop_at_memory_old, 1)
+# Reviewed lot77 diagnostic throttle: bound storage-buffer fallback warnings
+# per shader pass. Reverse only this delta before the exact dual-vertex budget
+# receipt, which requires the reviewed pre-throttle blob byte for byte.
+for newer, older in (
+    (b"    std::unordered_set<const IR::Inst*> unbiased_exhausted;\n"
+     b"    // A large native shader can reach tens of thousands of global memory\n"
+     b"    // instructions. Log the first few fallbacks only; one warning per\n"
+     b"    // instruction flooded console logs and slowed shader compilation.\n"
+     b"    u32 tracking_warnings{};\n",
+     b"    std::unordered_set<const IR::Inst*> unbiased_exhausted;\n"),
+    (b"            if (info.tracking_warnings++ < 4) {\n"
+     b"                LOG_WARNING(Shader, \"Storage buffer failed to track, using global memory fallbacks\");\n"
+     b"            }\n",
+     b"            LOG_WARNING(Shader, \"Storage buffer failed to track, using global memory fallbacks\");\n"),
+    (b"        if (info.tracking_warnings++ < 4) {\n"
+     b"            LOG_WARNING(Shader, \"Storage buffer tracked without bias, index {} offset {}\",\n"
+     b"                        storage_buffer->index, storage_buffer->offset);\n"
+     b"        }\n",
+     b"        LOG_WARNING(Shader, \"Storage buffer tracked without bias, index {} offset {}\",\n"
+     b"                    storage_buffer->index, storage_buffer->offset);\n"),
+):
+    assert receipt_active.count(newer)==1, newer
+    receipt_active=receipt_active.replace(newer, older, 1)
 historical_active=restore_dual_vertex_storage_budget(active.name, receipt_active.decode()).encode()
 assert historical_blob(active, (
     (b"    const size_t limit = host_info.StorageBufferLimit(static_cast<u32>(Info::MAX_SSBOS));", b"    size_t limit = Info::MAX_SSBOS;\n    if (host_info.max_descriptor_set_storage_buffers != 0) {\n        limit = (std::min)(limit, static_cast<size_t>(host_info.max_descriptor_set_storage_buffers));\n    }"),
@@ -114,6 +137,9 @@ assert historical_blob(active, (
      b"    const IR::Value value{&*block.PrependNewInst(it, new_opcode, {storage_index, offset})};"),
     (b"    base.requires_coherent_global_memory |= source.requires_coherent_global_memory;\n", b""),
 ), source=historical_active)=="91f8b99278624d6dfb10bbc45531cf9301ef112c"
+live_source=active.read_text()
+assert live_source.count("info.tracking_warnings++ < 4") == 2
+assert live_source.count("u32 tracking_warnings{};") == 1
 assert blob(pinned)=="4ce1ff6c19c4937855d4460a515aec6a8a1e07e0"
 
 # R23 #58 already stages the maintained BFS header. This integration must

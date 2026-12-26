@@ -455,7 +455,7 @@ assert native_env.count(
 ) == 2 and native_env.count("cbuf.qmd_index >= 8 ||") >= 2, (
     "null, oversized or non-QMD CBUF must fail before GPU mapping or layout"
 )
-assert "kNativeQmdMaxContiguousBytes = 256ULL * 1024 * 1024" in native_env
+assert "kNativeQmdMaxContiguousBytes = 0xffffffffULL" in native_env
 assert "NativeQmdWithinByteBudget(" in native_env
 assert "constexpr bool NativeQmdMipChainMinimumBytes(" in native_env
 assert "kNativeQmdMaxContiguousBytes - minimum" in native_env

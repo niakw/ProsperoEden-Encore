@@ -2508,6 +2508,22 @@ int main() {
         assert(!changed_during_admission);
         tic.width_minus_one.Assign(63);
         assert(guest_tables.MatchesSnapshot(textured, *image, read_guest));
+        {
+            using Shader::Ampere::NativeQmdAdmitDiagnostic;
+            NativeQmdAdmitDiagnostic diag{};
+            tic.header_version.Assign(static_cast<TICHeaderVersion>(7));
+            assert(!guest_tables.CaptureAdmissible(textured, read_guest, admit, &diag));
+            assert(std::strcmp(diag.check, "tic_layout") == 0);
+            assert(std::strcmp(diag.layout, "header") == 0);
+            assert(diag.index == 0);
+            tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+            diag = {};
+            tsc.raw.fill(0);
+            assert(!guest_tables.CaptureAdmissible(textured, read_guest, admit, &diag));
+            assert(std::strcmp(diag.check, "sampler") == 0);
+            assert(std::strcmp(diag.sampler, "filter") == 0);
+            tsc = valid_sampler;
+        }
         tic.header_version.Assign(static_cast<TICHeaderVersion>(7));
         assert(!guest_tables.CaptureAdmissible(textured, read_guest, admit));
         tic.header_version.Assign(TICHeaderVersion::BlockLinear);

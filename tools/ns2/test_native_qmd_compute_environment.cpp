@@ -10,8 +10,11 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <vector>
 #include "shader_recompiler/frontend/ampere/native_qmd_compute_environment.h"
+#include "shader_recompiler/frontend/ampere/renderer_spirv_bridge.h"
 #include "shader_recompiler/frontend/ampere/native_indirect_cbuf.h"
 
 struct TextureMetadata final : Shader::Environment {
@@ -2837,6 +2840,60 @@ int main() {
             textured, read_guest, [&](const TICEntry&) { return false; }));
         assert(guest_tables.CaptureAdmissible(
             textured, read_guest, admit)); // no stale rejection state
+    }
+    {
+        // SPIR-V module header validation used by the native compute bridge.
+        // SPIR-V and Vulkan do not cap the module word count, so a module
+        // larger than the former 262144-word limit must remain admissible.
+        // Refusals stay bounded and report size, magic, version, bound and
+        // schema so the next console log identifies the exact header field.
+        using Shader::Ampere::ValidateNativeSpirvModuleHeader;
+        const auto make_header = [](std::vector<u32>& words, u32 magic, u32 bound) {
+            words.assign(6, 0);
+            words[0] = magic;
+            words[1] = 0x00010500;
+            words[2] = 0;
+            words[3] = bound;
+            words[4] = 0;
+        };
+        std::vector<u32> module{};
+        std::string diagnostic;
+        make_header(module, 0x07230203U, 42U);
+        assert(ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.empty());
+        module.resize(262145U, 0U); // Former 262144-word cap is gone.
+        assert(ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.empty());
+
+        make_header(module, 0x07230203U, 42U);
+        module.resize(5U); // Header only: no instruction stream.
+        assert(!ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.find("size=5 ") != std::string::npos);
+        assert(diagnostic.find("magic=0x07230203 ") != std::string::npos);
+        assert(diagnostic.find("version=0x00010500 ") != std::string::npos);
+        assert(diagnostic.find("bound=0x0000002a ") != std::string::npos);
+        assert(diagnostic.find("schema=0x00000000") != std::string::npos);
+
+        module.resize(3U); // Truncated header reports a zero bound.
+        assert(!ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.find("size=3 ") != std::string::npos);
+        assert(diagnostic.find("bound=0x00000000 ") != std::string::npos);
+
+        make_header(module, 0x12345678U, 42U);
+        assert(!ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.find("magic=0x12345678 ") != std::string::npos);
+        assert(diagnostic.find("bound=0x0000002a ") != std::string::npos);
+
+        make_header(module, 0x07230203U, 0U);
+        assert(!ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.find("magic=0x07230203 ") != std::string::npos);
+        assert(diagnostic.find("bound=0x00000000 ") != std::string::npos);
+        assert(diagnostic.size() < 160U);
+        assert(!ValidateNativeSpirvModuleHeader({}, &diagnostic));
+        assert(diagnostic.find("size=0 ") != std::string::npos);
+        assert(diagnostic.find("magic=0x00000000 ") != std::string::npos);
+        assert(diagnostic.find("bound=0x00000000 ") != std::string::npos);
+        assert(!ValidateNativeSpirvModuleHeader({}, nullptr));
     }
     return 0;
 }

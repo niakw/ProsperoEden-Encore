@@ -479,9 +479,24 @@ int main() {
     assert(!NativeQmdAtomicSpansFitBindings(
         std::array{NativeAtomicSpan{0,0,4}},unknown_bindings));
     const std::array empty_bindings{
-        NativeQmdStorageBinding{0x100000,0,true,true}};
+        NativeQmdStorageBinding{0x100000,0,true,0}};
     assert(!NativeQmdAtomicSpansFitBindings(
         std::array{NativeAtomicSpan{0,0,4}},empty_bindings));
+    // A clean null SSBO descriptor is admitted only for a runtime-guarded
+    // atomic when the compiler proved every access to that slot is guarded.
+    const std::array null_bindings{
+        NativeQmdStorageBinding{0,0,true,false,true,0,0}};
+    assert(!NativeQmdAtomicSpansFitBindings(
+        std::array{NativeAtomicSpan{0,0,4,true,true}},null_bindings));
+    assert(NativeQmdAtomicSpansFitBindings(
+        std::array{NativeAtomicSpan{0,0,4,true,true}},null_bindings,1));
+    assert(!NativeQmdAtomicSpansFitBindings(
+        std::array{NativeAtomicSpan{0,0,4,false,false}},null_bindings,1));
+    // A raw non-zero length word must never be mistaken for a null record.
+    const std::array malformed_null{
+        NativeQmdStorageBinding{0,0,true,false,true,4096,0}};
+    assert(!NativeQmdAtomicSpansFitBindings(
+        std::array{NativeAtomicSpan{0,0,4,true,true}},malformed_null,1));
     // Real QMD descriptor mutation means a recheck against a NEW
     // binding can refuse an atomic previously valid at compile time.
     auto mutated = real_bindings;
@@ -509,5 +524,6 @@ int main() {
               "extract_invalid_ranges_refused=1 checked_u32_no_wrap=1 "
               "atomic_gmmu_base_alignment=1 guest_va_49=1 "
               "dynamic_live_size_proved=1 stale_size_refused=1 "
-              "runtime_guarded_dynamic_fits=1 immediate_oob_refused=1");
+              "runtime_guarded_dynamic_fits=1 immediate_oob_refused=1 "
+              "clean_null_guarded=1");
 }

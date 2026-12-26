@@ -2258,6 +2258,39 @@ int main() {
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, invalid_typed));
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, {}));
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
+        // Integer-ness follows the format lookup table, not r_type alone:
+        // Z24S8/G24R8 use r_type=UINT but decode to S8_UINT_D24_UNORM, a
+        // depth/stencil surface that IsPixelFormatInteger() never treats as
+        // an integer color format. Depth-sampled SPIR-V images are never
+        // reflected as integer whatever their TIC channel type says.
+        {
+            auto depth_sampled = *typed;
+            depth_sampled[0].tic.format.Assign(TextureFormat::Z24S8);
+            depth_sampled[0].tic.r_type.Assign(ComponentType::UINT);
+            depth_sampled[0].tic.g_type.Assign(ComponentType::UNORM);
+            depth_sampled[0].tic.b_type.Assign(ComponentType::UNORM);
+            depth_sampled[0].tic.a_type.Assign(ComponentType::UNORM);
+            assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            layout.texture_descriptors[0].is_integer = true;
+            assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            layout.texture_descriptors[0].is_integer = false;
+            layout.texture_descriptors[0].is_depth = true;
+            assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            layout.texture_descriptors[0].is_depth = false;
+            depth_sampled[0].tic.format.Assign(TextureFormat::G24R8);
+            assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            depth_sampled[0].tic.format.Assign(TextureFormat::R8);
+            assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            layout.texture_descriptors[0].is_integer = true;
+            assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            layout.texture_descriptors[0].is_integer = false;
+        }
         auto corrupted_record = *image;
         corrupted_record[0].is_written = true;
         assert(!guest_tables.DecodeAdmitted(textured, corrupted_record));
@@ -2322,6 +2355,68 @@ int main() {
         forged_tic = tic;
         forged_tic.msaa_mode.Assign(static_cast<MsaaMode>(7));
         assert(rejects_tic(forged_tic)); // unknown multisample mode
+        // Native-tiled (Switch 2) TICs reuse the legacy base-layer bit fields
+        // for other header data. Capture, replay and typed layout must ignore
+        // them exactly like TextureViewHeader() does for the shared cache.
+        {
+            using Shader::Ampere::NativeQmdDecodeDiagnostic;
+            auto native_plan = textured;
+            native_plan.native_tiling = true;
+            TICEntry native_tic = tic;
+            native_tic.texture_type.Assign(TextureType::Texture3D);
+            native_tic.layer_base_0_2.Assign(1);
+            assert(!Shader::Ampere::NativeQmdTicLayoutSupported(native_tic));
+            assert(rejects_tic(native_tic));
+            auto native_forged = *image;
+            std::memcpy(native_forged[0].tic_words.data(), &native_tic,
+                        sizeof(native_tic));
+            NativeQmdDecodeDiagnostic diag{};
+            const auto decoded = guest_tables.DecodeAdmitted(
+                native_plan, native_forged, &diag);
+            assert(decoded && decoded->size() == 1);
+            assert((*decoded)[0].tic.BaseLayer() == 0);
+            assert(std::strcmp(diag.check, "none") == 0);
+            // The diagnostic still identifies a real rejection and index.
+            TICEntry bad_native = native_tic;
+            bad_native.msaa_mode.Assign(MsaaMode::Msaa4x4);
+            bad_native.width_minus_one.Assign(4095);
+            bad_native.height_minus_1.Assign(4095);
+            std::memcpy(native_forged[0].tic_words.data(), &bad_native,
+                        sizeof(bad_native));
+            diag = {};
+            assert(!guest_tables.DecodeAdmitted(native_plan, native_forged,
+                                                &diag));
+            assert(std::strcmp(diag.check, "tic_layout") == 0);
+            assert(diag.index == 0 && diag.tic_base == 1);
+            // CaptureAdmissible applies the same native view before
+            // admitting the image span; legacy tiling still refuses it.
+            const auto read_native = [&](u64 addr, void* dst,
+                                         std::size_t bytes) {
+                if (!dst || bytes != 32) return false;
+                if (addr == guest_tables.tic_base) {
+                    std::memcpy(dst, &native_tic, bytes);
+                    return true;
+                }
+                if (addr == guest_tables.tsc_base) {
+                    std::memcpy(dst, &tsc, bytes);
+                    return true;
+                }
+                return false;
+            };
+            unsigned native_admissions{};
+            const auto native_admit = [&](const TICEntry& entry) {
+                ++native_admissions;
+                return entry.Address() == texture_va &&
+                    entry.BaseLayer() == 0;
+            };
+            assert(!guest_tables.CaptureAdmissible(textured, read_native,
+                                                   native_admit));
+            assert(native_admissions == 0);
+            const auto admitted = guest_tables.CaptureAdmissible(
+                native_plan, read_native, native_admit);
+            assert(admitted && admitted->size() == 1);
+            assert(native_admissions == 1);
+        }
         assert(!guest_tables.DecodeAdmitted(textured, {}));
         assert(guest_tables.DecodeAdmitted(textured, *image));
         // The second TIC/TSC read is now a streaming, allocation-free

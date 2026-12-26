@@ -192,7 +192,7 @@ native_env = (vendor / (
 assert "bool NativeQmdTicLayoutSupported(" in native_env
 assert native_env.count("NativeQmdTicLayoutSupported(") == 4  # helper + capture + replay + typed layout
 assert "if (!NativeQmdTicLayoutSupported(tic)) return std::nullopt;" in native_env
-assert "if (!NativeQmdTicLayoutSupported(entry.tic)) return std::nullopt;" in native_env
+assert "if (!NativeQmdTicLayoutSupported(entry.tic)) return fail(\"tic_layout\");" in native_env
 # Translate from the exact TIC layout policy used by capture/replay.
 for owner in (
     "encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp",
@@ -204,7 +204,7 @@ assert "bool NativeQmdTicMatchesShaderType(" in native_env
 assert "bool NativeQmdTypedImageLayoutMatches(" in native_env
 assert "bool NativeQmdStorageImageFormatMatches(" in native_env, "typed storage TIC format guard missing"
 assert "NativeQmdStorageImageFormatMatches(desc.format, record.tic)" in native_env, "reflected image formats not enforced"
-assert "desc.is_integer != tic_integer" in native_env, "reflected integer image element type guard missing"
+assert "desc_integer != tic_integer" in native_env, "reflected integer image element type guard missing"
 for fmt in ("R8_UINT", "R8_SINT", "R16_UINT", "R16_SINT", "R32_UINT", "R32G32_UINT", "R32G32B32A32_UINT"):
     assert "Shader::ImageFormat::" + fmt in native_env, fmt
 assert "else if (tic_msaa)" in native_env and "Buffer images likewise cannot be multisampled" in native_env, "native buffer/storage MSAA guard missing"

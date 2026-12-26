@@ -2050,7 +2050,7 @@ int main() {
         Shader::ImageDescriptor storage_desc{};
         storage_desc.count = 1;
         storage_desc.is_written = true;
-        storage_desc.type = Shader::TextureType::Color2DRect;
+        storage_desc.type = Shader::TextureType::Color2D;
         storage_layout.image_descriptors.push_back(storage_desc);
         auto storage_typed = *typed;
         storage_typed[0].kind = NativeQmdImageKind::StorageImage;
@@ -2067,10 +2067,21 @@ int main() {
         storage_layout.image_descriptors[0].is_integer = true;
         storage_layout.image_descriptors[0].format = Shader::ImageFormat::R8_UINT;
         storage_typed[0].tic.format.Assign(TextureFormat::R8);
-        storage_typed[0].tic.r_type.Assign(ComponentType::UINT);
+        const auto set_channels = [&](TICEntry& entry, ComponentType kind) {
+            entry.r_type.Assign(kind);
+            entry.g_type.Assign(kind);
+            entry.b_type.Assign(kind);
+            entry.a_type.Assign(kind);
+        };
+        set_channels(storage_typed[0].tic, ComponentType::UINT);
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
-        storage_typed[0].tic.r_type.Assign(ComponentType::SINT);
+        // A uniform-format key needs all four channel types equal; a mixed
+        // TIC decodes to A8B8G8R8_UNORM and cannot back a typed R8ui view.
+        storage_typed[0].tic.a_type.Assign(ComponentType::UNORM);
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        set_channels(storage_typed[0].tic, ComponentType::SINT);
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
         storage_layout.image_descriptors[0].format = Shader::ImageFormat::R8_SINT;
@@ -2078,8 +2089,7 @@ int main() {
             storage_layout, storage_typed));
         storage_layout.image_descriptors[0].format = Shader::ImageFormat::R32G32_UINT;
         storage_typed[0].tic.format.Assign(TextureFormat::R32G32);
-        storage_typed[0].tic.r_type.Assign(ComponentType::UINT);
-        storage_typed[0].tic.g_type.Assign(ComponentType::UINT);
+        set_channels(storage_typed[0].tic, ComponentType::UINT);
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
         storage_typed[0].tic.g_type.Assign(ComponentType::SINT);
@@ -2088,9 +2098,7 @@ int main() {
         storage_layout.image_descriptors[0].format =
             Shader::ImageFormat::R32G32B32A32_UINT;
         storage_typed[0].tic.format.Assign(TextureFormat::R32G32B32A32);
-        storage_typed[0].tic.g_type.Assign(ComponentType::UINT);
-        storage_typed[0].tic.b_type.Assign(ComponentType::UINT);
-        storage_typed[0].tic.a_type.Assign(ComponentType::UINT);
+        set_channels(storage_typed[0].tic, ComponentType::UINT);
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
         storage_typed[0].tic.a_type.Assign(ComponentType::FLOAT);
@@ -2222,7 +2230,7 @@ int main() {
         image_buffer_typed[0].kind = NativeQmdImageKind::ImageBuffer;
         image_buffer_typed[0].is_written = true;
         image_buffer_typed[0].tic.format.Assign(TextureFormat::R16);
-        image_buffer_typed[0].tic.r_type.Assign(ComponentType::SINT);
+        set_channels(image_buffer_typed[0].tic, ComponentType::SINT);
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             image_buffer_layout, image_buffer_typed));
         image_buffer_typed[0].tic.r_type.Assign(ComponentType::UINT);
@@ -2232,21 +2240,30 @@ int main() {
         // when the dimensions and sampler ownership already match.
         auto integer_sampled = *typed;
         integer_sampled[0].tic.format.Assign(TextureFormat::R8);
-        integer_sampled[0].tic.r_type.Assign(ComponentType::UINT);
+        set_channels(integer_sampled[0].tic, ComponentType::UINT);
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             layout, integer_sampled));
         layout.texture_descriptors[0].is_integer = true;
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             layout, integer_sampled));
+        integer_sampled[0].tic.g_type.Assign(ComponentType::UNORM);
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            layout, integer_sampled));
         layout.texture_descriptors[0].is_integer = false;
         layout.texture_descriptors[0].type = Shader::TextureType::Color3D;
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
+        // Maxwell TEX/SULD/SUST reflection spells 2D images Color2D even for
+        // a TIC with normalized_coords=0 (Rect). Both coordinate modes must
+        // match either reflected 2D spelling; the view type is the same.
         layout.texture_descriptors[0].type = Shader::TextureType::Color2D;
-        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
         auto normalized_view = *typed;
         normalized_view[0].tic.normalized_coords.Assign(1);
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, normalized_view));
         layout.texture_descriptors[0].type = Shader::TextureType::Color2DRect;
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, normalized_view));
+        layout.texture_descriptors[0].type = Shader::TextureType::Color2D;
         auto invalid_typed = *typed;
         invalid_typed[0].sampler.reset();
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, invalid_typed));
@@ -2284,6 +2301,11 @@ int main() {
             assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
                 layout, depth_sampled));
             depth_sampled[0].tic.format.Assign(TextureFormat::R8);
+            // Mixed channels on a uniform format fall back to
+            // A8B8G8R8_UNORM, so the same R8 format is non-integer.
+            assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            set_channels(depth_sampled[0].tic, ComponentType::UINT);
             assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
                 layout, depth_sampled));
             layout.texture_descriptors[0].is_integer = true;
@@ -2352,6 +2374,24 @@ int main() {
         forged_tic.height_minus_1.Assign(4095);
         assert(!Shader::Ampere::NativeQmdTicLayoutSupported(forged_tic));
         assert(rejects_tic(forged_tic)); // >4M multisampled texels
+        // The multisampled budget is 64 Mi sample-texels (ImageInfo
+        // multiplies width/height by NumSamplesX/Y), not a fixed 4M raw
+        // texels for every sample mode. A 4K 2x/4-sample image fits,
+        // while 4x2 and 4x4 exceed the same amplified product.
+        forged_tic = tic;
+        forged_tic.width_minus_one.Assign(4095);
+        forged_tic.height_minus_1.Assign(4095);
+        forged_tic.msaa_mode.Assign(MsaaMode::Msaa2x1);
+        assert(Shader::Ampere::NativeQmdTicLayoutSupported(forged_tic));
+        forged_tic.msaa_mode.Assign(MsaaMode::Msaa2x2);
+        assert(Shader::Ampere::NativeQmdTicLayoutSupported(forged_tic));
+        forged_tic.msaa_mode.Assign(MsaaMode::Msaa4x2);
+        assert(!Shader::Ampere::NativeQmdTicLayoutSupported(forged_tic));
+        forged_tic.width_minus_one.Assign(2047);
+        forged_tic.height_minus_1.Assign(2047);
+        forged_tic.msaa_mode.Assign(MsaaMode::Msaa4x4);
+        assert(Shader::Ampere::NativeQmdTicLayoutSupported(forged_tic));
+        assert(rejects_tic(forged_tic) == false);
         forged_tic = tic;
         forged_tic.msaa_mode.Assign(static_cast<MsaaMode>(7));
         assert(rejects_tic(forged_tic)); // unknown multisample mode

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -298,6 +299,15 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
     const bool applet_capture_recorded = RenderAppletCaptureLayer(framebuffers);
 
     if (!render_window.IsShown()) {
+#ifdef PS5_NATIVE
+        {
+            static std::atomic<u32> hidden_trace{};
+            const u32 n = hidden_trace.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8 || (n & (n - 1)) == 0)
+                std::fprintf(stderr, "EDEN_R08_COMPOSITE_SKIP count=%u reason=hidden layers=%zu\n",
+                             n, framebuffers.size());
+        }
+#endif
         // Hidden windows still record applet capture reads of guest images.
         FlushUnpresentedAppletCapture(applet_capture_recorded);
         return;
@@ -319,10 +329,64 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         loading_artwork_tick = 0;
     }
 #endif
+#ifdef PS5_NATIVE
+    {
+        static std::atomic<u32> composite_trace{};
+        const u32 n = composite_trace.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            const auto& layout = render_window.GetFramebufferLayout();
+            std::fprintf(stderr,
+                "EDEN_R08_COMPOSITE count=%u layers=%zu shown=%u loading_tick=%llu loading_unavail=%u loading_buf=%u layout=%ux%u\n",
+                n, framebuffers.size(), render_window.IsShown() ? 1u : 0u,
+                static_cast<unsigned long long>(loading_artwork_tick),
+                loading_artwork_unavailable ? 1u : 0u,
+                loading_artwork_buffer ? 1u : 0u,
+                static_cast<unsigned>(layout.width), static_cast<unsigned>(layout.height));
+            const size_t layer_limit = std::min<size_t>(framebuffers.size(), 16);
+            for (size_t i = 0; i < layer_limit; ++i) {
+                const auto& fb = framebuffers[i];
+                std::fprintf(stderr,
+                    "EDEN_R08_FB count=%u idx=%zu addr=%llx off=%llu %ux%u stride=%u pf=%u native=%u stack=%u crop_empty=%u\n",
+                    n, i, static_cast<unsigned long long>(fb.address),
+                    static_cast<unsigned long long>(fb.offset),
+                    static_cast<unsigned>(fb.width), static_cast<unsigned>(fb.height),
+                    static_cast<unsigned>(fb.stride), static_cast<unsigned>(fb.pixel_format),
+                    fb.native_tiling ? 1u : 0u, fb.layer_stack_mask,
+                    fb.crop_rect.IsEmpty() ? 1u : 0u);
+            }
+        }
+    }
+    {
+        static std::atomic<u32> handoff_trace{};
+        static u64 last_loading_tick{};
+        static bool have_last_loading{};
+        if (!have_last_loading || loading_artwork_tick != last_loading_tick) {
+            last_loading_tick = loading_artwork_tick;
+            have_last_loading = true;
+            const u32 n = handoff_trace.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 16 || (n & (n - 1)) == 0) {
+                std::fprintf(stderr,
+                    "EDEN_R08_HANDOFF count=%u loading_tick=%llu unavailable=%u loading_buf=%u layers=%zu\n",
+                    n, static_cast<unsigned long long>(loading_artwork_tick),
+                    loading_artwork_unavailable ? 1u : 0u,
+                    loading_artwork_buffer ? 1u : 0u, framebuffers.size());
+            }
+        }
+    }
+#endif
     // An observed source/composite callback is not an emulated guest FPS
     // measurement. Loading/splash work is accounted separately below.
     ::Eden::FrameMetrics::OnSourceComposite();
     if (::Eden::Display::SkipFrame()) {
+#ifdef PS5_NATIVE
+        {
+            static std::atomic<u32> skip_trace{};
+            const u32 n = skip_trace.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= 8 || (n & (n - 1)) == 0)
+                std::fprintf(stderr, "EDEN_R08_COMPOSITE_SKIP count=%u reason=display layers=%zu\n",
+                             n, framebuffers.size());
+        }
+#endif
         // Skipping scanout must not strand an already-recorded applet capture.
         FlushUnpresentedAppletCapture(applet_capture_recorded);
         ::Eden::FrameMetrics::OnSourceSkipped();
@@ -728,6 +792,17 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
         blit_swapchain.DrawHudOverlay(device, frame, postprocess_hud);
     const u64 real_tick = scheduler.Flush(*frame->render_ready);
     PublishCompositeTick(real_tick);
+#ifdef PS5_NATIVE
+    {
+        static std::atomic<u32> publish_trace{};
+        const u32 n = publish_trace.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0)
+            std::fprintf(stderr,
+                "EDEN_R08_PUBLISH count=%u real_tick=%llu layers=%zu generated=%u/%u\n",
+                n, static_cast<unsigned long long>(real_tick), framebuffers.size(),
+                r08_generated ? 1u : 0u, fsr3_generated ? 1u : 0u);
+    }
+#endif
     if (fsr3_captured) {
         if (real_tick != 0 && real_tick > fsr3_last_capture_tick) {
             fsr3_last_capture_tick = real_tick;

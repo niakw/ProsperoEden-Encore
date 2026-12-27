@@ -364,6 +364,169 @@ int main() {
     Require(TrackCaptureIndirectBranches(motif).empty(),
             "BRX CBUF bank outside 18 reflected shader banks rejected");
 
+    // BRXU table resolution: a uniform byte index produced through R2UR
+    // after a GPR clamp/scale, or through uniform clamp + USHF/UIMAD. Both
+    // forms feed an indexed 32-bit ULDC and a self-relative uniform BRXU.
+    std::vector<Instruction> brxu_motif{
+        Instruction{{pred_true|0x817U|(4U<<16),15U,0x03800000U,0}},
+        Instruction{{pred_true|0x819U|(5U<<16)|(4U<<24),2U,0x000006ffU,0}},
+        Instruction{{pred_true|0x3c2U|(4U<<16)|(5U<<24),0U,0x000e0000U,0}},
+        Instruction{{pred_true|0xabbU|(12U<<16)|(4U<<24),
+                     (7U<<22)|(0xffc0U<<6),0x08000800U,0}},
+        Instruction{{pred_true|0x958U|(12U<<24),0xffffffb0U,0x0b83ffffU,0}},
+    };
+    const auto gpr_brxu=TrackCaptureIndirectBranches(brxu_motif);
+    Require(gpr_brxu.size()==1 && gpr_brxu[0].index==4 &&
+            gpr_brxu[0].cbuf_index==7 && gpr_brxu[0].cbuf_offset==0xffc0U &&
+            gpr_brxu[0].entries==16,
+            "canonical R2UR BRXU table is tracked with exact index and bounds");
+    std::vector<Instruction> uniform_brxu_motif{
+        Instruction{{pred_true|0x88cU|(4U<<24),15U,0x0bf01070U,0}},
+        Instruction{{pred_true|0x887U|(5U<<16)|(4U<<24),15U,0x08000000U,0}},
+        Instruction{{pred_true|0x899U|(6U<<16)|(5U<<24),2U,0x0800063fU,0}},
+        Instruction{{pred_true|0xabbU|(12U<<16)|(6U<<24),
+                     (7U<<22)|(0xffc0U<<6),0x08000800U,0}},
+        Instruction{{pred_true|0x958U|(12U<<24),0xffffffb0U,0x0b83ffffU,0}},
+    };
+    const auto uniform_brxu=TrackCaptureIndirectBranches(uniform_brxu_motif);
+    Require(uniform_brxu.size()==1 && uniform_brxu[0].index==4 &&
+            uniform_brxu[0].cbuf_index==7 && uniform_brxu[0].cbuf_offset==0xffc0U &&
+            uniform_brxu[0].entries==16,
+            "canonical uniform-clamp BRXU table is tracked with exact bounds");
+    auto imad_brxu_motif=brxu_motif;
+    imad_brxu_motif[1]=Instruction{{pred_true|0x824U|(5U<<16)|(4U<<24),
+                                    4U,0x078e00ffU,0}};
+    Require(TrackCaptureIndirectBranches(imad_brxu_motif).size()==1,
+            "BRXU accepts IMAD power-of-two x4 selector scaling");
+    auto spaced_brxu=brxu_motif;
+    spaced_brxu.insert(spaced_brxu.begin()+4,
+                       Instruction{{pred_true|0x918U,0,0,0}});
+    spaced_brxu[5].words[1]=0xffffffa0U;
+    Require(TrackCaptureIndirectBranches(spaced_brxu).size()==1,
+            "canonical NOP before BRXU is transparent");
+    auto clobbered_brxu=brxu_motif;
+    clobbered_brxu.insert(clobbered_brxu.begin()+4,
+        Instruction{{pred_true|0x202U|(9U<<16),0,0,0}});
+    clobbered_brxu[5].words[1]=0xffffffa0U;
+    Require(TrackCaptureIndirectBranches(clobbered_brxu).empty(),
+            "non-NOP instruction between ULDC and BRXU fails closed");
+    auto no_r2ur=brxu_motif;
+    no_r2ur.erase(no_r2ur.begin()+2);
+    no_r2ur[3].words[1]=0xffffffc0U;
+    Require(TrackCaptureIndirectBranches(no_r2ur).empty(),
+            "BRXU without a canonical R2UR index producer is rejected");
+    auto bad_scale=brxu_motif;
+    bad_scale[1].words[1]=1;
+    Require(TrackCaptureIndirectBranches(bad_scale).empty(),
+            "BRXU selector scale must be exactly four bytes");
+    auto wide_bound=brxu_motif;
+    wide_bound[0].words[1]=16;
+    Require(TrackCaptureIndirectBranches(wide_bound).empty(),
+            "BRXU tables larger than sixteen entries are rejected");
+    auto wrong_mode=brxu_motif;
+    wrong_mode[4].words[2]=0x0383ffffU;
+    Require(TrackCaptureIndirectBranches(wrong_mode).empty(),
+            "BRXU requires its uniform computed branch mode");
+    auto wrong_base=brxu_motif;
+    wrong_base[4].words[1]=0xffffffc0U;
+    Require(TrackCaptureIndirectBranches(wrong_base).empty(),
+            "BRXU relative offset must resolve to absolute native PC base zero");
+    auto bank_reserved=brxu_motif;
+    bank_reserved[3].words[1]=(18U<<22)|(0xffc0U<<6);
+    Require(TrackCaptureIndirectBranches(bank_reserved).empty(),
+            "BRXU reserved nonphysical CBUF bank rejected");
+    auto root_brxu=brxu_motif;
+    root_brxu[3].words[1]=(24U<<22)|(192U<<6);
+    const auto root_brxu_tables=TrackCaptureIndirectBranches(root_brxu);
+    Require(root_brxu_tables.size()==1 && root_brxu_tables[0].cbuf_index==24 &&
+            root_brxu_tables[0].cbuf_offset==192 &&
+            root_brxu_tables[0].entries==16,
+            "BRXU NVN2 root-bank last 16-word table accepted");
+    root_brxu[3].words[1]=(24U<<22)|(196U<<6);
+    Require(TrackCaptureIndirectBranches(root_brxu).empty(),
+            "BRXU root-bank table may not cross next root table");
+    auto missing_uisetp=uniform_brxu_motif;
+    missing_uisetp.erase(missing_uisetp.begin());
+    missing_uisetp[3].words[1]=0xffffffc0U;
+    Require(TrackCaptureIndirectBranches(missing_uisetp).empty(),
+            "uniform BRXU clamp requires canonical UISETP/USEL pair");
+    auto wide_uniform_bound=uniform_brxu_motif;
+    wide_uniform_bound[0].words[1]=16;
+    wide_uniform_bound[1].words[1]=16;
+    Require(TrackCaptureIndirectBranches(wide_uniform_bound).empty(),
+            "uniform BRXU clamp cannot expose more than sixteen entries");
+
+    const auto make_brxu_memory=[&](const std::vector<Instruction>& motif) {
+        MappedMemory memory{};
+        memory.data.resize(0x80);
+        memory.data[0]=0x38;
+        for(const auto& instruction : motif)
+            Push(memory.data,instruction.words[0],instruction.words[1],
+                 instruction.words[2],instruction.words[3]);
+        Push(memory.data,pred_true|0x94dU,0,exit_true);
+        for(u32 i=0;i<4;++i) Push(memory.data,pred_true|0x918U);
+        Push(memory.data,pred_true|0x947U,0xfffffff0U,0x0383ffffU);
+        memory.mapped_bytes=memory.data.size();
+        return memory;
+    };
+    auto brxu_memory=make_brxu_memory(brxu_motif);
+    CbufFixture brxu_cbuf{};
+    for(u32 i=0;i<brxu_cbuf.entries.size();++i)
+        brxu_cbuf.entries[i]=i&1 ? 0x110U : 0x80U;
+    const auto compiled_brxu=CaptureNativeGraphicsShaderChecked(
+        brxu_memory.base,4,Read,&brxu_memory,ReadCheckedCbuf,&brxu_cbuf);
+    Require(compiled_brxu.Ready() && compiled_brxu.image.ValidForCompiler() &&
+            compiled_brxu.captured_native_bytes==11*sizeof(Instruction) &&
+            compiled_brxu.image.TranslateNativeAddress(9*16).has_value() &&
+            compiled_brxu.image.TranslateNativeAddress(0).has_value() &&
+            brxu_cbuf.reads>=3*brxu_cbuf.entries.size(),
+            "checked graphics BRXU captures post-EXIT target and lowers dispatch");
+    auto uniform_brxu_memory=make_brxu_memory(uniform_brxu_motif);
+    CbufFixture uniform_brxu_cbuf{};
+    for(u32 i=0;i<uniform_brxu_cbuf.entries.size();++i)
+        uniform_brxu_cbuf.entries[i]=i&1 ? 0x110U : 0x80U;
+    const auto compiled_uniform_brxu=CaptureNativeGraphicsShaderChecked(
+        uniform_brxu_memory.base,4,Read,&uniform_brxu_memory,
+        ReadCheckedCbuf,&uniform_brxu_cbuf);
+    Require(compiled_uniform_brxu.Ready() &&
+            compiled_uniform_brxu.image.ValidForCompiler() &&
+            compiled_uniform_brxu.captured_native_bytes==11*sizeof(Instruction),
+            "checked graphics uniform-clamp BRXU lowers through ULDC/USEL path");
+    const auto no_cbuf_brxu=CaptureNativeGraphicsShader(
+        brxu_memory.base,4,Read,&brxu_memory);
+    Require(no_cbuf_brxu.status==NativeCaptureStatus::UnresolvedIndirectBranch &&
+            no_cbuf_brxu.first_error_offset==0x80U+4U*sizeof(Instruction) &&
+            no_cbuf_brxu.image.code.empty() &&
+            no_cbuf_brxu.failed_lowering_instruction.has_value() &&
+            ((*no_cbuf_brxu.failed_lowering_instruction)[0]&0xfffU)==0x958U,
+            "BRXU without authenticated CBUF callback fails closed with BRXU words");
+    CbufFixture missing_brxu_cbuf{};
+    missing_brxu_cbuf.missing=true;
+    const auto missing_brxu=CaptureNativeGraphicsShaderChecked(
+        brxu_memory.base,4,Read,&brxu_memory,ReadCheckedCbuf,&missing_brxu_cbuf);
+    Require(!missing_brxu.Ready() && missing_brxu.image.code.empty() &&
+            missing_brxu.status==NativeCaptureStatus::UnresolvedIndirectBranch &&
+            missing_brxu.failed_lowering_instruction.has_value() &&
+            ((*missing_brxu.failed_lowering_instruction)[0]&0xfffU)==0x958U,
+            "BRXU missing CBUF mapping rolls back and reports the BRXU instruction");
+    CbufFixture misaligned_brxu_cbuf{};
+    for(u32 i=0;i<misaligned_brxu_cbuf.entries.size();++i)
+        misaligned_brxu_cbuf.entries[i]=i&1 ? 0x110U : 0x80U;
+    misaligned_brxu_cbuf.entries[0]=0x81U;
+    const auto misaligned_brxu=CaptureNativeGraphicsShaderChecked(
+        brxu_memory.base,4,Read,&brxu_memory,ReadCheckedCbuf,&misaligned_brxu_cbuf);
+    Require(!misaligned_brxu.Ready() && misaligned_brxu.image.code.empty(),
+            "BRXU refuses misaligned native CBUF target");
+    auto racing_brxu_cbuf=brxu_cbuf;
+    racing_brxu_cbuf.reads=0;
+    racing_brxu_cbuf.mutate_between_reads=true;
+    const auto racing_brxu=CaptureNativeGraphicsShaderChecked(
+        brxu_memory.base,4,Read,&brxu_memory,ReadCheckedCbuf,&racing_brxu_cbuf);
+    Require(!racing_brxu.Ready() && racing_brxu.image.code.empty() &&
+            racing_brxu.failed_lowering_instruction.has_value() &&
+            ((*racing_brxu.failed_lowering_instruction)[0]&0xfffU)==0x958U,
+            "BRXU CBUF mutation between reads refuses publication");
+
     // Exact native-PC -> emitted-Maxwell-PC map. No arithmetic 16:8
     // assumption: a native instruction may expand and Maxwell has scheduler
     // words. The actual captured image must resolve both entries.

@@ -26,8 +26,8 @@ int main() {
     check(FindOpcodeRow(0x202) && FindOpcodeRow(0x947) &&
           FindOpcodeRow(0x94d) && FindOpcodeRow(0x918) &&
           FindOpcodeRow(0x34e) && FindOpcodeRow(0x357) &&
-          FindOpcodeRow(0x957),
-          "MOV, BRA, EXIT and NOP have real opcode definitions");
+          FindOpcodeRow(0x957) && FindOpcodeRow(0x526),
+          "MOV, BRA, EXIT, NOP and reviewed uniform IPA have definitions");
     check(Classify(0x947).kind == OpKind::Bra &&
           Classify(0x94d).kind == OpKind::Exit &&
           Classify(0x918).kind == OpKind::Nop,
@@ -54,6 +54,13 @@ int main() {
     geometry_prologue[3] = 1; // Disallowed LEPC operand encoding.
     check(ProbeProgram(geometry_prologue).status == ProbeStatus::UnreviewedFields,
           "non-reviewed LEPC operand mode remains fail closed");
+    std::vector<u8> ipa;
+    for (const u32 word : {0x04297526U, 0x000000ffU, 0x080e0021U, 0x000e6200U}) {
+        for (unsigned i = 0; i < 4; ++i)
+            ipa.push_back(static_cast<u8>(word >> (i * 8)));
+    }
+    check(ProbeProgram(ipa).status == ProbeStatus::Recognized,
+          "captured DKB uniform-index IPA fields are reviewed");
     auto misaligned=valid;
     misaligned.erase(misaligned.begin());
     check(ProbeProgram(misaligned).status == ProbeStatus::InvalidSize,

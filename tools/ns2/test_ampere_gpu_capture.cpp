@@ -335,8 +335,13 @@ int main() {
     auto table=TrackCaptureIndirectBranches(motif);
     Require(table.size()==1 && table[0].index==3 &&
             table[0].cbuf_index==7 && table[0].cbuf_offset==0xffc0U &&
-            table[0].entries==16,
+            table[0].entries==16 && table[0].pc_base==0,
             "BRX table ending at 64-KiB CBUF boundary is valid metadata");
+    auto header_motif=motif;
+    header_motif[3].words[1]=0xffffff40U; // index 3 base -0x80
+    const auto header_table=TrackCaptureIndirectBranches(header_motif);
+    Require(header_table.size()==1 && header_table[0].pc_base==-s64{0x80},
+            "graphics-header-relative BRX base is tracked without guessing");
     auto spaced_motif=motif;
     spaced_motif.insert(spaced_motif.begin()+1,
                         Instruction{{pred_true|0x918U,0,0,0}});
@@ -469,7 +474,11 @@ int main() {
         memory.mapped_bytes=memory.data.size();
         return memory;
     };
-    auto brxu_memory=make_brxu_memory(brxu_motif);
+    auto header_brxu_motif=brxu_motif;
+    header_brxu_motif[4].words[1]=0xffffff30U; // index 4 base -0x80
+    auto uniform_header_motif=uniform_brxu_motif;
+    uniform_header_motif[4].words[1]=0xffffff30U;
+    auto brxu_memory=make_brxu_memory(header_brxu_motif);
     CbufFixture brxu_cbuf{};
     for(u32 i=0;i<brxu_cbuf.entries.size();++i)
         brxu_cbuf.entries[i]=i&1 ? 0x110U : 0x80U;
@@ -481,7 +490,7 @@ int main() {
             compiled_brxu.image.TranslateNativeAddress(0).has_value() &&
             brxu_cbuf.reads>=3*brxu_cbuf.entries.size(),
             "checked graphics BRXU captures post-EXIT target and lowers dispatch");
-    auto uniform_brxu_memory=make_brxu_memory(uniform_brxu_motif);
+    auto uniform_brxu_memory=make_brxu_memory(uniform_header_motif);
     CbufFixture uniform_brxu_cbuf{};
     for(u32 i=0;i<uniform_brxu_cbuf.entries.size();++i)
         uniform_brxu_cbuf.entries[i]=i&1 ? 0x110U : 0x80U;
@@ -601,6 +610,7 @@ int main() {
     // per-instruction reads. Neither this test nor the helper executes BRX.
     auto source_motif=motif;
     source_motif[2].words[1]=(7U<<22)|(0xffc0U<<6);
+    source_motif[3].words[1]=0xffffff40U; // header-relative base -0x80
     source_motif.push_back(Instruction{{pred_true|0x94d,0,exit_true,0}});
     ProgramCaptureState initial_capture;
     for (u32 i=0; i<source_motif.size(); ++i)
@@ -642,6 +652,14 @@ int main() {
             dispatch_plans->front().targets[0].native_value==0x80U &&
             dispatch_plans->front().targets[1].native_instruction_index==8,
             "verified BRX CBUF snapshot produces exact compiler dispatch plan");
+    auto native_origin_source=source_motif;
+    auto native_origin_state=initial_capture;
+    Require(!ResolveCaptureIndirectBranchesChecked(
+                native_origin_source,native_origin_state,
+                CaptureIndirectValueOrigin::NativeCode,
+                tail_reader,cbuf_reader) &&
+            native_origin_source.size()==source_motif.size(),
+            "BRX table origin must agree with the encoded native branch base");
     auto malformed_capture=*extended;
     malformed_capture.tables[0].cbuf_index=18;
     Require(!MakeNativeIndirectBranchPlans(malformed_capture,extended_source),
@@ -760,7 +778,7 @@ int main() {
     for(u32 byte=0;byte<4;++byte)
         single_brx_memory.data[0x80+4+byte]=0;
     CbufFixture single_brx_cbuf{};
-    single_brx_cbuf.entries[0]=0xc0U; // header-relative native EXIT at index 4
+    single_brx_cbuf.entries[0]=0x40U; // code-relative native EXIT at index 4
     const auto single_brx=CaptureNativeGraphicsShaderChecked(
         single_brx_memory.base,4,Read,&single_brx_memory,
         ReadCheckedCbuf,&single_brx_cbuf);
@@ -777,7 +795,7 @@ int main() {
     Require(!missing_single.Ready() && missing_single.image.code.empty(),
             "single-entry BRX refuses missing CBUF mapping");
     single_brx_cbuf.missing=false;
-    single_brx_cbuf.entries[0]=0xc1U;
+    single_brx_cbuf.entries[0]=0x41U;
     const auto unaligned_single=CaptureNativeGraphicsShaderChecked(
         single_brx_memory.base,4,Read,&single_brx_memory,
         ReadCheckedCbuf,&single_brx_cbuf);
@@ -786,44 +804,70 @@ int main() {
     CbufFixture stable_cbuf{};
     for(u32 i=0;i<stable_cbuf.entries.size();++i)
         stable_cbuf.entries[i]=i&1 ? 0x100U : 0x80U;
+    auto header_brx_memory=brx_memory;
+    const u32 header_brx_word=0xffffff40U; // index 3 base -0x80
+    for(u32 i=0;i<4;++i)
+        header_brx_memory.data[0x80+3*16+4+i]=
+            static_cast<u8>(header_brx_word>>(i*8));
     const auto compiled_brx=CaptureNativeGraphicsShaderChecked(
-        brx_memory.base,4,Read,&brx_memory,ReadCheckedCbuf,&stable_cbuf);
+        header_brx_memory.base,4,Read,&header_brx_memory,
+        ReadCheckedCbuf,&stable_cbuf);
     Require(compiled_brx.Ready() &&
             compiled_brx.captured_native_bytes==10*sizeof(Instruction) &&
             compiled_brx.image.ValidForCompiler() &&
             compiled_brx.image.TranslateNativeAddress(8*16).has_value() &&
             stable_cbuf.reads>=3*stable_cbuf.entries.size(),
             "checked graphics BRX captures post-EXIT target and lowers dispatch");
-    // Verify both legitimate PC conventions without guessing a table
-    // origin from the first nonzero CBUF word. The native image and every
-    // generated branch must retain the exact selected convention.
+    // Verify the code-relative convention independently. The BRX encoded
+    // base (0, not -0x80) selects it even when every value is >= 0x80 and
+    // a header-relative interpretation would also map inside the shader.
     for(u32 i=0;i<stable_cbuf.entries.size();++i)
-        stable_cbuf.entries[i]=i&1 ? 0x80U : 0U;
+        stable_cbuf.entries[i]=i&1 ? 0x90U : 0x80U;
     stable_cbuf.reads=0;
     const auto code_relative_brx=CaptureNativeGraphicsShaderChecked(
         brx_memory.base,4,Read,&brx_memory,ReadCheckedCbuf,&stable_cbuf);
     Require(code_relative_brx.Ready() &&
             code_relative_brx.captured_native_bytes==10*sizeof(Instruction) &&
             code_relative_brx.image.ValidForCompiler() &&
+            code_relative_brx.image.TranslateNativeAddress(8*16).has_value() &&
+            code_relative_brx.image.TranslateNativeAddress(9*16).has_value() &&
             code_relative_brx.image.diagnostic_cache_key!=
                 compiled_brx.image.diagnostic_cache_key,
-            "code-relative BRX CBUF addresses use the independent verified origin");
-    // Both candidate origins can be fully mapped on a sufficiently long
-    // shader. Reject this ambiguity, rather than running the wrong block.
-    auto ambiguous_memory=brx_memory;
-    for (u32 i=10;i<19;++i)
-        Push(ambiguous_memory.data,pred_true|0x918U);
-    Push(ambiguous_memory.data,pred_true|0x947U,0xfffffff0U,0x0383ffffU);
-    ambiguous_memory.mapped_bytes=ambiguous_memory.data.size();
+            "code-relative BRX uses its encoded base, never a guessed origin");
+    // A long shader where both interpretations would be structurally valid
+    // resolves deterministically from the BRX base instead of rejecting.
+    MappedMemory long_brx_memory{};
+    long_brx_memory.data.resize(0x80);
+    long_brx_memory.data[0]=0x38;
+    Push(long_brx_memory.data,pred_true|0x817U|(4U<<16),15U,0x03800000U);
+    Push(long_brx_memory.data,pred_true|0x819U|(5U<<16)|(4U<<24),2U,0x000006ffU);
+    Push(long_brx_memory.data,pred_true|0xb82U|(6U<<16)|(5U<<24),
+         (7U<<22)|(0xffc0U<<6),0x00000800U);
+    Push(long_brx_memory.data,pred_true|0x949U|(6U<<24),0xffffffc0U,0x0383ffffU);
+    Push(long_brx_memory.data,pred_true|0x94dU,0,exit_true);
+    for (u32 i=5;i<19;++i) {
+        if (i==16 || i==17)
+            Push(long_brx_memory.data,
+                 pred_true|0x202U|(1U<<16),2U,15U<<8);
+        else
+            Push(long_brx_memory.data,pred_true|0x918U);
+    }
+    Push(long_brx_memory.data,pred_true|0x947U,0xfffffff0U,0x0383ffffU);
+    long_brx_memory.mapped_bytes=long_brx_memory.data.size();
     for(u32 i=0;i<stable_cbuf.entries.size();++i)
         stable_cbuf.entries[i]=i&1 ? 0x110U : 0x100U;
-    const auto ambiguous_brx=CaptureNativeGraphicsShaderChecked(
-        ambiguous_memory.base,4,Read,&ambiguous_memory,
+    stable_cbuf.reads=0;
+    const auto deterministic_brx=CaptureNativeGraphicsShaderChecked(
+        long_brx_memory.base,4,Read,&long_brx_memory,
         ReadCheckedCbuf,&stable_cbuf);
-    Require(!ambiguous_brx.Ready() && ambiguous_brx.image.code.empty(),
-            "simultaneously valid BRX origins must fail closed");
+    Require(deterministic_brx.Ready() &&
+            deterministic_brx.captured_native_bytes==20*sizeof(Instruction) &&
+            deterministic_brx.image.ValidForCompiler() &&
+            deterministic_brx.image.TranslateNativeAddress(16*16).has_value() &&
+            deterministic_brx.image.TranslateNativeAddress(17*16).has_value(),
+            "code-relative BRX resolves deterministically when both origins map");
     for(u32 i=0;i<stable_cbuf.entries.size();++i)
-        stable_cbuf.entries[i]=i&1 ? 0x100U : 0x80U;
+        stable_cbuf.entries[i]=i&1 ? 0x90U : 0x80U;
     stable_cbuf.reads=0;
     const auto no_cbuf_brx=CaptureNativeGraphicsShader(
         brx_memory.base,4,Read,&brx_memory);

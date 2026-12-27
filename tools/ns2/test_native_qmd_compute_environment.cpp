@@ -580,6 +580,74 @@ int main() {
            !plan->requires_memory_layout && !plan->requires_tic_tsc &&
            memory.reads==1 && memory.last_read_bytes==16);
     assert(plan->HasResolvedBufferBindings());
+    // DKB: NVN can encode a zero-length SSBO record with a non-zero base
+    // (0x20) while the compiler proves every access is guarded by the live
+    // CBUF length word. Admit it as a zero-filled guarded null binding and
+    // never dereference or map the non-zero base.
+    {
+        auto guarded = shader_info;
+        guarded.storage_buffers_descriptors[0].is_written = true;
+        memory.words = {0x20U, 0U, 0U, 0x1234U};
+        const auto zero_plan = env.BuildResourcePlan(guarded);
+        assert(zero_plan && zero_plan->storage_buffers.size() == 1 &&
+               zero_plan->storage_buffers[0].gpu_address == 0x20 &&
+               zero_plan->storage_buffers[0].bytes == 0 &&
+               !zero_plan->storage_buffers[0].known_size &&
+               !zero_plan->storage_buffers[0].null_record &&
+               zero_plan->requires_memory_layout);
+        assert(!zero_plan->HasResolvedBufferBindings());
+        assert(!zero_plan->StorageNullAllowed(0));
+        auto admitted = *zero_plan;
+        admitted.null_storage_allowed = 1;
+        assert(admitted.StorageNullAllowed(0) &&
+               admitted.HasResolvedBufferBindings());
+        unsigned mapped_addresses{};
+        assert(admitted.ValidateGpuBufferMappings([&](u64 addr, u32 bytes) {
+            ++mapped_addresses;
+            return addr == memory.address && bytes == 16;
+        }));
+        assert(mapped_addresses == 1);
+        unsigned storage_binds{};
+        assert(admitted.StageVulkanBufferBindings(
+            [&](u64 addr, u32 bytes) {
+                return addr == memory.address && bytes == 16;
+            },
+            [&](u32, u32, u64, u32) { return true; },
+            [&](u32 index, u64 addr, u32 bytes, bool written) {
+                assert(index == 0 && addr == 0 && bytes == 0 && written);
+                ++storage_binds;
+                return true;
+            },
+            [] {}));
+        assert(storage_binds == 1);
+        Shader::Ampere::NativeQmdPhysicalBufferSnapshot snapshot{};
+        assert(snapshot.Capture(admitted, [](u64 address) -> std::optional<u64> {
+            return address;
+        }));
+        assert(snapshot.count == 1);
+        const Shader::Ampere::NativeAtomicSpan span{
+            .binding = 0, .offset = 0, .width = 4,
+            .runtime_bounded = true, .runtime_guarded = true};
+        assert(Shader::Ampere::NativeQmdAtomicSpansFitBindings(
+            std::span<const Shader::Ampere::NativeAtomicSpan>(&span, 1),
+            admitted.storage_buffers, admitted.null_storage_allowed));
+        auto unguarded = span;
+        unguarded.runtime_guarded = false;
+        assert(!Shader::Ampere::NativeQmdAtomicSpansFitBindings(
+            std::span<const Shader::Ampere::NativeAtomicSpan>(&unguarded, 1),
+            admitted.storage_buffers, admitted.null_storage_allowed));
+        // A genuinely sized buffer at the same non-zero base must never
+        // become a guarded null binding.
+        memory.words = {0x20U, 0U, 0x40U, 0U};
+        const auto sized_plan = env.BuildResourcePlan(guarded);
+        assert(sized_plan && sized_plan->storage_buffers[0].known_size &&
+               sized_plan->storage_buffers[0].bytes == 0x40);
+        auto sized_admitted = *sized_plan;
+        sized_admitted.null_storage_allowed = 1;
+        assert(!sized_admitted.StorageNullAllowed(0) &&
+               sized_admitted.HasResolvedBufferBindings());
+        memory.words = {0x12345000U, 0x10000U, 0x40U, 0U};
+    }
     // The caller may pass a forged plan to the staging helper. Validate the
     // exact 8-bank/64-KiB QMD ABI before consulting any permissive GMMU.
     auto forged_plan=*plan;

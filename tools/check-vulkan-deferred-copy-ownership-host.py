@@ -14,9 +14,6 @@ tree = ast.parse((ROOT / 'tools/prepare-vulkan-port.py').read_text())
 edits = next(ast.literal_eval(n.value) for n in tree.body
              if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and
              t.id == 'deferred_copy_edits' for t in n.targets))
-probes = next(ast.literal_eval(n.value) for n in tree.body
-              if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and
-              t.id == 'probes' for t in n.targets))
 # The canonical owner migration merged the selected Vulkan translation units.
 # Pin the exact current reviewed blobs and reconstruct the pre-deferred-copy
 # source only by reversing the reviewed generator transforms. Unrelated drift

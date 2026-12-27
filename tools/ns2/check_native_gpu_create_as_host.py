@@ -22,6 +22,9 @@ import_vm=function(as_source,"NvResult nvhost_as_gpu::ImportNativeVm(")
 commit_vm=function(as_source,"bool nvhost_as_gpu::CommitNativeVmImport(")
 retire_vm=function(as_source,"void nvhost_as_gpu::RetireNativeVm(")
 epoch_vm=function(as_source,"bool nvhost_as_gpu::NativeEpochCurrent(")
+ensure_vm=function(as_source,"bool nvhost_as_gpu::EnsureNativeEpochCurrent(")
+assert ensure_vm.index("CaptureTicket(") < ensure_vm.index("compare_exchange_strong(")
+assert ensure_vm.index("compare_exchange_strong(") < ensure_vm.index("IsCurrent(")
 submit_allowed=function(as_source,"bool nvhost_as_gpu::NativeSubmissionAllowed(")
 capture_lease=function(as_source,"std::shared_ptr<const std::atomic_bool> nvhost_as_gpu::CaptureNativeSubmissionLease(")
 assert "AllocateVm(" in owner and "address_spaces.Add(*candidate)" in owner
@@ -85,25 +88,7 @@ struct nvhost_as_gpu : std::enable_shared_from_this<nvhost_as_gpu> {
     bool NativeSubmissionAllowed() const;
     std::shared_ptr<const std::atomic_bool> CaptureNativeSubmissionLease() const;
     std::mutex mutex{};
-    [[nodiscard]] bool EnsureNativeEpochCurrent() {
-        if (!m_native_process) return false;
-        auto generation = m_native_generation.load(std::memory_order_acquire);
-        if (generation == 0) {
-            const auto ticket =
-                NativeGpuProcessRegistry::Instance().CaptureTicket(m_native_process);
-            if (!ticket) return false;
-            u64 expected = 0;
-            if (m_native_generation.compare_exchange_strong(
-                    expected, ticket->generation, std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                generation = ticket->generation;
-            } else {
-                generation = expected;
-            }
-        }
-        return NativeGpuProcessRegistry::Instance().IsCurrent(
-            {m_native_process, generation});
-    }
+    [[nodiscard]] bool EnsureNativeEpochCurrent();
     bool NativeEpochCurrent() const;
     void PoisonNativeAddressSpace() noexcept {
         native_sparse_poisoned.store(true, std::memory_order_release);
@@ -158,6 +143,7 @@ namespace Service::Nvidia::Devices {
 __IMPORT__
 __COMMIT__
 __RETIRE__
+__ENSURE__
 __EPOCH__
 __SUBMIT_ALLOWED__
 __CAPTURE_LEASE__
@@ -181,6 +167,18 @@ int main(){
     using namespace Service::Nvidia::Devices;
     auto& registry=Registry::Instance();
     Fixture f,foreign;
+    // Zero generation must lazily capture the process ticket and stay sticky;
+    // a missing process or unregistered ticket must fail closed without write.
+    auto lazy=std::make_shared<Device>();
+    lazy->m_native_process=&f.process;
+    assert(lazy->m_native_generation.load()==0 && lazy->EnsureNativeEpochCurrent());
+    assert(lazy->m_native_generation.load()!=0);
+    auto no_process=std::make_shared<Device>();
+    assert(!no_process->EnsureNativeEpochCurrent());
+    Kernel::KProcess gone{99};
+    auto gone_as=std::make_shared<Device>();
+    gone_as->m_native_process=&gone;
+    assert(!gone_as->EnsureNativeEpochCurrent() && gone_as->m_native_generation.load()==0);
     auto bad=f.Create(1);
     assert(bad.reply[0]==Kernel::ResultInvalidCombination.raw && bad.reply[1]==0);
     auto r=f.Create();
@@ -245,7 +243,7 @@ int main(){
     assert(registry.RemoveVm(&f.process,id,f.session.m_shared.get()));
     assert(!registry.FindRegisteredVmOwner(&f.process,id));
 }
-""".replace("__TRANSLATE__",translate).replace("__OWNER__",owner).replace("__REGISTER__",register).replace("__IMPORT__",import_vm).replace("__COMMIT__",commit_vm).replace("__RETIRE__",retire_vm).replace("__EPOCH__",epoch_vm).replace("__SUBMIT_ALLOWED__",submit_allowed).replace("__CAPTURE_LEASE__",capture_lease)
+""".replace("__TRANSLATE__",translate).replace("__OWNER__",owner).replace("__REGISTER__",register).replace("__IMPORT__",import_vm).replace("__COMMIT__",commit_vm).replace("__RETIRE__",retire_vm).replace("__ENSURE__",ensure_vm).replace("__EPOCH__",epoch_vm).replace("__SUBMIT_ALLOWED__",submit_allowed).replace("__CAPTURE_LEASE__",capture_lease)
 compilers=list(dict.fromkeys(x for x in (shutil.which("clang++"),shutil.which("g++")) if x))
 assert compilers,"Host C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="eden-h06-as-owner-") as tmp:

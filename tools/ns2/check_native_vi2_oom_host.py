@@ -58,11 +58,13 @@ struct Module {
     Container& GetContainer() {return container;}
 };
 struct Handle {
-    int duplicated{}, failures{};
+    int duplicated{}, failures{}, fail_after{-1};
     u32 size{4096};
     Nvidia::NvResult Duplicate(bool internal) {
         assert(internal);
         if (failures) return Nvidia::NvResult::Fail;
+        if (fail_after==0) return Nvidia::NvResult::Fail;
+        if (fail_after>0) --fail_after;
         ++duplicated;
         return Nvidia::NvResult::Success;
     }
@@ -88,6 +90,7 @@ struct Owner {
     std::shared_ptr<Module> m_native_module=std::make_shared<Module>();
     Ledger m_native_images;
     std::uint64_t m_next_image_id{1};
+    u32 create_count{1};
     std::optional<PresentImage> Lease(Handle* backing_handle) {
         const u32 backing{12},offset{0};
         const auto image=std::make_shared<Image>();
@@ -98,7 +101,7 @@ __LEASE__
         const u32 backing{12};
         const std::optional<int> requirements{1};
         const int preferences{};
-        const u32 count{1};
+        const u32 count{create_count};
         const struct { u32 size{4096}; } live_value{};
         const auto* live=&live_value;
         u32 id{};
@@ -144,6 +147,19 @@ int main() {
     obj.m_native_images.refuse=false;
     assert(obj.CreateImage(&handle)==Kernel::ResultOutOfResource || obj.m_next_image_id==2);
     assert(handle.duplicated==5 && obj.m_native_module->container.nvmap.freed==4);
+    // A multi-image request that duplicates only some handles must free every
+    // partial duplicate and publish no image id.
+    const int duplicated_before=handle.duplicated;
+    const int freed_before=obj.m_native_module->container.nvmap.freed;
+    const std::uint64_t next_id_before=obj.m_next_image_id;
+    obj.create_count=2;
+    handle.fail_after=1;
+    assert(obj.CreateImage(&handle)==Kernel::ResultOutOfResource);
+    assert(handle.duplicated==duplicated_before+1);
+    assert(obj.m_native_module->container.nvmap.freed==freed_before+1);
+    assert(obj.m_next_image_id==next_id_before);
+    handle.fail_after=-1;
+    obj.create_count=1;
 }
 '''.replace('__LEASE__',lease_source).replace('__CREATE__',create_source)
 # Avoid constructing the Image while the test's allocation failure is armed.
@@ -167,7 +183,7 @@ struct NvGraphicBuffer {
     PixelFormat format{},external_format{};
     u32 buffer_id{},offset{};
 };
-struct PresentMap {int owners{}, constructed{};};
+struct PresentMap {int owners{}, constructed{}; bool valid{true};};
 struct GraphicBuffer {
     PresentMap& map;
     explicit GraphicBuffer(PresentMap& m, const std::shared_ptr<NvGraphicBuffer>& native) : map(m) {
@@ -175,7 +191,7 @@ struct GraphicBuffer {
         ++map.owners; ++map.constructed;
     }
     ~GraphicBuffer() {--map.owners;}
-    bool HasValidNvMapBacking() const {return true;}
+    bool HasValidNvMapBacking() const {return map.valid;}
 };
 }
 struct PresentContainer {
@@ -211,6 +227,15 @@ static void TestPresentAllocation() {
         assert(result.value==Kernel::ResultOutOfResource);
         assert(nv.map.owners==0 && nv.map.constructed==0 && attaches==0);
     }
+    // An unbacked NVMap duplicate/pin must fail before AttachBuffer publishes
+    // the guest image; the temporary GraphicBuffer still releases ownership.
+    nv.map.valid=false;
+    PresentResult invalid_result;
+    const int constructed_before=nv.map.constructed;
+    assert(!PresentAllocation(nv,invalid_result,attaches));
+    assert(invalid_result.value==Kernel::ResultInvalidState);
+    assert(nv.map.owners==0 && attaches==0 && nv.map.constructed==constructed_before+1);
+    nv.map.valid=true;
     PresentResult result;
     {
         auto buffer=PresentAllocation(nv,result,attaches);
@@ -219,7 +244,7 @@ static void TestPresentAllocation() {
         buffer.reset();
         assert(nv.map.owners==1);
     }
-    assert(nv.map.owners==0 && nv.map.constructed==1);
+    assert(nv.map.owners==0 && nv.map.constructed==constructed_before+2);
 }
 '''.replace('__PRESENT__',present_source)
 cpp=cpp.replace('int main() {',present_fixture+'\nint main() {\n    TestPresentAllocation();',1)

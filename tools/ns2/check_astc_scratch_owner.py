@@ -57,6 +57,14 @@ with tempfile.TemporaryDirectory(prefix="n54-vendor-owner-") as td:
     texture=TEXTURE.read_text()
     trim_begin="    // Release only oversized transient CPU scratch at the next frame boundary."
     assert texture.count(trim_begin)==1
+    tick_signature=("template <class P>\n#ifdef PS5_NATIVE\n"
+                    "void TextureCache<P>::TickFrame(std::optional<u64> externally_sampled_usage) {\n"
+                    "#else\nvoid TextureCache<P>::TickFrame() {\n#endif\n")
+    assert texture.count(tick_signature)==1
+    tick_start=texture.index(tick_signature)
+    trim_start=texture.index(trim_begin)
+    tick_end=texture.index("\n}\n",tick_start)
+    assert tick_start < trim_start < tick_end, 'N54 scratch trim moved outside TickFrame'
     extraction=trim_begin+texture.split(trim_begin,1)[1].split(
         "    // If we can obtain the memory info",1)[0]
     assert extraction.count("scratch->release();")==1

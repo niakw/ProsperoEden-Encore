@@ -100,7 +100,10 @@ assert "SignalNativeFence(std::move(completion))" in release_queue
 assert "lease->Cancel()" in release_queue
 assert "rasterizer->SignalFence(" not in release_queue
 assert "rasterizer->Query(" not in native_acquire
-assert "#ifdef PS5_NATIVE" not in native_acquire
+guard_shim = "#ifdef PS5_NATIVE\n            LogNativeAcquirePark(address, value, operation, observed, true);\n#endif"
+guard_gpu = "#ifdef PS5_NATIVE\n        LogNativeAcquirePark(address, value, operation, observed.value, false);\n#endif"
+assert native_acquire.count(guard_shim) == native_acquire.count(guard_gpu) == 1
+assert native_acquire.replace(guard_shim, "", 1).replace(guard_gpu, "", 1).count("PS5_NATIVE") == 0
 publish = puller.split("bool PublishNativeSemaphoreWord(", 1)[1].split(
     "} // Anonymous namespace", 1)[0]
 assert "memory.template Write<u32>(address, guest_after)" in publish

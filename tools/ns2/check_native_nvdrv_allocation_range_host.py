@@ -14,7 +14,7 @@ assert 'native_gpu_allocation_range.h' in source
 # The driver now consults the allocation owner from several maintained
 # native/legacy map, remap and unmap entry points. Require both primary
 # lookup paths that guard MapBufferEx and the generic unmap retirement.
-assert source.count("NativeGpuAllocation::FindContaining(") >= 2
+assert source.count("NativeGpuAllocation::FindContaining(") == 9
 assert "fixed_alloc = NativeGpuAllocation::FindContaining(" in source
 assert "NativeGpuAllocation::FindContaining(allocation_map, address, size)" in source
 assert "alloc-- == allocation_map.begin()" not in source

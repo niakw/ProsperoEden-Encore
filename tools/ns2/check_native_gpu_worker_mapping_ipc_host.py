@@ -97,7 +97,8 @@ struct NativeAS {
     NvResult next_map{NvResult::Success};
     NvResult next_modify{NvResult::Success};
     NvResult next_unmap{NvResult::Success};
-    unsigned map_calls{}, modify_calls{}, unmap_calls{};
+    NvResult next_promote{NvResult::Success};
+    unsigned map_calls{}, modify_calls{}, unmap_calls{}, promote_calls{};
     bool last_cache{};
     NvResult MapNative4K(u32 handle,u64 address,u64 offset,u64 size,std::uint8_t,
                          bool gpu_cacheable=false) {
@@ -120,8 +121,8 @@ struct NativeAS {
                                      bool gpu_cacheable=false) {
         assert(handle==27 && address==0x20000 && size==0x2000);
         (void)gpu_cacheable;
-        ++map_calls;
-        return next_map;
+        ++promote_calls;
+        return next_promote;
     }
     bool IsNativeSparsePoisoned() const { return false; }
 };
@@ -301,6 +302,32 @@ int main() {
     assert(as.unmap_calls==2 && event.signals==3);
     assert(w.system.gpu.idle_waits==4);
 
+    // Identity promotion: the existing PTE pin is promoted without a fresh
+    // MapNative4K. On NVDRV failure the committed ledger node rolls back and
+    // the identity keeps its space; success removes it and signals once.
+    Service::AM::IdentityGpuMapping identity{};
+    identity.handle=27; identity.address=0x20000; identity.size=0x2000;
+    identity.mapped_spaces[0]=7; identity.mapped_count=1;
+    shared.identity_gpu_mappings.push_back(identity);
+    as.next_promote=Service::Nvidia::NvResult::InsufficientMemory;
+    auto promote_fail=valid_map();
+    w.NormalMapGpuMemory4K(promote_fail);
+    assert(promote_fail.reply[0]==Kernel::ResultOutOfResource.raw && promote_fail.reply[1]==0);
+    assert(as.promote_calls==1 && as.map_calls==2 && w.system.gpu.idle_waits==5);
+    assert(w.m_mappings.Count()==0 && event.signals==3);
+    assert(shared.identity_gpu_mappings[0].mapped_count==1);
+    as.next_promote=Service::Nvidia::NvResult::Success;
+    auto promote_ok=valid_map();
+    w.NormalMapGpuMemory4K(promote_ok);
+    assert(promote_ok.words==3 && promote_ok.reply[0]==0);
+    assert(as.promote_calls==2 && as.map_calls==2 && w.system.gpu.idle_waits==6);
+    assert(w.m_mappings.Count()==1 && event.signals==4);
+    assert(shared.identity_gpu_mappings[0].mapped_count==0);
+    auto promote_unmap=valid_unmap();
+    w.NormalUnmapGpuMemory4K(promote_unmap);
+    assert(promote_unmap.reply[0]==0 && w.m_mappings.Count()==0);
+    assert(as.unmap_calls==3 && event.signals==5);
+
     // A 4K 211 view may live inside one already-owned 214 sparse VA.
     // It gets a distinct physical mapping ledger and forwards cacheability.
     assert(w.m_mappings.RecordSparse(7,1,0x20000,0x4000)==
@@ -315,7 +342,7 @@ int main() {
     assert(overlay_modify.reply[0]==0 && as.modify_calls==3);
     auto overlay_unmap=valid_unmap();
     w.NormalUnmapGpuMemory4K(overlay_unmap);
-    assert(overlay_unmap.reply[0]==0 && as.unmap_calls==3);
+    assert(overlay_unmap.reply[0]==0 && as.unmap_calls==4);
     assert(w.m_mappings.Count()==1 && w.m_sparse_overlays.Count()==0);
 }
 """.replace("__TRANSLATE__",translate).replace("__MAP__",mapping).replace("__MODIFY__",modify).replace("__UNMAP__",unmap)

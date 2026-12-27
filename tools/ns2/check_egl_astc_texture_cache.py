@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """N60: exact vendor-owned ASTC cache bridge parity; no native header generator."""
 from pathlib import Path
+import hashlib
 import subprocess
 from native_astc_vendor_parity import reverse_r23_checked_astc, strip_post_r23_active_image_pages
 
@@ -105,6 +106,16 @@ assert base_owned.count(
     "    /// Read a live synchronized image table entry without changing the view-change latch\n"
     "    [[nodiscard]] std::optional<TICEntry> ReadImageTableEntry(u32 index, bool compute);\n"
 ) == 1, "N60/0078 draw-time texture table reader declaration drift"
+legacy_base = base_owned.replace(astc_declarations, "    struct PendingUnswizzle {", 1)
+for removed in (owner_marker, clear_flag, "#include <memory>\n", "\n" + base_native):
+    assert legacy_base.count(removed) == 1, "N60 legacy base reversal drift"
+    legacy_base = legacy_base.replace(removed, "", 1)
+legacy_base_sha = hashlib.sha1(
+    b"blob " + str(len(legacy_base.encode())).encode() + b"\0" + legacy_base.encode()
+).hexdigest()
+assert legacy_base_sha == "d2103ef85222147addc32eed659bc00a42b21530", (
+    "N60 legacy base owner parity drift", legacy_base_sha
+)
 
 tex = (OWNER / "texture_cache.h").read_text()
 impl_footer = "\ntemplate <class P>\nImageViewId TextureCache<P>::VisitImageView"

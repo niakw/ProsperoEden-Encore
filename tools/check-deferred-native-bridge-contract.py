@@ -355,7 +355,92 @@ for label, selection in (("shipping", m07_active), ("deferred", m07_deferred)):
     assert display.count(null_guard)==1, label
     assert display.index(null_guard) < display.index(
         "query_cache.NotifySegment(false);"), label
-print("ENCORE_M07_MAINTAINED_VULKAN_PARITY_PASS current_variants=1 draw_guards=4 display_remap=1")
+
+def m07_method(selection, signature):
+    assert selection.count(signature)==1, signature
+    start=selection.index(signature)
+    end=selection.find("\nvoid RasterizerVulkan::",start+len(signature))
+    return selection[start:end if end!=-1 else len(selection)]
+
+m07_active_write=m07_method(m07_active,"bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {")
+m07_deferred_write=m07_method(m07_deferred,"bool RasterizerVulkan::OnCPUWrite(DAddr addr, u64 size) {")
+m07_active_unmap=m07_method(m07_active,"void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {")
+m07_deferred_unmap=m07_method(m07_deferred,"void RasterizerVulkan::UnmapMemory(DAddr addr, u64 size) {")
+m07_active_single=m07_method(m07_active,"void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {")
+m07_deferred_single=m07_method(m07_deferred,"void RasterizerVulkan::OnCacheInvalidation(DAddr addr, u64 size) {")
+m07_active_batch=m07_method(m07_active,"void RasterizerVulkan::OnCacheInvalidations(std::span<const std::pair<DAddr, u64>> ranges) {")
+for label, selection in (("shipping",m07_active),("deferred",m07_deferred)):
+    write_body=(m07_active_write if label=="shipping" else m07_deferred_write)
+    unmap_body=(m07_active_unmap if label=="shipping" else m07_deferred_unmap)
+    single_body=(m07_active_single if label=="shipping" else m07_deferred_single)
+    assert "buffer_cache.OnCPUWrite(addr, size)" in write_body, label
+    assert "::Eden::BufferPages::NeverRegistered(addr, size)" in write_body, label
+    assert "::Eden::ImagePages::NeverHeld(addr, size)" in write_body, label
+    assert "MarkFollowingPages(" in write_body, label
+    assert write_body.index("::Eden::ImagePages::NeverHeld(addr, size)") < write_body.index(
+        "texture_cache.WriteMemory(addr, size);"), label
+    assert write_body.index("texture_cache.WriteMemory(addr, size);") < write_body.index(
+        "pipeline_cache.InvalidateRegion(addr, size);"), label
+    for token in (
+        "::Eden::ImagePages::NeverHeld(addr, size)",
+        "texture_cache.UnmapMemory(addr, size);",
+        "::Eden::BufferPages::NeverRegistered(addr, size)",
+        "buffer_cache.WriteMemory(addr, size, false);",
+        "pipeline_cache.OnCacheInvalidation(addr, size);",
+    ):
+        assert token in unmap_body, (label,token)
+    assert unmap_body.index("::Eden::ImagePages::NeverHeld(addr, size)") < unmap_body.index(
+        "texture_cache.UnmapMemory(addr, size);"), label
+    assert unmap_body.index("::Eden::BufferPages::NeverRegistered(addr, size)") < unmap_body.index(
+        "buffer_cache.WriteMemory(addr, size, false);"), label
+    assert unmap_body.index("texture_cache.UnmapMemory(addr, size);") < unmap_body.index(
+        "pipeline_cache.OnCacheInvalidation(addr, size);"), label
+    assert single_body.count("::Eden::ImagePages::NeverHeld(addr, size)")==1, label
+    assert single_body.count("::Eden::BufferPages::NeverRegistered(addr, size)")==1, label
+    assert single_body.index("::Eden::ImagePages::NeverHeld(addr, size)") < single_body.index(
+        "texture_cache.WriteMemory(addr, size);"), label
+    assert single_body.index("::Eden::BufferPages::NeverRegistered(addr, size)") < single_body.index(
+        "buffer_cache.WriteMemory(addr, size);"), label
+    assert single_body.index("buffer_cache.WriteMemory(addr, size);") < single_body.index(
+        "pipeline_cache.InvalidateRegion(addr, size);"), label
+# Shipping keeps its deferred page-caching fallback and worker-thread guard.
+assert "VideoCommon::DeferredPageCaching deferred;" in m07_active_write
+assert "VideoCommon::t_deferred_page_caching = &deferred;" in m07_active_write
+assert "VideoCommon::GPUThread::IsWorkerThread()" in m07_active_write
+assert "TryLockGuestBufferCacheBriefly(buffer_cache.mutex)" in m07_active_write
+assert m07_active_write.index("device_memory.BeginDeferredCachedUpdates();") < m07_active_write.index(
+    "deferred.ApplyAll();") < m07_active_write.index("device_memory.EndDeferredCachedUpdates();")
+# The DEV deferred-write candidate must retain every predicate component and
+# the try-lock fallback that enqueues instead of blocking on the buffer mutex.
+assert "const bool defer_candidate =" in m07_deferred_write
+m07_predicate=m07_deferred_write.split("const bool defer_candidate =",1)[1].split(";",1)[0]
+for token in (
+    "::Eden::GpuDeferredWrite::kNativePostStorePublicationReady",
+    "::Eden::Performance::cpu_write_defer.load(std::memory_order_relaxed)",
+    "::Eden::GpuDeferredWrite::guest_write_origin_core < ::Eden::GpuDeferredWrite::Queue::Cores",
+    "::Eden::GpuDeferredWrite::guest_write_intent ==",
+    "::Eden::GpuDeferredWrite::GuestWriteIntent::StoreFollows",
+    "!::Eden::GpuDeferredWrite::replaying_guest_write",
+):
+    assert token in m07_predicate, token
+assert "if (!defer_candidate) {" in m07_deferred_write
+assert "else if (!buffer_cache.mutex.try_lock()) {" in m07_deferred_write
+assert "if (gpu_memory->EnqueueDeferredCPUWrite(addr, size)) return false;" in m07_deferred_write
+assert m07_deferred_write.index("if (!defer_candidate) {") < m07_deferred_write.index(
+    "else if (!buffer_cache.mutex.try_lock()) {")
+assert m07_deferred_write.index("else if (!buffer_cache.mutex.try_lock()) {") < m07_deferred_write.index(
+    "if (gpu_memory->EnqueueDeferredCPUWrite(addr, size)) return false;")
+assert m07_deferred_write.count("::Eden::Performance::GuestCacheLock(buffer_cache.mutex, false);")==2
+# The shipping batch invalidation claims the whole buffer batch once, before
+# any BufferCache write, and keeps both owner-witness gates.
+assert "::Eden::BufferPages::NeverRegistered(addr, size)" in m07_active_batch
+assert "::Eden::ImagePages::NeverHeld(addr, size)" in m07_active_batch
+assert m07_active_batch.count("buffer_cache.ClaimCpuWrites(ranges);")==1
+assert m07_active_batch.index("buffer_cache.ClaimCpuWrites(ranges);") < m07_active_batch.index(
+    "buffer_cache.WriteMemory(addr, size);")
+assert m07_active_batch.index("buffer_cache.WriteMemory(addr, size);") < m07_active_batch.rindex(
+    "pipeline_cache.InvalidateRegion(addr, size);")
+print("ENCORE_M07_MAINTAINED_VULKAN_PARITY_PASS current_variants=1 draw_guards=4 display_remap=1 deferred_write=1 cache_invalidation=1 unmap=1")
 
 # M08: DEV G20 DMA source plus two exact former bridge flush insertions.
 g20_dev_dma = (root/"vendor/encore-active/eden/src/video_core/dma_pusher_dev.cpp").read_text()

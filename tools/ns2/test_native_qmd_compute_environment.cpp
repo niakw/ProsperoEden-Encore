@@ -16,6 +16,7 @@
 #include "shader_recompiler/frontend/ampere/native_qmd_compute_environment.h"
 #include "shader_recompiler/frontend/ampere/renderer_spirv_bridge.h"
 #include "shader_recompiler/frontend/ampere/native_indirect_cbuf.h"
+#include "video_core/renderer_vulkan/native_compute_reuse_cache.h"
 
 struct TextureMetadata final : Shader::Environment {
     TextureMetadata() { stage=Shader::Stage::Compute; }
@@ -1039,7 +1040,8 @@ int main() {
         textured.texture_descriptors.push_back(tex);
         assert(!env.BuildResourcePlan(textured));
         tex.size_shift = 2;
-        tex.count = 257; // native preflight handle budget
+        tex.count = static_cast<u32>(
+            Shader::Ampere::kNativeQmdMaxImageHandles) + 1U; // preflight handle budget
         textured.texture_descriptors.clear();
         textured.texture_descriptors.push_back(tex);
         assert(!env.BuildResourcePlan(textured));
@@ -2057,6 +2059,42 @@ int main() {
         const auto image = guest_tables.CaptureAdmissible(
             textured, read_guest, admit);
         assert(image && image->size() == 1 && admissions == 1);
+        // Centralized image-handle cap: the former 256 ceiling is raised to
+        // 1024, matching the compiler's descriptor-array cap. The real device
+        // limits remain enforced by DescriptorLayoutBuilder before creating a
+        // descriptor set. 1024 handles pass layout/capture/decode; 1025 fail.
+        using Shader::Ampere::kNativeQmdMaxImageHandles;
+        static_assert(kNativeQmdMaxImageHandles == 1024);
+        Shader::Info wide_image_layout{};
+        Shader::TextureDescriptor wide_image_desc{};
+        wide_image_desc.count = static_cast<u32>(kNativeQmdMaxImageHandles);
+        wide_image_desc.type = Shader::TextureType::Color2D;
+        wide_image_layout.texture_descriptors.push_back(wide_image_desc);
+        NativeQmdResourcePlan wide_cap_plan{};
+        wide_cap_plan.requires_tic_tsc = true;
+        wide_cap_plan.image_handles.assign(kNativeQmdMaxImageHandles, sampled);
+        assert(wide_cap_plan.HasResolvedGpuBufferBindings());
+        assert(NativeQmdImageLayoutMatches(wide_image_layout, wide_cap_plan));
+        auto overflow_cap_plan = wide_cap_plan;
+        overflow_cap_plan.image_handles.push_back(sampled);
+        assert(!overflow_cap_plan.HasResolvedGpuBufferBindings());
+        assert(!NativeQmdImageLayoutMatches(wide_image_layout, overflow_cap_plan));
+        const auto wide_capture = guest_tables.CaptureAdmissible(
+            wide_cap_plan, read_guest, admit);
+        assert(wide_capture && wide_capture->size() == kNativeQmdMaxImageHandles);
+        const auto wide_typed = guest_tables.DecodeAdmitted(wide_cap_plan, *wide_capture);
+        assert(wide_typed && wide_typed->size() == kNativeQmdMaxImageHandles);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            wide_image_layout, *wide_typed));
+        assert(!guest_tables.CaptureAdmissible(overflow_cap_plan, read_guest, admit));
+        const auto wide_captured = guest_tables.Capture(wide_cap_plan, read_guest);
+        assert(wide_captured && wide_captured->size() == kNativeQmdMaxImageHandles);
+        assert(!guest_tables.Capture(overflow_cap_plan, read_guest));
+        assert(!guest_tables.DecodeAdmitted(overflow_cap_plan, *wide_captured));
+        using Shader::Ampere::NativeQmdContiguousSpanCache;
+        static_assert(NativeQmdContiguousSpanCache::kMaxEntries >=
+                      kNativeQmdMaxImageHandles +
+                          Shader::Ampere::kNativeQmdStorageSlots + 9);
         // A zero-address TIC and zero TSC (an unbound table slot) must be
         // admitted as a null image/sampler without asking the renderer to
         // map a guest image. Reflected type/format/MSAA/integer checks are
@@ -2737,10 +2775,14 @@ int main() {
         assert(!guest_tables.MatchesSnapshot(duplicate_plan, *image, counted_read));
         assert(rereads == 0); // mismatched span never touches guest memory
         auto oversize_plan = duplicate_plan;
-        oversize_plan.image_handles.resize(257, textured.image_handles[0]);
+        oversize_plan.image_handles.resize(
+            Shader::Ampere::kNativeQmdMaxImageHandles + 1, textured.image_handles[0]);
         rereads = 0;
         assert(!guest_tables.MatchesSnapshot(
-            oversize_plan, std::vector<Shader::Ampere::NativeQmdImageTableRecord>(257), counted_read));
+            oversize_plan,
+            std::vector<Shader::Ampere::NativeQmdImageTableRecord>(
+                Shader::Ampere::kNativeQmdMaxImageHandles + 1),
+            counted_read));
         assert(rereads == 0);
         // TIC/TSC can mutate in guest memory independently of the channel
         // epoch. Do not accept a mixed or stale descriptor-table snapshot.
@@ -2894,6 +2936,65 @@ int main() {
         assert(diagnostic.find("magic=0x00000000 ") != std::string::npos);
         assert(diagnostic.find("bound=0x00000000 ") != std::string::npos);
         assert(!ValidateNativeSpirvModuleHeader({}, nullptr));
+    }
+    {
+        // Native compute pipeline reuse cache: bounded by a byte budget, not
+        // the former 65536-word module cap or 12-entry count. A module over
+        // the old word cap fits when the whole budget allows it; many small
+        // entries coexist; least-recently-used entries are evicted first and
+        // a hit refreshes recency. Oversized modules never evict residents.
+        using Vulkan::NativeComputeReuseCache;
+        struct ReuseEntry {
+            u64 id{};
+            std::vector<u32> words;
+        };
+        using Cache = NativeComputeReuseCache<ReuseEntry>;
+        Cache cache{};
+        assert(cache.Size() == 0 && cache.ResidentBytes() == 0);
+        // Former 65536-word cap is gone; arithmetic saturates safely.
+        assert(Cache::Fits(65537));
+        assert(Cache::EntryBytes(~std::size_t{0}) == ~std::size_t{0});
+        assert(!Cache::Fits(~std::size_t{0}));
+        // The former 12-entry limit is gone: 40 small entries stay resident.
+        for (u64 id = 0; id < 40; ++id)
+            assert(cache.Insert(ReuseEntry{id, std::vector<u32>(200, u32(id))}));
+        assert(cache.Size() == 40);
+        // Exact match is returned and becomes most recently used.
+        auto* found = cache.Find([&](const ReuseEntry& e) { return e.id == 0; });
+        assert(found && found->id == 0 && found->words.size() == 200);
+        assert(cache.Entries().back().id == 0);
+        assert(cache.Find([&](const ReuseEntry& e) { return e.id == 999; }) == nullptr);
+        // A large module above the old cap is now retained.
+        assert(cache.Insert(ReuseEntry{100, std::vector<u32>(65537, 7U)}));
+        assert(cache.Size() == 41);
+        assert(cache.Find([&](const ReuseEntry& e) { return e.id == 100; }));
+        // Fill the whole budget with four quarter-budget entries. The fifth
+        // entry evicts the least recently used one and stays inside budget.
+        Cache quarter{};
+        const std::size_t quarter_words =
+            (Cache::kBudgetBytes / 4 - Cache::kEntryOverheadBytes) / sizeof(u32);
+        assert(quarter_words > 65536);
+        assert(Cache::EntryBytes(quarter_words) == Cache::kBudgetBytes / 4);
+        for (u64 id = 1; id <= 4; ++id)
+            assert(quarter.Insert(
+                ReuseEntry{id, std::vector<u32>(quarter_words, u32(id))}));
+        assert(quarter.Size() == 4 &&
+               quarter.ResidentBytes() == Cache::kBudgetBytes);
+        assert(quarter.Find([&](const ReuseEntry& e) { return e.id == 2; }));
+        assert(quarter.Entries().back().id == 2); // LRU order: 1,3,4,2
+        assert(quarter.Insert(
+            ReuseEntry{5, std::vector<u32>(quarter_words, 5U)}));
+        assert(quarter.Size() == 4 &&
+               quarter.ResidentBytes() == Cache::kBudgetBytes);
+        assert(quarter.Find([&](const ReuseEntry& e) { return e.id == 1; }) == nullptr);
+        assert(quarter.Entries().front().id == 3);
+        assert(quarter.Entries().back().id == 5);
+        // A module above the whole budget is refused without changing the
+        // resident set or its accounting.
+        const auto before = quarter.ResidentBytes();
+        assert(!quarter.Insert(ReuseEntry{
+            6, std::vector<u32>(Cache::kBudgetBytes / 4 + 1, 6U)}));
+        assert(quarter.Size() == 4 && quarter.ResidentBytes() == before);
     }
     return 0;
 }

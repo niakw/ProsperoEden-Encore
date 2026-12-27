@@ -1,6 +1,16 @@
 name: NS2 research host guards
 
 on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'vendor/**'
+      - 'headless/**'
+      - 'src/**'
+      - 'tools/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/ns2-research-host.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 / Node 24
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           submodules: true
           fetch-depth: 1
@@ -988,6 +999,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 / Node 24
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           submodules: true
           fetch-depth: 1

@@ -1,6 +1,17 @@
 name: Eden P0-P4 host qualification (sharded)
 
 on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'vendor/**'
+      - 'headless/**'
+      - 'src/**'
+      - 'tools/**'
+      - 'CMakeLists.txt'
+      - 'Makefile'
+      - '.github/workflows/p0-p4-host-matrix.yml'
   workflow_dispatch:
 permissions:
   contents: read

@@ -1,0 +1,231 @@
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+index f02304f80..6e806747e 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+@@ -113,6 +113,11 @@ std::optional<OutAttr> OutputAttrPointer(EmitContext& ctx, IR::Attribute attr) {
+         }
+         return OutAttr{ctx.OpAccessChain(ctx.output_u32, ctx.viewport_mask, ctx.u32_zero_value),
+                        ctx.U32[1]};
++    case IR::Attribute::VprsTableIndex:
++        // The per-primitive variable pixel-rate table index has no portable
++        // SPIR-V output. The graphics pipeline validates the conservative
++        // full-pixel-rate fallback before executing the draw.
++        return std::nullopt;
+     default:
+         throw NotImplementedException("Read attribute {}", attr);
+     }
+@@ -559,6 +564,12 @@ Id EmitGetAttributeU32(EmitContext& ctx, IR::Attribute attr, Id) {
+ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, [[maybe_unused]] Id vertex) {
+     const std::optional<OutAttr> output{OutputAttrPointer(ctx, attr)};
+     if (!output) {
++        // VprsTableIndex is consumed by the native graphics pipeline's
++        // full-pixel-rate safety gate. Dropping its SPIR-V store is only safe
++        // because ConfigureImpl rejects unsafe or non-native VPRS state.
++        if (attr == IR::Attribute::VprsTableIndex) {
++            return;
++        }
+         // A native Ampere shader must not be accepted after silently
+         // dropping an output that the host device or stage cannot provide.
+         // Keep Maxwell/NS1's historical optional-output policy unchanged.
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ir/attribute.h b/encore-active/eden/src/shader_recompiler/frontend/ir/attribute.h
+index af3afb13e..58db8ec88 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ir/attribute.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/ir/attribute.h
+@@ -15,6 +15,7 @@ namespace Shader::IR {
+ 
+ enum class Attribute : u64 {
+ #define SRIR_ATTRIBUTE_LIST \
++    SRIR_ATTRIBUTE_ELEM(VprsTableIndex, 23) \
+     SRIR_ATTRIBUTE_ELEM(PrimitiveId, 24) \
+     SRIR_ATTRIBUTE_ELEM(Layer, 25) \
+     SRIR_ATTRIBUTE_ELEM(ViewportIndex, 26) \
+diff --git a/encore-active/eden/src/video_core/native_vprs.h b/encore-active/eden/src/video_core/native_vprs.h
+new file mode 100644
+index 000000000..8df6e81e3
+--- /dev/null
++++ b/encore-active/eden/src/video_core/native_vprs.h
+@@ -0,0 +1,40 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++#pragma once
++#include <span>
++#include "common/common_types.h"
++namespace Tegra {
++// NVC797_SET_VARIABLE_PIXEL_RATE_SHADING_CONTROL(j), ENABLE bit 0.
++inline u32 NativeVprsEnabledTables(std::span<const u32, 16> controls) {
++    u32 enabled{};
++    for (u32 index = 0; index < controls.size(); ++index)
++        enabled |= (controls[index] & 1U) << index;
++    return enabled;
++}
++
++struct NativeVprsFallback {
++    u32 enabled{};
++    u32 coarse{};
++    u32 unsupported{};
++    bool AllowsFullRate(bool fragment_writes_memory) const {
++        return unsupported == 0 && (!fragment_writes_memory || coarse == 0);
++    }
++};
++// Native rate 5 is one invocation per pixel; 6..11 are coarse rates.
++inline NativeVprsFallback ClassifyNativeVprs(std::span<const u32,16> controls,
++                                            std::span<const u32,16> rates_a,
++                                            std::span<const u32,16> rates_b) {
++    NativeVprsFallback result;
++    result.enabled = NativeVprsEnabledTables(controls);
++    for (u32 table = 0; table < controls.size(); ++table) {
++        if (!(result.enabled & (1U << table))) continue;
++        for (u32 index = 0; index < 16; ++index) {
++            const u32 packed = index < 8 ? rates_a[table] : rates_b[table];
++            const u32 rate = (packed >> ((index & 7) * 4)) & 15U;
++            if (rate < 5 || rate > 11) result.unsupported |= 1U << table;
++            else if (rate > 5) result.coarse |= 1U << table;
++        }
++    }
++    return result;
++}
++}
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index bcfacb824..d9ccc062c 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -35,10 +35,11 @@
+ #include "video_core/vulkan_common/vulkan_device.h"
+ #include "video_core/gpu_logging/gpu_logging.h"
+ #include "common/settings.h"
++#include "core/hle/service/nvdrv/devices/native_gpu_channel_registry.h"
++#include "video_core/native_vprs.h"
+ #if defined(EDEN_HOST_FRAME_TRACE) && !defined(PS5_NATIVE)
+ #include <atomic>
+ #include <cstdio>
+-#include "core/hle/service/nvdrv/devices/native_gpu_channel_registry.h"
+ #endif
+ 
+ #if defined(_MSC_VER) && defined(NDEBUG)
+@@ -391,6 +392,56 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
+     if (IsBuilt() && !CanExecuteDraw()) {
+         return false;
+     }
++    if (std::any_of(stage_infos.begin(), stage_infos.end(), [](const auto& info) {
++            return info.stores[Shader::IR::Attribute::VprsTableIndex];
++        })) {
++        const bool native_graphics =
++            Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()
++                .CaptureGraphicsTicket(maxwell3d)
++                .has_value();
++        if (!native_graphics) {
++            static thread_local u32 rejections{};
++            if (rejections++ < 8) {
++                LOG_WARNING(Render_Vulkan,
++                            "Rejecting draw: VPRS table-index output requires native graphics state");
++            }
++            return false;
++        }
++        std::array<u32, 16> controls{}, rates_a{}, rates_b{};
++        for (u32 table = 0; table < controls.size(); ++table) {
++            const u32 base = 0x2a00 / 4 + table * 4;
++            controls[table] = maxwell3d->regs.reg_array[base];
++            rates_a[table] = maxwell3d->regs.reg_array[base + 1];
++            rates_b[table] = maxwell3d->regs.reg_array[base + 2];
++        }
++        const auto state = Tegra::ClassifyNativeVprs(controls, rates_a, rates_b);
++        const auto& fragment = stage_infos.back();
++        const auto writable = [](const auto& descriptors) {
++            return std::any_of(descriptors.begin(), descriptors.end(),
++                               [](const auto& desc) { return desc.is_written; });
++        };
++        const bool writes = fragment.stores_global_memory ||
++                            writable(fragment.storage_buffers_descriptors) ||
++                            writable(fragment.image_descriptors) ||
++                            writable(fragment.image_buffer_descriptors);
++        if (!state.AllowsFullRate(writes)) {
++            static thread_local u32 rejections{};
++            if (rejections++ < 8) {
++                LOG_WARNING(Render_Vulkan,
++                            "Rejecting draw: unsafe native VPRS full-rate fallback "
++                            "enabled={:#x}, coarse={:#x}, unsupported={:#x}, fragment_writes={}",
++                            state.enabled, state.coarse, state.unsupported, writes);
++            }
++            return false;
++        }
++        static thread_local u32 traces{};
++        if (traces++ < 8) {
++            LOG_INFO(Render_Vulkan,
++                     "Native VPRS uses full pixel rate: enabled_tables={:#x}, "
++                     "coarse_tables={:#x}, select={:#x}",
++                     state.enabled, state.coarse, maxwell3d->regs.reg_array[0x2cc / 4]);
++        }
++    }
+     boost::container::small_vector<VideoCommon::ImageViewInOut, 64> views;
+     boost::container::small_vector<VideoCommon::SamplerId, 64> samplers;
+     views.reserve(num_image_elements);
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline_cost.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline_cost.cpp
+index c94c2f33b..d88fe44bb 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline_cost.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline_cost.cpp
+@@ -44,6 +44,8 @@
+ #include "video_core/vulkan_common/vulkan_device.h"
+ #include "video_core/gpu_logging/gpu_logging.h"
+ #include "common/settings.h"
++#include "core/hle/service/nvdrv/devices/native_gpu_channel_registry.h"
++#include "video_core/native_vprs.h"
+ 
+ #if defined(_MSC_VER) && defined(NDEBUG)
+ #define LAMBDA_FORCEINLINE [[msvc::forceinline]]
+@@ -636,6 +638,56 @@ void GraphicsPipeline::PreflightDescriptorScratch() {
+ 
+ template <typename Spec>
+ bool GraphicsPipeline::ConfigureImpl(bool is_indexed) {
++    if (std::any_of(stage_infos.begin(), stage_infos.end(), [](const auto& info) {
++            return info.stores[Shader::IR::Attribute::VprsTableIndex];
++        })) {
++        const bool native_graphics =
++            Service::Nvidia::Devices::NativeGpuChannelRegistry::Instance()
++                .CaptureGraphicsTicket(maxwell3d)
++                .has_value();
++        if (!native_graphics) {
++            static thread_local u32 rejections{};
++            if (rejections++ < 8) {
++                LOG_WARNING(Render_Vulkan,
++                            "Rejecting draw: VPRS table-index output requires native graphics state");
++            }
++            return false;
++        }
++        std::array<u32, 16> controls{}, rates_a{}, rates_b{};
++        for (u32 table = 0; table < controls.size(); ++table) {
++            const u32 base = 0x2a00 / 4 + table * 4;
++            controls[table] = maxwell3d->regs.reg_array[base];
++            rates_a[table] = maxwell3d->regs.reg_array[base + 1];
++            rates_b[table] = maxwell3d->regs.reg_array[base + 2];
++        }
++        const auto state = Tegra::ClassifyNativeVprs(controls, rates_a, rates_b);
++        const auto& fragment = stage_infos.back();
++        const auto writable = [](const auto& descriptors) {
++            return std::any_of(descriptors.begin(), descriptors.end(),
++                               [](const auto& desc) { return desc.is_written; });
++        };
++        const bool writes = fragment.stores_global_memory ||
++                            writable(fragment.storage_buffers_descriptors) ||
++                            writable(fragment.image_descriptors) ||
++                            writable(fragment.image_buffer_descriptors);
++        if (!state.AllowsFullRate(writes)) {
++            static thread_local u32 rejections{};
++            if (rejections++ < 8) {
++                LOG_WARNING(Render_Vulkan,
++                            "Rejecting draw: unsafe native VPRS full-rate fallback "
++                            "enabled={:#x}, coarse={:#x}, unsupported={:#x}, fragment_writes={}",
++                            state.enabled, state.coarse, state.unsupported, writes);
++            }
++            return false;
++        }
++        static thread_local u32 traces{};
++        if (traces++ < 8) {
++            LOG_INFO(Render_Vulkan,
++                     "Native VPRS uses full pixel rate: enabled_tables={:#x}, "
++                     "coarse_tables={:#x}, select={:#x}",
++                     state.enabled, state.coarse, maxwell3d->regs.reg_array[0x2cc / 4]);
++        }
++    }
+     // Reuse storage even for common <=64-descriptor draws: constructing two
+     // inline small_vectors for every draw still churned ~1 KiB of stack and
+     // capacity metadata while both guest GPU cache locks were held.

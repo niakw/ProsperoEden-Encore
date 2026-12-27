@@ -489,6 +489,54 @@ int main() {
               std::span<const NativeIndirectBranchPlan>{&plan,1}),
           "native BRX dispatch plan cannot be attached to a non-branch opcode");
 
+    // Uniform BRXU dispatch uses the same authenticated plan contract; the
+    // lowerer compares the mapped uniform register and restores P6.
+    std::vector<Instruction> uniform_computed_program{
+        Instruction{{PredTrue|0x958U|(12U<<24),0xfffffff0U,0x0b83ffffU,0}},
+        Instruction{{PredTrue|0x94dU,0,ExitCondTrue,0}},
+        Instruction{{PredTrue|0x918U,0,0,0}},
+        Instruction{{PredTrue|0x94dU,0,ExitCondTrue,0}},
+    };
+    NativeIndirectBranchPlan uniform_plan{
+        .branch_instruction_index=0,
+        .raw_pc_base=0x80U,
+        .targets={{0x90U,1U},{0xb0U,3U}},
+    };
+    const auto uniform_expanded=LowerToMaxwell(
+        uniform_computed_program,{},false,
+        std::span<const NativeIndirectBranchPlan>{&uniform_plan,1});
+    check(uniform_expanded && uniform_expanded.source_size==4*16 &&
+          uniform_expanded.source_instruction_offsets.size()==4 &&
+          uniform_expanded.instructions.size()>10,
+          "native BRXU emits branch-to-restoration stubs and consumes complete source");
+    bool uniform_source_compared=false;
+    bool brxu_stub_branch=false;
+    for (const u64 word : uniform_expanded.instructions) {
+        uniform_source_compared |=
+            (word & 0xfff0000000000000ULL)==0x5b60000000000000ULL &&
+            ((word>>8)&0xffU)==228U && ((word>>49)&7U)==2U;
+        brxu_stub_branch |= (word & 0xfff000000007000fULL)==
+            (0xe24000000006000fULL & 0xfff000000007000fULL);
+    }
+    check(uniform_source_compared && brxu_stub_branch,
+          "BRXU dispatch compares the mapped uniform register and branches through stubs");
+    std::vector<u8> uniform_computed_bytes;
+    for (const auto& instruction : uniform_computed_program)
+        for (const u32 word : instruction.words)
+            for (u32 i=0;i<4;++i)
+                uniform_computed_bytes.push_back(static_cast<u8>(word>>(i*8)));
+    const auto uniform_unresolved_image=BuildMaxwellShaderImage(
+        synthetic_header,uniform_computed_bytes,4);
+    const auto uniform_resolved_image=BuildMaxwellShaderImage(
+        synthetic_header,uniform_computed_bytes,4,
+        std::span<const NativeIndirectBranchPlan>{&uniform_plan,1});
+    check(!uniform_unresolved_image.Ready() &&
+          LowerReviewedToMaxwell(uniform_computed_bytes).status==
+              LowerBridgeStatus::UnsupportedSemantics &&
+          uniform_resolved_image.ValidForCompiler() &&
+          uniform_resolved_image.TranslateNativeAddress(48).has_value(),
+          "raw native BRXU cannot enter Maxwell CFG without checked CBUF plan");
+
     // An unknown NOP field is rejected before the lowerer sees it.
     code.clear();
     Emit(code, PredTrue | 0x918, 1);

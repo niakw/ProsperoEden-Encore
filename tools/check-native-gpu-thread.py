@@ -73,6 +73,31 @@ native_pending_wait = """            if (scheduler.HasPendingNativeChannels()) {
 # dump the parked guest threads after 12 s. Keep the diagnostic bounded.
 assert 'EDEN_GPU_IDLE_DUMP completed=%u' in (root / 'vendor/encore-active/eden/src/video_core/gpu_thread.cpp').read_text()
 assert "now - last_activity >= std::chrono::seconds{12} && idle_dumps < 4" in (root / 'vendor/encore-active/eden/src/video_core/gpu_thread.cpp').read_text()
+# Bounded PS5_NATIVE idle watchdog state and per-command activity update.
+# The exact blocks are required once and removed only for the upstream-body
+# comparison; the idle dump itself is checked above.
+idle_dump_setup = """#ifdef PS5_NATIVE
+        auto last_activity = std::chrono::steady_clock::now();
+        unsigned idle_dumps = 0;
+        const auto note_activity = [&] {
+            last_activity = std::chrono::steady_clock::now();
+            idle_dumps = 0;
+        };
+        const auto maybe_dump_idle = [&](bool pending_native) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_activity >= std::chrono::seconds{12} && idle_dumps < 4) {
+                DumpGuestThreads(system, completed_gpu_commands, dispatches,
+                                 pending_native);
+                ++idle_dumps;
+                last_activity = now;
+            }
+        };
+#endif
+"""
+idle_note_activity = """#ifdef PS5_NATIVE
+            note_activity();
+#endif
+"""
 # The native build requires both renderers; the common GPU owner is selected by the GL branch.
 cmake = (root / "headless/CMakeLists.txt").read_text()
 assert 'set(EDEN_MAINTAINED_G21_GPU "${EDEN_G21_GPU_ROOT}/gpu_gl_native.cpp")' in cmake
@@ -188,6 +213,12 @@ assert untraced.count(progress_marker) == 1
 untraced = untraced.replace(progress_marker, '            state.signaled_fence.store(next.fence);')
 assert untraced.count('        unsigned completed_gpu_commands = 0;\n') == 1
 untraced = untraced.replace('        unsigned completed_gpu_commands = 0;\n', '')
+assert untraced.count(idle_dump_setup) == 1, (
+    'Maintained release GPU worker lost bounded idle watchdog state')
+untraced = untraced.replace(idle_dump_setup, '', 1)
+assert untraced.count(idle_note_activity) == 1, (
+    'Maintained release GPU worker lost idle watchdog activity update')
+untraced = untraced.replace(idle_note_activity, '', 1)
 retire_branch = ('            } else if (auto* retire = std::get_if<RetireChannelCommand>(&next.data)) {\n'
                  '                // Unlike TickWork from a draw, this is outside all dispatch leases.\n'
                  '                retire->action();\n')
@@ -204,7 +235,7 @@ notify_old = """                // We have to lock the write_lock to ensure that
                 std::scoped_lock lk{state.write_lock};"""
 assert untraced.count(notify_current) == 1
 untraced = untraced.replace(notify_current, notify_old, 1)
-assert body in untraced, 'GPU worker semantics changed beyond reviewed dispatch-boundary retirement and startup wait'
+assert body in untraced, 'GPU worker semantics changed beyond reviewed dispatch-boundary retirement, startup wait and idle diagnostics'
 
 assert 'stop_source.get_token()' in worker and 'thread.get_stop_token()' not in worker
 assert 'ThreadManager::~ThreadManager() { Stop(); }' in worker

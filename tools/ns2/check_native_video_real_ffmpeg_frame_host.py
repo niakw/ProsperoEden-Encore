@@ -820,6 +820,7 @@ with tempfile.TemporaryDirectory(prefix="eden-h05-ffmpeg-pixels-") as temp:
             cmd=[cc,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
                  "-Wno-unused-variable","-Wno-unused-function","-Wno-unused-parameter","-fsanitize=undefined",
                  "-fno-sanitize-recover=all",
+                 "-I"+str(ROOT/"vendor/sources/eden-cpm/fmt/12.1.0/include"),
                  "-I"+str(ROOT/"vendor/encore-active/eden/src"),
                  "-I"+str(ROOT/"vendor/sources/eden/src"),
                  str(src),str(SYNC_OWNER),"-o",str(exe),

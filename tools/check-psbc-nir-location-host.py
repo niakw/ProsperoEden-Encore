@@ -52,9 +52,15 @@ assert 'compiler/nir/nir_unlower_io_to_vars.c' in build
 assert 'amd/compiler/aco_spill_preserved.cpp' in build
 assert 'amd/vulkan/nir/radv_nir_lower_descriptors.c' in build
 assert 'python3 -B "$root/tools/ci/patch-psbc-nir-build-hooks.py" "$script"' in build
+staged_deps = 'python3 -B "$root/tools/stage-vendored-opengl-deps.py" "$source_dir"'
+assert build.count(staged_deps) == 1
 assert build.index('trap cleanup EXIT') < build.index('patch-psbc-nir-build-hooks.py" "$script"')
-assert build.index('python3 "$source_dir/tools/fetch-sources.py"') < build.index(
-    'patch-psbc-nir-build-hooks.py" "$script"')
+assert build.index(staged_deps) < build.index('patch-psbc-nir-build-hooks.py" "$script"')
+# Pinned dependencies come from vendored staging, never upstream fetch mode.
+# Only the post-restore offline verifier may call fetch-sources.py.
+fetch_cmd = 'python3 "$source_dir/tools/fetch-sources.py"'
+assert build.count(fetch_cmd) == 1
+assert f'{fetch_cmd} --verify-psbc' in build
 # The base branch may install a Ninja jobserver wrapper before sdk-gl46.
 # Match the concrete make invocation independently of its PATH prefix.
 sdk_make = 'make -C "$source_dir" sdk-gl46'

@@ -22,6 +22,32 @@ current_blobs = {
     'vk_buffer_cache': '2a797ab01680ae9dbcd778511809444914782510',
     'vk_texture_cache': 'bd0afaafb40afcb0030b8800e1187050cd0878d2',
 }
+# The F07 upload-record rollback guard also checks that this oracle pins the
+# accepted-record initialization delta in the generator and active source.
+f07_upload_label = 'F07 native image initialized only after accepted upload record'
+f07_upload_deltas = []
+for statement in tree.body:
+    if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+        continue
+    call = statement.value
+    if not isinstance(call.func, ast.Name) or call.func.id != 'apply_reviewed_delta':
+        continue
+    if len(call.args) != 4:
+        continue
+    try:
+        path, old, new, label = (ast.literal_eval(arg) for arg in call.args)
+    except (ValueError, TypeError, SyntaxError):
+        continue
+    if label == f07_upload_label:
+        f07_upload_deltas.append((path, old, new))
+assert len(f07_upload_deltas) == 1
+f07_path, f07_old, f07_new = f07_upload_deltas[0]
+assert f07_path == 'vk_texture_cache_cost.cpp'
+assert f07_old and f07_new and f07_old != f07_new
+f07_active = (active / 'vk_texture_cache_cost.cpp').read_text()
+assert f07_active.count(f07_new) == 1
+assert 'const bool was_initialized = initialized;' in f07_new
+assert f07_new.index('scheduler->Record') < f07_new.rindex('initialized = true;')
 captures = []
 for module, changes in edits.items():
     current = (active / (module + '_cost.cpp')).read_text()

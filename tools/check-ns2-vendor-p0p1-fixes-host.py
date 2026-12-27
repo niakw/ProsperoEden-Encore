@@ -3105,7 +3105,9 @@ assert "const u64 bytes = VideoCommon::CalculateGuestSizeInBytes(info);" in lot2
 assert "const u64 guest_bytes =\n                            VideoCommon::CalculateGuestSizeInBytes(pinned_info);" in lot24_rasterizer_source
 assert "u64 guest_bytes{};" in lot24_rasterizer_source
 assert "bool Overlaps(u64 address, u64 bytes) const" in lot24_rasterizer_source
-assert "image_base, static_cast<u32>(bytes), [this](u64 address) {" in lot24_rasterizer_source
+assert "bytes > Shader::Ampere::kNativeQmdMaxContiguousBytes" in lot24_rasterizer_source
+assert "image_base, bytes, [this](u64 address) {" in lot24_rasterizer_source
+assert "image_base, static_cast<u32>(bytes), [this](u64 address) {" not in lot24_rasterizer_source
 lot24_deferred_source = (SRC / "video_core/renderer_vulkan/vk_rasterizer_deferred.cpp").read_text()
 assert "const u64 bytes = VideoCommon::CalculateGuestSizeInBytes(info);" in lot24_deferred_source
 assert "const u64 guest_bytes =\n                            VideoCommon::CalculateGuestSizeInBytes(pinned_info);" in lot24_deferred_source

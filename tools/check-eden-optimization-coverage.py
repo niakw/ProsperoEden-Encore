@@ -2649,9 +2649,9 @@ post_f07_gpu_wait_owners = {
     "headless/vulkan_master_semaphore_ps5.cpp": "bf6016b68299fb0f494e725aacca2deae5c6a309",
     "headless/fence_manager_ps5.h": "43472c89e5bb12b7156e031a3abe85d6aefda451",
     "headless/vk_fence_manager_ps5.h": "022cfc99c30a54e95095313289bdb7006ed014df",
-    "headless/vulkan_scheduler_ps5.cpp": "bf4720e7a20c853b435adc6b3fe011b54a2ad11d",
+    "headless/vulkan_scheduler_ps5.cpp": "14db229c1672696746d9b82061284b6efa91d8c9",
     "headless/vk_scheduler_ps5.h": "b174c9891530eddaf7ebbf3aba39dcfab3009fa8",
-    "headless/vulkan_present_manager_ps5.cpp": "32bee8ceea4d05de1be5a4acc89e594f72805e43",
+    "headless/vulkan_present_manager_ps5.cpp": "9c48bb50aad9adece79a0cd674062ee022e5832d",
     "headless/vk_rasterizer_shutdown_ps5.h": "07e18cab8a8df1c862903d9e99a521797dd7cf3e",
     "headless/vk_buffer_cache_shutdown_ps5.cpp": "fb55d7b30e95afbe567d41ebcd4b89229d6447b0",
 }
@@ -2665,7 +2665,7 @@ if selected_nov26_vendor:
         "headless/vk_rasterizer_shutdown_ps5.h":
             "0248aa603bcacad542fab55da195e9225d8ca56f",
         "headless/vulkan_present_manager_ps5.cpp":
-            "f25bd32e89e8047d96adf323653719fc358631b8",
+            "9c48bb50aad9adece79a0cd674062ee022e5832d",
     })
     selected_fence = (ROOT / "headless/fence_manager_ps5.h").read_text()
     assert "bool force_retirement = false" in selected_fence

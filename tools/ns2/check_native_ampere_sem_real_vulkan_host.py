@@ -31,7 +31,32 @@ assert "PublishNativeSemaphoreWord(" in helper
 assert "ProcessTicket(" in helper
 # The native semaphore owners must no longer select different Linux/PS5
 # implementations. Execute the common source in the ordinary host build.
-assert "#ifdef PS5_NATIVE" not in owner
+# The only PS5_NATIVE guards allowed in this extracted region are the bounded
+# LogNativeAcquirePark diagnostic helper and its two call sites; the semaphore
+# acquire/resume logic itself must stay shared.
+import re as _re
+_native_guards = _re.findall(r"#ifdef PS5_NATIVE\n.*?#endif", owner, _re.S)
+assert owner.count("#ifdef PS5_NATIVE") == len(_native_guards) == 3
+assert set(_native_guards) == {
+    '''#ifdef PS5_NATIVE
+static void LogNativeAcquirePark(u64 address, u32 value, u32 operation,
+                                 u32 observed, bool shim) {
+    static std::atomic<u32> parks{};
+    const auto n = parks.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 16 || (n & (n - 1)) == 0)
+        std::fprintf(stderr,
+            "EDEN_NS2_ACQUIRE_PARK count=%u addr=0x%llx want=%u seen=%u op=%u shim=%u\\n",
+            n, static_cast<unsigned long long>(address), value, observed,
+            operation, shim ? 1U : 0U);
+}
+#endif''',
+    '''#ifdef PS5_NATIVE
+            LogNativeAcquirePark(address, value, operation, observed, true);
+#endif''',
+    '''#ifdef PS5_NATIVE
+        LogNativeAcquirePark(address, value, operation, observed.value, false);
+#endif''',
+}, _native_guards
 assert "#ifdef PS5_NATIVE" not in helper
 fixture=r"""
 #include <vulkan/vulkan.h>

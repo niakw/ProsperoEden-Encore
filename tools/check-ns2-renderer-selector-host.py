@@ -26,7 +26,7 @@ assert "VideoCommon::ReadNs2GpuShader(" in rasterizer
 # proof performed by the separate captured-QMD compilation helper.
 atomic_check="Shader::Ampere::NativeQmdAtomicSpansFitBindings("
 assert native.count(atomic_check)==1
-assert native.index("resource_owner->BuildResourcePlan(*compiled.info)") < native.index(atomic_check)
+assert native.index("resource_owner->BuildResourcePlan(*compiled.info, &plan_diag)") < native.index(atomic_check)
 assert native.index(atomic_check) < native.index("pipeline_cache.CreateNativeComputePipeline(")
 assert "compiled.native_atomic_spans.data()" in native
 assert "resources->storage_buffers" in native
@@ -35,15 +35,16 @@ assert "RetainNativeComputeUntilGpuTick(" in native
 # Verify the fork whose QMD3 dispatch is audited is the one actually copied
 # into the single PS5 video_core target, not the untouched old Eden TU.
 cmake_vulkan=(ROOT / "headless/vulkan.cmake").read_text()
-assert 'set(EDEN_ACTIVE_VULKAN "${PORT_ROOT}/vendor/encore-active/eden/src/video_core/renderer_vulkan")' in cmake_vulkan
+assert 'set(EDEN_ACTIVE_EDEN_SRC "${PORT_ROOT}/vendor/encore-active/eden/src")' in cmake_vulkan
+assert 'set(EDEN_ACTIVE_VULKAN "${EDEN_ACTIVE_EDEN_SRC}/video_core/renderer_vulkan")' in cmake_vulkan
 assert 'file(COPY "${EDEN_ACTIVE_VULKAN}/" DESTINATION "${PORT_BUILD_DIR}")' in cmake_vulkan
 assert '"${PORT_BUILD_DIR}/vulkan_rasterizer.cpp"' in cmake_vulkan
 assert "NativeQmdTextureTables" in native
 # Native channel cache stores a pointer. Never regress to the old
 # source-incompatible dot operator or pass a nullable pointer as a reference.
-assert "if (!kepler_compute) return false;" in native
+assert "if (!kepler_compute) return NativeComputeReject(__LINE__);" in native
 assert native.count("kepler_compute->regs") == 5
-assert native.count("*kepler_compute, *gpu_memory") == 6
+assert native.count("*kepler_compute, *gpu_memory") == 7
 assert "kepler_compute.regs" not in native
 assert "launch.linked_tsc" in native
 assert "if (native_images.size() + native_texels.size() !=" in native

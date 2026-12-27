@@ -10,9 +10,13 @@
 #include <memory>
 #include <new>
 #include <stdexcept>
+#include <string>
 #include <utility>
+#include <vector>
 #include "shader_recompiler/frontend/ampere/native_qmd_compute_environment.h"
+#include "shader_recompiler/frontend/ampere/renderer_spirv_bridge.h"
 #include "shader_recompiler/frontend/ampere/native_indirect_cbuf.h"
+#include "video_core/renderer_vulkan/native_compute_reuse_cache.h"
 
 struct TextureMetadata final : Shader::Environment {
     TextureMetadata() { stage=Shader::Stage::Compute; }
@@ -1036,7 +1040,8 @@ int main() {
         textured.texture_descriptors.push_back(tex);
         assert(!env.BuildResourcePlan(textured));
         tex.size_shift = 2;
-        tex.count = 257; // native preflight handle budget
+        tex.count = static_cast<u32>(
+            Shader::Ampere::kNativeQmdMaxImageHandles) + 1U; // preflight handle budget
         textured.texture_descriptors.clear();
         textured.texture_descriptors.push_back(tex);
         assert(!env.BuildResourcePlan(textured));
@@ -1580,13 +1585,16 @@ int main() {
         assert(!NativeQmdWithinTexelBudget(64, 64, 1, 1, 0));
         assert(!NativeQmdWithinTexelBudget(8192, 8192, 2, 1, 64ULL * 1024 * 1024));
         // The legacy guest-size calculator multiplies u32 before
-        // checking 256 MiB. These byte-budget witnesses must reject
-        // wrapped image sizes BEFORE that arithmetic or any GMMU read.
+        // checking the u32 byte budget. These byte-budget witnesses must
+        // reject wrapped or out-of-domain image sizes BEFORE that arithmetic
+        // or any GMMU read, without rejecting valid >256 MiB buffers/textures.
         constexpr u64 max_bytes = Shader::Ampere::kNativeQmdMaxContiguousBytes;
+        assert(max_bytes == 0xffffffffULL);
         assert(NativeQmdWithinByteBudget(max_bytes, 1, 1, 1, 1));
         assert(!NativeQmdWithinByteBudget(max_bytes + 1, 1, 1, 1, 1));
         assert(NativeQmdWithinByteBudget(4096, 4096, 1, 1, 16));
-        assert(!NativeQmdWithinByteBudget(4096, 4096, 1, 1, 32));
+        assert(NativeQmdWithinByteBudget(4096, 4096, 1, 1, 32));
+        assert(!NativeQmdWithinByteBudget(4096, 4096, 1, 1, 256));
         assert(!NativeQmdWithinByteBudget(65536, 65536, 1, 1, 16));
         assert(!NativeQmdWithinByteBudget(1, 1, 1, 1, 0));
         assert(!NativeQmdWithinByteBudget(0, 1, 1, 1, 1));
@@ -1596,7 +1604,8 @@ int main() {
         // Linear row pitch * row count, and one-dimensional image-buffer
         // width * BytesPerBlock, use the same overflow-safe admission.
         assert(NativeQmdWithinByteBudget(4096, 32768, 1, 1, 2));
-        assert(!NativeQmdWithinByteBudget(4096, 32769, 1, 1, 2));
+        assert(NativeQmdWithinByteBudget(4096, 32769, 1, 1, 2));
+        assert(!NativeQmdWithinByteBudget(4096, 524288, 1, 1, 2));
         // P2.2: include ALL guest mip levels before the common u32
         // ImageInfo cache computes offsets. This is the lower bound,
         // not a substitute for the block-linear GOB allocation check.
@@ -1616,10 +1625,27 @@ int main() {
             9, 9, 1, 1, 4, 4, 4, 16, mip_min) && mip_min == 192);
         assert(NativeQmdMipChainMinimumBytes(
             8192, 8192, 1, 1, 1, 1, 1, 4, mip_min) &&
-            mip_min == max_bytes);
-        // Level zero fits exactly; the second mip exceeds 256 MiB.
+            mip_min == 256ULL * 1024 * 1024);
+        // 8K RGBA8 level zero is 256 MiB. Its mip chain and 16-byte-texel
+        // 64M-texel images exceed the old 256 MiB cap but stay in the u32
+        // descriptor/ImageInfo domain and must be admitted.
+        assert(NativeQmdMipChainMinimumBytes(
+            8192, 8192, 1, 1, 2, 1, 1, 4, mip_min) &&
+            mip_min == 335544320);
+        assert(NativeQmdMipChainMinimumBytes(
+            8192, 8192, 1, 1, 14, 1, 1, 4, mip_min));
+        assert(NativeQmdMipChainMinimumBytes(
+            8192, 8192, 1, 1, 1, 1, 1, 16, mip_min) &&
+            mip_min == 1024ULL * 1024 * 1024);
+        // 65536 * 65536 bytes is 4 GiB, one byte above the u32 domain.
         assert(!NativeQmdMipChainMinimumBytes(
-            8192, 8192, 1, 1, 2, 1, 1, 4, mip_min));
+            65536, 65536, 1, 1, 1, 1, 1, 1, mip_min));
+        assert(NativeQmdMipChainMinimumBytes(
+            65535, 65536, 1, 1, 1, 1, 1, 1, mip_min));
+        assert(!NativeQmdMipChainMinimumBytes(
+            4096, 4096, 1, 1, 1, 1, 1, 256, mip_min));
+        assert(NativeQmdMipChainMinimumBytes(
+            4095, 4096, 1, 1, 1, 1, 1, 256, mip_min));
         assert(!NativeQmdMipChainMinimumBytes(
             65536, 65536, 1, 1, 1, 1, 1, 16, mip_min));
         assert(!NativeQmdMipChainMinimumBytes(
@@ -1742,6 +1768,72 @@ int main() {
                 return mapper(addr);
             }));
         assert(translation_attempts == 2);
+        // Per-dispatch cache: a large span is page-walked once per phase,
+        // and hits recheck only the live first page (O(1)). Clear forces a
+        // fresh complete walk for the locked write-commit phase.
+        {
+            using Shader::Ampere::NativeQmdContiguousSpanCache;
+            NativeQmdContiguousSpanCache cache{};
+            constexpr u64 cache_va = 0x200000000ULL;
+            constexpr u64 cache_pa = 0x400000000ULL;
+            constexpr u64 cache_bytes = 16ULL * 1024 * 1024; // 4096 pages
+            unsigned calls{};
+            const auto big_count_mapper = [&](u64 addr) -> std::optional<u64> {
+                ++calls;
+                if (addr < cache_va || addr - cache_va >= cache_bytes)
+                    return std::nullopt;
+                return cache_pa + (addr - cache_va);
+            };
+            u64 cpu{};
+            assert(cache.Validate(cache_va, cache_bytes, big_count_mapper, &cpu));
+            assert(cpu == cache_pa);
+            const unsigned first_walk = calls;
+            assert(first_walk >= cache_bytes / 4096);
+            assert(cache.Validate(cache_va, cache_bytes, big_count_mapper, &cpu));
+            assert(calls == first_walk + 1); // live first-page check only
+            assert(cache.Validate(cache_va, cache_bytes, big_count_mapper));
+            assert(calls == first_walk + 2);
+            assert(!cache.Validate(cache_va, u64{1} << 32,
+                [&](u64 addr) -> std::optional<u64> {
+                    ++calls;
+                    return cache_pa + (addr - cache_va);
+                }));
+            assert(calls == first_walk + 2); // over 4 GiB refused before map
+            cache.Clear();
+            const unsigned before_clear_walk = calls;
+            assert(cache.Validate(cache_va, cache_bytes, big_count_mapper, &cpu));
+            assert(calls - before_clear_walk >= cache_bytes / 4096);
+            // Cached first-page remap is detected without a full walk; an
+            // interior-page remap is caught after Clear (commit phase).
+            const auto moved_first = [&](u64 addr) -> std::optional<u64> {
+                if (!big_count_mapper(addr)) return std::nullopt;
+                return cache_pa + (addr - cache_va) +
+                       (addr < cache_va + 4096 ? 0x10000 : 0);
+            };
+            assert(!cache.Validate(cache_va, cache_bytes, moved_first, &cpu));
+            cache.Clear();
+            const auto moved_middle = [&](u64 addr) -> std::optional<u64> {
+                if (!big_count_mapper(addr)) return std::nullopt;
+                return cache_pa + (addr - cache_va) +
+                       (addr >= cache_va + 4096 && addr < cache_va + 8192
+                            ? 0x10000 : 0);
+            };
+            assert(!cache.Validate(cache_va, cache_bytes, moved_middle, &cpu));
+            // NativeQmdPhysicalBufferSnapshot reuses the cache for Capture
+            // and Matches, while a fresh cache after Clear still checks the
+            // complete span before any committed write.
+            NativeQmdResourcePlan cached_buffers{};
+            cached_buffers.uniform_buffers.push_back({0, cache_va, 8192});
+            Shader::Ampere::NativeQmdPhysicalBufferSnapshot snapshot{};
+            cache.Clear();
+            calls = 0;
+            assert(snapshot.Capture(cached_buffers, big_count_mapper, &cache));
+            const unsigned capture_calls = calls;
+            assert(snapshot.Matches(cached_buffers, big_count_mapper, &cache));
+            assert(calls == capture_calls + 1);
+            cache.Clear();
+            assert(!snapshot.Matches(cached_buffers, moved_middle, &cache));
+        }
         assert(!NativeQmdContiguousGpuSpan(texture_va, 8192,
             [](u64) -> std::optional<u64> { throw std::bad_alloc{}; }));
         assert(!NativeQmdContiguousGpuSpan(texture_va + 123, 8192 - 122, mapper));
@@ -1765,7 +1857,20 @@ int main() {
         assert(!NativeQmdContiguousGpuSpan(texture_va, 0, mapper));
         assert(!NativeQmdContiguousGpuSpan((u64{1} << 49) - 4, 8, mapper));
         assert(!NativeQmdContiguousGpuSpan(texture_va, 8193, mapper));
-        assert(!NativeQmdContiguousGpuSpan(texture_va, 256 * 1024 * 1024 + 1U, mapper));
+        // More than 256 MiB is a valid u32 guest span; the old cap rejected
+        // storage buffers and 8K mip chains without protecting any narrower
+        // arithmetic. Match the 4 GiB - 1 descriptor/ImageInfo byte domain.
+        const auto big_mapper = [&](u64 addr) -> std::optional<u64> {
+            if (addr < texture_va || addr - texture_va >= (u64{1} << 32))
+                return std::nullopt;
+            return physical_va + addr - texture_va;
+        };
+        assert(NativeQmdContiguousGpuSpan(
+            texture_va, 256 * 1024 * 1024 + 1U, big_mapper));
+        assert(!NativeQmdContiguousGpuSpan(
+            texture_va, u64{1} << 32, big_mapper));
+        assert(!NativeQmdContiguousGpuSpan(
+            texture_va, 256 * 1024 * 1024 + 1U, mapper));
         assert(!NativeQmdContiguousGpuSpan(texture_va, 8192,
             [&](u64 addr) -> std::optional<u64> {
                 if (addr >= texture_va + 4096) return std::nullopt;
@@ -1954,6 +2059,80 @@ int main() {
         const auto image = guest_tables.CaptureAdmissible(
             textured, read_guest, admit);
         assert(image && image->size() == 1 && admissions == 1);
+        // Centralized image-handle cap: the former 256 ceiling is raised to
+        // 1024, matching the compiler's descriptor-array cap. The real device
+        // limits remain enforced by DescriptorLayoutBuilder before creating a
+        // descriptor set. 1024 handles pass layout/capture/decode; 1025 fail.
+        using Shader::Ampere::kNativeQmdMaxImageHandles;
+        static_assert(kNativeQmdMaxImageHandles == 1024);
+        Shader::Info wide_image_layout{};
+        Shader::TextureDescriptor wide_image_desc{};
+        wide_image_desc.count = static_cast<u32>(kNativeQmdMaxImageHandles);
+        wide_image_desc.type = Shader::TextureType::Color2D;
+        wide_image_layout.texture_descriptors.push_back(wide_image_desc);
+        NativeQmdResourcePlan wide_cap_plan{};
+        wide_cap_plan.requires_tic_tsc = true;
+        wide_cap_plan.image_handles.assign(kNativeQmdMaxImageHandles, sampled);
+        assert(wide_cap_plan.HasResolvedGpuBufferBindings());
+        assert(NativeQmdImageLayoutMatches(wide_image_layout, wide_cap_plan));
+        auto overflow_cap_plan = wide_cap_plan;
+        overflow_cap_plan.image_handles.push_back(sampled);
+        assert(!overflow_cap_plan.HasResolvedGpuBufferBindings());
+        assert(!NativeQmdImageLayoutMatches(wide_image_layout, overflow_cap_plan));
+        const auto wide_capture = guest_tables.CaptureAdmissible(
+            wide_cap_plan, read_guest, admit);
+        assert(wide_capture && wide_capture->size() == kNativeQmdMaxImageHandles);
+        const auto wide_typed = guest_tables.DecodeAdmitted(wide_cap_plan, *wide_capture);
+        assert(wide_typed && wide_typed->size() == kNativeQmdMaxImageHandles);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            wide_image_layout, *wide_typed));
+        assert(!guest_tables.CaptureAdmissible(overflow_cap_plan, read_guest, admit));
+        const auto wide_captured = guest_tables.Capture(wide_cap_plan, read_guest);
+        assert(wide_captured && wide_captured->size() == kNativeQmdMaxImageHandles);
+        assert(!guest_tables.Capture(overflow_cap_plan, read_guest));
+        assert(!guest_tables.DecodeAdmitted(overflow_cap_plan, *wide_captured));
+        using Shader::Ampere::NativeQmdContiguousSpanCache;
+        static_assert(NativeQmdContiguousSpanCache::kMaxEntries >=
+                      kNativeQmdMaxImageHandles +
+                          Shader::Ampere::kNativeQmdStorageSlots + 9);
+        // A zero-address TIC and zero TSC (an unbound table slot) must be
+        // admitted as a null image/sampler without asking the renderer to
+        // map a guest image. Reflected type/format/MSAA/integer checks are
+        // skipped for the null TIC; kind, write rights and sampler ownership
+        // are still enforced.
+        TICEntry zero_tic{};
+        TSCEntry zero_tsc{};
+        const auto read_zero_guest = [&](u64 addr, void* dst, std::size_t bytes) {
+            if (!dst || bytes != 32) return false;
+            if (addr == guest_tables.tic_base) {
+                std::memcpy(dst, &zero_tic, bytes);
+                return true;
+            }
+            if (addr == guest_tables.tsc_base) {
+                std::memcpy(dst, &zero_tsc, bytes);
+                return true;
+            }
+            return false;
+        };
+        unsigned null_admissions{};
+        const auto null_image = guest_tables.CaptureAdmissible(
+            textured, read_zero_guest,
+            [&](const TICEntry&) { ++null_admissions; return true; });
+        assert(null_image && null_image->size() == 1 && null_admissions == 0);
+        const auto null_typed = guest_tables.DecodeAdmitted(textured, *null_image);
+        assert(null_typed && null_typed->size() == 1 &&
+               (*null_typed)[0].tic.Address() == 0 &&
+               (*null_typed)[0].sampler.has_value() &&
+               (*null_typed)[0].kind == NativeQmdImageKind::SampledTexture);
+        Shader::Info null_sampled_layout{};
+        Shader::TextureDescriptor null_sampled_desc{};
+        null_sampled_desc.count = 1;
+        null_sampled_desc.type = Shader::TextureType::ColorCube;
+        null_sampled_desc.is_multisample = true;
+        null_sampled_desc.is_integer = true;
+        null_sampled_layout.texture_descriptors.push_back(null_sampled_desc);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            null_sampled_layout, *null_typed));
 
         // P4.2: a valid GPU process does NOT authorize arbitrary TIC/TSC
         // table indices or an overhanging 32-byte record at the 49-bit VA
@@ -2050,7 +2229,7 @@ int main() {
         Shader::ImageDescriptor storage_desc{};
         storage_desc.count = 1;
         storage_desc.is_written = true;
-        storage_desc.type = Shader::TextureType::Color2DRect;
+        storage_desc.type = Shader::TextureType::Color2D;
         storage_layout.image_descriptors.push_back(storage_desc);
         auto storage_typed = *typed;
         storage_typed[0].kind = NativeQmdImageKind::StorageImage;
@@ -2067,35 +2246,138 @@ int main() {
         storage_layout.image_descriptors[0].is_integer = true;
         storage_layout.image_descriptors[0].format = Shader::ImageFormat::R8_UINT;
         storage_typed[0].tic.format.Assign(TextureFormat::R8);
-        storage_typed[0].tic.r_type.Assign(ComponentType::UINT);
+        const auto set_channels = [&](TICEntry& entry, ComponentType kind) {
+            entry.r_type.Assign(kind);
+            entry.g_type.Assign(kind);
+            entry.b_type.Assign(kind);
+            entry.a_type.Assign(kind);
+        };
+        set_channels(storage_typed[0].tic, ComponentType::UINT);
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
-        storage_typed[0].tic.r_type.Assign(ComponentType::SINT);
+        // A uniform-format key needs all four channel types equal; a mixed
+        // TIC decodes to A8B8G8R8_UNORM and cannot back a typed R8ui view.
+        storage_typed[0].tic.a_type.Assign(ComponentType::UNORM);
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
-        storage_layout.image_descriptors[0].format = Shader::ImageFormat::R8_SINT;
+        set_channels(storage_typed[0].tic, ComponentType::SINT);
+        // Explicit storage views select the shader's own Vulkan format;
+        // uniform same-width guest formats are valid view-class aliases.
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
+        set_channels(storage_typed[0].tic, ComponentType::UNORM);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        storage_layout.image_descriptors[0].format = Shader::ImageFormat::R8_SINT;
+        set_channels(storage_typed[0].tic, ComponentType::SINT);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        storage_layout.image_descriptors[0].format = Shader::ImageFormat::R16_UINT;
+        storage_typed[0].tic.format.Assign(TextureFormat::R16);
+        set_channels(storage_typed[0].tic, ComponentType::FLOAT);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        set_channels(storage_typed[0].tic, ComponentType::UNORM);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        storage_typed[0].tic.g_type.Assign(ComponentType::UINT);
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed)); // mixed TIC falls back to UNORM8
         storage_layout.image_descriptors[0].format = Shader::ImageFormat::R32G32_UINT;
         storage_typed[0].tic.format.Assign(TextureFormat::R32G32);
-        storage_typed[0].tic.r_type.Assign(ComponentType::UINT);
-        storage_typed[0].tic.g_type.Assign(ComponentType::UINT);
+        set_channels(storage_typed[0].tic, ComponentType::UINT);
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
         storage_typed[0].tic.g_type.Assign(ComponentType::SINT);
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
+        set_channels(storage_typed[0].tic, ComponentType::SINT);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        set_channels(storage_typed[0].tic, ComponentType::FLOAT);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
         storage_layout.image_descriptors[0].format =
             Shader::ImageFormat::R32G32B32A32_UINT;
         storage_typed[0].tic.format.Assign(TextureFormat::R32G32B32A32);
-        storage_typed[0].tic.g_type.Assign(ComponentType::UINT);
-        storage_typed[0].tic.b_type.Assign(ComponentType::UINT);
-        storage_typed[0].tic.a_type.Assign(ComponentType::UINT);
+        set_channels(storage_typed[0].tic, ComponentType::UINT);
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
         storage_typed[0].tic.a_type.Assign(ComponentType::FLOAT);
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             storage_layout, storage_typed));
+        set_channels(storage_typed[0].tic, ComponentType::FLOAT);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        // Signed surface atomics (S32/SD32) always reflect R32_UINT while
+        // the backing guest TIC can be a uniform R32_SINT or R32_FLOAT.
+        storage_layout.image_descriptors[0].is_byte_addressed = false;
+        storage_layout.image_descriptors[0].is_integer = true;
+        storage_layout.image_descriptors[0].format = Shader::ImageFormat::R32_UINT;
+        storage_typed[0].tic.format.Assign(TextureFormat::R32);
+        set_channels(storage_typed[0].tic, ComponentType::SINT);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        set_channels(storage_typed[0].tic, ComponentType::FLOAT);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        storage_typed[0].tic.srgb_conversion.Assign(1);
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        storage_typed[0].tic.srgb_conversion.Assign(0);
+        storage_typed[0].tic.g_type.Assign(ComponentType::UINT);
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        set_channels(storage_typed[0].tic, ComponentType::UINT);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        // Typeless storage uses the guest TIC format itself, so its
+        // reflected integer category must still match the TIC category.
+        storage_layout.image_descriptors[0].format = Shader::ImageFormat::Typeless;
+        storage_typed[0].tic.format.Assign(TextureFormat::R32);
+        set_channels(storage_typed[0].tic, ComponentType::FLOAT);
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            storage_layout, storage_typed));
+        storage_layout.image_descriptors[0].format = Shader::ImageFormat::R32_UINT;
+        set_channels(storage_typed[0].tic, ComponentType::UINT);
+        // A zero-address storage image binds a null descriptor for any
+        // reflected type, format and byte-address mode.
+        Shader::Info null_storage_layout{};
+        Shader::ImageDescriptor null_storage_desc{};
+        null_storage_desc.count = 1;
+        null_storage_desc.is_written = true;
+        null_storage_desc.type = Shader::TextureType::Color3D;
+        null_storage_desc.format = Shader::ImageFormat::R32_UINT;
+        null_storage_desc.is_integer = true;
+        null_storage_desc.is_byte_addressed = true;
+        null_storage_layout.image_descriptors.push_back(null_storage_desc);
+        auto null_storage = storage_typed;
+        null_storage[0].tic = {};
+        null_storage[0].sampler.reset();
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            null_storage_layout, null_storage));
+        auto null_missing_sampler = *typed;
+        null_missing_sampler[0].tic = {};
+        null_missing_sampler[0].sampler.reset();
+        layout.texture_descriptors[0].type = Shader::TextureType::Color2D;
+        layout.texture_descriptors[0].is_integer = false;
+        layout.texture_descriptors[0].is_multisample = false;
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            layout, null_missing_sampler));
+        // Null TIC support stays limited to sampled/storage images; buffer
+        // TIC descriptors still need a real 1D buffer layout.
+        auto null_buffer = null_storage;
+        null_buffer[0].kind = NativeQmdImageKind::ImageBuffer;
+        Shader::Info null_image_buffer_layout{};
+        Shader::ImageBufferDescriptor null_image_buffer_desc{};
+        null_image_buffer_desc.count = 1;
+        null_image_buffer_desc.is_written = true;
+        null_image_buffer_desc.is_integer = true;
+        null_image_buffer_desc.format = Shader::ImageFormat::R32_UINT;
+        null_image_buffer_layout.image_buffer_descriptors.push_back(
+            null_image_buffer_desc);
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            null_image_buffer_layout, null_buffer));
         // B32 byte-addressed SUST has a uint SPIR-V view of a physical
         // 32-bit color texel, not necessarily a uint guest TIC.
         Shader::Info byte_layout{};
@@ -2222,7 +2504,7 @@ int main() {
         image_buffer_typed[0].kind = NativeQmdImageKind::ImageBuffer;
         image_buffer_typed[0].is_written = true;
         image_buffer_typed[0].tic.format.Assign(TextureFormat::R16);
-        image_buffer_typed[0].tic.r_type.Assign(ComponentType::SINT);
+        set_channels(image_buffer_typed[0].tic, ComponentType::SINT);
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             image_buffer_layout, image_buffer_typed));
         image_buffer_typed[0].tic.r_type.Assign(ComponentType::UINT);
@@ -2232,21 +2514,43 @@ int main() {
         // when the dimensions and sampler ownership already match.
         auto integer_sampled = *typed;
         integer_sampled[0].tic.format.Assign(TextureFormat::R8);
-        integer_sampled[0].tic.r_type.Assign(ComponentType::UINT);
+        set_channels(integer_sampled[0].tic, ComponentType::UINT);
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             layout, integer_sampled));
         layout.texture_descriptors[0].is_integer = true;
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
             layout, integer_sampled));
+        integer_sampled[0].tic.g_type.Assign(ComponentType::UNORM);
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+            layout, integer_sampled));
         layout.texture_descriptors[0].is_integer = false;
         layout.texture_descriptors[0].type = Shader::TextureType::Color3D;
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
+        // Maxwell TEX/SULD/SUST reflection spells 2D images Color2D even for
+        // a TIC with normalized_coords=0 (Rect). Both coordinate modes must
+        // match either reflected 2D spelling; the view type is the same.
         layout.texture_descriptors[0].type = Shader::TextureType::Color2D;
-        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
         auto normalized_view = *typed;
         normalized_view[0].tic.normalized_coords.Assign(1);
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, normalized_view));
         layout.texture_descriptors[0].type = Shader::TextureType::Color2DRect;
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, normalized_view));
+        // Switch 2 binds a depth-1 Texture2DArray TIC as a single-layer 2D
+        // view (observed R16_FLOAT program 114cc69f00). Depth > 1 must stay
+        // refused for Color2D/Color2DRect.
+        auto array_view = *typed;
+        array_view[0].tic.texture_type.Assign(TextureType::Texture2DArray);
+        array_view[0].tic.depth_minus_1.Assign(0);
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, array_view));
+        layout.texture_descriptors[0].type = Shader::TextureType::Color2D;
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, array_view));
+        array_view[0].tic.depth_minus_1.Assign(1);
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, array_view));
+        layout.texture_descriptors[0].type = Shader::TextureType::ColorArray2D;
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, array_view));
+        layout.texture_descriptors[0].type = Shader::TextureType::Color2D;
         auto invalid_typed = *typed;
         invalid_typed[0].sampler.reset();
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, invalid_typed));
@@ -2255,9 +2559,47 @@ int main() {
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, invalid_typed));
         invalid_typed = *typed;
         invalid_typed[0].tic.is_sparse.Assign(1);
-        assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, invalid_typed));
+        assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, invalid_typed));
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, {}));
         assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
+        // Integer-ness follows the format lookup table, not r_type alone:
+        // Z24S8/G24R8 use r_type=UINT but decode to S8_UINT_D24_UNORM, a
+        // depth/stencil surface that IsPixelFormatInteger() never treats as
+        // an integer color format. Depth-sampled SPIR-V images are never
+        // reflected as integer whatever their TIC channel type says.
+        {
+            auto depth_sampled = *typed;
+            depth_sampled[0].tic.format.Assign(TextureFormat::Z24S8);
+            depth_sampled[0].tic.r_type.Assign(ComponentType::UINT);
+            depth_sampled[0].tic.g_type.Assign(ComponentType::UNORM);
+            depth_sampled[0].tic.b_type.Assign(ComponentType::UNORM);
+            depth_sampled[0].tic.a_type.Assign(ComponentType::UNORM);
+            assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            layout.texture_descriptors[0].is_integer = true;
+            assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            layout.texture_descriptors[0].is_integer = false;
+            layout.texture_descriptors[0].is_depth = true;
+            assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            layout.texture_descriptors[0].is_depth = false;
+            depth_sampled[0].tic.format.Assign(TextureFormat::G24R8);
+            assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            depth_sampled[0].tic.format.Assign(TextureFormat::R8);
+            // Mixed channels on a uniform format fall back to
+            // A8B8G8R8_UNORM, so the same R8 format is non-integer.
+            assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            set_channels(depth_sampled[0].tic, ComponentType::UINT);
+            assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            layout.texture_descriptors[0].is_integer = true;
+            assert(Shader::Ampere::NativeQmdTypedImageLayoutMatches(
+                layout, depth_sampled));
+            layout.texture_descriptors[0].is_integer = false;
+        }
         auto corrupted_record = *image;
         corrupted_record[0].is_written = true;
         assert(!guest_tables.DecodeAdmitted(textured, corrupted_record));
@@ -2284,7 +2626,10 @@ int main() {
         assert(!guest_tables.DecodeAdmitted(other_plan, *image));
         corrupted_record = *image;
         corrupted_record[0].tic_words.fill(0);
-        assert(!guest_tables.DecodeAdmitted(textured, corrupted_record));
+        // All-zero TIC is an unbound null image, not a malformed guest span.
+        const auto null_decoded =
+            guest_tables.DecodeAdmitted(textured, corrupted_record);
+        assert(null_decoded && (*null_decoded)[0].tic.Address() == 0);
         // P2.2: a stale/forged raw TIC snapshot must not bypass the same
         // basic layout restrictions as CaptureAdmissible. Fail closed before
         // constructing any typed shared-cache view/sampler descriptor.
@@ -2298,7 +2643,9 @@ int main() {
         assert(rejects_tic(forged_tic));
         forged_tic = tic;
         forged_tic.is_sparse.Assign(1);
-        assert(rejects_tic(forged_tic));
+        // Sparse flag alone is not a layout rejection: admission must still
+        // prove one complete contiguous GMMU span before any GPU access.
+        assert(!rejects_tic(forged_tic));
         forged_tic = tic;
         forged_tic.res_min_mip_level.Assign(2);
         assert(rejects_tic(forged_tic));
@@ -2319,9 +2666,89 @@ int main() {
         forged_tic.height_minus_1.Assign(4095);
         assert(!Shader::Ampere::NativeQmdTicLayoutSupported(forged_tic));
         assert(rejects_tic(forged_tic)); // >4M multisampled texels
+        // The multisampled budget is 64 Mi sample-texels (ImageInfo
+        // multiplies width/height by NumSamplesX/Y), not a fixed 4M raw
+        // texels for every sample mode. A 4K 2x/4-sample image fits,
+        // while 4x2 and 4x4 exceed the same amplified product.
+        forged_tic = tic;
+        forged_tic.width_minus_one.Assign(4095);
+        forged_tic.height_minus_1.Assign(4095);
+        forged_tic.msaa_mode.Assign(MsaaMode::Msaa2x1);
+        assert(Shader::Ampere::NativeQmdTicLayoutSupported(forged_tic));
+        forged_tic.msaa_mode.Assign(MsaaMode::Msaa2x2);
+        assert(Shader::Ampere::NativeQmdTicLayoutSupported(forged_tic));
+        forged_tic.msaa_mode.Assign(MsaaMode::Msaa4x2);
+        assert(!Shader::Ampere::NativeQmdTicLayoutSupported(forged_tic));
+        forged_tic.width_minus_one.Assign(2047);
+        forged_tic.height_minus_1.Assign(2047);
+        forged_tic.msaa_mode.Assign(MsaaMode::Msaa4x4);
+        assert(Shader::Ampere::NativeQmdTicLayoutSupported(forged_tic));
+        assert(rejects_tic(forged_tic) == false);
         forged_tic = tic;
         forged_tic.msaa_mode.Assign(static_cast<MsaaMode>(7));
         assert(rejects_tic(forged_tic)); // unknown multisample mode
+        // Native-tiled (Switch 2) TICs reuse the legacy base-layer bit fields
+        // for other header data. Capture, replay and typed layout must ignore
+        // them exactly like TextureViewHeader() does for the shared cache.
+        {
+            using Shader::Ampere::NativeQmdDecodeDiagnostic;
+            auto native_plan = textured;
+            native_plan.native_tiling = true;
+            TICEntry native_tic = tic;
+            native_tic.texture_type.Assign(TextureType::Texture3D);
+            native_tic.layer_base_0_2.Assign(1);
+            assert(!Shader::Ampere::NativeQmdTicLayoutSupported(native_tic));
+            assert(rejects_tic(native_tic));
+            auto native_forged = *image;
+            std::memcpy(native_forged[0].tic_words.data(), &native_tic,
+                        sizeof(native_tic));
+            NativeQmdDecodeDiagnostic diag{};
+            const auto decoded = guest_tables.DecodeAdmitted(
+                native_plan, native_forged, &diag);
+            assert(decoded && decoded->size() == 1);
+            assert((*decoded)[0].tic.BaseLayer() == 0);
+            assert(std::strcmp(diag.check, "none") == 0);
+            // The diagnostic still identifies a real rejection and index.
+            TICEntry bad_native = native_tic;
+            bad_native.msaa_mode.Assign(MsaaMode::Msaa4x4);
+            bad_native.width_minus_one.Assign(4095);
+            bad_native.height_minus_1.Assign(4095);
+            std::memcpy(native_forged[0].tic_words.data(), &bad_native,
+                        sizeof(bad_native));
+            diag = {};
+            assert(!guest_tables.DecodeAdmitted(native_plan, native_forged,
+                                                &diag));
+            assert(std::strcmp(diag.check, "tic_layout") == 0);
+            assert(diag.index == 0 && diag.tic_base == 1);
+            // CaptureAdmissible applies the same native view before
+            // admitting the image span; legacy tiling still refuses it.
+            const auto read_native = [&](u64 addr, void* dst,
+                                         std::size_t bytes) {
+                if (!dst || bytes != 32) return false;
+                if (addr == guest_tables.tic_base) {
+                    std::memcpy(dst, &native_tic, bytes);
+                    return true;
+                }
+                if (addr == guest_tables.tsc_base) {
+                    std::memcpy(dst, &tsc, bytes);
+                    return true;
+                }
+                return false;
+            };
+            unsigned native_admissions{};
+            const auto native_admit = [&](const TICEntry& entry) {
+                ++native_admissions;
+                return entry.Address() == texture_va &&
+                    entry.BaseLayer() == 0;
+            };
+            assert(!guest_tables.CaptureAdmissible(textured, read_native,
+                                                   native_admit));
+            assert(native_admissions == 0);
+            const auto admitted = guest_tables.CaptureAdmissible(
+                native_plan, read_native, native_admit);
+            assert(admitted && admitted->size() == 1);
+            assert(native_admissions == 1);
+        }
         assert(!guest_tables.DecodeAdmitted(textured, {}));
         assert(guest_tables.DecodeAdmitted(textured, *image));
         // The second TIC/TSC read is now a streaming, allocation-free
@@ -2348,10 +2775,14 @@ int main() {
         assert(!guest_tables.MatchesSnapshot(duplicate_plan, *image, counted_read));
         assert(rereads == 0); // mismatched span never touches guest memory
         auto oversize_plan = duplicate_plan;
-        oversize_plan.image_handles.resize(257, textured.image_handles[0]);
+        oversize_plan.image_handles.resize(
+            Shader::Ampere::kNativeQmdMaxImageHandles + 1, textured.image_handles[0]);
         rereads = 0;
         assert(!guest_tables.MatchesSnapshot(
-            oversize_plan, std::vector<Shader::Ampere::NativeQmdImageTableRecord>(257), counted_read));
+            oversize_plan,
+            std::vector<Shader::Ampere::NativeQmdImageTableRecord>(
+                Shader::Ampere::kNativeQmdMaxImageHandles + 1),
+            counted_read));
         assert(rereads == 0);
         // TIC/TSC can mutate in guest memory independently of the channel
         // epoch. Do not accept a mixed or stale descriptor-table snapshot.
@@ -2373,11 +2804,27 @@ int main() {
         assert(!changed_during_admission);
         tic.width_minus_one.Assign(63);
         assert(guest_tables.MatchesSnapshot(textured, *image, read_guest));
+        {
+            using Shader::Ampere::NativeQmdAdmitDiagnostic;
+            NativeQmdAdmitDiagnostic diag{};
+            tic.header_version.Assign(static_cast<TICHeaderVersion>(7));
+            assert(!guest_tables.CaptureAdmissible(textured, read_guest, admit, &diag));
+            assert(std::strcmp(diag.check, "tic_layout") == 0);
+            assert(std::strcmp(diag.layout, "header") == 0);
+            assert(diag.index == 0);
+            tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+            diag = {};
+            tsc.raw.fill(0);
+            assert(!guest_tables.CaptureAdmissible(textured, read_guest, admit, &diag));
+            assert(std::strcmp(diag.check, "sampler") == 0);
+            assert(std::strcmp(diag.sampler, "filter") == 0);
+            tsc = valid_sampler;
+        }
         tic.header_version.Assign(static_cast<TICHeaderVersion>(7));
         assert(!guest_tables.CaptureAdmissible(textured, read_guest, admit));
         tic.header_version.Assign(TICHeaderVersion::BlockLinear);
         tic.is_sparse.Assign(1);
-        assert(!guest_tables.CaptureAdmissible(textured, read_guest, admit));
+        assert(guest_tables.CaptureAdmissible(textured, read_guest, admit));
         tic.is_sparse.Assign(0);
         tic.res_min_mip_level.Assign(2);
         assert(!guest_tables.CaptureAdmissible(textured, read_guest, admit));
@@ -2435,6 +2882,119 @@ int main() {
             textured, read_guest, [&](const TICEntry&) { return false; }));
         assert(guest_tables.CaptureAdmissible(
             textured, read_guest, admit)); // no stale rejection state
+    }
+    {
+        // SPIR-V module header validation used by the native compute bridge.
+        // SPIR-V and Vulkan do not cap the module word count, so a module
+        // larger than the former 262144-word limit must remain admissible.
+        // Refusals stay bounded and report size, magic, version, bound and
+        // schema so the next console log identifies the exact header field.
+        using Shader::Ampere::ValidateNativeSpirvModuleHeader;
+        const auto make_header = [](std::vector<u32>& words, u32 magic, u32 bound) {
+            words.assign(6, 0);
+            words[0] = magic;
+            words[1] = 0x00010500;
+            words[2] = 0;
+            words[3] = bound;
+            words[4] = 0;
+        };
+        std::vector<u32> module{};
+        std::string diagnostic;
+        make_header(module, 0x07230203U, 42U);
+        assert(ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.empty());
+        module.resize(262145U, 0U); // Former 262144-word cap is gone.
+        assert(ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.empty());
+
+        make_header(module, 0x07230203U, 42U);
+        module.resize(5U); // Header only: no instruction stream.
+        assert(!ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.find("size=5 ") != std::string::npos);
+        assert(diagnostic.find("magic=0x07230203 ") != std::string::npos);
+        assert(diagnostic.find("version=0x00010500 ") != std::string::npos);
+        assert(diagnostic.find("bound=0x0000002a ") != std::string::npos);
+        assert(diagnostic.find("schema=0x00000000") != std::string::npos);
+
+        module.resize(3U); // Truncated header reports a zero bound.
+        assert(!ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.find("size=3 ") != std::string::npos);
+        assert(diagnostic.find("bound=0x00000000 ") != std::string::npos);
+
+        make_header(module, 0x12345678U, 42U);
+        assert(!ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.find("magic=0x12345678 ") != std::string::npos);
+        assert(diagnostic.find("bound=0x0000002a ") != std::string::npos);
+
+        make_header(module, 0x07230203U, 0U);
+        assert(!ValidateNativeSpirvModuleHeader(module, &diagnostic));
+        assert(diagnostic.find("magic=0x07230203 ") != std::string::npos);
+        assert(diagnostic.find("bound=0x00000000 ") != std::string::npos);
+        assert(diagnostic.size() < 160U);
+        assert(!ValidateNativeSpirvModuleHeader({}, &diagnostic));
+        assert(diagnostic.find("size=0 ") != std::string::npos);
+        assert(diagnostic.find("magic=0x00000000 ") != std::string::npos);
+        assert(diagnostic.find("bound=0x00000000 ") != std::string::npos);
+        assert(!ValidateNativeSpirvModuleHeader({}, nullptr));
+    }
+    {
+        // Native compute pipeline reuse cache: bounded by a byte budget, not
+        // the former 65536-word module cap or 12-entry count. A module over
+        // the old word cap fits when the whole budget allows it; many small
+        // entries coexist; least-recently-used entries are evicted first and
+        // a hit refreshes recency. Oversized modules never evict residents.
+        using Vulkan::NativeComputeReuseCache;
+        struct ReuseEntry {
+            u64 id{};
+            std::vector<u32> words;
+        };
+        using Cache = NativeComputeReuseCache<ReuseEntry>;
+        Cache cache{};
+        assert(cache.Size() == 0 && cache.ResidentBytes() == 0);
+        // Former 65536-word cap is gone; arithmetic saturates safely.
+        assert(Cache::Fits(65537));
+        assert(Cache::EntryBytes(~std::size_t{0}) == ~std::size_t{0});
+        assert(!Cache::Fits(~std::size_t{0}));
+        // The former 12-entry limit is gone: 40 small entries stay resident.
+        for (u64 id = 0; id < 40; ++id)
+            assert(cache.Insert(ReuseEntry{id, std::vector<u32>(200, u32(id))}));
+        assert(cache.Size() == 40);
+        // Exact match is returned and becomes most recently used.
+        auto* found = cache.Find([&](const ReuseEntry& e) { return e.id == 0; });
+        assert(found && found->id == 0 && found->words.size() == 200);
+        assert(cache.Entries().back().id == 0);
+        assert(cache.Find([&](const ReuseEntry& e) { return e.id == 999; }) == nullptr);
+        // A large module above the old cap is now retained.
+        assert(cache.Insert(ReuseEntry{100, std::vector<u32>(65537, 7U)}));
+        assert(cache.Size() == 41);
+        assert(cache.Find([&](const ReuseEntry& e) { return e.id == 100; }));
+        // Fill the whole budget with four quarter-budget entries. The fifth
+        // entry evicts the least recently used one and stays inside budget.
+        Cache quarter{};
+        const std::size_t quarter_words =
+            (Cache::kBudgetBytes / 4 - Cache::kEntryOverheadBytes) / sizeof(u32);
+        assert(quarter_words > 65536);
+        assert(Cache::EntryBytes(quarter_words) == Cache::kBudgetBytes / 4);
+        for (u64 id = 1; id <= 4; ++id)
+            assert(quarter.Insert(
+                ReuseEntry{id, std::vector<u32>(quarter_words, u32(id))}));
+        assert(quarter.Size() == 4 &&
+               quarter.ResidentBytes() == Cache::kBudgetBytes);
+        assert(quarter.Find([&](const ReuseEntry& e) { return e.id == 2; }));
+        assert(quarter.Entries().back().id == 2); // LRU order: 1,3,4,2
+        assert(quarter.Insert(
+            ReuseEntry{5, std::vector<u32>(quarter_words, 5U)}));
+        assert(quarter.Size() == 4 &&
+               quarter.ResidentBytes() == Cache::kBudgetBytes);
+        assert(quarter.Find([&](const ReuseEntry& e) { return e.id == 1; }) == nullptr);
+        assert(quarter.Entries().front().id == 3);
+        assert(quarter.Entries().back().id == 5);
+        // A module above the whole budget is refused without changing the
+        // resident set or its accounting.
+        const auto before = quarter.ResidentBytes();
+        assert(!quarter.Insert(ReuseEntry{
+            6, std::vector<u32>(Cache::kBudgetBytes / 4 + 1, 6U)}));
+        assert(quarter.Size() == 4 && quarter.ResidentBytes() == before);
     }
     return 0;
 }

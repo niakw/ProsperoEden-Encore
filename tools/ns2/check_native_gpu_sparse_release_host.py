@@ -50,7 +50,7 @@ struct Result {
 inline constexpr Result ResultSuccess{0};
 namespace Kernel {
 inline constexpr Result ResultInvalidCombination{1},ResultNotFound{2},
-    ResultInvalidState{3},ResultOutOfResource{4};
+    ResultInvalidState{3},ResultOutOfResource{4},ResultBusy{5};
 struct KernelCore {};
 struct KEvent {
     unsigned signals{};
@@ -115,6 +115,7 @@ struct SharedState {
 struct IGpuWorker {
     std::mutex m_mutex{};
     std::shared_ptr<SharedState> m_shared=std::make_shared<SharedState>();
+    bool m_quarantined_nv_session{};
     GW::MappingLedger m_mappings{};
     struct Dense {bool gmmu_released{};};
     std::map<std::pair<u32,u64>,Dense> m_dense_regions{};

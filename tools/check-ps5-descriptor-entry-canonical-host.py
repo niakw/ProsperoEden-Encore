@@ -138,6 +138,7 @@ count_cpp = r"""
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 using std::size_t;
 using DescriptorUpdateEntry=std::uint64_t;
 struct Queue {
@@ -152,7 +153,12 @@ __COUNT__
 struct Probe {
     Queue guest_descriptor_queue;
     size_t num_descriptor_entries{};
-    unsigned errors{}, consumed{};
+    unsigned errors{}, consumed{}, configure_rejects{};
+    bool configure_reject(const char* reason) {
+        assert(reason && std::strcmp(reason, "descriptor_count") == 0);
+        ++configure_rejects;
+        return false;
+    }
     bool Graphics() {
 __GRAPHICS__
         ++consumed; return true;
@@ -184,6 +190,7 @@ int main(){
         p.guest_descriptor_queue.Append(3);
         assert((p.*method)());
         assert(p.errors==3 && p.consumed==3);
+        assert(p.configure_rejects==(method==&Probe::NativeCompute ? 3u : 0u));
     }
 }
 """.replace("__COUNT__",count_method).replace("__GRAPHICS__",guards["Graphics"]).replace("__COMPUTE__",guards["Compute"]).replace("__NATIVE__",guards["Native compute"])

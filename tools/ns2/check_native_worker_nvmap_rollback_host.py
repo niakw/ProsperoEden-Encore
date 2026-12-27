@@ -83,14 +83,18 @@ struct NativeSparseRemapEntry {
     u32 flags{},handle{};
     u64 destination_pages{},pages{};
 };
-struct AddressSpace {
-    bool fail_remap{};
+struct nvhost_as_gpu {
+    bool fail_remap{}, poison_failure{}, poisoned{};
+    NvResult remap_failure{NvResult::InvalidState};
     unsigned calls{};
     NvResult RemapNativeSparse(std::span<const NativeSparseRemapEntry> entries) {
         assert(entries.size()==1 && entries.front().handle==43);
         ++calls;
-        return fail_remap ? NvResult::InvalidState : NvResult::Success;
+        if (!fail_remap) return NvResult::Success;
+        if (poison_failure) poisoned = true;
+        return remap_failure;
     }
+    bool IsNativeSparsePoisoned() const { return poisoned; }
 };
 }
 struct NvMapFile {
@@ -121,8 +125,8 @@ struct Module {
 };
 }
 struct Shared {
-    std::shared_ptr<Nvidia::Devices::AddressSpace> as{
-        std::make_shared<Nvidia::Devices::AddressSpace>()};
+    std::shared_ptr<Nvidia::Devices::nvhost_as_gpu> as{
+        std::make_shared<Nvidia::Devices::nvhost_as_gpu>()};
     auto FindOwnedAddressSpace(u32 id) {assert(id==7);return as;}
 };
 #define LOG_ERROR(...) ((void)0)
@@ -133,6 +137,7 @@ struct Worker {
     Nvidia::Module* m_module{&module};
     Shared shared{};
     Shared* m_shared{&shared};
+    bool m_quarantined_nv_session{};
     std::optional<u32> m_nv_session{12};
     std::unique_ptr<Pages> pages{std::make_unique<Pages>()};
     u64 alias{0x1000},size{4096},address{0x6000};
@@ -193,6 +198,21 @@ int main(){
         assert(w.table.unmaps==1 && Pages::closed==prev && !w.pages);
         assert(w.module.container.file.freed==1);
         delete preserved; // fixture reclaims simulated still-mapped backing
+    }
+    {
+        // A partial sparse remap poisons the AS and retains every backing
+        // owner; never free NVMap or close still-reachable guest pages.
+        Worker w;
+        w.shared.as->fail_remap=true;
+        w.shared.as->remap_failure=Nvidia::NvResult::InsufficientMemory;
+        w.shared.as->poison_failure=true;
+        const auto prev=Pages::closed;
+        Pages* preserved=w.pages.get();
+        assert(w.Run().raw==Kernel::ResultOutOfResource.raw);
+        assert(w.m_quarantined_nv_session && w.shared.as->poisoned);
+        assert(w.table.unmaps==0 && Pages::closed==prev && !w.pages);
+        assert(w.module.container.file.freed==0);
+        delete preserved;
     }
 }
 """.replace("__REAL_OWNER__",owner)

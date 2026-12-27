@@ -1,6 +1,16 @@
 name: NS2 research host guards
 
 on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'vendor/**'
+      - 'headless/**'
+      - 'src/**'
+      - 'tools/**'
+      - 'CMakeLists.txt'
+      - '.github/workflows/ns2-research-host.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,16 +22,61 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  dynarmic-a64-syntax:
-    name: Compile actual maintained A64 frontend with NS2 overlay
+  # The former single serial job is sharded into four independent jobs.
+  # Each shard repeats the same setup and each original test step appears
+  # exactly once below, with unchanged commands and assertions.
+
+  host-guards-shard-1:
+    name: NS2 host source-owner guards 1/4
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 / Node 24
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           submodules: true
           fetch-depth: 1
+      - name: Prepare host build directory
+        run: mkdir -p build-ns2-a64
+      - name: Host Boost, Vulkan and native video FFmpeg headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libboost-dev libvulkan-dev mesa-vulkan-drivers libavcodec-dev libavutil-dev libswscale-dev
+      - name: Pinned fmt 12.1.0 headers (match Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 12.1.0 https://github.com/fmtlib/fmt.git build-ns2-a64/fmt
+          test "$(git -C build-ns2-a64/fmt rev-parse HEAD)" = "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f"
+      - name: Pinned Vulkan-Headers v1.4.345 (Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.4.345 \
+            https://github.com/KhronosGroup/Vulkan-Headers.git build-ns2-a64/vulkan-headers
+          test "$(git -C build-ns2-a64/vulkan-headers rev-parse HEAD)" = \
+            "74d8a6cb930c68ef617b202c3ff3c59d919e086b"
+      - name: Pinned VulkanMemoryAllocator v3.3.0 headers (Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v3.3.0 \
+            https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git build-ns2-a64/vma
+          test "$(git -C build-ns2-a64/vma rev-parse HEAD)" = \
+            "1d8f600fd424278486eade7ed3e877c99f0846b1"
+      - name: Copy selected experimental A64 sources like native CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          overlay=vendor/encore-active/eden/src/dynarmic/src/dynarmic
+          base=build-ns2-a64/include/dynarmic
+          mkdir -p "$base/frontend/A64/decoder" "$base/frontend/A64/translate/impl"
+          cp "$overlay/frontend/A64/decoder/a64.h" "$base/frontend/A64/decoder/a64.h"
+          cp "$overlay/frontend/A64/decoder/a64.inc" "$base/frontend/A64/decoder/a64.inc"
+          for name in a64_branch.cpp impl.h load_store_exclusive.cpp; do
+            cp "$overlay/frontend/A64/translate/impl/$name" "$base/frontend/A64/translate/impl/$name"
+          done
       - name: Validate machine-readable NS2/PS5 compatibility catalogue
         run: python3 -B tools/ns2/check_ns2_ps5_compatibility_catalog.py
       - name: P2.4 cross-repo verified Ampere uniform shift, surface reduction and signed minmax
@@ -50,10 +105,6 @@ jobs:
         run: |
           python3 -B tools/ns2/check_native_texture_readback_lock_host.py
           python3 -B tools/ns2/check_native_texture_readback_lock_host.py --deferred
-      - name: Host Boost, Vulkan and native video FFmpeg headers
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libboost-dev libvulkan-dev mesa-vulkan-drivers libavcodec-dev libavutil-dev libswscale-dev
       - name: H05 decode authentic FFmpeg frame through maintained native pixel renderer
         run: python3 -B tools/ns2/check_native_video_real_ffmpeg_frame_host.py
       - name: P2.3 validate real native SSBO write tracking only after final QMD/TIC admission
@@ -115,28 +166,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/ns2/check_egl_sparse_vma_owner.py
-      - name: Pinned fmt 12.1.0 headers (match Eden cpmfile.json)
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch 12.1.0 https://github.com/fmtlib/fmt.git build-ns2-a64/fmt
-          test "$(git -C build-ns2-a64/fmt rev-parse HEAD)" = "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f"
-      - name: Pinned Vulkan-Headers v1.4.345 (Eden cpmfile.json)
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch v1.4.345 \
-            https://github.com/KhronosGroup/Vulkan-Headers.git build-ns2-a64/vulkan-headers
-          test "$(git -C build-ns2-a64/vulkan-headers rev-parse HEAD)" = \
-            "74d8a6cb930c68ef617b202c3ff3c59d919e086b"
-      - name: Pinned VulkanMemoryAllocator v3.3.0 headers (Eden cpmfile.json)
-        shell: bash
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch v3.3.0 \
-            https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git build-ns2-a64/vma
-          test "$(git -C build-ns2-a64/vma rev-parse HEAD)" = \
-            "1d8f600fd424278486eade7ed3e877c99f0846b1"
       - name: P2.2b compile real Vulkan texture and Compute owner ABI (Clang/GCC)
         shell: bash
         run: |
@@ -207,18 +236,6 @@ jobs:
                 tools/ns2/test_native_texture_gpu_owners.cpp -o "$output"
               UBSAN_OPTIONS=halt_on_error=1 "$output"
             done
-          done
-      - name: Copy selected experimental A64 sources like native CMake
-        shell: bash
-        run: |
-          set -euo pipefail
-          overlay=vendor/encore-active/eden/src/dynarmic/src/dynarmic
-          base=build-ns2-a64/include/dynarmic
-          mkdir -p "$base/frontend/A64/decoder" "$base/frontend/A64/translate/impl"
-          cp "$overlay/frontend/A64/decoder/a64.h" "$base/frontend/A64/decoder/a64.h"
-          cp "$overlay/frontend/A64/decoder/a64.inc" "$base/frontend/A64/decoder/a64.inc"
-          for name in a64_branch.cpp impl.h load_store_exclusive.cpp; do
-            cp "$overlay/frontend/A64/translate/impl/$name" "$base/frontend/A64/translate/impl/$name"
           done
       - name: Syntax-check actual Encore A64 translator
         shell: bash
@@ -310,7 +327,6 @@ jobs:
               -Ivendor/encore-active/eden/src \
               "${source}"
           done
-
       - name: Compile actual maintained AM command 320 overlay
         shell: bash
         run: |
@@ -322,6 +338,58 @@ jobs:
             -Ivendor/encore-active/eden/src/dynarmic/src \
             -Ivendor/encore-active/eden/src \
             vendor/encore-active/eden/src/core/hle/service/am/service/application_functions.cpp
+
+  host-guards-shard-2:
+    name: NS2 host source-owner guards 2/4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 / Node 24
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          submodules: true
+          fetch-depth: 1
+      - name: Prepare host build directory
+        run: mkdir -p build-ns2-a64
+      - name: Host Boost, Vulkan and native video FFmpeg headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libboost-dev libvulkan-dev mesa-vulkan-drivers libavcodec-dev libavutil-dev libswscale-dev
+      - name: Pinned fmt 12.1.0 headers (match Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 12.1.0 https://github.com/fmtlib/fmt.git build-ns2-a64/fmt
+          test "$(git -C build-ns2-a64/fmt rev-parse HEAD)" = "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f"
+      - name: Pinned Vulkan-Headers v1.4.345 (Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.4.345 \
+            https://github.com/KhronosGroup/Vulkan-Headers.git build-ns2-a64/vulkan-headers
+          test "$(git -C build-ns2-a64/vulkan-headers rev-parse HEAD)" = \
+            "74d8a6cb930c68ef617b202c3ff3c59d919e086b"
+      - name: Pinned VulkanMemoryAllocator v3.3.0 headers (Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v3.3.0 \
+            https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git build-ns2-a64/vma
+          test "$(git -C build-ns2-a64/vma rev-parse HEAD)" = \
+            "1d8f600fd424278486eade7ed3e877c99f0846b1"
+      - name: Copy selected experimental A64 sources like native CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          overlay=vendor/encore-active/eden/src/dynarmic/src/dynarmic
+          base=build-ns2-a64/include/dynarmic
+          mkdir -p "$base/frontend/A64/decoder" "$base/frontend/A64/translate/impl"
+          cp "$overlay/frontend/A64/decoder/a64.h" "$base/frontend/A64/decoder/a64.h"
+          cp "$overlay/frontend/A64/decoder/a64.inc" "$base/frontend/A64/decoder/a64.inc"
+          for name in a64_branch.cpp impl.h load_store_exclusive.cpp; do
+            cp "$overlay/frontend/A64/translate/impl/$name" "$base/frontend/A64/translate/impl/$name"
+          done
       - name: Ensure unverified NS2 AM graphics scaling prototype stays retired
         run: python3 -B tools/ns2/check_retired_am_graphics_scale.py
       - name: Syntax-check real Switch 2 GPU TIPC service owner
@@ -495,6 +563,58 @@ jobs:
         run: python3 -B tools/ns2/check_native_stage_buffer_host.py
       - name: P2.3 validate native atomic IR ranges against live QMD3 SSBO lengths
         run: python3 -B tools/ns2/check_native_qmd_atomic_span_host.py
+
+  host-guards-shard-3:
+    name: NS2 host source-owner guards 3/4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 / Node 24
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          submodules: true
+          fetch-depth: 1
+      - name: Prepare host build directory
+        run: mkdir -p build-ns2-a64
+      - name: Host Boost, Vulkan and native video FFmpeg headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libboost-dev libvulkan-dev mesa-vulkan-drivers libavcodec-dev libavutil-dev libswscale-dev
+      - name: Pinned fmt 12.1.0 headers (match Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 12.1.0 https://github.com/fmtlib/fmt.git build-ns2-a64/fmt
+          test "$(git -C build-ns2-a64/fmt rev-parse HEAD)" = "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f"
+      - name: Pinned Vulkan-Headers v1.4.345 (Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.4.345 \
+            https://github.com/KhronosGroup/Vulkan-Headers.git build-ns2-a64/vulkan-headers
+          test "$(git -C build-ns2-a64/vulkan-headers rev-parse HEAD)" = \
+            "74d8a6cb930c68ef617b202c3ff3c59d919e086b"
+      - name: Pinned VulkanMemoryAllocator v3.3.0 headers (Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v3.3.0 \
+            https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git build-ns2-a64/vma
+          test "$(git -C build-ns2-a64/vma rev-parse HEAD)" = \
+            "1d8f600fd424278486eade7ed3e877c99f0846b1"
+      - name: Copy selected experimental A64 sources like native CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          overlay=vendor/encore-active/eden/src/dynarmic/src/dynarmic
+          base=build-ns2-a64/include/dynarmic
+          mkdir -p "$base/frontend/A64/decoder" "$base/frontend/A64/translate/impl"
+          cp "$overlay/frontend/A64/decoder/a64.h" "$base/frontend/A64/decoder/a64.h"
+          cp "$overlay/frontend/A64/decoder/a64.inc" "$base/frontend/A64/decoder/a64.inc"
+          for name in a64_branch.cpp impl.h load_store_exclusive.cpp; do
+            cp "$overlay/frontend/A64/translate/impl/$name" "$base/frontend/A64/translate/impl/$name"
+          done
       - name: P2.3 native SPIR-V original-byte CBUF bounds and two-row U32x2
         run: python3 -B tools/ns2/check_native_spirv_cbuf_span_host.py
       - name: Validate QMD3 native Compute shader environment (Clang/GCC UBSan)
@@ -766,6 +886,58 @@ jobs:
               -o "build-ns2-a64/ampere-capture-${cxx//+/}"
             "build-ns2-a64/ampere-capture-${cxx//+/}"
           done
+
+  host-guards-shard-4:
+    name: NS2 host source-owner guards 4/4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 / Node 24
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+          submodules: true
+          fetch-depth: 1
+      - name: Prepare host build directory
+        run: mkdir -p build-ns2-a64
+      - name: Host Boost, Vulkan and native video FFmpeg headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libboost-dev libvulkan-dev mesa-vulkan-drivers libavcodec-dev libavutil-dev libswscale-dev
+      - name: Pinned fmt 12.1.0 headers (match Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 12.1.0 https://github.com/fmtlib/fmt.git build-ns2-a64/fmt
+          test "$(git -C build-ns2-a64/fmt rev-parse HEAD)" = "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f"
+      - name: Pinned Vulkan-Headers v1.4.345 (Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v1.4.345 \
+            https://github.com/KhronosGroup/Vulkan-Headers.git build-ns2-a64/vulkan-headers
+          test "$(git -C build-ns2-a64/vulkan-headers rev-parse HEAD)" = \
+            "74d8a6cb930c68ef617b202c3ff3c59d919e086b"
+      - name: Pinned VulkanMemoryAllocator v3.3.0 headers (Eden cpmfile.json)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v3.3.0 \
+            https://github.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator.git build-ns2-a64/vma
+          test "$(git -C build-ns2-a64/vma rev-parse HEAD)" = \
+            "1d8f600fd424278486eade7ed3e877c99f0846b1"
+      - name: Copy selected experimental A64 sources like native CMake
+        shell: bash
+        run: |
+          set -euo pipefail
+          overlay=vendor/encore-active/eden/src/dynarmic/src/dynarmic
+          base=build-ns2-a64/include/dynarmic
+          mkdir -p "$base/frontend/A64/decoder" "$base/frontend/A64/translate/impl"
+          cp "$overlay/frontend/A64/decoder/a64.h" "$base/frontend/A64/decoder/a64.h"
+          cp "$overlay/frontend/A64/decoder/a64.inc" "$base/frontend/A64/decoder/a64.inc"
+          for name in a64_branch.cpp impl.h load_store_exclusive.cpp; do
+            cp "$overlay/frontend/A64/translate/impl/$name" "$base/frontend/A64/translate/impl/$name"
+          done
       - name: Compile and run source-verified NS2 translation cache (Clang and GCC)
         shell: bash
         run: |
@@ -906,6 +1078,11 @@ jobs:
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_maxwell_cfg.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/basic_block.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/microinstruction.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/opcodes.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/type.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/value.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/ir_bridge.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_bridge.cpp \
@@ -983,6 +1160,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 / Node 24
         with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           submodules: true
           fetch-depth: 1

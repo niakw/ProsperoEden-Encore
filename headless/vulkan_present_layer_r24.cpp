@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <string>
@@ -65,6 +68,10 @@ VkFormat GetFormat(const Tegra::FramebufferConfig& framebuffer) {
         return VK_FORMAT_R5G6B5_UNORM_PACK16;
     case Service::android::PixelFormat::Bgra8888:
         return VK_FORMAT_B8G8R8A8_UNORM;
+    case Service::android::PixelFormat::Rgba1010102:
+        return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+    case Service::android::PixelFormat::RgbaFp16:
+        return VK_FORMAT_R16G16B16A16_SFLOAT;
     default:
         UNIMPLEMENTED_MSG("Unknown framebuffer pixel format: {}",
                           static_cast<u32>(framebuffer.pixel_format));
@@ -143,6 +150,27 @@ void Layer::ConfigureDraw(const Device& device, PresentPushConstants* out_push_c
     if (!use_accelerated) {
         UpdateRawImage(rasterizer, framebuffer, image_index);
     }
+#ifdef PS5_NATIVE
+    {
+        static std::atomic<u32> layer_trace{};
+        const u32 n = layer_trace.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            std::fprintf(stderr,
+                "EDEN_R08_LAYER count=%u idx=%zu accel=%u pf=%u %ux%u stride=%u off=%llu addr=%llx native=%u stack=%u crop_empty=%u layout=%ux%u tex=%ux%u scaled=%ux%u\n",
+                n, image_index, use_accelerated ? 1u : 0u,
+                static_cast<unsigned>(framebuffer.pixel_format),
+                static_cast<unsigned>(framebuffer.width),
+                static_cast<unsigned>(framebuffer.height),
+                static_cast<unsigned>(framebuffer.stride),
+                static_cast<unsigned long long>(framebuffer.offset),
+                static_cast<unsigned long long>(framebuffer.address),
+                framebuffer.native_tiling ? 1u : 0u, framebuffer.layer_stack_mask,
+                framebuffer.crop_rect.IsEmpty() ? 1u : 0u,
+                static_cast<unsigned>(layout.width), static_cast<unsigned>(layout.height),
+                texture_width, texture_height, scaled_width, scaled_height);
+        }
+    }
+#endif
 
     VkImage source_image = texture_info ? texture_info->image : *raw_images[image_index];
     VkImageView source_image_view =
@@ -763,6 +791,33 @@ void Layer::UpdateRawImage([[maybe_unused]] RasterizerVulkan& rasterizer,
                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                0, write_barrier);
     });
+#ifdef PS5_NATIVE
+    {
+        static std::atomic<u32> raw_trace{};
+        const u32 n = raw_trace.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n - 1)) == 0) {
+            u32 p0 = 0;
+            u32 pmid = 0;
+            if (linear_size >= sizeof(u32)) {
+                std::memcpy(&p0, linear_span.data(), sizeof(p0));
+                const u64 mid = (linear_size / 2) & ~u64{sizeof(u32) - 1};
+                if (mid + sizeof(u32) <= linear_size)
+                    std::memcpy(&pmid, linear_span.data() + mid, sizeof(pmid));
+            }
+            std::fprintf(stderr,
+                "EDEN_R08_RAW count=%u idx=%zu host=%u bpp=%u size=%llu off=%llu %ux%u stride=%u pf=%u native=%u p0=%08X pmid=%08X mapped=%zu\n",
+                n, image_index, host_ptr ? 1u : 0u, bytes_per_pixel,
+                static_cast<unsigned long long>(linear_size),
+                static_cast<unsigned long long>(image_offset),
+                static_cast<unsigned>(framebuffer.width),
+                static_cast<unsigned>(framebuffer.height),
+                static_cast<unsigned>(framebuffer.stride),
+                static_cast<unsigned>(framebuffer.pixel_format),
+                framebuffer.native_tiling ? 1u : 0u, p0, pmid,
+                static_cast<std::size_t>(linear_span.size()));
+        }
+    }
+#endif
 }
 
 } // namespace Vulkan

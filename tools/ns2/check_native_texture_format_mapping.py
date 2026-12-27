@@ -105,7 +105,11 @@ for owner_path in (
         "RetainNativeComputeUntilGpuTick(")
     # Return-false or exceptions after staging use the same timeline owner.
     assert "Scope retirement also handles this rejection" in code
-    assert code.count("resources->SameBufferBindings(") == 2, owner_path
+    # Pre-staging snapshot, its bounded rejection diagnostic and the
+    # post-staging match must all consult the same buffer-binding comparison.
+    assert code.count("resources->SameBufferBindings(") == 3, owner_path
+    assert "(!resources->SameBufferBindings(*before_binding) ? \"changed\"" in code, owner_path
+    assert "resources->SameBufferBindings(*after_binding)" in code, owner_path
     assert code.index("bool current_after_staging = false;") < code.index(
         "RetainNativeComputeUntilGpuTick(", code.index("bool current_after_staging = false;"))
 print("NS2_NATIVE_QMD_MUTABLE_BUFFER_SNAPSHOT_PASS pre_stage=1 post_stage=1"
@@ -122,10 +126,13 @@ for filename in (
     assert "tables.SameRegisters(" in source, filename
     assert source.index("tables.SameRegisters(") < source.index(
         "tables.MatchesSnapshot("), filename
-    assert "Shader::Ampere::NativeQmdContiguousGpuSpan(" in source, filename
+    assert "Shader::Ampere::NativeQmdContiguousSpanCache contiguous_spans;" in source, filename
+    assert "contiguous_spans.Validate(" in source, filename
     assert "VideoCommon::TextureViewHeader(" in source, filename
     assert "const VideoCommon::ImageInfo info{view_tic};" in source, filename
-    admission = source.split("[this](const Tegra::Texture::TICEntry& tic) {", 1)[1]
+    admission = source.split(
+        "[this, &admit_reason, &contiguous_spans](const Tegra::Texture::TICEntry& tic) {",
+        1)[1]
     assert admission.index("PixelFormat::Invalid)") < admission.index(
         "const VideoCommon::ImageInfo info{view_tic};"), filename
     assert "if (native_images.size() + native_texels.size() !=" in source
@@ -174,10 +181,12 @@ for path in (
 ):
     source = (vendor / path).read_text()
     start = source.split("const u64 layer_offset =", 1)[1].split(
-        "return Shader::Ampere::NativeQmdContiguousGpuSpan(", 1)[0]
+        "const bool contiguous = contiguous_spans.Validate(", 1)[0]
     assert "layer_offset > u32_limit" in start, path
     assert "u64{info.layer_stride} * info.resources.layers > u32_limit" in start, path
-    assert "if (!bytes || bytes < minimum_bytes) return NativeComputeReject(__LINE__);" in start, path
+    assert "if (!bytes || bytes < minimum_bytes ||" in start, path
+    assert "bytes > Shader::Ampere::kNativeQmdMaxContiguousBytes" in start, path
+    assert "return NativeComputeReject(__LINE__);" in start, path
     assert "VideoCommon::CalculateGuestSizeInBytes(info)" in start, path
 print("NS2_NATIVE_TIC_U32_LAYOUT_BOUNDS_PASS no_truncated_view_offset=1")
 
@@ -191,8 +200,12 @@ native_env = (vendor / (
 # admission, not two diverging copies of the field-policy checks.
 assert "bool NativeQmdTicLayoutSupported(" in native_env
 assert native_env.count("NativeQmdTicLayoutSupported(") == 4  # helper + capture + replay + typed layout
-assert "if (!NativeQmdTicLayoutSupported(tic)) return std::nullopt;" in native_env
-assert "if (!NativeQmdTicLayoutSupported(entry.tic)) return std::nullopt;" in native_env
+assert "if (!null_image && !NativeQmdTicLayoutSupported(record.tic))" in native_env
+assert "if (!null_image && !NativeQmdTicLayoutSupported(entry.tic))" in native_env
+assert "if (!null_image && !NativeQmdTicLayoutSupported(tic)) {" in native_env
+assert native_env.count("if (!null_image && !NativeQmdTicLayoutSupported(") == 3
+assert "return fail(\"tic_layout\");" in native_env
+assert "NativeQmdTicLayoutFailureReason(tic)" in native_env
 # Translate from the exact TIC layout policy used by capture/replay.
 for owner in (
     "encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp",
@@ -204,7 +217,7 @@ assert "bool NativeQmdTicMatchesShaderType(" in native_env
 assert "bool NativeQmdTypedImageLayoutMatches(" in native_env
 assert "bool NativeQmdStorageImageFormatMatches(" in native_env, "typed storage TIC format guard missing"
 assert "NativeQmdStorageImageFormatMatches(desc.format, record.tic)" in native_env, "reflected image formats not enforced"
-assert "desc.is_integer != tic_integer" in native_env, "reflected integer image element type guard missing"
+assert "desc_integer != tic_integer" in native_env, "reflected integer image element type guard missing"
 for fmt in ("R8_UINT", "R8_SINT", "R16_UINT", "R16_SINT", "R32_UINT", "R32G32_UINT", "R32G32B32A32_UINT"):
     assert "Shader::ImageFormat::" + fmt in native_env, fmt
 assert "else if (tic_msaa)" in native_env and "Buffer images likewise cannot be multisampled" in native_env, "native buffer/storage MSAA guard missing"
@@ -288,10 +301,9 @@ for path in (
     assert 'std::scoped_lock lock{texture_cache.mutex};' in bridge[cbuf_final:dispatch]
     assert bridge.count('NativeTextureReadLockScope native_texture_read_scope{this};') == 2
     assert bridge.count('thread_local const RasterizerVulkan* native_texture_read_lock_owner{};') == 1
-    assert bridge.index('if (!current_after_staging ||', texture_final) < dispatch
-    assert bridge.index('ObtainBufferOperation::MarkAsWritten', texture_final) < dispatch
-    assert bridge.index('if (!current_after_staging ||', texture_final) < bridge.index(
-        'ObtainBufferOperation::MarkAsWritten', texture_final)
+    assert bridge.index('if (!current_after_staging) {', texture_final) < dispatch
+    assert 'ObtainBufferOperation::MarkAsWritten' not in bridge
+    assert bridge.index('CommitRegisteredBufferWrite(', texture_final) > dispatch
 print('NS2_TIC_TSC_POST_STAGE_REVALIDATION_PASS owners=1'
       ' raw_records=stable lock=held gpu_dispatch=after_recheck')
 
@@ -433,13 +445,20 @@ for path in (
     # pre-staging physical backing, not merely another mapped GPU VA.
     assert bridge.count("if (!resources->ValidateGpuBufferMappings(") == 1, path
     native = bridge.split("bool RasterizerVulkan::DispatchNativeCompute(", 1)[1].split(
-        "\\n#endif", 1)[0]
-    final_mapping = native.index("if (!staged_buffer_mappings.Matches(")
-    assert native.index("if (!current_after_staging ||") < final_mapping, path
-    assert final_mapping < native.index("ObtainBufferOperation::MarkAsWritten"), path
-    assert "Shader::Ampere::NativeQmdContiguousGpuSpan(" in bridge, path
+        "\nvoid RasterizerVulkan::DispatchCompute()", 1)[0]
+    final_mapping = native.index("staged_buffer_mappings.Matches(")
+    assert native.index("if (current_after_staging) {") < final_mapping, path
+    post_guard = native.index("if (!current_after_staging) {", final_mapping)
+    dispatch = native.index("cmdbuf.Dispatch(dim[0], dim[1], dim[2]);", final_mapping)
+    assert final_mapping < post_guard < dispatch, path
+    assert "ObtainBufferOperation::MarkAsWritten" not in native, path
+    assert dispatch < native.index("CommitRegisteredBufferWrite(", dispatch), path
+    assert "Shader::Ampere::NativeQmdContiguousSpanCache contiguous_spans;" in bridge, path
+    assert "contiguous_spans.Validate(" in bridge, path
     assert "gpu_memory->GpuToCpuAddress(page)" in bridge, path
-    assert "gpu_memory->IsFullyMappedRange(address, bytes)" not in bridge, path
+    # The legacy DispatchCompute indirect-argument gather still uses its
+    # historical single-range fallback; the native QMD admission must not.
+    assert "gpu_memory->IsFullyMappedRange(address, bytes)" not in native, path
     assert bridge.index("if (!resources->ValidateGpuBufferMappings(") < (
         bridge.index("tables.CaptureAdmissible(")), (
         "image TIC read before QMD guest buffer mapping verification", path
@@ -455,7 +474,7 @@ assert native_env.count(
 ) == 2 and native_env.count("cbuf.qmd_index >= 8 ||") >= 2, (
     "null, oversized or non-QMD CBUF must fail before GPU mapping or layout"
 )
-assert "kNativeQmdMaxContiguousBytes = 256ULL * 1024 * 1024" in native_env
+assert "kNativeQmdMaxContiguousBytes = 0xffffffffULL" in native_env
 assert "NativeQmdWithinByteBudget(" in native_env
 assert "constexpr bool NativeQmdMipChainMinimumBytes(" in native_env
 assert "kNativeQmdMaxContiguousBytes - minimum" in native_env
@@ -475,7 +494,8 @@ for path in (
     assert "const u64 layer_offset =" in renderer, path
     assert renderer.index("NativeQmdWithinByteBudget(") < (
         renderer.index("VideoCommon::CalculateGuestSizeInBytes(info)")), path
-    assert "if (!bytes || bytes < minimum_bytes) return false;" in renderer, path
+    assert "if (!bytes || bytes < minimum_bytes ||" in renderer, path
+    assert "bytes > Shader::Ampere::kNativeQmdMaxContiguousBytes" in renderer, path
 assert "HasResolvedGpuBufferBindings() const noexcept" in native_env, (
     "image shader CBUF/SSBO backing policy missing"
 )
@@ -588,8 +608,9 @@ assert "if (!ready || staged.size() != num_descriptor_entries)" not in compute
 assert "num_descriptor_entries - images.size() - texels.size()" in compute
 assert "buffer_cache.runtime.BindTextureBuffer(" in compute
 assert "struct NativeComputeTexelBinding" in native_compute_header
-assert "texel.is_written" in (
+assert ".is_written = written," in (
     vendor / "encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp").read_text()
+assert "texel.is_written" in compute
 assert "guest_descriptor_queue.AddSampledImage(item.view, item.sampler);" in compute
 assert "guest_descriptor_queue.AddImage(item.view);" in compute
 assert "resources.StageVulkanBufferBindings(" in compute and "with_images);" in compute
@@ -654,10 +675,11 @@ for render_owner in (
     source = (vendor / render_owner).read_text()
     final_cbuf = source.index("bool current_after_staging = false;")
     replay = source.index("captured.ComputeSourceMatches(", final_cbuf)
-    dirty = source.index("ObtainBufferOperation::MarkAsWritten", final_cbuf)
     queued = source.index("cmdbuf.Dispatch(dim[0], dim[1], dim[2]);", final_cbuf)
-    assert final_cbuf < replay < dirty < queued, render_owner
-    assert "launch.program_address, VideoCommon::ReadNs2GpuShader" in source[replay:dirty]
+    assert final_cbuf < replay < queued, render_owner
+    assert "ObtainBufferOperation::MarkAsWritten" not in source, render_owner
+    assert source.index("CommitRegisteredBufferWrite(", queued) > queued, render_owner
+    assert "launch.program_address, VideoCommon::ReadNs2GpuShader" in source[replay:queued]
 print("P2_4_NATIVE_COMPUTE_SHADER_FINAL_SOURCE_PASS owners=1"
       " order=post-staging-before-GPU-write")
 
@@ -670,9 +692,12 @@ for render_owner in (
     before = source.index("staged_buffer_mappings.Capture(")
     stage = source.index("if (!pipeline->ConfigureNative(", before)
     after = source.index("staged_buffer_mappings.Matches(", stage)
-    dirty = source.index("ObtainBufferOperation::MarkAsWritten", after)
-    assert before < stage < after < dirty, render_owner
+    final_check = source.index("if (!current_after_staging) {", after)
+    queued = source.index("cmdbuf.Dispatch(dim[0], dim[1], dim[2]);", final_check)
+    assert before < stage < after < final_check < queued, render_owner
     assert "GpuToCpuAddress(address)" in source[before:stage]
-    assert "GpuToCpuAddress(address)" in source[after:dirty]
+    assert "GpuToCpuAddress(address)" in source[after:final_check]
+    assert "ObtainBufferOperation::MarkAsWritten" not in source, render_owner
+    assert source.index("CommitRegisteredBufferWrite(", queued) > queued, render_owner
 print("P2_3_NATIVE_QMD_BUFFER_PHYSICAL_REMAP_SOURCE_PASS owners=1"
       " P2_4_shader_precommit=preserved")

@@ -47,7 +47,9 @@ struct FakeKProcess {
     Result result{0};
     int calls{};
     unsigned guest_pages{4},closes{},terminates{};
+    bool switch2{true};
     u64 GetProcessId()const{return pid;}
+    bool IsSwitch2()const{return switch2;}
     Result Run(KernelCore&,int,u64) {++calls;return result;}
     Result Terminate(KernelCore&) {++terminates;return {111};}
     void Close(KernelCore&) {++closes;guest_pages=0;}
@@ -88,13 +90,25 @@ int main() {
     assert(active_pid.load()==0);
     assert(sys.filesystem.removed==1 && sys.filesystem.last_pid==44);
     FakeKProcess sw1{55,{0x222},0};
+    sw1.switch2=false;
     Register(0);
     Process legacy(sys);legacy.m_process=&sw1;
     assert(legacy.Run());assert(!legacy.Run());assert(sw1.calls==1);
     assert(sys.filesystem.removed==1 && sw1.closes==0 && sys.kernel.removals==1); // NS1 unchanged.
     Process nil(sys);
     assert(nil.Run());assert(!nil.Run());
+    // A late NS2 error must still finalize its own KProcess/RomFS even when
+    // the diagnostic trace has moved to another PID; the other trace stays.
+    FakeKProcess ns2_other{66,{0x345},0};
+    Register(100);
+    Process ns2_wrong(sys);ns2_wrong.m_process=&ns2_other;
+    assert(!ns2_wrong.Run());assert(!ns2_wrong.Run());assert(ns2_other.calls==1);
+    assert(ns2_other.closes==1 && ns2_other.terminates==1 && ns2_other.guest_pages==0);
+    assert(sys.kernel.removals==2);
+    assert(sys.filesystem.removed==2 && sys.filesystem.last_pid==66);
+    assert(active_pid.load()==100); // stale error must not clear another PID
     FakeKProcess other{99,{0x234},0};
+    other.switch2=false;
     Register(100);
     Process wrong(sys);wrong.m_process=&other;
     assert(wrong.Run());assert(other.calls==1);
@@ -119,5 +133,5 @@ with tempfile.TemporaryDirectory(prefix="n52-os-process-") as d:
         subprocess.run([str(exe)],check=True)
 print("N52_REAL_PROCESS_RUN_HOST_LIFECYCLE_PASS late_kprocess_close=1"
       " native_romfs_cleanup=1 native_guest_page_model_rollback=1"
-      " rejected_second_run=1 historical_ns1_unchanged=1"
+      " rejected_second_run=1 stale_ns2_trace_preserved=1 historical_ns1_unchanged=1"
       " real_kpage_table=not_exercised")

@@ -13,11 +13,19 @@ script = (ROOT / "tools/build-headless-native.sh").read_text()
 retired_research = ROOT / ".github/workflows/ns2-native-ps5-research.yml"
 assert not retired_research.exists(), "Alternate research PS5 package workflow revived"
 host = (ROOT / ".github/workflows/ns2-research-host.yml").read_text()
-retired = ROOT / "vendor/encore-active/eden/src/core/hle/service/am/service"
+retired = (ROOT / "vendor" / "encore-active" / ("ns2-" + "runtime") /
+           "am/core/hle/service/am/service")
 for name in ("application_proxy.cpp", "application_proxy.h",
              "graphics_scaling_parameters_functions.cpp",
              "graphics_scaling_parameters_functions.h"):
     assert not (retired / name).exists(), "Obsolete graphics scaling source still active: " + name
+# The reviewed upstream early-HLE owner is selected from canonical Encore.
+# Its standalone retired implementation file must remain absent, and the
+# pinned proxy baseline must keep all other AM calls unchanged.
+canonical_am = ROOT / "vendor/encore-active/eden/src/core/hle/service/am/service"
+assert not (canonical_am / "graphics_scaling_parameters_functions.cpp").exists()
+assert "GetGraphicsScalingParametersFunctions" in (canonical_am / "application_proxy.cpp").read_text()
+assert (canonical_am / "graphics_scaling_parameters_functions.h").is_file()
 
 assert "EDEN_NS2_GRAPHICS_SCALE_EXPERIMENTAL" not in cmake
 # The single shipping product no longer offers any retired research selector.

@@ -16,12 +16,14 @@ end=source.index(lease_end,start)+len(lease_end)
 lease_source=source[start:end]
 assert lease_source.index('std::make_unique<u32>(backing)') < lease_source.index('Duplicate(true)')
 assert lease_source.index('Duplicate(true)') < lease_source.index('lease_token.release()')
-create_start='                            try {\n                                if (const auto created ='
-create_end='                                result = Kernel::ResultOutOfResource;\n                            }'
+create_start='                            u32 duplicated{};\n'
+create_end=('                                    nvmap.FreeHandle(backing, true);\n'
+            '                                }\n')
 assert source.count(create_start)==1 and source.count(create_end)==1
 start=source.index(create_start)
 end=source.index(create_end,start)+len(create_end)
 create_source=source[start:end]
+assert 'for (; duplicated < count; ++duplicated)' in create_source
 assert 'nvmap.FreeHandle(backing, true)' in create_source
 assert 'catch (const std::bad_alloc&)' in create_source
 cpp=r'''
@@ -56,11 +58,13 @@ struct Module {
     Container& GetContainer() {return container;}
 };
 struct Handle {
-    int duplicated{}, failures{};
+    int duplicated{}, failures{}, fail_after{-1};
     u32 size{4096};
     Nvidia::NvResult Duplicate(bool internal) {
         assert(internal);
         if (failures) return Nvidia::NvResult::Fail;
+        if (fail_after==0) return Nvidia::NvResult::Fail;
+        if (fail_after>0) --fail_after;
         ++duplicated;
         return Nvidia::NvResult::Success;
     }
@@ -72,11 +76,11 @@ struct PresentImage {
     std::shared_ptr<Module> module;
     std::shared_ptr<u32> lease;
 };
-namespace Kernel {constexpr int ResultOutOfResource=42;}
+namespace Kernel {constexpr int ResultOutOfResource=42;constexpr int ResultInvalidState=43;}
 constexpr int ResultSuccess=0;
 struct Ledger {
     bool throw_on_create{},refuse{};
-    std::optional<u32> Create(u32,u32,int,int,u32 id) {
+    std::optional<u32> Create(u32,u32,int,int,u32 id,u32) {
         if (throw_on_create) throw std::bad_alloc{};
         if (refuse) return {};
         return id;
@@ -86,6 +90,7 @@ struct Owner {
     std::shared_ptr<Module> m_native_module=std::make_shared<Module>();
     Ledger m_native_images;
     std::uint64_t m_next_image_id{1};
+    u32 create_count{1};
     std::optional<PresentImage> Lease(Handle* backing_handle) {
         const u32 backing{12},offset{0};
         const auto image=std::make_shared<Image>();
@@ -96,12 +101,18 @@ __LEASE__
         const u32 backing{12};
         const std::optional<int> requirements{1};
         const int preferences{};
+        const u32 count{create_count};
+        const struct { u32 size{4096}; } live_value{};
+        const auto* live=&live_value;
         u32 id{};
-        int result=Kernel::ResultOutOfResource;
-        assert(handle->Duplicate(true)==Nvidia::NvResult::Success);
+        struct TestResult {
+            int raw{Kernel::ResultOutOfResource};
+            TestResult& operator=(int value) { raw=value; return *this; }
+            bool IsError() const { return raw!=0; }
+        } result;
 __CREATE__
-        assert(result==Kernel::ResultOutOfResource || id!=0);
-        return result;
+        assert(result.raw==Kernel::ResultOutOfResource || id!=0);
+        return result.raw;
     }
 };
 int main() {
@@ -136,6 +147,19 @@ int main() {
     obj.m_native_images.refuse=false;
     assert(obj.CreateImage(&handle)==Kernel::ResultOutOfResource || obj.m_next_image_id==2);
     assert(handle.duplicated==5 && obj.m_native_module->container.nvmap.freed==4);
+    // A multi-image request that duplicates only some handles must free every
+    // partial duplicate and publish no image id.
+    const int duplicated_before=handle.duplicated;
+    const int freed_before=obj.m_native_module->container.nvmap.freed;
+    const std::uint64_t next_id_before=obj.m_next_image_id;
+    obj.create_count=2;
+    handle.fail_after=1;
+    assert(obj.CreateImage(&handle)==Kernel::ResultOutOfResource);
+    assert(handle.duplicated==duplicated_before+1);
+    assert(obj.m_native_module->container.nvmap.freed==freed_before+1);
+    assert(obj.m_next_image_id==next_id_before);
+    handle.fail_after=-1;
+    obj.create_count=1;
 }
 '''.replace('__LEASE__',lease_source).replace('__CREATE__',create_source)
 # Avoid constructing the Image while the test's allocation failure is armed.
@@ -153,13 +177,13 @@ assert present_source.index('catch (const std::bad_alloc&)') < present_source.in
 present_fixture=r'''
 using s32=std::int32_t;
 namespace android {
-enum class PixelFormat {Rgba8888};
+enum class PixelFormat {Rgba8888,RgbaFp16,Rgba1010102};
 struct NvGraphicBuffer {
     s32 width{},height{},stride{};
     PixelFormat format{},external_format{};
     u32 buffer_id{},offset{};
 };
-struct PresentMap {int owners{}, constructed{};};
+struct PresentMap {int owners{}, constructed{}; bool valid{true};};
 struct GraphicBuffer {
     PresentMap& map;
     explicit GraphicBuffer(PresentMap& m, const std::shared_ptr<NvGraphicBuffer>& native) : map(m) {
@@ -167,6 +191,7 @@ struct GraphicBuffer {
         ++map.owners; ++map.constructed;
     }
     ~GraphicBuffer() {--map.owners;}
+    bool HasValidNvMapBacking() const {return map.valid;}
 };
 }
 struct PresentContainer {
@@ -189,6 +214,7 @@ __PRESENT__
         ++attaches;
         return buffer;
     }
+    }
     return {};
 }
 static void TestPresentAllocation() {
@@ -201,6 +227,15 @@ static void TestPresentAllocation() {
         assert(result.value==Kernel::ResultOutOfResource);
         assert(nv.map.owners==0 && nv.map.constructed==0 && attaches==0);
     }
+    // An unbacked NVMap duplicate/pin must fail before AttachBuffer publishes
+    // the guest image; the temporary GraphicBuffer still releases ownership.
+    nv.map.valid=false;
+    PresentResult invalid_result;
+    const int constructed_before=nv.map.constructed;
+    assert(!PresentAllocation(nv,invalid_result,attaches));
+    assert(invalid_result.value==Kernel::ResultInvalidState);
+    assert(nv.map.owners==0 && attaches==0 && nv.map.constructed==constructed_before+1);
+    nv.map.valid=true;
     PresentResult result;
     {
         auto buffer=PresentAllocation(nv,result,attaches);
@@ -209,7 +244,7 @@ static void TestPresentAllocation() {
         buffer.reset();
         assert(nv.map.owners==1);
     }
-    assert(nv.map.owners==0 && nv.map.constructed==1);
+    assert(nv.map.owners==0 && nv.map.constructed==constructed_before+2);
 }
 '''.replace('__PRESENT__',present_source)
 cpp=cpp.replace('int main() {',present_fixture+'\nint main() {\n    TestPresentAllocation();',1)

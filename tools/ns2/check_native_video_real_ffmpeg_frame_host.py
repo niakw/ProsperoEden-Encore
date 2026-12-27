@@ -15,7 +15,7 @@ ROOT=Path(__file__).resolve().parents[2]
 OWNER=ROOT/"vendor/encore-active/eden/src/video_core/host1x/nx2_video_decoder.cpp"
 SERVICE=ROOT/"vendor/encore-active/eden/src/core/hle/service/am/service/graphics_video_decoder_session.cpp"
 SYNC_OWNER=ROOT/"vendor/encore-active/eden/src/video_core/host1x/syncpoint_manager.cpp"
-SYNC_HEADER=ROOT/"vendor/sources/eden/src/video_core/host1x/syncpoint_manager.h"
+SYNC_HEADER=ROOT/"vendor/encore-active/eden/src/video_core/host1x/syncpoint_manager.h"
 assert "void SyncpointManager::IncrementGuest(" in SYNC_OWNER.read_text()
 assert "bool IsReadyGuest(u32 syncpoint_id, u32 expected_value) const" in SYNC_HEADER.read_text()
 original=OWNER.read_text()
@@ -36,7 +36,7 @@ assert "if (!m_decoder->Render(frame.picture," in service
 GUEST_SURFACE=ROOT/"vendor/encore-active/eden/src/core/hle/service/am/service/graphics_supervisor.cpp"
 surface_source=GUEST_SURFACE.read_text()
 surface_begin="bool IGraphicsSupervisor::WriteVideoSurface("
-surface_end="\n// 901 and 1001 are the SDK's video codec/server-context admission calls."
+surface_end="\n// 901 is the SDK video *decoder* context admission call."
 assert surface_source.count(surface_begin)==surface_source.count(surface_end)==1
 surface_write=surface_begin+surface_source.split(surface_begin,1)[1].split(surface_end,1)[0]
 assert "GetMemory().WriteBlock(" in surface_write
@@ -54,7 +54,7 @@ submit=submit_start+service.split(submit_start,1)[1].split(submit_end,1)[0]
 supervisor_source=GUEST_SURFACE.read_text()
 open_video_begin="void IGraphicsSupervisor::OpenVideoDecoderSession(HLERequestContext& ctx) {"
 child_video_begin="void IGraphicsSupervisor::OpenVideoDecoderChildSession(HLERequestContext& ctx) {"
-child_video_end="\nvoid IGraphicsSupervisor::CreateVideoImagePool("
+child_video_end="\nvoid IGraphicsSupervisor::CalculateDecoderImagePoolBuffer("
 assert supervisor_source.count(open_video_begin)==supervisor_source.count(child_video_begin)==supervisor_source.count(child_video_end)==1
 open_video=open_video_begin+supervisor_source.split(open_video_begin,1)[1].split("\n"+child_video_begin,1)[0]
 child_video=child_video_begin+supervisor_source.split(child_video_begin,1)[1].split(child_video_end,1)[0]
@@ -67,6 +67,7 @@ cpp=r"""
 #include <cstdint>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -94,7 +95,14 @@ using u32=std::uint32_t;
 using u64=std::uint64_t;
 using s32=std::int32_t;
 using s64=std::int64_t;
+namespace Common::Log {
+void FmtLogMessageImpl(Class, Level, const char*, unsigned int, const char*, fmt::string_view, const fmt::format_args&) {}
+}
+void AssertFailSoftImpl() { std::abort(); }
+[[noreturn]] void AssertFatalImpl() { std::abort(); }
+#undef LOG_ERROR
 #define LOG_ERROR(...) ((void)0)
+#undef LOG_INFO
 #define LOG_INFO(...) ((void)0)
 constexpr int HW_GPU=0;
 namespace NvdecCommon {enum class VideoCodec{VP9,VP8,H264};}
@@ -351,7 +359,7 @@ void SwizzleTexture(std::vector<u8>&,const std::vector<u8>&,u32,u32,u32,u32,u32,
 }
 namespace Common { struct ProcessAddress { u64 address; }; }
 namespace Kernel {
-struct KClientSession{};
+struct KClientSession{ template<class T> void Close(T&&){} };
 inline constexpr u32 ResultInvalidState=1,ResultInvalidCombination=2,
     ResultOutOfResource=3,ResultInvalidSize=4,ResultInvalidArgument=5,
     ResultNotFound=6;
@@ -360,6 +368,7 @@ struct Result {
     u32 raw{};
     constexpr Result(u32 v=0):raw(v){}
     constexpr bool IsError()const{return raw!=0;}
+    constexpr bool IsSuccess()const{return raw==0;}
 };
 inline constexpr u32 ResultSuccess=0;
 struct HLERequestContext {
@@ -385,7 +394,7 @@ struct ResponseBuilder {
     void Push(u32 value){ctx.response.push_back(value);}
 };
 }
-namespace VideoDecoderProtocol {
+namespace Service::AM::VideoDecoderProtocol {
 template<class P,class O>bool MarkLastEos(P& pending,O& outputs) {
     if(!pending.empty()){pending.back().eos=true;return true;}
     if(!outputs.empty()){outputs.back().eos=true;return true;}
@@ -407,8 +416,10 @@ struct FakeGPU {
 struct FakeSystem {
     FakeHost1x host{};
     FakeGPU gpu{};
+    int kernel{};
     FakeHost1x& Host1x(){return host;}
     FakeGPU& GPU(){return gpu;}
+    int& Kernel(){return kernel;}
 };
 struct FakeSurface {
     struct Layout {
@@ -448,10 +459,11 @@ struct GuestMemory {
     }
 };
 struct KProcess {GuestMemory memory;GuestMemory& GetMemory(){return memory;}};
-struct NvMapHandle {bool allocated{};u64 address{},d_address{};u32 session_id{};};
+namespace Nvidia::NvCore {using SessionId=u32;}
+struct NvMapHandle {bool allocated{},native_retired{};int internal_dupes{},pins{};u64 address{},d_address{};u64 size{};u32 session_id{};std::mutex mutex;};
 struct NvMapFile {
     std::optional<NvMapHandle> handle;
-    const NvMapHandle* GetHandle(u64 id){return id==12&&handle?&*handle:nullptr;}
+    NvMapHandle* GetHandle(u64 id){return id==12&&handle?&*handle:nullptr;}
 };
 struct Session {KProcess* process{};};
 struct ModuleContainer {
@@ -461,6 +473,7 @@ struct ModuleContainer {
 };
 struct NativeModule {ModuleContainer container;ModuleContainer& GetContainer(){return container;}};
 struct Mapping {unsigned references{};};
+class IGraphicsVideoDecoderSession;
 struct IGraphicsSupervisor : std::enable_shared_from_this<IGraphicsSupervisor> {
     struct Bootstrap {
         bool ready{true};
@@ -474,12 +487,17 @@ struct IGraphicsSupervisor : std::enable_shared_from_this<IGraphicsSupervisor> {
     NativeModule* m_native_module{&module};
     KProcess* m_process{&process};
     std::map<std::pair<u32,u32>,Mapping> m_video_mappings;
+    std::weak_ptr<IGraphicsVideoDecoderSession> m_video_decoder_creator;
+    bool m_video_decoder_access_held{};
     FakeSystem& system;
     std::shared_ptr<FakeSurface> surface=std::make_shared<FakeSurface>();
     explicit IGraphicsSupervisor(FakeSystem& owner_system):system(owner_system) {
         m_video_pools.view=VideoPoolView{12,0,384};
         m_native_memory.record=MemoryRecord{true,0x2000,384};
-        module.container.nvmap.handle=NvMapHandle{true,0x2000,0x9000,34};
+        module.container.nvmap.handle.emplace();
+        auto& handle=*module.container.nvmap.handle;
+        handle.allocated=true;handle.internal_dupes=1;handle.pins=1;
+        handle.address=0x2000;handle.d_address=0x9000;handle.size=384;handle.session_id=34;
         module.container.session.process=&process;
     }
     std::shared_ptr<FakeSurface> LookupVideoSurface(u32 id) {return id==9?surface:nullptr;}
@@ -800,10 +818,11 @@ with tempfile.TemporaryDirectory(prefix="eden-h05-ffmpeg-pixels-") as temp:
         for opt in ("-O0","-O2"):
             exe=Path(temp)/(Path(cc).name+opt)
             cmd=[cc,"-std=c++20",opt,"-Wall","-Wextra","-Werror",
-                 "-Wno-unused-variable","-Wno-unused-function","-fsanitize=undefined",
+                 "-Wno-unused-variable","-Wno-unused-function","-Wno-unused-parameter","-fsanitize=undefined",
                  "-fno-sanitize-recover=all",
-                 "-I"+str(ROOT/"vendor/sources/eden/src"),
+                 "-I"+str(ROOT/"vendor/sources/eden-cpm/fmt/12.1.0/include"),
                  "-I"+str(ROOT/"vendor/encore-active/eden/src"),
+                 "-I"+str(ROOT/"vendor/sources/eden/src"),
                  str(src),str(SYNC_OWNER),"-o",str(exe),
                  "-pthread","-lavcodec","-lavutil","-lswscale","-lvulkan"]
             built=subprocess.run(cmd,text=True,capture_output=True,

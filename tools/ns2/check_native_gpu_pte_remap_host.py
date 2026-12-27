@@ -51,6 +51,14 @@ using u32=std::uint32_t;
 using u64=std::uint64_t;
 using GPUVAddr=u64;
 using DAddr=u64;
+#define LOG_ERROR(...) ((void)0)
+[[maybe_unused]] constexpr int HW_GPU=0;
+namespace Eden::NativeRendererLifetime {
+struct MappingCallbackLease {
+    static inline bool allowed{true};
+    explicit operator bool() const { return allowed; }
+};
+}
 // Use the SAME revision declaration as the real shared memory manager.
 // This fixture extracts real PageTableOp/BigPageTableOp bodies unchanged.
 std::atomic<u64> gpu_page_table_revision{1};
@@ -102,6 +110,7 @@ public:
     KindMap kind_map;
     std::mutex guard;
     size_t unique_identifier=1;
+    u64 address_space_size=u64{1}<<40;
     EntryType GetEntry(u64 address,bool is_big) const {
         return is_big ? big_entries.at(address/big_page_size)
                       : small_entries.at(address/page_size);
@@ -259,6 +268,44 @@ int main() {
 #else
     Same(big.recorder.events,{{big_base,16384},{big_base+16384,16384}});
 #endif
+    // Out-of-range requests must refuse before cache invalidation or PTE writes.
+    small.recorder.events.clear();
+    const auto small_guard_revision = gpu_page_table_revision.load();
+    assert(small.PageTableOp(small.address_space_size, 0, 4096, PTEKind::Color,
+                             Entry::Mapped) == small.address_space_size);
+    assert(small.PageTableOp(small.address_space_size - 4096, 0, 8192,
+                             PTEKind::Color, Entry::Mapped) ==
+           small.address_space_size - 4096);
+    Same(small.recorder.events, {});
+    assert(gpu_page_table_revision.load() == small_guard_revision);
+    big.recorder.events.clear();
+    const auto big_guard_revision = gpu_page_table_revision.load();
+    assert(big.BigPageTableOp(big.address_space_size, 0, 16384, PTEKind::Color,
+                              Entry::Mapped) == big.address_space_size);
+    assert(big.BigPageTableOp(big.address_space_size - 16384, 0, 32768,
+                              PTEKind::Color, Entry::Mapped) ==
+           big.address_space_size - 16384);
+    Same(big.recorder.events, {});
+    assert(gpu_page_table_revision.load() == big_guard_revision);
+    // A missing callback lease suppresses only rasterizer eviction; software
+    // PTEs and the cache revision still publish the new mapping.
+    small.recorder.events.clear();
+    const auto lease_revision = gpu_page_table_revision.load();
+    Eden::NativeRendererLifetime::MappingCallbackLease::allowed = false;
+    small.PageTableOp(base, 0x800000, 3 * 4096, PTEKind::Color, Entry::Mapped);
+    Eden::NativeRendererLifetime::MappingCallbackLease::allowed = true;
+    Same(small.recorder.events, {});
+    assert(gpu_page_table_revision.load() == lease_revision + 2);
+    assert(small.page_table[base / 4096] == 0x800000 / 4096);
+    assert(small.page_table[(base + 4096) / 4096] == 0x801000 / 4096);
+    big.recorder.events.clear();
+    const auto big_lease_revision = gpu_page_table_revision.load();
+    Eden::NativeRendererLifetime::MappingCallbackLease::allowed = false;
+    big.BigPageTableOp(big_base, 0x900000, 2 * 16384, PTEKind::Color, Entry::Mapped);
+    Eden::NativeRendererLifetime::MappingCallbackLease::allowed = true;
+    Same(big.recorder.events, {});
+    assert(gpu_page_table_revision.load() == big_lease_revision + 2);
+    assert(big.big_page_table_dev[big_base / 16384] == 0x900000 / 4096);
     std::puts("P1_2_GPU_REMAP_PTE_INVALIDATION_PASS");
 }
 """.replace("__SMALL__", small).replace("__BIG__", big)

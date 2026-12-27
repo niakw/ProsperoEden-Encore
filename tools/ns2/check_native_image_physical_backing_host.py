@@ -23,7 +23,8 @@ for file in RENDERERS:
     body = text.split(START, 1)[1].split(END, 1)[0]
     extracted.append(START + body + "            }\n")
     assert "image.guest_gpu_address, image.guest_bytes," in extracted[-1]
-    assert "*cpu != image.guest_cpu_address" in extracted[-1]
+    assert "contiguous_spans.Validate(" in extracted[-1]
+    assert "cpu != image.guest_cpu_address" in extracted[-1]
 
 for file in (
     VENDOR / "src/video_core/texture_cache/texture_cache.h",
@@ -50,7 +51,7 @@ for field in ("guest_gpu_address", "guest_cpu_address", "guest_bytes"):
 assert "!image.guest_gpu_address || !image.guest_bytes" in pipeline
 for file in RENDERERS:
     code = file.read_text()
-    assert code.index("native.guest_cpu_address = *guest_cpu_base;") < code.index(
+    assert code.index("native.guest_cpu_address = guest_cpu_base;") < code.index(
         "if (!pipeline->ConfigureNative("
     ) < code.index(START)
 
@@ -65,6 +66,7 @@ fixture = r'''
 struct FakeImage {
     u64 guest_gpu_address{}, guest_cpu_address{};
     u32 guest_bytes{};
+    bool null_image{};
 };
 struct FakeLifetime { std::vector<FakeImage> images; };
 struct FakeGpu {
@@ -81,15 +83,18 @@ struct MockRasterizer {
     std::unique_ptr<FakeGpu> gpu_memory = std::make_unique<FakeGpu>();
     std::shared_ptr<FakeLifetime> pinned_lifetime =
         std::make_shared<FakeLifetime>();
+    Shader::Ampere::NativeQmdContiguousSpanCache contiguous_spans;
     bool Check() {
+        contiguous_spans.Clear();
         bool current_after_staging = true;
+        [[maybe_unused]] u32 final_detail = 0;
 __BLOCK__
         return current_after_staging;
     }
 };
 int main() {
     MockRasterizer renderer;
-    renderer.pinned_lifetime->images.push_back({0x10000, 0x800000, 0x3000});
+    renderer.pinned_lifetime->images.push_back({0x10000, 0x800000, 0x3000, false});
     assert(renderer.Check());
     renderer.gpu_memory->moved = true;
     assert(!renderer.Check()); // all raw TIC/TSC bytes may still match
@@ -100,7 +105,7 @@ int main() {
     renderer.gpu_memory->hole = true;
     assert(!renderer.Check()); // an intermediate page is missing
     renderer.gpu_memory->hole = false;
-    renderer.pinned_lifetime->images.push_back({0x20000, 0x820000, 0x1000});
+    renderer.pinned_lifetime->images.push_back({0x20000, 0x820000, 0x1000, false});
     assert(!renderer.Check()); // every independent image backing matters
     renderer.pinned_lifetime->images.back().guest_cpu_address = 0x810000;
     assert(renderer.Check());
@@ -115,7 +120,7 @@ sdk = Path("/Library/Developer/CommandLineTools/SDKs/MacOSX15.4.sdk")
 if sdk.is_dir():
     env["SDKROOT"] = str(sdk)
 includes = (
-    ROOT / "vendor/sources/fmt/include",
+    ROOT / "vendor/sources/eden-cpm/fmt/12.1.0/include",
     ROOT / "vendor/encore-active/eden/src",
     ROOT / "vendor/sources/eden/src",
 )

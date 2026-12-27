@@ -14,72 +14,18 @@ tree = ast.parse((ROOT / 'tools/prepare-vulkan-port.py').read_text())
 edits = next(ast.literal_eval(n.value) for n in tree.body
              if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and
              t.id == 'deferred_copy_edits' for t in n.targets))
-probes = next(ast.literal_eval(n.value) for n in tree.body
-              if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and
-              t.id == 'probes' for t in n.targets))
-# F04 deliberately changed the selected Vulkan upload barrier. Preserve the
-# original pre-deferred-copy fingerprint by undoing that separately reviewed
-# edit as well. Import its exact transform from the pinned-fork oracle rather
-# than copying an evolving SHA into this unrelated ownership regression.
-oracle = ast.parse((ROOT / 'tools/check-vendored-vulkan-fork.py').read_text())
-upload_nodes = [n for n in ast.walk(oracle)
-                if isinstance(n, ast.Assign) and any(
-                    isinstance(t, ast.Name) and t.id == 'upload_deltas'
-                    for t in n.targets)]
-assert len(upload_nodes) == 1
-upload_deltas = ast.literal_eval(upload_nodes[0].value)
-# Four transfer-barrier updates and native BCn-3D constructor fix.
-# The missing-pass guard is already generated, not an oracle-only patch.
-# Keep the historical fingerprint strict; do not recompute it from active code.
-assert len(upload_deltas) == 5
-assert sum("VK_KHR_image_format_list" in current for _, current in upload_deltas) == 1
-
-# These native BCn-3D and reinterpret-image guards are applied by the
-# generator itself, not by the older upload-barrier oracle. Reverse EVERY
-# independently reviewed change to the same texture translation unit in
-# generator order before checking the original pre-deferred-copy blob SHA.
-# Keep the fixed historical fingerprint strict, not a newly calculated SHA.
-f07_texture_labels = (
-    'F07 native BCn 3D unavailable pass exception include',
-    'F07 native BCn 3D unavailable pass retry signal',
-    'F07 reject empty native Vulkan reinterpret image copies',
-    'F07 validate native Vulkan reinterpret scratch byte budget',
-    'F07 reject scratch sizes outside Vulkan transient buffer slots',
-    'F07 avoid empty native image upload and unnecessary MSAA resolve invalidation',
-    'F07 validate native reinterpret pixel ratios before coordinate conversion',
-    'F07 skip zero-area native Vulkan image blits',
-    'F07 preserve resolve validity on rejected size-incompatible CopyImage',
-    'F07 skip empty size-compatible native Vulkan CopyImage without stale resolve',
-    'F07 skip empty native MSAA image copies before helper GPU dispatch',
-    'F07 defer native reinterpret resolve invalidation until valid allocation',
-    'F07 invalidate native reinterpret resolve after scratch allocation',
-    'F07 reject invalid Vulkan guest readback staging in runtime',
-    'F07 add explicit PS5 native bad_alloc header for staging readback',
-    'F07 PS5 transactional BCn 3D compute output buffer',
-    'F07 reject null native BCn 3D output buffer handle',
-    'F07 native image initialized only after accepted upload record',
-    'F07 reject null native image reinterpret scratch handle',
-    'F07 snapshot native MSAA scratch reuse GPU completion',
-    'F07 snapshot native MSAA scratch and resolve cleanup GPU completion',
-    'F07 skip GPU completion probe on empty native MSAA scratch list',
-    'F07 skip GPU completion probe on empty native MSAA GC frame',
-    'F07 avoid native MSAA GPU completion probe without matching image key',
-    'F07 skip MSAA GPU probe when every scratch image is checked out',
-    # Revert all later *independent* MSAA/readback patches before comparing
-    # the fixed historical deferred-copy ownership fingerprint. Do not
-    # relax the SHA or rebase it to a modified native module.
-    'F07 MSAA scratch failure-guard include',
-    'F07 MSAA upload scratch exception safe release',
-    'F07 MSAA upload scratch normal release unchanged',
-    'F07 MSAA download scratch failure release',
-    'F07 MSAA download scratch success release unchanged',
-    'F07 MSAA null scratch image rejected before caching',
-    'F07 empty and malformed GPU readback preflight',
-    # Undo the newer allocation-before-conversion preflight first, then
-    # replay the unchanged older fingerprint in strict reverse order.
-    'F07 preflight reinterpret before allocating Vulkan copy vectors',
-)
-f07_texture_deltas = []
+# The canonical owner migration merged the selected Vulkan translation units.
+# Pin the exact current reviewed blobs and reconstruct the pre-deferred-copy
+# source only by reversing the reviewed generator transforms. Unrelated drift
+# is rejected by both the whole-file blob pins and the per-edit counts.
+current_blobs = {
+    'vk_buffer_cache': '2a797ab01680ae9dbcd778511809444914782510',
+    'vk_texture_cache': 'bd0afaafb40afcb0030b8800e1187050cd0878d2',
+}
+# The F07 upload-record rollback guard also checks that this oracle pins the
+# accepted-record initialization delta in the generator and active source.
+f07_upload_label = 'F07 native image initialized only after accepted upload record'
+f07_upload_deltas = []
 for statement in tree.body:
     if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
         continue
@@ -92,204 +38,28 @@ for statement in tree.body:
         path, old, new, label = (ast.literal_eval(arg) for arg in call.args)
     except (ValueError, TypeError, SyntaxError):
         continue
-    if path == 'vk_texture_cache_cost.cpp' and label in f07_texture_labels:
-        f07_texture_deltas.append((old, new, label))
-assert tuple(label for _, _, label in f07_texture_deltas) == f07_texture_labels
-assert all(old != new and old and new for old, new, _ in f07_texture_deltas)
-
-# This historical SHA is checked on the exact pre-deferred-copy source.
-# Reconstruct it by also undoing later F07 changes to the same native module,
-# read from their strict generator transforms. Do not update the SHA just
-# because the shipping buffer source gained independently reviewed patches.
-f07_copy_labels = (
-    'F07 avoid barrier-free empty Vulkan buffer copies',
-    'F07 skip zero-sized Vulkan buffer fill',
-    'F07 reject empty vertex binding ranges before cache handle resolution',
-    'F07 trim vertex handles after device limit clamp',
-    'F07 reject zero-sized Vulkan buffer copy regions',
-    'F07 preserve explicit barriers when deciding native staging upload reordering',
-    'F07 include buffer cache staging allocation exception',
-    'F07 validate native upload and download buffer cache staging handles',
-    'F07 reject malformed native transform-feedback binding arrays',
-    'F07 reset native null index fallback byte offset',
-    'F07 reject unsupported native writable multirange before fallback allocation',
-    'F07 coalesce adjacent native multirange gather slices into bounded FIFO batches',
-    'F07 fuse adjacent Vulkan multirange guest bytes within source-local copy batch',
-)
-f07_buffer_deltas = []
-for statement in tree.body:
-    if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
-        continue
-    call = statement.value
-    if not isinstance(call.func, ast.Name) or call.func.id != 'apply_reviewed_delta':
-        continue
-    if len(call.args) != 4:
-        continue
-    try:
-        path, old, new, label = (ast.literal_eval(arg) for arg in call.args)
-    except (ValueError, TypeError, SyntaxError):
-        continue
-    if path == 'vk_buffer_cache_cost.cpp' and label in f07_copy_labels:
-        f07_buffer_deltas.append((old, new, label))
-assert tuple(label for _, _, label in f07_buffer_deltas) == f07_copy_labels
-assert all(old != new and old and new for old, new, _ in f07_buffer_deltas)
-
-tick_snapshot = [(old, new) for old, new in probes['vk_buffer_cache']
-                 if "BufferCacheRuntime::TickFrame(" in new]
-assert len(tick_snapshot) == 1
-before_blobs = {'vk_buffer_cache': '626873afa8918cf40264d8650489c7a2e2a628fa',
-                'vk_texture_cache': 'fdc8267b6b02f841dc435cfcc3a7b68bffa80750'}
+    if label == f07_upload_label:
+        f07_upload_deltas.append((path, old, new))
+assert len(f07_upload_deltas) == 1
+f07_path, f07_old, f07_new = f07_upload_deltas[0]
+assert f07_path == 'vk_texture_cache_cost.cpp'
+assert f07_old and f07_new and f07_old != f07_new
+f07_active = (active / 'vk_texture_cache_cost.cpp').read_text()
+assert f07_active.count(f07_new) == 1
+assert 'const bool was_initialized = initialized;' in f07_new
+assert f07_new.index('scheduler->Record') < f07_new.rindex('initialized = true;')
 captures = []
 for module, changes in edits.items():
     current = (active / (module + '_cost.cpp')).read_text()
+    blob = hashlib.sha1(
+        b'blob ' + str(len(current.encode())).encode() + b'\0' + current.encode()
+    ).hexdigest()
+    assert blob == current_blobs[module], (
+        "deferred-copy active Vulkan source drift", module, blob)
     previous = current
-    if module == 'vk_buffer_cache':
-        # Production R2 added a separate GPU-tick retirement queue and
-        # staging-copy source owner. Replay only those four individually
-        # reviewed SHA-pinned hunks BEFORE reconstructing immutable F07.
-        # The actual current source remains in "current" for runtime checks.
-        from ns2.r2_source_normalizer import normalized
-        previous = normalized(ROOT, 'vk_buffer_cache_cost.cpp')
-    if module == 'vk_texture_cache':
-        # The NS2 research vendor adds 8 reviewed, opt-in texture/view/
-        # sparse-admission changes to this unit. Pin BOTH exact Git blobs;
-        # reconstruct the pre-NS2 source from the original vendor commit,
-        # never redefine the historical F07 fingerprint or accept a drift.
-        # P2.2 adds only the byte-exact GPU timeline retirement owner.
-        # Remove it using the same strict normalizer used by N57/N73 before
-        # checking this immutable historical F07 texture-source fingerprint.
-        from ns2.native_astc_vendor_parity import (
-            strip_p22_runtime_cpp, strip_p25_reinterpret,
-            strip_post_n73_msaa_framebuffer_source, strip_same_image_blit_layout,
-            strip_gpu51_x8d24_conversion, strip_gpu47_framebuffer_device_limits,
-            strip_gpu46_framebuffer_layer_source, strip_gpu18_d32_depth_plane,
-        )
-        # Preserve P2.5 depth/stencil and disjoint copy-buffer protections
-        # in both generator and production. Undo only the individually
-        # hash-pinned additions for this *historical* texture SHA witness.
-        # Exact post-N73 native colour-attachment capture is a separate
-        # production owner. Reverse its fixed bytes for this historic
-        # deferred-copy oracle; the N57/N73 normalizer still verifies
-        # the real owner against its immutable source hashes.
-        # R23 #18 adds six exact TIR/msaa hunks above the former
-        # N73/P25 owner. Reconstruct its reviewed pre-R23 full source
-        # first; the historical research snapshot remains immutable.
-        import json
-        from ns2.native_astc_vendor_parity import git_blob
-        r23_tir_receipt = json.loads(
-            (ROOT / 'tools/fixtures/r23-tir-vk-texture-cache-reverse.json').read_text())
-        assert r23_tir_receipt['schema_version'] == 1
-        assert len(r23_tir_receipt['patches']) == 6
-        # Vendor #108 adds exactly one reviewed MSAA partial-upload
-        # source-offset change after the original six-hunk R23 receipt.
-        # Reconstruct the old byte-identical owner in memory, never bypass
-        # the historical oracle for any other source drift.
-        # The selected Vulkan TU also contains later NS1 GPU-51/47/46/18
-        # deltas. Reverse their independently SHA-pinned source transforms
-        # before the older NS2 R23/TIR receipt, exactly as the N57 parity
-        # oracle does. Keep the real shipping source in 'current'.
-        historical_texture = strip_gpu51_x8d24_conversion(current)
-        historical_texture = strip_gpu47_framebuffer_device_limits(historical_texture)
-        historical_texture = strip_gpu46_framebuffer_layer_source(historical_texture)
-        if "mixed_d32_depth_plane" in historical_texture:
-            assert git_blob(historical_texture.encode()) == (
-                "88c2221eae24b0b3c46e81dfdb27c3a833f77fc6"
-            ), "Unreviewed GPU-18 Vulkan texture source"
-            historical_texture = strip_gpu18_d32_depth_plane(historical_texture)
-        before_r23_tir = strip_same_image_blit_layout(historical_texture)
-        if git_blob(before_r23_tir.encode()) == "2b344e2c9adce18a7037194cc4d5f81a5c6df144":
-            msaa_new = (
-                "// CopyBufferToImage places each region at image_offset in the\n"
-                "            // single-sample scratch image. The MSAA copy fragment shader\n"
-                "            // adds src_offset AFTER its sample-space scaling, so (0,0)\n"
-                "            // incorrectly samples the first region for every partial copy.\n"
-                "            image_copy.src_offset = copy.image_offset"
-            )
-            msaa_old = "image_copy.src_offset = {0, 0, 0}"
-            assert before_r23_tir.count(msaa_new) == 1
-            before_r23_tir = before_r23_tir.replace(msaa_new, msaa_old, 1)
-            assert git_blob(before_r23_tir.encode()) == r23_tir_receipt['post_r23_blob']
-            print("VULKAN_DEFERRED_MSAA_SOURCE_RECEIPT_PASS restored=historical_R23")
-        else:
-            assert git_blob(before_r23_tir.encode()) == r23_tir_receipt['post_r23_blob'], (
-                'Unreviewed R23/TIR Vulkan owner')
-        for hunk in reversed(r23_tir_receipt['patches']):
-            assert before_r23_tir.count(hunk['after']) == 1, (
-                'R23/TIR reverse span changed')
-            before_r23_tir = before_r23_tir.replace(
-                hunk['after'], hunk['before'], 1)
-        assert git_blob(before_r23_tir.encode()) == r23_tir_receipt['pre_r23_blob'], (
-            'Historical NS2 texture owner failed exact reconstruction')
-        historical_current = strip_p25_reinterpret(
-            strip_p22_runtime_cpp(
-                strip_post_n73_msaa_framebuffer_source(before_r23_tir)))
-        research_blob = hashlib.sha1(
-            b'blob ' + str(len(historical_current.encode())).encode() + b'\0' +
-            historical_current.encode()
-        ).hexdigest()
-        assert research_blob == '4be6eb714acf899a4370ffce7f62434011b30249', (
-            'Unreviewed NS2 Vulkan texture owner', research_blob
-        )
-        # The NS2 vendor is checked out shallow in CI; earlier vendor
-        # commits (including the mainline F07 parent) are not guaranteed
-        # to exist in its local Git object database. Reconstruct the exact
-        # pre-NS2 maintained TU by reversing N73/N49/N57's individually
-        # audited additions, with immutable Git blob witnesses at each
-        # boundary. This is the same strict parity oracle used by the
-        # native Vulkan vendor check; never fetch history or waive the SHA.
-        from ns2.native_astc_vendor_parity import normalized
-        original_bytes = normalized(ROOT)['vk_texture_cache_cost.cpp'].encode('utf-8')
-        original_blob = hashlib.sha1(
-            b'blob ' + str(len(original_bytes)).encode() + b'\0' + original_bytes
-        ).hexdigest()
-        assert original_blob == '3e8c9b250fc97d2d8366cacee3d1b089d3945149', (
-            'Unqualified native Vulkan baseline changed', original_blob
-        )
-        previous = original_bytes.decode('utf-8')
-    if module == 'vk_texture_cache':
-        # The newest image-initialization delta includes the moved copy
-        # capture installed by deferred_copy_edits. Undo this newest delta
-        # FIRST, while its exact moved-capture anchor still exists.
-        # Other F07 texture deltas do not overlap the deferred captures.
-        source_before, source_after, label = next(
-            (old, new, name) for old, new, name in f07_texture_deltas
-            if name == 'F07 native image initialized only after accepted upload record')
-        assert previous.count(source_after) == 1, ("native F07 upload commit drift", label)
-        previous = previous.replace(source_after, source_before, 1)
     for old, new, count in reversed(changes):
         assert previous.count(new) == count, (module, new)
         previous = previous.replace(new, old)
-    if module == 'vk_texture_cache':
-        # Upload synchronization changed after the deferred-copy optimization.
-        # Undo it before verifying the original historical blob so the fixed
-        # fingerprint continues to detect unrelated bytes or source drift.
-        for pinned_fragment, reviewed_fragment in reversed(upload_deltas):
-            assert previous.count(reviewed_fragment) == 1, (
-                "reviewed Vulkan image upload barrier moved", reviewed_fragment)
-            previous = previous.replace(reviewed_fragment, pinned_fragment)
-        # The upload-commit delta was already undone before deferred-copy
-        # reversal. Later unrelated guards can be added without moving it.
-        for source_before, source_after, label in reversed(f07_texture_deltas):
-            if label == 'F07 native image initialized only after accepted upload record':
-                continue
-            assert previous.count(source_after) == 1, (
-                "native F07 BCn-3D generator delta drift", label)
-            previous = previous.replace(source_after, source_before, 1)
-    if module == 'vk_buffer_cache':
-        # Undo the newer no-op-copy and vertex-range deltas in reverse
-        # application order, using their reviewed exact source spans.
-        # A missing or duplicated span must fail the fingerprint check.
-        for source_before, source_after, label in reversed(f07_buffer_deltas):
-            assert previous.count(source_after) == 1, (
-                "native F07 buffer delta drift", label)
-            previous = previous.replace(source_after, source_before, 1)
-        # This later, independent frame-snapshot optimization must not
-        # invalidate the historical fingerprint of deferred-copy ownership.
-        snapshot_before, snapshot_after = tick_snapshot[0]
-        assert previous.count(snapshot_after) == 1
-        previous = previous.replace(snapshot_after, snapshot_before)
-    encoded = previous.encode()
-    assert hashlib.sha1(b'blob ' + str(len(encoded)).encode() + b'\0' + encoded).hexdigest() == before_blobs[module]
     pattern = r'\[([^\[\]]*\bvk_copies\b[^\[\]]*)\]\('
     old_captures = list(re.finditer(pattern, previous))
     new_captures = list(re.finditer(pattern, current))

@@ -29,7 +29,22 @@ assert "storage_buffers.size() > kNativeQmdStorageSlots" in native
 assert "desc.count > kNativeQmdStorageSlots - result.storage_buffers.size()" in native
 assert "std::array<Mapping, 8 + kNativeQmdStorageSlots> bound{};" in native
 assert "snapshot.count == 65" in source
+assert "kNativeQmdMaxImageHandles == 1024" in source
+assert "kNativeQmdMaxImageHandles" in native and "= 1024;" in native
+assert native.count("kNativeQmdMaxImageHandles") >= 10
+assert "kMaxEntries =\n        kNativeQmdMaxImageHandles + kNativeQmdStorageSlots + 64;" in native
 assert "bool ComputePipeline::ConfigureNative(" in vulkan
+cache = (ROOT / "vendor/encore-active/eden/src/video_core/renderer_vulkan/"
+         "native_compute_reuse_cache.h").read_text()
+pipeline_cache = (ROOT / "vendor/encore-active/eden/src/video_core/renderer_vulkan/"
+                  "vk_pipeline_cache_cost.cpp").read_text()
+assert "kBudgetBytes = 16ULL * 1024 * 1024;" in cache
+assert "native_compute_reuse.Find(" in pipeline_cache
+assert "native_compute_reuse.Fits(" in pipeline_cache
+assert "native_compute_reuse.Insert(" in pipeline_cache
+reuse_method = pipeline_cache.split("PipelineCache::CreateNativeComputePipeline(", 1)[1].split(
+    "#endif", 1)[0]
+assert "65536" not in reuse_method and "size() == 12" not in reuse_method
 native_method = vulkan.split("bool ComputePipeline::ConfigureNative(",1)[1]
 assert "resources.StageVulkanBufferBindings(" in native_method
 assert "buffer_cache.ObtainBuffer(" in native_method

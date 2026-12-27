@@ -249,8 +249,8 @@ int main() {
         invalid_handle.words[2] = (invalid_handle.words[2] & ~255U) | 250U;
         assert(!Lower(invalid_handle));
     }
-    // SURED accepts only direct, fully validated 1D buffer / 2D targets.
-    for (const u32 dimension : {1U, 3U}) {
+    // SURED accepts only direct, fully validated buffer / 2D / 2D array / 3D targets.
+    for (const u32 dimension : {1U, 3U, 4U, 5U}) {
         for (const u32 guard : {0U, 7U, 9U}) {
             auto insn = SurfaceReduction;
             insn.words[0] = (insn.words[0] & ~0xf000U) | (guard << 12);
@@ -263,7 +263,7 @@ int main() {
                 (0xeb48002000000506ULL | (u64{guard} << 16) | (u64{dimension} << 33)));
         }
     }
-    for (const u32 dimension : {0U, 2U, 4U, 5U, 6U, 7U}) {
+    for (const u32 dimension : {0U, 2U, 6U, 7U}) {
         auto invalid = SurfaceReduction;
         invalid.words[1] = (invalid.words[1] & 0x1fffffffU) | (dimension << 29);
         assert(!Lower(invalid));

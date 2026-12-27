@@ -22,6 +22,9 @@ import_vm=function(as_source,"NvResult nvhost_as_gpu::ImportNativeVm(")
 commit_vm=function(as_source,"bool nvhost_as_gpu::CommitNativeVmImport(")
 retire_vm=function(as_source,"void nvhost_as_gpu::RetireNativeVm(")
 epoch_vm=function(as_source,"bool nvhost_as_gpu::NativeEpochCurrent(")
+ensure_vm=function(as_source,"bool nvhost_as_gpu::EnsureNativeEpochCurrent(")
+assert ensure_vm.index("CaptureTicket(") < ensure_vm.index("compare_exchange_strong(")
+assert ensure_vm.index("compare_exchange_strong(") < ensure_vm.index("IsCurrent(")
 submit_allowed=function(as_source,"bool nvhost_as_gpu::NativeSubmissionAllowed(")
 capture_lease=function(as_source,"std::shared_ptr<const std::atomic_bool> nvhost_as_gpu::CaptureNativeSubmissionLease(")
 assert "AllocateVm(" in owner and "address_spaces.Add(*candidate)" in owner
@@ -78,14 +81,19 @@ struct nvhost_as_gpu : std::enable_shared_from_this<nvhost_as_gpu> {
     struct IoctlAllocAsEx {u32 big_page_size{};u64 va_range_start{},va_range_end{},va_range_split{};};
     Kernel::KProcess* m_native_process{};
     u32 m_native_vm_id{};
-    std::optional<u64> m_native_generation{};
+    std::atomic<u64> m_native_generation{};
     std::atomic_bool m_native_vm_retired{};
     std::atomic_bool native_sparse_poisoned{};
     std::shared_ptr<std::atomic_bool> m_native_submission_lease{std::make_shared<std::atomic_bool>(true)};
     bool NativeSubmissionAllowed() const;
     std::shared_ptr<const std::atomic_bool> CaptureNativeSubmissionLease() const;
     std::mutex mutex{};
+    [[nodiscard]] bool EnsureNativeEpochCurrent();
     bool NativeEpochCurrent() const;
+    void PoisonNativeAddressSpace() noexcept {
+        native_sparse_poisoned.store(true, std::memory_order_release);
+        m_native_submission_lease->store(false, std::memory_order_release);
+    }
     bool CommitNativeVmImport(u32 id);
     void RetireNativeVm(u32 id);
     struct VM {bool initialised{};} vm;
@@ -95,7 +103,8 @@ struct nvhost_as_gpu : std::enable_shared_from_this<nvhost_as_gpu> {
     NvResult AllocAsEx(IoctlAllocAsEx& p) {
         ++allocations;
         assert(p.big_page_size==0x20000 && p.va_range_start==NativeNs2GpuVaStart &&
-               p.va_range_split==NativeNs2GpuVaSmallSplit && p.va_range_end==NativeNs2GpuVaEnd);
+               p.va_range_split==NativeNs2GpuVaSmallSplit &&
+               p.va_range_end==NativeNs2GpuVaSmallSplit);
         if(fail_alloc)return NvResult::InsufficientMemory;
         gmmu=std::make_unique<int>(1);vm.initialised=true;return NvResult::Success;
     }
@@ -134,6 +143,7 @@ namespace Service::Nvidia::Devices {
 __IMPORT__
 __COMMIT__
 __RETIRE__
+__ENSURE__
 __EPOCH__
 __SUBMIT_ALLOWED__
 __CAPTURE_LEASE__
@@ -157,6 +167,18 @@ int main(){
     using namespace Service::Nvidia::Devices;
     auto& registry=Registry::Instance();
     Fixture f,foreign;
+    // Zero generation must lazily capture the process ticket and stay sticky;
+    // a missing process or unregistered ticket must fail closed without write.
+    auto lazy=std::make_shared<Device>();
+    lazy->m_native_process=&f.process;
+    assert(lazy->m_native_generation.load()==0 && lazy->EnsureNativeEpochCurrent());
+    assert(lazy->m_native_generation.load()!=0);
+    auto no_process=std::make_shared<Device>();
+    assert(!no_process->EnsureNativeEpochCurrent());
+    Kernel::KProcess gone{99};
+    auto gone_as=std::make_shared<Device>();
+    gone_as->m_native_process=&gone;
+    assert(!gone_as->EnsureNativeEpochCurrent() && gone_as->m_native_generation.load()==0);
     auto bad=f.Create(1);
     assert(bad.reply[0]==Kernel::ResultInvalidCombination.raw && bad.reply[1]==0);
     auto r=f.Create();
@@ -166,7 +188,8 @@ int main(){
     assert(!registry.FindRegisteredVmOwner(&f.process,id));
     auto as=std::make_shared<Device>();
     as->m_native_process=&f.process;
-    as->m_native_generation=registry.CaptureTicket(&f.process)->generation;
+    as->m_native_generation.store(registry.CaptureTicket(&f.process)->generation,
+                                 std::memory_order_release);
     Device::NativeVmImport p{5,id,0,NativeNs2GpuVaStart,NativeNs2GpuVaSmallSplit,0};
     assert(as->ImportNativeVm(p)==NvResult::InvalidState && as->allocations==0);
     assert(foreign.session.RegisterAddressSpace(id).raw==Kernel::ResultNotFound.raw);
@@ -174,7 +197,8 @@ int main(){
     assert(registry.FindRegisteredVmOwner(&f.process,id)==f.session.m_shared);
     assert(!registry.FindRegisteredVmOwner(&foreign.process,id));
     auto other=std::make_shared<Device>();other->m_native_process=&foreign.process;
-    other->m_native_generation=registry.CaptureTicket(&foreign.process)->generation;
+    other->m_native_generation.store(
+        registry.CaptureTicket(&foreign.process)->generation, std::memory_order_release);
     assert(other->ImportNativeVm(p)==NvResult::InvalidState && other->allocations==0);
     auto malformed=p;malformed.version=4;
     assert(as->ImportNativeVm(malformed)==NvResult::BadParameter);
@@ -200,7 +224,9 @@ int main(){
     assert(race.reply[0]==0 && f.session.RegisterAddressSpace(race_id).IsSuccess());
     auto racing_as=std::make_shared<Device>();
     racing_as->m_native_process=&f.process;
-    racing_as->m_native_generation=as->m_native_generation;
+    racing_as->m_native_generation.store(
+        as->m_native_generation.load(std::memory_order_acquire),
+        std::memory_order_release);
     auto race_params=p;race_params.vm_id=race_id;
     f.session.m_shared->retire_after_bind=true;
     assert(racing_as->ImportNativeVm(race_params)==NvResult::Success);
@@ -217,7 +243,7 @@ int main(){
     assert(registry.RemoveVm(&f.process,id,f.session.m_shared.get()));
     assert(!registry.FindRegisteredVmOwner(&f.process,id));
 }
-""".replace("__TRANSLATE__",translate).replace("__OWNER__",owner).replace("__REGISTER__",register).replace("__IMPORT__",import_vm).replace("__COMMIT__",commit_vm).replace("__RETIRE__",retire_vm).replace("__EPOCH__",epoch_vm).replace("__SUBMIT_ALLOWED__",submit_allowed).replace("__CAPTURE_LEASE__",capture_lease)
+""".replace("__TRANSLATE__",translate).replace("__OWNER__",owner).replace("__REGISTER__",register).replace("__IMPORT__",import_vm).replace("__COMMIT__",commit_vm).replace("__RETIRE__",retire_vm).replace("__ENSURE__",ensure_vm).replace("__EPOCH__",epoch_vm).replace("__SUBMIT_ALLOWED__",submit_allowed).replace("__CAPTURE_LEASE__",capture_lease)
 compilers=list(dict.fromkeys(x for x in (shutil.which("clang++"),shutil.which("g++")) if x))
 assert compilers,"Host C++20 compiler required"
 with tempfile.TemporaryDirectory(prefix="eden-h06-as-owner-") as tmp:

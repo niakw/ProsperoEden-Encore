@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """N60: exact vendor-owned ASTC cache bridge parity; no native header generator."""
 from pathlib import Path
+import hashlib
 import subprocess
 from native_astc_vendor_parity import reverse_r23_checked_astc, strip_post_r23_active_image_pages
 
@@ -14,6 +15,8 @@ def once(src, old, new):
     assert src.count(old) == 1, ("N60 source owner changed", old[:75])
     return src.replace(old, new)
 
+# Pinned upstream image_base plus the two reviewed NS2 deltas: the canonical
+# saturating u64 size fields (#3267) and the ASTC dirty-layer tracker.
 image = once((PIN / "image_base.h").read_text(),
     '#include "video_core/texture_cache/image_info.h"',
     '''#include "video_core/texture_cache/image_info.h"
@@ -21,28 +24,36 @@ image = once((PIN / "image_base.h").read_text(),
 #include <optional>
 #include "video_core/texture_cache/ns2_astc_layer_plan.h"
 #endif''')
-image = once(image, "    u32 guest_size_bytes = 0;",
-    '''    u32 guest_size_bytes = 0;
+image = once(image,
+    "    u32 guest_size_bytes = 0;\n    u32 unswizzled_size_bytes = 0;\n    u32 converted_size_bytes = 0;",
+    "    u64 guest_size_bytes = 0;\n    u64 unswizzled_size_bytes = 0;\n    u64 converted_size_bytes = 0;")
+image = once(image,
+    "    std::array<u32, MAX_MIP_LEVELS> mip_level_offsets{};",
+    "    std::array<u64, MAX_MIP_LEVELS> mip_level_offsets{};")
+image = once(image,
+    "    boost::container::small_vector<u32, 16> slice_offsets;",
+    "    boost::container::small_vector<u64, 16> slice_offsets;")
+image = once(image, "    u64 guest_size_bytes = 0;",
+    '''    u64 guest_size_bytes = 0;
 #ifdef EDEN_NS2_ASTC_CACHE_BRIDGE
     // A real cached image tracks guest dirty layers, not a per-title override.
     std::optional<Eden::NS2::Eglantine::AstcDirtyLayerPlanner> ns2_astc_dirty;
 #endif''')
 assert (OWNER / "image_base.h").read_text() == image, "N60 ImageBase owner/parity drift"
 
-base = once((ACTIVE / "texture_cache_base.h").read_text(),
-    "    struct PendingUnswizzle {",
-    '''#ifdef EDEN_NS2_ASTC_CACHE_BRIDGE
+# The canonical layout owns the former ASTC, NS2 runtime and Vulkan variants in
+# one selected header. Pin its exact reviewed bytes and assert the gated
+# declarations remain present instead of comparing it to another checkout.
+VULKAN = ROOT / "vendor/encore-active/eden/src/video_core/texture_cache"
+gate = "#ifdef PS5_NATIVE"
+astc_declarations = '''#ifdef EDEN_NS2_ASTC_CACHE_BRIDGE
     bool Ns2AstcEligible(const ImageBase&) const noexcept;
     bool Ns2UploadDirtyLayers(Image&);
 #endif
 
-    struct PendingUnswizzle {''')
-# P2.2b extends the ASTC texture-cache owner with exactly the same gated
-# Vulkan native channel/pin ABI as the canonical Vulkan owner. Do NOT accept
-# arbitrary ASTC rewrites or update the historical N60 baseline hash: strip
-# only those reviewed additions and compare the legacy owner byte-for-byte.
-VULKAN = ROOT / "vendor/encore-active/eden/src/video_core/texture_cache"
-gate = "#ifdef PS5_NATIVE"
+    struct PendingUnswizzle {'''
+assert (ACTIVE / "texture_cache_base.h").read_text().count(astc_declarations) == 1, (
+    "N60 ASTC declaration drift")
 
 def native_block(text: str, following: str) -> str:
     # The shared PS5 compilation guard also surrounds unrelated code; only
@@ -63,7 +74,9 @@ base_owned = (OWNER / "texture_cache_base.h").read_text()
 base_owned_sha = subprocess.check_output([
     "git", "hash-object", str(OWNER / "texture_cache_base.h")
 ], text=True).strip()
-assert base_owned_sha == "af026d2aceff146cb1a230b07aecd32034f04066", (
+# Reviewed canonical owner: merged NS1/NS2 cache ABI, ASTC declarations,
+# draw-time handle texture admission (ReadImageTableEntry) and clear state.
+assert base_owned_sha == "8bf104778b9f120df5f11d4ab2c11bebe9e71a09", (
     "N60/0078 CacheBase selected source owner drift", base_owned_sha
 )
 base_footer = "\n    /// Fill image_view_ids"
@@ -71,6 +84,9 @@ base_native = native_block(base_owned, base_footer)
 assert base_native == native_block(
     (VULKAN / "texture_cache_base.h").read_text(), base_footer
 ), "N60 ASTC native declaration ABI diverged from shared Vulkan owner"
+assert base_native.count("    // An already authenticated native TIC/TSC record") == 1
+assert base_native.count("    [[nodiscard]] ImageViewId AcquireNativeImageView(") == 1
+assert base_native.count("    [[nodiscard]] std::shared_ptr<u8> PinNativeSampler(SamplerId id);") == 1
 owner_marker = """// Host ABI witness: when the ASTC profile is selected, the active
 // TextureCache header must be THIS maintained variant, not Vulkan's
 // similarly named cache base or the historical Eden owner.
@@ -86,10 +102,20 @@ clear_flag = """    /// True only while UpdateRenderTargets(true) binds a clear 
     bool clearing_render_targets = false;
 """
 assert base_owned.count(clear_flag) == 1, "N60/0078 clear-state declaration drift"
-legacy_base = base_owned.replace(clear_flag, "", 1).replace(owner_marker, "", 1).replace(
-    "#include <memory>\n", "", 1
-).replace("\n" + base_native, "", 1)
-assert legacy_base == base, "N60 patched CacheBase owner drift after native ABI isolation"
+assert base_owned.count(
+    "    /// Read a live synchronized image table entry without changing the view-change latch\n"
+    "    [[nodiscard]] std::optional<TICEntry> ReadImageTableEntry(u32 index, bool compute);\n"
+) == 1, "N60/0078 draw-time texture table reader declaration drift"
+legacy_base = base_owned.replace(astc_declarations, "    struct PendingUnswizzle {", 1)
+for removed in (owner_marker, clear_flag, "#include <memory>\n", "\n" + base_native):
+    assert legacy_base.count(removed) == 1, "N60 legacy base reversal drift"
+    legacy_base = legacy_base.replace(removed, "", 1)
+legacy_base_sha = hashlib.sha1(
+    b"blob " + str(len(legacy_base.encode())).encode() + b"\0" + legacy_base.encode()
+).hexdigest()
+assert legacy_base_sha == "d2103ef85222147addc32eed659bc00a42b21530", (
+    "N60 legacy base owner parity drift", legacy_base_sha
+)
 
 tex = (OWNER / "texture_cache.h").read_text()
 impl_footer = "\ntemplate <class P>\nImageViewId TextureCache<P>::VisitImageView"
@@ -103,7 +129,7 @@ assert impl_native == native_block(
 owner_full_sha = subprocess.check_output(
     ["git", "hash-object", str(OWNER / "texture_cache.h")], text=True
 ).strip()
-assert owner_full_sha in {"744bf30e1421dcce212146f7e26e9d90558676a8", "0d99f9a861c645562519f71d62f4f49bfedd8101", "859a9e46fb63a97fee82c8ea6b1566317264f98f", "c7cb95ecaf388b925fc29582499bbd4b54a77f75"}, (
+assert owner_full_sha in {"744bf30e1421dcce212146f7e26e9d90558676a8", "0d99f9a861c645562519f71d62f4f49bfedd8101", "859a9e46fb63a97fee82c8ea6b1566317264f98f", "c7cb95ecaf388b925fc29582499bbd4b54a77f75", "b09d417956f2e2998079d85fd7f510ce53274aa0"}, (
     "N60/R4 selected TextureCache owner drift", owner_full_sha)
 if owner_full_sha == "744bf30e1421dcce212146f7e26e9d90558676a8":
     legacy_tex = reverse_r23_checked_astc(
@@ -162,7 +188,8 @@ assert "if (copy_native_volume_slice()) {\n        return true;" in tex
 bridge_sha = subprocess.check_output([
     "git", "hash-object", str(OWNER / "ns2_astc_texture_cache_bridge.inc")
 ], text=True).strip()
-assert bridge_sha == "62f07399ee09c5ba10dc2f9cf5b962e0108bbd4b", (
+# Reviewed partial-cache successor (vendor receipt _ASTC_PARTIAL_20261207).
+assert bridge_sha == "97be692a30792308b600c29383314d4038d03235", (
     "N60 ASTC bridge owner bytes changed", bridge_sha
 )
 bridge = (OWNER / "ns2_astc_texture_cache_bridge.inc").read_text()

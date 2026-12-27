@@ -126,12 +126,37 @@ RETIRE = {"gpu_gl_native.cpp": [
         ["bool GPU::TryRetireNativeMappings() {\n    return impl->TryRetireNativeMappings();\n}\n", "bool GPU::TryRetireNativeMappings() {\n    // Native image retirement requires the strict Vulkan fence owner.\n    return false;\n}\n"],
     ],
 ]}
-CURRENT = {filename: RETIRE[filename][0] if filename in RETIRE
+COMPOSITE_DIAG = {"gpu_gl_native.cpp": [
+    "0a46212a702d32c445134c74d1b60ab6ab93d77f",
+    "0b99b5ef5c73be9a4aacdb8c698aa647e2a049a1",
+    [
+        '#include <cstdio>\n',
+        '#ifdef PS5_NATIVE\n        {\n            static std::atomic<u32> owner_enter{};\n            const u32 n = owner_enter.fetch_add(1, std::memory_order_relaxed) + 1;\n            if (n <= 8 || (n & (n - 1)) == 0)\n                std::fprintf(stderr,\n                    "EDEN_NATIVE_COMPOSITE_OWNER count=%u layers=%zu worker=%u shutdown=%u\\n",\n                    n, layers.size(),\n                    VideoCommon::GPUThread::IsWorkerThread() ? 1u : 0u,\n                    shutting_down.load(std::memory_order_acquire) ? 1u : 0u);\n        }\n#endif\n',
+        '#ifdef PS5_NATIVE\n            {\n                static std::atomic<u32> owner_run{};\n                const u32 n = owner_run.fetch_add(1, std::memory_order_relaxed) + 1;\n                if (n <= 8 || (n & (n - 1)) == 0)\n                    std::fprintf(stderr,\n                        "EDEN_NATIVE_COMPOSITE_RUN count=%u layers=%zu\\n",\n                        n, ready.size());\n            }\n#endif\n',
+        '#ifdef PS5_NATIVE\n                {\n                    static std::atomic<u32> owner_defer{};\n                    const u32 n = owner_defer.fetch_add(1, std::memory_order_relaxed) + 1;\n                    if (n <= 8 || (n & (n - 1)) == 0)\n                        std::fprintf(stderr,\n                            "EDEN_NATIVE_COMPOSITE_DEFER count=%u\\n", n);\n                }\n#endif\n',
+        '#ifdef PS5_NATIVE\n        {\n            static std::atomic<u32> request_trace{};\n            const u32 n = request_trace.fetch_add(1, std::memory_order_relaxed) + 1;\n            if (n <= 8 || (n & (n - 1)) == 0) {\n                std::fprintf(stderr,\n                    "EDEN_NATIVE_COMPOSITE_REQUEST count=%u layers=%zu fences=%zu\\n",\n                    n, layers.size(), num_fences);\n                const size_t fence_limit = (std::min)(num_fences, size_t{8});\n                for (size_t i = 0; i < fence_limit; ++i)\n                    std::fprintf(stderr,\n                        "EDEN_NATIVE_COMPOSITE_FENCE count=%u idx=%zu id=%d value=%u\\n",\n                        n, i, static_cast<int>(fences[i].id),\n                        static_cast<unsigned>(fences[i].value));\n            }\n        }\n#endif\n',
+        '#ifdef PS5_NATIVE\n                    {\n                        static std::atomic<u32> fence_register{};\n                        const u32 n = fence_register.fetch_add(1, std::memory_order_relaxed) + 1;\n                        if (n <= 8 || (n & (n - 1)) == 0)\n                            std::fprintf(stderr,\n                                "EDEN_NATIVE_COMPOSITE_REG count=%u idx=%zu id=%d handle=%llu\\n",\n                                n, i, static_cast<int>(id),\n                                static_cast<unsigned long long>(handle));\n                    }\n#endif\n',
+        '#ifdef PS5_NATIVE\n            {\n                static std::atomic<u32> wait_fence_trace{};\n                const u32 n = wait_fence_trace.fetch_add(1, std::memory_order_relaxed) + 1;\n                if (n <= 8 || (n & (n - 1)) == 0)\n                    std::fprintf(stderr,\n                        "EDEN_NATIVE_COMPOSITE_WAIT count=%u reason=fence current=%llu fence=%llu\\n",\n                        n,\n                        static_cast<unsigned long long>(CurrentSyncRequestFence()),\n                        static_cast<unsigned long long>(fence));\n            }\n#endif\n',
+        '#ifdef PS5_NATIVE\n            {\n                static std::atomic<u32> wait_completion_trace{};\n                const u32 n = wait_completion_trace.fetch_add(1, std::memory_order_relaxed) + 1;\n                if (n <= 8 || (n & (n - 1)) == 0) {\n                    const bool has_completion = pending_composite_completion != nullptr;\n                    const bool submitted = has_completion &&\n                        pending_composite_completion->load(std::memory_order_acquire);\n                    const bool gpu_complete = renderer->IsCompositeGpuComplete();\n                    std::fprintf(stderr,\n                        "EDEN_NATIVE_COMPOSITE_WAIT count=%u reason=completion has=%u submitted=%u gpu_complete=%u fence=%llu\\n",\n                        n, has_completion ? 1u : 0u, submitted ? 1u : 0u,\n                        gpu_complete ? 1u : 0u, static_cast<unsigned long long>(fence));\n                }\n            }\n#endif\n',
+        '#ifdef PS5_NATIVE\n        {\n            static std::atomic<u32> wait_done_trace{};\n            const u32 n = wait_done_trace.fetch_add(1, std::memory_order_relaxed) + 1;\n            if (n <= 8 || (n & (n - 1)) == 0)\n                std::fprintf(stderr,\n                    "EDEN_NATIVE_COMPOSITE_DONE count=%u fence=%llu\\n",\n                    n, static_cast<unsigned long long>(fence));\n        }\n#endif\n',
+    ],
+]}
+CURRENT = {filename: COMPOSITE_DIAG[filename][0] if filename in COMPOSITE_DIAG
+           else RETIRE[filename][0] if filename in RETIRE
            else LATEST[filename][0] if filename in LATEST
            else NEXT[filename][0] if filename in NEXT else values[0]
            for filename, values in RECENT.items()}
 
 def restore_reviewed_gl_successor(filename: str, source: str, git_blob) -> str:
+    if filename in COMPOSITE_DIAG and git_blob(source) == COMPOSITE_DIAG[filename][0]:
+        live_sha, prior_sha, removals = COMPOSITE_DIAG[filename]
+        assert git_blob(source) == live_sha
+        for newer in removals:
+            assert source.count(newer) == 1, (
+                "Ambiguous native composite diagnostic hunk", filename)
+            source = source.replace(newer, "", 1)
+        assert git_blob(source) == prior_sha, (
+            "Native composite diagnostic predecessor changed unrelated bytes", filename)
     if filename in RETIRE and git_blob(source) == RETIRE[filename][0]:
         live_sha, prior_sha, hunks = RETIRE[filename]
         assert git_blob(source) == live_sha

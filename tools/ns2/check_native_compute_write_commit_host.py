@@ -24,7 +24,8 @@ assert 'Do not mark any guest SSBO written yet.' in configure
 LAYOUT_START='        if (!pipeline || !pipeline_layout ||'
 assert configure.count(LAYOUT_START) == 1
 layout_guard = LAYOUT_START + configure.split(LAYOUT_START,1)[1].split(
-    '            return false;',1)[0] + '            return false;'
+    '            return configure_reject("pipeline_missing");',1)[0] + (
+    '            return configure_reject("pipeline_missing");')
 assert configure.index(layout_guard) < configure.index('using BoundBuffer = NativeComputeBufferBinding;')
 # Execute actual ConfigureNative image/texel descriptor admission, rather
 # than asserting that the producer happens to contain source fragments.
@@ -53,13 +54,14 @@ publication=[]
 for path in RENDERERS:
     code=path.read_text()
     assert code.count(ANCHOR)==1 and code.count(END)==1
-    native=code.split('bool RasterizerVulkan::DispatchNativeCompute(',1)[1].split('\n#endif',1)[0]
+    native=code.split('bool RasterizerVulkan::DispatchNativeCompute(',1)[1].split('\nvoid RasterizerVulkan::DispatchCompute(',1)[0]
     check=native.index('staged_image_tables->MatchesSnapshot(')
     verify=native.index('buffer_cache.LookupCPUBuffer(binding.physical, binding.bytes)')
     commit=native.index('buffer_cache.CommitRegisteredBufferWrite(binding.physical, binding.bytes)')
     dispatch=native.index('cmdbuf.Dispatch(dim[0], dim[1], dim[2]);')
     assert native.index('resources->SameBufferBindings(*after_binding)')<check<verify<dispatch<commit
-    assert native.index('if (!current_after_staging ||',check)<verify
+    assert native.index('if (!current_after_staging) {',check)<verify
+    assert native.index('return commit_reject("binding_mapping")')<verify
     assert 'ObtainBuffer(' not in native[native.index(ANCHOR):]
     chunk=code.split(ANCHOR,1)[1].split(END,1)[0]
     blocks.append(ANCHOR+chunk)
@@ -91,6 +93,7 @@ enum class ObtainBufferOperation { DoNothing, MarkAsWritten };
 }
 bool NativeLayoutsReady(bool pipeline, bool pipeline_layout,
                         bool descriptor_set_layout, std::size_t num_descriptor_entries) {
+    const auto configure_reject = [](const char*) { return false; };
 __LAYOUT_GUARD__
     return true;
 }
@@ -103,9 +106,13 @@ struct MockImage {
     bool storage{};
     u64 sampler{7};
     bool sampler_pin{true};
+    bool null_image{};
+    VideoCommon::ImageViewId cache_view{1};
+    u64 guest_cpu_address{0x4000000};
 };
 bool NativeImageBindingsReady(const std::vector<MockImage>& images,
                               std::size_t sampled) {
+    const auto configure_reject = [](const char*) { return false; };
 __REAL_IMAGE_GUARD__
     return true;
 }
@@ -155,6 +162,7 @@ struct MockTexel {
 };
 bool NativeTexelBindingsReady(const std::vector<MockTexel>& texels,
                               std::size_t sampled_texel) {
+    const auto configure_reject = [](const char*) { return false; };
 __REAL_TEXEL_GUARD__
     return true;
 }
@@ -202,9 +210,11 @@ bool StageOwners(const Shader::Ampere::NativeQmdResourcePlan& resources,
     const bool uses_descriptor_buffer=true;
     const size_t num_descriptor_entries=resources.uniform_buffers.size()+
         resources.storage_buffers.size()+texels.size();
-    const auto mapped=[&](u64 a,u32 n){
-        return Shader::Ampere::NativeQmdContiguousGpuSpan(a,n,
-            [&](u64 addr){ return gpu_memory.GpuToCpuAddress(addr); });
+    const auto configure_reject = [](const char*) { return false; };
+    const auto mapped=[&](u64 a,u32 n,u64* cpu=nullptr){
+        const auto map=[&](u64 addr){ return gpu_memory.GpuToCpuAddress(addr); };
+        if (cpu) return Shader::Ampere::NativeQmdContiguousGpuSpanAddress(a,n,map,cpu);
+        return Shader::Ampere::NativeQmdContiguousGpuSpan(a,n,map);
     };
 __OWNER_STAGE__
     for(const auto& item:accepted) handles.push_back(item.handle);
@@ -216,6 +226,7 @@ struct MockPinnedImage {
     std::shared_ptr<u8> image_pin=std::make_shared<u8>(0);
     std::shared_ptr<u8> view_pin=std::make_shared<u8>(0);
     bool is_written=true;
+    bool null_image{};
     u64 guest_gpu_address=0x50000;
     u64 guest_cpu_address=0x4050000;
     u32 guest_bytes=4096;
@@ -257,6 +268,7 @@ struct MockTextureCache {
     MockPackedView GetImageView(VideoCommon::ImageViewId) const {return {};}
     void MarkModification(VideoCommon::ImageId id) {writes.push_back(id);}
 };
+inline bool NativeComputeReject(int) { return false; }
 struct MockRasterizer {
     MockTextureCache texture_cache;
     std::shared_ptr<MockPinnedLifetime> pinned_lifetime;
@@ -266,15 +278,17 @@ struct MockRasterizer {
     std::unique_ptr<MockGpuMemory> gpu_memory=std::make_unique<MockGpuMemory>();
     MockBufferCache buffer_cache;
     std::vector<MockTexel> texels;
+    Shader::Ampere::NativeQmdContiguousSpanCache contiguous_spans;
     std::unique_ptr<Shader::Ampere::NativeQmdResourcePlan> resources=
         std::make_unique<Shader::Ampere::NativeQmdResourcePlan>();
     bool Commit(bool remap_after_staging=false, bool enqueue_success=true) {
         const auto& native_texels=texels;
+        contiguous_spans.Clear();
         Shader::Ampere::NativeQmdPhysicalBufferSnapshot staged_buffer_mappings{};
         if (!staged_buffer_mappings.Capture(
                 *resources, [this](u64 address) {
                     return gpu_memory->GpuToCpuAddress(address);
-                }))
+                }, &contiguous_spans))
             return false;
         // Descriptor receipts deliberately retain the original handle and
         // offset even if a later lookup returns another owner.
@@ -465,7 +479,7 @@ int main() {
     '__REAL_IMAGE_GUARD__',image_guard).replace('__REAL_TEXEL_GUARD__',texel_guard).replace('__OWNER_STAGE__',owner_stage).replace('__RECEIPT__',receipt)
 boost_caches=sorted((Path.home()/'.cache').glob(
     'ps5-eden-*/source/.cache/cpm/boost/boost-*/libs'))
-includes=[ROOT/'vendor/sources/fmt/include',
+includes=[ROOT/'vendor/sources/eden-cpm/fmt/12.1.0/include',
           ROOT/'vendor/encore-active/eden/src',
           ROOT/'vendor/encore-active/eden/src',
           ROOT/'vendor/sources/eden/src']

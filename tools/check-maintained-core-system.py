@@ -82,51 +82,6 @@ def reverse_1932(text: str) -> str:
     return text
 
 
-GPU_TEARDOWN_AFTER = """        // GPU::Impl owns the Vulkan worker, scheduler, channel states and
-        // renderer; native NVDRV address spaces own the GMMU/NvMap backing
-        // those channel states reference. Once guest CPU cores are suspended,
-        // join and destroy the GPU BEFORE CloseServices can release the
-        // channel's address space. The old order could let the GPU worker or
-        // renderer touch already-unpinned guest memory during exit/relaunch.
-        // Keep Host1x and the NVDRV containers alive throughout GPU teardown.
-        gpu_core.reset();
-        ::Eden::ReportStep("shutdown", "Completed gpu_core.reset()");
-        kernel.CloseServices();"""
-GPU_TEARDOWN_BEFORE = """        kernel.CloseServices();"""
-GPU_TEARDOWN_LATE_AFTER = """        app_loader.reset();
-        audio_core.reset();
-        host1x_core.reset();"""
-GPU_TEARDOWN_LATE_BEFORE = """        app_loader.reset();
-        audio_core.reset();
-        gpu_core.reset();
-        ::Eden::ReportStep("shutdown", "Completed gpu_core.reset()");
-        host1x_core.reset();"""
-
-
-# FC27 PS5 shutdown: NVDRV retains KProcess references. Release AS/service
-# owners before ShutdownCores so the kernel's scheduler is still valid.
-# Strip exactly this qualified runtime delta before replaying old source SHAs.
-NVDRV_EXIT_LIFETIME_NEW = "        kernel.CloseServices();\n        ::Eden::ReportStep(\"shutdown\", \"Completed kernel.CloseServices()\");\n        // NVDRV's nvhost_as_gpu destructor can unpin NVMap pages and release\n        // its retained KProcess reference. Release those service owners while\n        // the process and scheduler are still alive; ShutdownCores terminates\n        // the guest processes and must come AFTER this cleanup. The GPU worker\n        // was joined above, so no GPU task can reuse the retired mappings.\n        services.reset();\n        ::Eden::ReportStep(\"shutdown\", \"Completed services.reset()\");\n        service_manager.reset();\n        kernel.ShutdownCores();\n        ::Eden::ReportStep(\"shutdown\", \"Completed kernel.ShutdownCores()\");"
-NVDRV_EXIT_LIFETIME_PREVIOUS = "        kernel.CloseServices();\n        ::Eden::ReportStep(\"shutdown\", \"Completed kernel.CloseServices()\");\n        kernel.ShutdownCores();\n        ::Eden::ReportStep(\"shutdown\", \"Completed kernel.ShutdownCores()\");\n        services.reset();\n        ::Eden::ReportStep(\"shutdown\", \"Completed services.reset()\");\n        service_manager.reset();"
-
-def reverse_nvdrv_exit_lifetime(text: str) -> str:
-    assert text.count(NVDRV_EXIT_LIFETIME_NEW) == 1
-    shutdown = text.split("    void ShutdownMainProcess() {", 1)[1].split(
-        "\n    bool IsShuttingDown()", 1)[0]
-    order = ("gpu_core.reset();", "kernel.CloseServices();", "services.reset();",
-             "service_manager.reset();", "kernel.ShutdownCores();")
-    positions = [shutdown.index(needle) for needle in order]
-    assert positions == sorted(positions), ("NVDRV/KProcess exit order", positions)
-    return text.replace(NVDRV_EXIT_LIFETIME_NEW, NVDRV_EXIT_LIFETIME_PREVIOUS, 1)
-
-
-def reverse_gpu_teardown(text: str) -> str:
-    assert text.count(GPU_TEARDOWN_AFTER) == 1
-    assert text.count(GPU_TEARDOWN_LATE_AFTER) == 1
-    text = text.replace(GPU_TEARDOWN_AFTER, GPU_TEARDOWN_BEFORE, 1)
-    return text.replace(GPU_TEARDOWN_LATE_AFTER, GPU_TEARDOWN_LATE_BEFORE, 1)
-
-
 def reverse_1952(text: str, native: bool) -> str:
     assert text.count(EARLY_1952) == 1
     text = text.replace(EARLY_1952, OLD_FLAG, 1)

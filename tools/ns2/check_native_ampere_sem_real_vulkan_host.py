@@ -31,7 +31,15 @@ assert "PublishNativeSemaphoreWord(" in helper
 assert "ProcessTicket(" in helper
 # The native semaphore owners must no longer select different Linux/PS5
 # implementations. Execute the common source in the ordinary host build.
-assert "#ifdef PS5_NATIVE" not in owner
+# The only PS5_NATIVE guards allowed in this extracted region are the bounded
+# LogNativeAcquirePark diagnostic helper and its two call sites; the semaphore
+# acquire/resume logic itself must stay shared.
+import re as _re
+_native_guards = _re.findall(r"#ifdef PS5_NATIVE\n(.*?)#endif", owner, _re.S)
+assert owner.count("#ifdef PS5_NATIVE") == len(_native_guards) == 3
+for _guard in _native_guards:
+    assert ("static void LogNativeAcquirePark(" in _guard or
+            _guard.strip().startswith("LogNativeAcquirePark(")), _guard
 assert "#ifdef PS5_NATIVE" not in helper
 fixture=r"""
 #include <vulkan/vulkan.h>

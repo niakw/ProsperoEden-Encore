@@ -11,7 +11,12 @@ header = vendor / "core/hle/service/nvdrv/devices/native_gpu_allocation_range.h"
 source = (vendor / "core/hle/service/nvdrv/devices/nvhost_as_gpu.cpp").read_text()
 assert header.is_file()
 assert 'native_gpu_allocation_range.h' in source
-assert source.count("NativeGpuAllocation::FindContaining(") == 2
+# The driver now consults the allocation owner from several maintained
+# native/legacy map, remap and unmap entry points. Require both primary
+# lookup paths that guard MapBufferEx and the generic unmap retirement.
+assert source.count("NativeGpuAllocation::FindContaining(") >= 2
+assert "fixed_alloc = NativeGpuAllocation::FindContaining(" in source
+assert "NativeGpuAllocation::FindContaining(allocation_map, address, size)" in source
 assert "alloc-- == allocation_map.begin()" not in source
 assert "if (alloc == allocation_map.end())" in source
 assert "bytes > gpu_limit - address" in header.read_text()
@@ -42,7 +47,10 @@ for entrypoint in (
             entrypoint, mutation)
 remap = source.split("NvResult nvhost_as_gpu::MapBufferEx(", 1)[1].split(
     "NvResult nvhost_as_gpu::UnmapBuffer(", 1)[0]
-assert remap.index("NativeGpuAllocation::ContainsSubrange(handle->orig_size") < remap.index(
+assert remap.index(
+    "const u64 original_size = native_view ? native_view->orig_size : handle->orig_size;") < remap.index(
+    "nvmap.PinHandle(params.handle, false)")
+assert remap.index("NativeGpuAllocation::ContainsSubrange(\n            allowed_size") < remap.index(
     "nvmap.PinHandle(params.handle, false)")
 assert remap.index("fixed_alloc = NativeGpuAllocation::FindContaining(") < remap.index(
     "nvmap.PinHandle(params.handle, false)")
@@ -54,8 +62,16 @@ assert "NativeGpuAllocation::ContainsSubrange(" in remap.split(
 # their retirement logic. Inject allocator failure after GMMU mutation.
 release_begin = "NvResult nvhost_as_gpu::ReleaseNativeSparse4K("
 release_end = "NvResult nvhost_as_gpu::ModifyNativeKind("
-assert source.count(release_begin) == source.count(release_end) == 1
-retirement = release_begin + source.split(release_begin, 1)[1].split(release_end, 1)[0]
+unmap_begin = "NvResult nvhost_as_gpu::UnmapNative4K("
+assert source.count(release_begin) == source.count(unmap_begin) == source.count(release_end) == 1
+# ReleaseNativeSparse4K and UnmapNative4K are no longer adjacent: unrelated
+# handle-retirement owners sit between them. Extract only the two real
+# retirement methods exercised by this fixture.
+def extract_method(begin, stop):
+    assert source.count(begin) == 1, begin
+    return begin + source.split(begin, 1)[1].split(stop, 1)[0]
+retirement = extract_method(release_begin, "\nbool nvhost_as_gpu::HasNativeMappingsOfHandle(") + extract_method(
+    unmap_begin, "\n" + release_end)
 retirement_fixture = r'''
 #include <cassert>
 #include <cstdint>
@@ -76,6 +92,7 @@ struct NativeSparseMappingTable {
 struct Gmmu {
     bool fail{};unsigned calls{};
     void Unmap(u64,u64){++calls;if(fail)throw std::bad_alloc{};}
+    void MapSparse(u64,u64,bool){}
 };
 struct Alloc {
     bool fail{};unsigned calls{};
@@ -91,7 +108,7 @@ struct nvhost_as_gpu {
         static constexpr u32 PAGE_SIZE_BITS=12;
         bool initialised{true};Alloc* small_page_allocator{};
     } vm;
-    struct Mapping {u64 size;u32 handle;bool fixed,sparse_alloc;};
+    struct Mapping {u64 size;u32 handle;bool fixed,sparse_alloc,big_page{};};
     struct Allocation {std::vector<u64> mappings;u64 size;u32 page_size;bool sparse,big_pages;};
     struct Region {u64 size;};
     std::map<u64,Mapping> mapping_map;
@@ -115,6 +132,7 @@ struct nvhost_as_gpu {
             map_buffer_offsets.insert(0x20000);
         }
     }
+    void PoisonNativeAddressSpace(){native_sparse_poisoned=true;}
     NvResult ReleaseNativeSparse4K(u64,u64);
     NvResult UnmapNative4K(u64,u64);
 };

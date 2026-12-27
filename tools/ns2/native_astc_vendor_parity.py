@@ -8,6 +8,8 @@ from pathlib import Path
 import subprocess
 import hashlib
 import json
+import re
+import sys
 
 OWNER = Path("vendor/encore-active/eden/src/video_core/renderer_vulkan")
 ASTC = Path("vendor/encore-active/eden/src/video_core/renderer_vulkan")
@@ -451,8 +453,66 @@ def strip_same_image_blit_layout(text: str) -> str:
     return recovered
 
 
-def normalized(root: Path) -> dict[str, str]:
+def strip_post_n60_vk_texture_cache_header(text: str) -> str:
+    """Reverse only the reviewed post-N60 native header additions on an audit copy."""
+    assert git_blob(text.encode()) == "ac0b5222e7af546f1e193f4813aabf04f0b425cf", (
+        "Unreviewed post-N60 Vulkan texture-cache header", git_blob(text.encode()))
+    for newer, older in (
+        ('    bool CanAccelerateBcn3D() const noexcept {\n        return bl3d_unswizzle_pass.has_value();\n    }\n\n', ''),
+        ('                               u32 z_start, u32 z_count, bool native_tiling = false);\n', '                               u32 z_start, u32 z_count);\n'),
+        ('                                     std::span<const u32> layers, bool native_tiling);\n', '                                     std::span<const u32> layers);\n'),
+        ("        // rt_map is zero-initialized for absent guest RT slots. Reading the\n        // packed attachment 0 would falsely accept such a slot whenever a\n        // different target is bound. Resolve the real per-slot view and range\n        // recorded by CreateFramebuffer instead (Lichii's sparse-RT rule).\n        return index < NUM_RT &&\n               color_attachment_views[index] != VK_NULL_HANDLE &&\n               (color_attachment_ranges[index].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;\n", '        return (image_ranges.at(rt_map[index]).aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0;\n'),
+        ("    }\n\n    /// The depth buffer was left out because its sample count is not the color targets'. A\n    /// framebuffer of it alone can still be cleared.\n    [[nodiscard]] bool LeavesOutDepth() const noexcept {\n        return leaves_out_depth;\n", ''),
+        ('    bool leaves_out_depth{};\n', ''),
+        ('    // The base and scaled images are accounted separately by TextureCache.\n    [[nodiscard]] u64 OriginalAllocationSize() const noexcept {\n        return original_image.AllocationSize();\n    }\n\n    /// True once the initial layout transition has been accepted by the scheduler.\n    [[nodiscard]] bool IsInitialized() const noexcept { return initialized; }\n\n', ''),
+        ('    VkImageView StorageImageRangeView(s32 level, u32 base_layer, u32 layer_count);\n', ''),
+        ('    struct AstcStorageRangeView {\n        s32 level;\n        u32 base_layer;\n        u32 layer_count;\n        vk::ImageView view;\n    };\n    // These views refer to the original image and retire with its owner.\n    std::vector<AstcStorageRangeView> astc_storage_range_views;\n', ''),
+        ('        // The constructor stores the shared 2D view under Color2D for both\n        // normalized and Rect descriptors, and SPIR-V maps both to the same\n        // 2D image type. Do not index the always-empty Color2DRect slot.\n        const auto slot = texture_type == Shader::TextureType::Color2DRect\n                              ? Shader::TextureType::Color2D\n                              : texture_type;\n        return *image_views[static_cast<size_t>(slot)];\n', '        return *image_views[static_cast<size_t>(texture_type)];\n'),
+        ('        return static_cast<u32>(buffer_size);\n', '        return buffer_size;\n'),
+        ('    // Host-only bounds for Vulkan views; never rewrite the guest texture range.\n    std::optional<VideoCommon::SubresourceRange> host_view_range;\n', ''),
+        ('    u64 buffer_size = 0;\n', '    u32 buffer_size = 0;\n'),
+        ('    [[nodiscard]] VkFormat SwapRedBlueStorageFormat(VkFormat vk_format) const;\n', ''),
+    ):
+        text = once(text, newer, older)
+    assert git_blob(text.encode()) == "4d700ffbb50bc011d0bc326bfe9d8bde29341105", (
+        "Post-N60 header reverse did not restore packed R16 owner")
+    return text
+
+
+def strip_post_n60_storage_views_header(text: str) -> str:
+    """Reverse the reviewed storage-view layout successor before GPU-46 checks."""
+    assert git_blob(text.encode()) == "e771b38faedd6b1df0b58ba8b30291734d5eb69f", (
+        "Unreviewed post-N60 storage-view header", git_blob(text.encode()))
+    for newer, older in (
+        ('#include <span>\n#include <vector>\n#ifdef PS5_NATIVE\n#include <memory>\n#endif\n',
+         '#include <span>\n#ifdef PS5_NATIVE\n#include <memory>\n#include <vector>\n#endif\n'),
+        ('    [[nodiscard]] VkImageView StorageView(Shader::TextureType texture_type,\n'
+         '                                          Shader::ImageFormat image_format,\n'
+         '                                          bool is_byte_addressed = false);\n',
+         '    [[nodiscard]] VkImageView StorageView(Shader::TextureType texture_type,\n'
+         '                                          Shader::ImageFormat image_format);\n'),
+        ('    struct StorageViewEntry {\n        VkFormat format;\n'
+         '        Shader::TextureType type;\n        vk::ImageView handle;\n    };\n',
+         '    struct StorageViews {\n'
+         '        std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> signeds;\n'
+         '        std::array<vk::ImageView, Shader::NUM_TEXTURE_TYPES> unsigneds;\n    };\n'),
+        ('    // Allocate only the format/dimension pairs actually used by storage\n'
+         '    // descriptors, not a full matrix for every texture view on PS5.\n'
+         '    std::vector<StorageViewEntry> storage_views;\n    vk::ImageView depth_view;\n',
+         '    std::optional<StorageViews> storage_views;\n'
+         '    vk::ImageView typeless_storage_view;\n    vk::ImageView depth_view;\n'),
+    ):
+        text = once(text, newer, older)
+    assert git_blob(text.encode()) == "6623a5d5164d4b09f1ea9089b62b7c5fdfdfaa05", (
+        "Post-N60 storage-view reverse did not restore GPU-46 predecessor")
+    return text
+
+
+def _historical_normalized(root: Path) -> dict[str, str]:
     import runpy
+    vendor_tests = str(root / "vendor/tests")
+    if vendor_tests not in sys.path:
+        sys.path.insert(0, vendor_tests)
     sync_receipt = runpy.run_path(str(root / "vendor/tests/native_msaa_handle_receipt.py"))
     restore_sync = sync_receipt["restore_texture_sync_20261206"]
     for name, expected in AUXILIARY.items():
@@ -460,7 +520,10 @@ def normalized(root: Path) -> dict[str, str]:
         if name == "vk_texture_cache.h":
             import runpy
             receipt = runpy.run_path(str(root / "vendor/tests/native_msaa_handle_receipt.py"))
-            selected = strip_gpu46_framebuffer_layer_header(receipt["restore_native_qmd_image_write"](name, path.read_text()))
+            normalized_header = strip_post_n60_vk_texture_cache_header(path.read_text())
+            selected = strip_gpu46_framebuffer_layer_header(
+                strip_post_n60_storage_views_header(
+                    receipt["restore_native_qmd_image_write"](name, normalized_header)))
             if git_blob(selected.encode()) in {"7c2ceac388905a883abbcf8354d1b61e66ec2f77", "744bf30e1421dcce212146f7e26e9d90558676a8"}:
                 selected = strip_post_r23_active_image_pages(selected)
             n73 = strip_post_n73_msaa_attachment_header(
@@ -652,5 +715,61 @@ def normalized(root: Path) -> dict[str, str]:
                 '#endif\nconstexpr u32 BL3D_BINDING_INPUT_BUFFER  = 0;',
                 'constexpr u32 BL3D_BINDING_INPUT_BUFFER  = 0;')
         assert git_blob(text.encode()) == previous_sha, ("N57 changed unrelated F07 native bytes", name)
+        result[name] = text
+    return result
+
+
+def _strip_gated_owner(text: str, macro: str) -> str:
+    """Remove one balanced #ifdef <macro> block from an in-memory legacy view."""
+    lines = text.splitlines(keepends=True)
+    out = []
+    depth = 0
+    target = re.compile(r'^\s*#if(?:def)?\s+' + re.escape(macro) + r'\b')
+    opener = re.compile(r'^\s*#if(?:def|ndef)?\b')
+    for line in lines:
+        if depth == 0 and target.match(line):
+            depth = 1
+            continue
+        if depth > 0:
+            if opener.match(line):
+                depth += 1
+            elif re.match(r'^\s*#endif\b', line):
+                depth -= 1
+            continue
+        out.append(line)
+    assert depth == 0, ("unbalanced gated block", macro)
+    return ''.join(out)
+
+
+def normalized(root: Path) -> dict[str, str]:
+    """Pin the current migrated canonical owners and expose legacy ungated views."""
+    base = root / ASTC
+    pins = {
+        "vk_texture_cache.h": "ac0b5222e7af546f1e193f4813aabf04f0b425cf",
+        "vk_compute_pass.h": "6f4760509c1465e2d01606487fe3f06c88878077",
+        "ns2_astc_assemble_layers.inc": "4e426a33188057c384eed1e2257c103e358e8396",
+    }
+    for name, expected in pins.items():
+        text = (base / name).read_text()
+        assert git_blob(text.encode()) == expected, ("N57/N73 auxiliary owner drift", name)
+    result = {}
+    for name, current, legacy_pin in (
+        ("vk_texture_cache_cost.cpp", "bd0afaafb40afcb0030b8800e1187050cd0878d2",
+         "465a60e11a50d9e49703cafe43c5cb07bd7765c8"),
+        ("vk_compute_pass_cost.cpp", "f5833ef1aa85afacb90b1dd4d32b16d570846635",
+         "74b8b57d006ee54111a76efd6efcb578371d12c9"),
+    ):
+        text = (root / OWNER / name).read_text()
+        assert git_blob(text.encode()) == current, ("N57 maintained source drift", name)
+        if name == "vk_texture_cache_cost.cpp":
+            assert text.count("EDEN_NS2_VIEW_DIMENSION_GUARD") == 2
+            text = _strip_gated_owner(text, "EDEN_NS2_VIEW_DIMENSION_GUARD")
+            assert text.count("EDEN_NS2_SPARSE_CACHE_PROBE") == 2
+            text = _strip_gated_owner(text, "EDEN_NS2_SPARSE_CACHE_PROBE")
+        assert text.count("EDEN_NS2_ASTC_LAYER_DECODE") == (3 if name == "vk_texture_cache_cost.cpp" else 2)
+        text = _strip_gated_owner(text, "EDEN_NS2_ASTC_LAYER_DECODE")
+        assert "EDEN_NS2_VIEW_DIMENSION_GUARD" not in text
+        assert "EDEN_NS2_ASTC_LAYER_DECODE" not in text
+        assert git_blob(text.encode()) == legacy_pin, ("N57 legacy owner view drift", name)
         result[name] = text
     return result

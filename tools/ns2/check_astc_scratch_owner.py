@@ -54,9 +54,11 @@ assert '#ifdef EDEN_NS2_ASTC_SCRATCH_TRIM' in TEXTURE.read_text()
 assert 'EDEN_NS2_ASTC_SCRATCH_TRIM=1' in CMAKE
 with tempfile.TemporaryDirectory(prefix="n54-vendor-owner-") as td:
     out=Path(td)
-    marker="void TextureCache<P>::TickFrame() {"
-    after=TEXTURE.read_text().split(marker)[1]
-    extraction=after[:after.index("    // If we can obtain the memory info")]
+    texture=TEXTURE.read_text()
+    trim_begin="    // Release only oversized transient CPU scratch at the next frame boundary."
+    assert texture.count(trim_begin)==1
+    extraction=trim_begin+texture.split(trim_begin,1)[1].split(
+        "    // If we can obtain the memory info",1)[0]
     assert extraction.count("scratch->release();")==1
     cpp=('''#include <cassert>
 #include <cstdint>

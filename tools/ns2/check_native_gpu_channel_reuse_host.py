@@ -63,6 +63,7 @@ struct Pusher {
     void Push(CommandList&&) { ++pushes; }
     void DispatchCalls() { ++dispatches; if (after_dispatch) after_dispatch(); }
     bool HasPendingNativeAcquire() const { return pending; }
+    bool CanDispatch() const { return true; }
     bool ResumeNativeAcquire() {
         ++retries;
         if (before_retry) before_retry();
@@ -82,6 +83,7 @@ public:
     void Push(GPU&, s32, CommandList&&);
     void ResumePendingNative(GPU&);
     void DeclareChannel(std::shared_ptr<ChannelState>);
+    void RetireChannel(const ChannelState* old_channel);
     bool HasPendingNativeChannels() const noexcept {
         const std::scoped_lock lock(pending_guard);
         return !pending_native_channels.empty();
@@ -171,6 +173,11 @@ int main() {
     assert(scheduler.HasPendingNativeChannels());
     bw.ready=true;
     bw.after_dispatch=[&] { aw.ready=true; };
+    scheduler.ResumePendingNative(gpu);
+    // Each parked channel gets one turn per worker poll; the earlier
+    // channel resumes on the following poll instead of starving the queue.
+    assert(bw.dispatches>=2 && aw.dispatches==1 && aw.pending &&
+           !bw.pending && scheduler.HasPendingNativeChannels());
     scheduler.ResumePendingNative(gpu);
     assert(aw.dispatches>=2 && bw.dispatches>=2);
     assert(!aw.pending && !bw.pending && !scheduler.HasPendingNativeChannels());

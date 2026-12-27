@@ -15,7 +15,7 @@ assert source.count('m_mappings.SparseReservationPageShift(')==1
 assert 'auto& ledger = sparse_overlay ? m_sparse_overlays : m_mappings;' in source
 assert source.count('m_mappings.PrepareSparse(')==1
 assert source.count('m_mappings.PrepareSparseReplacingExact(')==1
-assert source.count('ledger.CommitPrepared(staged_ledger)')==1
+assert source.count('ledger.CommitPrepared(staged_ledger)')==2
 assert source.count('m_mappings.CommitPrepared(staged_ledger)')==1
 normal=source.split('void IGpuWorker::NormalMapGpuMemory4K(',1)[1].split(
     'void IGpuWorker::NormalModifyGpuMemory4K(',1)[0]
@@ -26,8 +26,14 @@ assert sparse.index('m_mappings.Prepare')<sparse.index('m_mappings.CommitPrepare
 for owner in (normal,sparse):
     assert 'm_mappings.RecordMapped(' not in owner
     assert 'm_mappings.RecordSparse(' not in owner
+commit_positions=[m for m in range(len(normal))
+                 if normal.startswith('ledger.CommitPrepared(staged_ledger)',m)]
+assert len(commit_positions)==2
 assert normal.index('ledger.PrepareMapped(')<normal.index('as->MapNative4K(')
-assert normal.index('as->MapNative4K(')<normal.index('ledger.CommitPrepared(')
+assert normal.index('as->MapNative4K(')<commit_positions[1]
+assert commit_positions[0]<normal.index('as->PromoteNativeIdentity4K(')
+assert commit_positions[0]<normal.index('as->MapNative4K(')
+assert commit_positions[1]<normal.index('as->UnmapNative4K(')
 assert 'request->cache != 0' in normal
 assert sparse.index('m_mappings.PrepareSparseReplacingExact(')<sparse.index(
     '"214_replace_wait_idle"')<sparse.index('system.GPU().WaitForIdle();')

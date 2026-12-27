@@ -17,7 +17,7 @@ VENDOR=ROOT/"vendor"
 owner=(VENDOR/"encore-active/eden/src/core/loader/nso.cpp").read_text()
 header=(VENDOR/"sources/eden/src/core/loader/nso.h").read_text()
 start="    // Both NS1 and NS2 use this fixed guest argument allocation."
-end="    // N3t: native NSO entry gate"
+end="    // The native NSO owner is shared by NS1 and NS2. Validate before"
 assert owner.count(start)==owner.count(end)==1
 real=owner.split(start,1)[1].split(end,1)[0]
 # The prose marker begins inside a multi-line C++ comment; extract the

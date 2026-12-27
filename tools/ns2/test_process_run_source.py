@@ -47,7 +47,9 @@ struct FakeKProcess {
     Result result{0};
     int calls{};
     unsigned guest_pages{4},closes{},terminates{};
+    bool switch2{true};
     u64 GetProcessId()const{return pid;}
+    bool IsSwitch2()const{return switch2;}
     Result Run(KernelCore&,int,u64) {++calls;return result;}
     Result Terminate(KernelCore&) {++terminates;return {111};}
     void Close(KernelCore&) {++closes;guest_pages=0;}
@@ -88,6 +90,7 @@ int main() {
     assert(active_pid.load()==0);
     assert(sys.filesystem.removed==1 && sys.filesystem.last_pid==44);
     FakeKProcess sw1{55,{0x222},0};
+    sw1.switch2=false;
     Register(0);
     Process legacy(sys);legacy.m_process=&sw1;
     assert(legacy.Run());assert(!legacy.Run());assert(sw1.calls==1);
@@ -95,6 +98,7 @@ int main() {
     Process nil(sys);
     assert(nil.Run());assert(!nil.Run());
     FakeKProcess other{99,{0x234},0};
+    other.switch2=false;
     Register(100);
     Process wrong(sys);wrong.m_process=&other;
     assert(wrong.Run());assert(other.calls==1);

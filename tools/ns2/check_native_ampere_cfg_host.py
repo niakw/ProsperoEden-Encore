@@ -34,6 +34,11 @@ srcs=[SOURCE,*[
     shader/("shader_recompiler/frontend/ampere/"+name)
     for name in ("ir_bridge.cpp","probe.cpp","lower_bridge.cpp",
                  "maxwell_image.cpp","maxwell_environment.cpp")],
+    shader/"shader_recompiler/frontend/ir/basic_block.cpp",
+    shader/"shader_recompiler/frontend/ir/microinstruction.cpp",
+    shader/"shader_recompiler/frontend/ir/type.cpp",
+    shader/"shader_recompiler/frontend/ir/value.cpp",
+    shader/"shader_recompiler/frontend/ir/opcodes.cpp",
     *[eden/("shader_recompiler/frontend/maxwell/"+name)
       for name in ("control_flow.cpp","decode.cpp","opcodes.cpp",
                    "indirect_branch_table_track.cpp")],
@@ -59,7 +64,7 @@ with tempfile.TemporaryDirectory(prefix="eden-g08-native-cfg-") as tmp:
                   "-I"+str(fmt),"-I"+str(shader),"-I"+str(eden),
                   *map(str,srcs),"-o",str(exe)]
             proc=subprocess.run(argv,capture_output=True,text=True,
-                                timeout=130,env=env)
+                                timeout=300,env=env)
             assert proc.returncode==0,proc.stderr[-6000:]
             run=subprocess.run([str(exe)],capture_output=True,text=True,
                                timeout=35,env=env)

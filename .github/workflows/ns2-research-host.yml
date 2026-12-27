@@ -906,6 +906,11 @@ jobs:
               -Ivendor/encore-active/eden/src \
               -Ivendor/encore-active/eden/src \
               tools/ns2/test_ampere_maxwell_cfg.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/basic_block.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/microinstruction.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/opcodes.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/type.cpp \
+              vendor/encore-active/eden/src/shader_recompiler/frontend/ir/value.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/ir_bridge.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/probe.cpp \
               vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/lower_bridge.cpp \

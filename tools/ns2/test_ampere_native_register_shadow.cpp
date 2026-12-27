@@ -235,7 +235,7 @@ int main() {
     // exact 32-bit signed/unsigned reduction modes and data operand.
     for (const bool uniform_pointer : {false, true}) {
         for (const s32 offset : {-0x80000, -16, 0, 32, 0x7ffff}) {
-            for (const u32 type : {0U, 1U}) {
+            for (const u32 type : {0U, 1U, 2U, 5U}) {
                 auto reduce = uniform_pointer ? ReduceUniform : ReduceGpr;
                 const u32 src = 44U;
                 reduce.words[0] =
@@ -281,9 +281,29 @@ int main() {
         std::array{UniformMarker,invalid_reduction,Exit}, {}, true);
     assert(!bad_negative && bad_negative.error=="native global reduction mode");
     invalid_reduction.words[1] = 44;
-    invalid_reduction.words[2] = 0x0010e100U | (3U << 9);
+    // F32 ADD (type 3, operation 0) is accepted; non-ADD F32 is refused.
+    auto f32_reduction = ReduceGpr;
+    f32_reduction.words[2] = 0x0010e100U | (3U << 9);
+    const auto f32_lowered = LowerToMaxwell(
+        std::array{UniformMarker,f32_reduction,Exit}, {}, true);
+    assert(f32_lowered);
+    bool saw_f32_red = false;
+    for (const u64 insn : f32_lowered.instructions) {
+        if ((insn & 0xfff8000000000000ULL) == 0xebf8000000000000ULL) {
+            assert(((insn >> 20) & 7U) == 3U);
+            assert(((insn >> 23) & 7U) == 0U);
+            saw_f32_red = true;
+        }
+    }
+    assert(saw_f32_red);
+    invalid_reduction.words[2] = 0x0010e100U | (3U << 9) | (2U << 23);
     assert(!LowerToMaxwell(
         std::array{UniformMarker,invalid_reduction,Exit}, {}, true));
+    for (const u32 type : {4U, 6U, 7U}) {
+        invalid_reduction.words[2] = 0x0010e100U | (type << 9);
+        assert(!LowerToMaxwell(
+            std::array{UniformMarker,invalid_reduction,Exit}, {}, true));
+    }
     invalid_reduction.words[2] = 0x0010e100U;
     invalid_reduction.words[0] =
         0x98eU | (7U << 12) | (255U << 16) | (33U << 24);

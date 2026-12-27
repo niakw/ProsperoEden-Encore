@@ -51,6 +51,13 @@ using u32=std::uint32_t;
 using u64=std::uint64_t;
 using GPUVAddr=u64;
 using DAddr=u64;
+#define LOG_ERROR(...) ((void)0)
+constexpr int HW_GPU=0;
+namespace Eden::NativeRendererLifetime {
+struct MappingCallbackLease {
+    explicit operator bool() const { return true; }
+};
+}
 // Use the SAME revision declaration as the real shared memory manager.
 // This fixture extracts real PageTableOp/BigPageTableOp bodies unchanged.
 std::atomic<u64> gpu_page_table_revision{1};
@@ -102,6 +109,7 @@ public:
     KindMap kind_map;
     std::mutex guard;
     size_t unique_identifier=1;
+    u64 address_space_size=u64{1}<<40;
     EntryType GetEntry(u64 address,bool is_big) const {
         return is_big ? big_entries.at(address/big_page_size)
                       : small_entries.at(address/page_size);

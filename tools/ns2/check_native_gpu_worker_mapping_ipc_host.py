@@ -23,7 +23,14 @@ translate=extract("Result TranslateMappingStatus(", "} // namespace\n\nvoid IGpu
 mapping=extract("void IGpuWorker::NormalMapGpuMemory4K(", "void IGpuWorker::NormalModifyGpuMemory4K(")
 modify=extract("void IGpuWorker::NormalModifyGpuMemory4K(", "void IGpuWorker::NormalUnmapGpuMemory4K(")
 unmap=extract("void IGpuWorker::NormalUnmapGpuMemory4K(", "void IGpuWorker::CreateSparseRegion(")
-assert mapping.index("ledger.PrepareMapped") < mapping.index("as->MapNative4K") < mapping.index("CommitPrepared")
+# The promotion branch commits before changing an existing PTE kind; the
+# fresh-map branch maps first and then commits the staged ledger node.
+assert mapping.index("ledger.PrepareMapped") < mapping.index("as->PromoteNativeIdentity4K")
+assert mapping.index("as->PromoteNativeIdentity4K") < mapping.index(
+    "ledger.CommitPrepared(staged_ledger)", mapping.index("as->PromoteNativeIdentity4K"))
+assert mapping.index("ledger.PrepareMapped") < mapping.index("as->MapNative4K")
+assert mapping.index("as->MapNative4K") < mapping.index(
+    "ledger.CommitPrepared(staged_ledger)", mapping.index("as->MapNative4K"))
 assert "m_mappings.SparseReservationPageShift(" in mapping
 assert "auto& ledger = sparse_overlay ? m_sparse_overlays : m_mappings;" in mapping
 assert "request->cache != 0" in mapping
@@ -53,7 +60,7 @@ struct Result {
 inline constexpr Result ResultSuccess{0};
 namespace Kernel {
 inline constexpr Result ResultInvalidCombination{1}, ResultInvalidState{2},
-    ResultNotFound{3}, ResultOutOfResource{4};
+    ResultNotFound{3}, ResultOutOfResource{4}, ResultBusy{5};
 struct KernelCore {};
 struct KEvent {
     unsigned signals{};
@@ -63,7 +70,14 @@ struct KEvent {
 namespace Service::Nvidia {
 using DeviceFD=int;
 enum class NvResult {Success,InvalidState,InsufficientMemory};
-struct NvMapHandle {u64 orig_size{0x4000};};
+struct NvMapHandle {
+    struct NativeRangeSnapshot {u64 orig_size{};};
+    u64 orig_size{0x4000};
+    std::optional<NativeRangeSnapshot> SnapshotNativeRange(u64 offset,u64 length) const {
+        if(offset>orig_size || length>orig_size-offset) return std::nullopt;
+        return NativeRangeSnapshot{orig_size};
+    }
+};
 struct NvMapFile {
     std::shared_ptr<NvMapHandle> handle=std::make_shared<NvMapHandle>();
     std::shared_ptr<NvMapHandle> GetHandle(u32 id) {
@@ -102,6 +116,14 @@ struct NativeAS {
         ++unmap_calls;
         return next_unmap;
     }
+    NvResult PromoteNativeIdentity4K(u32 handle,u64 address,u64 size,std::uint8_t,
+                                     bool gpu_cacheable=false) {
+        assert(handle==27 && address==0x20000 && size==0x2000);
+        (void)gpu_cacheable;
+        ++map_calls;
+        return next_map;
+    }
+    bool IsNativeSparsePoisoned() const { return false; }
 };
 }
 }
@@ -136,22 +158,49 @@ struct FakeSystem {
     FakeGPU gpu{};
     FakeGPU& GPU() {return gpu;}
 };
+struct IdentityGpuMapping {
+    u32 handle{};
+    u64 address{}, size{};
+    std::array<u32,GpuSessionProtocol::MaxAddressSpaces> mapped_spaces{};
+    u32 mapped_count{};
+    bool HasSpace(u32 id) const {
+        for(u32 i=0;i<mapped_count;++i) if(mapped_spaces[i]==id) return true;
+        return false;
+    }
+    void RemoveSpace(u32 id) {
+        for(u32 i=0;i<mapped_count;++i) {
+            if(mapped_spaces[i]!=id) continue;
+            mapped_spaces[i]=mapped_spaces[mapped_count-1];
+            mapped_spaces[--mapped_count]=0;
+            return;
+        }
+    }
+};
 struct SharedState {
     std::mutex mutex{};
     GpuSessionProtocol::AddressSpaceSlots address_spaces{};
     GpuSessionProtocol::DeviceSlots devices{};
     std::array<Kernel::KEvent*,GpuSessionProtocol::MaxNotificationEvents> events{};
+    std::vector<IdentityGpuMapping> identity_gpu_mappings{};
     std::shared_ptr<Nvidia::Devices::NativeAS> owner=
         std::make_shared<Nvidia::Devices::NativeAS>();
     std::shared_ptr<Nvidia::Devices::NativeAS> FindOwnedAddressSpace(Nvidia::DeviceFD fd) {
         return address_spaces.Owns(u32(fd)) ? owner : nullptr;
     }
+    Nvidia::NvResult StageBeforeImport(const GW::Map4K&) { return Nvidia::NvResult::InvalidState; }
+    bool CancelBeforeImport(u32,u64,u64) { return false; }
+    bool UnmapBeforeImport(const GW::Unmap4K&) { return false; }
+    bool SuppressIdentityBeforeImport(IdentityGpuMapping&,u32) { return false; }
+    bool ModifyBeforeImport(const GW::Modify4K&) { return false; }
+    bool ModifyIdentityBeforeImport(IdentityGpuMapping&,const GW::Modify4K&) { return false; }
 };
 struct IGpuWorker {
     std::mutex m_mutex{};
     std::shared_ptr<SharedState> m_shared=std::make_shared<SharedState>();
     std::shared_ptr<Nvidia::Module> m_module=std::make_shared<Nvidia::Module>();
     std::vector<u32> m_memory{27};
+    std::map<u32,u32> m_deferred_releases{};
+    std::map<u32,u32> m_pending_device_unlocks{};
     GW::MappingLedger m_mappings{};
     GW::MappingLedger m_sparse_overlays{};
     bool m_quarantined_nv_session{};

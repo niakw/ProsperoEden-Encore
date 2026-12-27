@@ -13,7 +13,7 @@ roots=['vendor/encore-active/eden/src',
        'vendor/encore-active/eden/src',
        'vendor/encore-active/eden/src',
        'vendor/sources/eden/src',
-       'vendor/sources/fmt/include',
+       'vendor/sources/eden-cpm/fmt/12.1.0/include',
        'vendor/encore-active/eden/src']
 inc=['-I'+str(ROOT/r) for r in roots]
 assert all((ROOT/r).exists() for r in roots)

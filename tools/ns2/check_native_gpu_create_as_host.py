@@ -78,14 +78,37 @@ struct nvhost_as_gpu : std::enable_shared_from_this<nvhost_as_gpu> {
     struct IoctlAllocAsEx {u32 big_page_size{};u64 va_range_start{},va_range_end{},va_range_split{};};
     Kernel::KProcess* m_native_process{};
     u32 m_native_vm_id{};
-    std::optional<u64> m_native_generation{};
+    std::atomic<u64> m_native_generation{};
     std::atomic_bool m_native_vm_retired{};
     std::atomic_bool native_sparse_poisoned{};
     std::shared_ptr<std::atomic_bool> m_native_submission_lease{std::make_shared<std::atomic_bool>(true)};
     bool NativeSubmissionAllowed() const;
     std::shared_ptr<const std::atomic_bool> CaptureNativeSubmissionLease() const;
     std::mutex mutex{};
+    [[nodiscard]] bool EnsureNativeEpochCurrent() {
+        if (!m_native_process) return false;
+        auto generation = m_native_generation.load(std::memory_order_acquire);
+        if (generation == 0) {
+            const auto ticket =
+                NativeGpuProcessRegistry::Instance().CaptureTicket(m_native_process);
+            if (!ticket) return false;
+            u64 expected = 0;
+            if (m_native_generation.compare_exchange_strong(
+                    expected, ticket->generation, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                generation = ticket->generation;
+            } else {
+                generation = expected;
+            }
+        }
+        return NativeGpuProcessRegistry::Instance().IsCurrent(
+            {m_native_process, generation});
+    }
     bool NativeEpochCurrent() const;
+    void PoisonNativeAddressSpace() noexcept {
+        native_sparse_poisoned.store(true, std::memory_order_release);
+        m_native_submission_lease->store(false, std::memory_order_release);
+    }
     bool CommitNativeVmImport(u32 id);
     void RetireNativeVm(u32 id);
     struct VM {bool initialised{};} vm;
@@ -95,7 +118,8 @@ struct nvhost_as_gpu : std::enable_shared_from_this<nvhost_as_gpu> {
     NvResult AllocAsEx(IoctlAllocAsEx& p) {
         ++allocations;
         assert(p.big_page_size==0x20000 && p.va_range_start==NativeNs2GpuVaStart &&
-               p.va_range_split==NativeNs2GpuVaSmallSplit && p.va_range_end==NativeNs2GpuVaEnd);
+               p.va_range_split==NativeNs2GpuVaSmallSplit &&
+               p.va_range_end==NativeNs2GpuVaSmallSplit);
         if(fail_alloc)return NvResult::InsufficientMemory;
         gmmu=std::make_unique<int>(1);vm.initialised=true;return NvResult::Success;
     }
@@ -166,7 +190,8 @@ int main(){
     assert(!registry.FindRegisteredVmOwner(&f.process,id));
     auto as=std::make_shared<Device>();
     as->m_native_process=&f.process;
-    as->m_native_generation=registry.CaptureTicket(&f.process)->generation;
+    as->m_native_generation.store(registry.CaptureTicket(&f.process)->generation,
+                                 std::memory_order_release);
     Device::NativeVmImport p{5,id,0,NativeNs2GpuVaStart,NativeNs2GpuVaSmallSplit,0};
     assert(as->ImportNativeVm(p)==NvResult::InvalidState && as->allocations==0);
     assert(foreign.session.RegisterAddressSpace(id).raw==Kernel::ResultNotFound.raw);
@@ -174,7 +199,8 @@ int main(){
     assert(registry.FindRegisteredVmOwner(&f.process,id)==f.session.m_shared);
     assert(!registry.FindRegisteredVmOwner(&foreign.process,id));
     auto other=std::make_shared<Device>();other->m_native_process=&foreign.process;
-    other->m_native_generation=registry.CaptureTicket(&foreign.process)->generation;
+    other->m_native_generation.store(
+        registry.CaptureTicket(&foreign.process)->generation, std::memory_order_release);
     assert(other->ImportNativeVm(p)==NvResult::InvalidState && other->allocations==0);
     auto malformed=p;malformed.version=4;
     assert(as->ImportNativeVm(malformed)==NvResult::BadParameter);
@@ -200,7 +226,9 @@ int main(){
     assert(race.reply[0]==0 && f.session.RegisterAddressSpace(race_id).IsSuccess());
     auto racing_as=std::make_shared<Device>();
     racing_as->m_native_process=&f.process;
-    racing_as->m_native_generation=as->m_native_generation;
+    racing_as->m_native_generation.store(
+        as->m_native_generation.load(std::memory_order_acquire),
+        std::memory_order_release);
     auto race_params=p;race_params.vm_id=race_id;
     f.session.m_shared->retire_after_bind=true;
     assert(racing_as->ImportNativeVm(race_params)==NvResult::Success);

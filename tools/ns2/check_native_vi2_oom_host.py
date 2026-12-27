@@ -16,12 +16,14 @@ end=source.index(lease_end,start)+len(lease_end)
 lease_source=source[start:end]
 assert lease_source.index('std::make_unique<u32>(backing)') < lease_source.index('Duplicate(true)')
 assert lease_source.index('Duplicate(true)') < lease_source.index('lease_token.release()')
-create_start='                            try {\n                                if (const auto created ='
-create_end='                                result = Kernel::ResultOutOfResource;\n                            }'
+create_start='                            u32 duplicated{};\n'
+create_end=('                                    nvmap.FreeHandle(backing, true);\n'
+            '                                }\n')
 assert source.count(create_start)==1 and source.count(create_end)==1
 start=source.index(create_start)
 end=source.index(create_end,start)+len(create_end)
 create_source=source[start:end]
+assert 'for (; duplicated < count; ++duplicated)' in create_source
 assert 'nvmap.FreeHandle(backing, true)' in create_source
 assert 'catch (const std::bad_alloc&)' in create_source
 cpp=r'''
@@ -72,11 +74,11 @@ struct PresentImage {
     std::shared_ptr<Module> module;
     std::shared_ptr<u32> lease;
 };
-namespace Kernel {constexpr int ResultOutOfResource=42;}
+namespace Kernel {constexpr int ResultOutOfResource=42;constexpr int ResultInvalidState=43;}
 constexpr int ResultSuccess=0;
 struct Ledger {
     bool throw_on_create{},refuse{};
-    std::optional<u32> Create(u32,u32,int,int,u32 id) {
+    std::optional<u32> Create(u32,u32,int,int,u32 id,u32) {
         if (throw_on_create) throw std::bad_alloc{};
         if (refuse) return {};
         return id;
@@ -96,12 +98,18 @@ __LEASE__
         const u32 backing{12};
         const std::optional<int> requirements{1};
         const int preferences{};
+        const u32 count{1};
+        const struct { u32 size{4096}; } live_value{};
+        const auto* live=&live_value;
         u32 id{};
-        int result=Kernel::ResultOutOfResource;
-        assert(handle->Duplicate(true)==Nvidia::NvResult::Success);
+        struct TestResult {
+            int raw{Kernel::ResultOutOfResource};
+            TestResult& operator=(int value) { raw=value; return *this; }
+            bool IsError() const { return raw!=0; }
+        } result;
 __CREATE__
-        assert(result==Kernel::ResultOutOfResource || id!=0);
-        return result;
+        assert(result.raw==Kernel::ResultOutOfResource || id!=0);
+        return result.raw;
     }
 };
 int main() {
@@ -153,7 +161,7 @@ assert present_source.index('catch (const std::bad_alloc&)') < present_source.in
 present_fixture=r'''
 using s32=std::int32_t;
 namespace android {
-enum class PixelFormat {Rgba8888};
+enum class PixelFormat {Rgba8888,RgbaFp16,Rgba1010102};
 struct NvGraphicBuffer {
     s32 width{},height{},stride{};
     PixelFormat format{},external_format{};
@@ -167,6 +175,7 @@ struct GraphicBuffer {
         ++map.owners; ++map.constructed;
     }
     ~GraphicBuffer() {--map.owners;}
+    bool HasValidNvMapBacking() const {return true;}
 };
 }
 struct PresentContainer {
@@ -188,6 +197,7 @@ static std::shared_ptr<android::GraphicBuffer> PresentAllocation(
 __PRESENT__
         ++attaches;
         return buffer;
+    }
     }
     return {};
 }

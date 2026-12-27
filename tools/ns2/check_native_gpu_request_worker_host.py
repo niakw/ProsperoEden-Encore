@@ -98,14 +98,18 @@ struct IGpuSession {
     std::shared_ptr<GpuWorkerSharedState> m_shared=
         std::make_shared<GpuWorkerSharedState>();
     std::mutex m_lock{};
-    Kernel::KClientSession* m_worker{};
+    std::uint64_t m_protocol_version{};
+    Kernel::KClientSession* m_legacy_worker{};
+    std::shared_ptr<IGpuWorker> m_worker{};
     void RequestWorker(HLERequestContext&);
 };
 __REAL_OWNER__
 }
 int main() {
     using Service::AM::IGpuSession;
+    // Firmware-19 ABI v2 creates one worker KSession at TIPC 21.
     IGpuSession session;
+    session.m_protocol_version=2;
     Kernel::KEvent event3{},event4{};
     HLERequestContext invalid{{0x25,1,64}};
     session.RequestWorker(invalid);
@@ -116,24 +120,25 @@ int main() {
     HLERequestContext req{{0x25,1,3}};
     session.RequestWorker(req);
     assert(req.reply[0]==Kernel::ResultInvalidState.raw);
-    assert(!session.m_worker && Service::AM::registrations==0);
+    assert(!session.m_legacy_worker && !session.m_worker &&
+           Service::AM::registrations==0);
 
     session.m_shared->events[3]=&event3;
     Service::AM::fail_handler=true;
     session.RequestWorker(req);
     assert(req.reply[0]==Kernel::ResultOutOfResource.raw);
-    assert(!session.m_worker && event3.signals==0);
+    assert(!session.m_legacy_worker && event3.signals==0);
     Service::AM::fail_handler=false;
 
     Service::AM::fail_register=true;
     session.RequestWorker(req);
     assert(req.reply[0]==Kernel::ResultOutOfResource.raw);
-    assert(!session.m_worker && event3.signals==0);
+    assert(!session.m_legacy_worker && event3.signals==0);
     assert(Service::AM::registrations==1);
     Service::AM::fail_register=false;
 
     session.RequestWorker(req);
-    assert(req.reply[0]==0 && session.m_worker);
+    assert(req.reply[0]==0 && session.m_legacy_worker && !session.m_worker);
     assert(Service::AM::registrations==2 && event3.signals==1);
     session.RequestWorker(req);
     assert(req.reply[0]==0 && Service::AM::registrations==2);
@@ -148,6 +153,34 @@ int main() {
     session.RequestWorker(wrong);
     assert(wrong.reply[0]==Kernel::ResultInvalidCombination.raw);
     assert(Service::AM::registrations==2 && event3.signals==2);
+
+    // ABI v4 retains a shared worker implementation and never creates the
+    // legacy client session from TIPC 21.
+    const auto legacy_registrations=Service::AM::registrations;
+    IGpuSession modern;
+    modern.m_protocol_version=4;
+    Kernel::KEvent modern_event{};
+    HLERequestContext modern_invalid{{0x25,1,64}};
+    modern.RequestWorker(modern_invalid);
+    assert(modern_invalid.reply[0]==Kernel::ResultInvalidCombination.raw);
+    HLERequestContext modern_req{{0x25,1,3}};
+    modern.RequestWorker(modern_req);
+    assert(modern_req.reply[0]==Kernel::ResultInvalidState.raw);
+    assert(!modern.m_worker && modern_event.signals==0);
+    modern.m_shared->events[3]=&modern_event;
+    Service::AM::fail_handler=true;
+    modern.RequestWorker(modern_req);
+    assert(modern_req.reply[0]==Kernel::ResultOutOfResource.raw);
+    assert(!modern.m_worker && modern_event.signals==0);
+    Service::AM::fail_handler=false;
+    modern.RequestWorker(modern_req);
+    assert(modern_req.reply[0]==0 && modern.m_worker);
+    const auto worker=modern.m_worker;
+    assert(modern_event.signals==1);
+    modern.RequestWorker(modern_req);
+    assert(modern_req.reply[0]==0 && modern.m_worker==worker);
+    assert(modern_event.signals==2);
+    assert(Service::AM::registrations==legacy_registrations);
 }
 """.replace("__REAL_OWNER__",owner)
 compilers=list(dict.fromkeys(x for x in (shutil.which("clang++"),shutil.which("g++")) if x))

@@ -42,7 +42,7 @@ actual=actual.replace(generation_receipt,"",1)
 import hashlib
 raw=OWNER.read_bytes()
 owner_blob=hashlib.sha1(b"blob "+str(len(raw)).encode()+bytes([0])+raw).hexdigest()
-expected_owner="e8c227b4420ebc38055e3e4c331f39fb6f755595"
+expected_owner="146572cc5a538826a63e8e401998849a74d7e6ce"
 if owner_blob != expected_owner:
     # Vendor #183 adds one bounded generation receipt after successful NPDM
     # Reload. Reverse exactly that diagnostics-only block and require the

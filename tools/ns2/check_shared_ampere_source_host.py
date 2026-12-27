@@ -31,7 +31,9 @@ pinned=(ROOT/"vendor/sources/eden/src/shader_recompiler/frontend/ir/attribute.h"
 reviewed=(ROOT/"vendor/encore-active/eden/src/shader_recompiler/frontend/ir/attribute.h").read_text()
 assert pinned.count("attribute <= Attribute::Generic31X") == 1
 assert reviewed.count("attribute <= Attribute::Generic31W") == 1
+assert reviewed.count("SRIR_ATTRIBUTE_ELEM(VprsTableIndex, 23)") == 1
 assert reviewed.replace(
+    "    SRIR_ATTRIBUTE_ELEM(VprsTableIndex, 23) \\\n", "").replace(
     "    // Generic31 is a complete vec4, not X only. Y/Z/W carry the final\n"
     "    // vertex/geometry varying and must be classified like slots 0..30.\n"
     "    return attribute >= Attribute::Generic0X && attribute <= Attribute::Generic31W;",

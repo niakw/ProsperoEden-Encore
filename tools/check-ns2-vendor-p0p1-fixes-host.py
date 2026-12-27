@@ -560,6 +560,9 @@ wide_fixture = r'''
 #include <string>
 #include <vector>
 using u32 = std::uint32_t;
+namespace spv {
+enum class SelectionControlMask { MaskNone };
+} // namespace spv
 struct NotImplementedException : std::exception {
     template <typename... Args> explicit NotImplementedException(Args&&...) {}
     const char* what() const noexcept override { return "not implemented"; }
@@ -601,11 +604,23 @@ struct EmitContext {
     Id OpAccessChain(Id, Id, Id, Id) { ++counts["access"]; return NewId(); }
     Id OpLoad(Id, Id) { ++counts["load"]; return NewId(); }
     void OpStore(Id, Id) { ++counts["store"]; }
-    template <typename... Args> Id OpCompositeConstruct(Id, const Args&...) {
+    template <typename... Args>     Id OpCompositeConstruct(Id, const Args&...) {
         ++counts["construct"]; return NewId();
     }
     Id OpCompositeExtract(Id, Id, u32) { ++counts["extract"]; return NewId(); }
+    Id OpLabel() { return NewId(); }
+    void OpSelectionMerge(Id, spv::SelectionControlMask) {}
+    void OpBranchConditional(Id, Id, Id) {}
+    void OpBranchConditional(Id, Id, Id, Id) {}
+    void OpBranch(Id) {}
+    void AddLabel(Id) {}
+    Id ConstantNull(Id) { return NewId(); }
+    Id OpPhi(Id, Id, Id, Id, Id) { return NewId(); }
 };
+// Native Compute live-CBUF guards stay inactive in this wide-index fixture.
+bool NativeComputeStorageGuardActive(EmitContext&) { return false; }
+Id NativeStorageIndexFits(EmitContext&, const IR::Value&, Id, u32) { return Id{}; }
+Id NativeStorageAccessIndex(EmitContext&, const IR::Value&, u32, u32) { return Id{}; }
 Id LoadStorage(EmitContext& ctx, const IR::Value&, const IR::Value&, Id, const StorageTypeDefinition&,
                std::size_t, Id StorageDefinitions::*, u32 = 0) {
     ++ctx.counts["vector_load"]; return ctx.NewId();

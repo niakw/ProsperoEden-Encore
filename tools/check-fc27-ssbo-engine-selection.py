@@ -282,6 +282,84 @@ assert blob(pinned_mem)=="bef4421fedce6d66af1c6ff0c1dcc835e976eb33"
 # Reverse the reviewed Lichii #3721 narrow global load delta to recover the
 # exact historical FC27 SSBO emitter blob from the current source.
 current_mem = active_mem.read_bytes()
+# Reverse the reviewed native Compute plain-storage live-CBUF guard delta to
+# recover the pre-lot92 SSBO emitter before reversing the narrow global load
+# delta. The guard helpers and Load/Write bodies are replaced by their exact
+# previous forms; the unchanged helper tail stays outside the slice.
+assert current_mem.count(
+    b'#include "shader_recompiler/frontend/ampere/native_indirect_cbuf.h"\n') == 1
+current_mem = current_mem.replace(
+    b'#include "shader_recompiler/frontend/ampere/native_indirect_cbuf.h"\n', b'', 1)
+storage_guard_begin = current_mem.index(b"// Native QMD3 Compute plain storage accesses")
+storage_guard_end = current_mem.index(b"} // Anonymous namespace", storage_guard_begin) + len(
+    b"} // Anonymous namespace\n")
+storage_guard_old = (
+    b"Id LoadStorage(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id result_type,\n"
+    b"               const StorageTypeDefinition& type_def, size_t element_size,\n"
+    b"               Id StorageDefinitions::*member_ptr, u32 index_offset = 0) {\n"
+    b"    const Id pointer{\n"
+    b"        StoragePointer(ctx, binding, offset, type_def, element_size, member_ptr, index_offset)};\n"
+    b"    return ctx.OpLoad(result_type, pointer);\n"
+    b"}\n"
+    b"\n"
+    b"Id LoadStorage32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,\n"
+    b"                 u32 index_offset = 0) {\n"
+    b"    return LoadStorage(ctx, binding, offset, ctx.U32[1], ctx.storage_types.U32, sizeof(u32),\n"
+    b"                       &StorageDefinitions::U32, index_offset);\n"
+    b"}\n"
+    b"\n"
+    b"void WriteStorage(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id value,\n"
+    b"                  const StorageTypeDefinition& type_def, size_t element_size,\n"
+    b"                  Id StorageDefinitions::*member_ptr, u32 index_offset = 0) {\n"
+    b"    const Id pointer{\n"
+    b"        StoragePointer(ctx, binding, offset, type_def, element_size, member_ptr, index_offset)};\n"
+    b"    ctx.OpStore(pointer, value);\n"
+    b"}\n"
+    b"\n"
+    b"void WriteStorage32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset, Id value,\n"
+    b"                    u32 index_offset = 0) {\n"
+    b"    WriteStorage(ctx, binding, offset, value, ctx.storage_types.U32, sizeof(u32),\n"
+    b"                 &StorageDefinitions::U32, index_offset);\n"
+    b"}\n"
+    b"\n"
+    b"void WriteStorageByCasLoop(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,\n"
+    b"                           Id value, Id bit_offset, Id bit_count) {\n"
+    b"    const Id pointer{StoragePointer(ctx, binding, offset, ctx.storage_types.U32, sizeof(u32),\n"
+    b"                                    &StorageDefinitions::U32)};\n"
+    b"    ctx.OpFunctionCall(ctx.TypeVoid(), ctx.write_storage_cas_loop_func, pointer, value, bit_offset,\n"
+    b"                       bit_count);\n"
+    b"}\n"
+    b"} // Anonymous namespace\n"
+)
+current_mem = current_mem[:storage_guard_begin] + storage_guard_old + current_mem[storage_guard_end:]
+word_guard_begin = current_mem.index(b"static Id LoadStorage32At(")
+word_guard_end = current_mem.index(b"Id EmitLoadStorage64(", word_guard_begin)
+word_guard_old = (
+    b"static Id LoadStorage32At(EmitContext& ctx, const IR::Value& binding, Id word_index) {\n"
+    b"    if (!binding.IsImmediate()) {\n"
+    b"        throw NotImplementedException(\"Dynamic storage buffer indexing\");\n"
+    b"    }\n"
+    b"    const Id ssbo{ctx.ssbos[binding.U32()].U32};\n"
+    b"    const Id pointer{ctx.OpAccessChain(ctx.storage_types.U32.element, ssbo, ctx.u32_zero_value,\n"
+    b"                                       word_index)};\n"
+    b"    return ctx.OpLoad(ctx.U32[1], pointer);\n"
+    b"}\n"
+    b"\n"
+    b"static void WriteStorage32At(EmitContext& ctx, const IR::Value& binding, Id word_index, Id value) {\n"
+    b"    if (!binding.IsImmediate()) {\n"
+    b"        throw NotImplementedException(\"Dynamic storage buffer indexing\");\n"
+    b"    }\n"
+    b"    const Id ssbo{ctx.ssbos[binding.U32()].U32};\n"
+    b"    const Id pointer{ctx.OpAccessChain(ctx.storage_types.U32.element, ssbo, ctx.u32_zero_value,\n"
+    b"                                       word_index)};\n"
+    b"    ctx.OpStore(pointer, value);\n"
+    b"}\n"
+    b"\n"
+)
+assert current_mem[word_guard_begin - 0:].startswith(b"static Id LoadStorage32At(")
+assert current_mem[word_guard_end - 1:word_guard_end] == b"\n"
+current_mem = current_mem[:word_guard_begin] + word_guard_old + current_mem[word_guard_end:]
+assert b"NativeStorageIndexFits" not in current_mem
 narrow_loads = (
     b'namespace {\n'
     b"/// An 8 or 16-bit global load: the 32-bit word holding it, then its bits at the address's byte.\n"

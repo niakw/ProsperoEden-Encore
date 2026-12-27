@@ -52,7 +52,7 @@ using u64=std::uint64_t;
 using GPUVAddr=u64;
 using DAddr=u64;
 #define LOG_ERROR(...) ((void)0)
-constexpr int HW_GPU=0;
+[[maybe_unused]] constexpr int HW_GPU=0;
 namespace Eden::NativeRendererLifetime {
 struct MappingCallbackLease {
     static inline bool allowed{true};

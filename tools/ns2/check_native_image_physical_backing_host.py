@@ -67,6 +67,7 @@ struct FakeImage {
     u64 guest_gpu_address{}, guest_cpu_address{};
     u32 guest_bytes{};
     bool null_image{};
+    bool guest_noncontiguous{};
 };
 struct FakeLifetime { std::vector<FakeImage> images; };
 struct FakeGpu {

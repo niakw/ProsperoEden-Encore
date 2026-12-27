@@ -1566,6 +1566,8 @@ int main() {
     {
         using namespace Tegra::Texture;
         using Shader::Ampere::NativeQmdContiguousGpuSpan;
+        using Shader::Ampere::NativeQmdMappedGpuSpan;
+        using Shader::Ampere::NativeQmdMappedGpuSpanAddress;
         using Shader::Ampere::NativeQmdWithinTexelBudget;
         using Shader::Ampere::NativeQmdWithinByteBudget;
         using Shader::Ampere::NativeQmdSamplerSupported;
@@ -1833,6 +1835,45 @@ int main() {
             assert(calls == capture_calls + 1);
             cache.Clear();
             assert(!snapshot.Matches(cached_buffers, moved_middle, &cache));
+        }
+        // Native compute images may be split across physical GMMU segments:
+        // the image uploader walks pages and TextureCache tracks sparse
+        // segments. Every page and the final byte must still map.
+        {
+            const auto split_mapper = [&](u64 addr) -> std::optional<u64> {
+                const auto physical = mapper(addr);
+                if (!physical) return std::nullopt;
+                return *physical + (addr - texture_va >= 4096 ? 0x10000 : 0) + 0x2000;
+            };
+            const auto hole_mapper = [&](u64 addr) -> std::optional<u64> {
+                if (addr == texture_va + 4096) return std::nullopt;
+                return split_mapper(addr);
+            };
+            u64 mapped_cpu{};
+            assert(!NativeQmdContiguousGpuSpan(texture_va, 8192, split_mapper));
+            assert(NativeQmdMappedGpuSpanAddress(
+                texture_va, 8192, split_mapper, &mapped_cpu));
+            assert(mapped_cpu == *split_mapper(texture_va));
+            assert(NativeQmdMappedGpuSpan(texture_va, 8192, split_mapper));
+            assert(!NativeQmdMappedGpuSpan(texture_va, 8192, hole_mapper));
+            assert(!NativeQmdMappedGpuSpanAddress(
+                (u64{1} << 49) - 16, 17,
+                [](u64 addr) -> std::optional<u64> { return addr; }));
+            using Shader::Ampere::NativeQmdContiguousSpanCache;
+            NativeQmdContiguousSpanCache mapped_cache{};
+            unsigned mapped_calls{};
+            const auto counting_split = [&](u64 addr) -> std::optional<u64> {
+                ++mapped_calls;
+                return split_mapper(addr);
+            };
+            assert(!mapped_cache.Validate(texture_va, 8192, counting_split));
+            assert(mapped_cache.ValidateMapped(
+                texture_va, 8192, counting_split, &mapped_cpu));
+            assert(mapped_cpu == *split_mapper(texture_va));
+            const unsigned first_mapped_walk = mapped_calls;
+            assert(mapped_cache.ValidateMapped(
+                texture_va, 8192, counting_split, &mapped_cpu));
+            assert(mapped_calls == first_mapped_walk + 1);
         }
         assert(!NativeQmdContiguousGpuSpan(texture_va, 8192,
             [](u64) -> std::optional<u64> { throw std::bad_alloc{}; }));

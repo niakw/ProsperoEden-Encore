@@ -230,6 +230,7 @@ struct MockPinnedImage {
     u64 guest_gpu_address=0x50000;
     u64 guest_cpu_address=0x4050000;
     u32 guest_bytes=4096;
+    bool guest_noncontiguous{};
 };
 struct MockPinnedLifetime { std::vector<MockPinnedImage> images; };
 struct MockPackedBacking {

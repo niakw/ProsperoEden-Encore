@@ -408,7 +408,7 @@ int main() {
     // The direct lowerer test does not authenticate CBUF residency; that is
     // the responsibility of the owning shader-capture front end.
     std::vector<Instruction> computed_program{
-        Instruction{{PredTrue|0x949U|(6U<<24),0xfffffff0U,0x0383ffffU,0}},
+        Instruction{{PredTrue|0x949U|(6U<<24),0xffffff70U,0x0383ffffU,0}},
         Instruction{{PredTrue|0x94dU,0,ExitCondTrue,0}},
         Instruction{{PredTrue|0x918U,0,0,0}},
         Instruction{{PredTrue|0x94dU,0,ExitCondTrue,0}},
@@ -492,7 +492,7 @@ int main() {
     // Uniform BRXU dispatch uses the same authenticated plan contract; the
     // lowerer compares the mapped uniform register and restores P6.
     std::vector<Instruction> uniform_computed_program{
-        Instruction{{PredTrue|0x958U|(12U<<24),0xfffffff0U,0x0b83ffffU,0}},
+        Instruction{{PredTrue|0x958U|(12U<<24),0xffffff70U,0x0b83ffffU,0}},
         Instruction{{PredTrue|0x94dU,0,ExitCondTrue,0}},
         Instruction{{PredTrue|0x918U,0,0,0}},
         Instruction{{PredTrue|0x94dU,0,ExitCondTrue,0}},
@@ -536,6 +536,50 @@ int main() {
           uniform_resolved_image.ValidForCompiler() &&
           uniform_resolved_image.TranslateNativeAddress(48).has_value(),
           "raw native BRXU cannot enter Maxwell CFG without checked CBUF plan");
+
+    // A code-relative BRX (base zero) and its plan must agree too.
+    std::vector<Instruction> code_relative_program{
+        Instruction{{PredTrue|0x949U|(6U<<24),0xfffffff0U,0x0383ffffU,0}},
+        Instruction{{PredTrue|0x94dU,0,ExitCondTrue,0}},
+        Instruction{{PredTrue|0x918U,0,0,0}},
+        Instruction{{PredTrue|0x94dU,0,ExitCondTrue,0}},
+    };
+    NativeIndirectBranchPlan code_relative_plan{
+        .branch_instruction_index=0,
+        .raw_pc_base=0U,
+        .targets={{0x10U,1U},{0x30U,3U}},
+    };
+    check(bool(LowerToMaxwell(
+              code_relative_program,{},false,
+              std::span<const NativeIndirectBranchPlan>{&code_relative_plan,1})),
+          "code-relative BRX lowers with a matching base-zero plan");
+    code_relative_plan.raw_pc_base=0x80U;
+    check(!LowerToMaxwell(
+              code_relative_program,{},false,
+              std::span<const NativeIndirectBranchPlan>{&code_relative_plan,1}),
+          "code-relative BRX cannot bind a header-relative plan");
+
+    // DKB fragment IPA.INDEXED: the real reviewed row must pass preflight
+    // and lower to Maxwell IPA with the uniform byte index.
+    const Instruction dkb_ipa{{0x04297526U,0x000000ffU,0x080e0021U,0x000e6200U}};
+    const auto ipa_lowered=LowerToMaxwell(std::array{dkb_ipa,shader_exit});
+    check(bool(ipa_lowered) && ipa_lowered.instructions.size()>=3,
+          "captured DKB uniform-index IPA lowers to Maxwell IPA");
+    code.clear();
+    Emit(code,dkb_ipa.words[0],dkb_ipa.words[1],dkb_ipa.words[2],dkb_ipa.words[3]);
+    Emit(code,shader_exit.words[0],shader_exit.words[1],
+         shader_exit.words[2],shader_exit.words[3]);
+    const auto ipa_reviewed=LowerReviewedToMaxwell(code);
+    check(ipa_reviewed.Ready() &&
+              ipa_reviewed.preflight.status==ProbeStatus::Recognized &&
+              ipa_reviewed.consumed_native_bytes==code.size(),
+          "reviewed IPA row admits the exact captured instruction fields");
+    code.clear();
+    Emit(code,dkb_ipa.words[0],dkb_ipa.words[1],0x080e0121U,dkb_ipa.words[3]);
+    Emit(code,shader_exit.words[0],shader_exit.words[1],
+         shader_exit.words[2],shader_exit.words[3]);
+    check(!LowerReviewedToMaxwell(code).Ready(),
+          "unreviewed IPA index mode still fails closed");
 
     // An unknown NOP field is rejected before the lowerer sees it.
     code.clear();

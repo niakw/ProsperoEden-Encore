@@ -5,12 +5,15 @@ Compiles the real cache header, QMD environment and NativeMaxwellEnvironment
 production sources with Clang/GCC at -O0/-O2 under UBSan. It checks cache
 hit, CBUF/TIC/ReplaceConstBuffer, scalar environment and settings misses,
 real-environment scalar parity, failed replay, invalid/malformed trace
-rejection and circular four-slot eviction.
+rejection, lookup/store outcomes, trace and SPIR-V limits and circular
+four-slot eviction. It also locks every compiler-visible QMD environment
+override as either traced or fixed.
 No PS5 SDK, CMake build, Vulkan device or console is needed.
 """
 from pathlib import Path
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
@@ -47,9 +50,26 @@ for marker in (
     "image texture buffer bank entry must hit",
     "image texture buffer bank hides the underlying scalar",
     "invalid trace must not be inserted",
+    "invalid trace leaves the cache empty",
+    "malformed trace is stored for replay rejection",
     "malformed trace must fail replay",
+    "invalid trace is refused after a valid entry",
     "fifth insert evicts slot zero despite a recent hit",
     "sixth insert evicts the next slot",
+    "empty cache reports a key mismatch",
+    "valid insert reports stored",
+    "unchanged lookup reports a hit",
+    "changed CBUF mask reports a key mismatch",
+    "changed replayed CBUF reports a replay mismatch",
+    "changed setting reports a key mismatch",
+    "only the five compiler-visible reads are traced",
+    "full read trace replays as a hit",
+    "cleared ReplaceConstBuffer reports a replay mismatch",
+    "trace over the event limit is invalidated and cleared",
+    "overflowed trace is refused",
+    "oversized SPIR-V module is refused",
+    "module at the SPIR-V word limit is stored",
+    "a second cache instance keeps its own entries",
     "NS2 native compute compile cache: PASS",
 ):
     assert marker in source, f"missing cache witness marker: {marker}"
@@ -62,6 +82,9 @@ header = (ROOT / "vendor/encore-active/eden/src/video_core/renderer_vulkan/"
           "vk_pipeline_cache.h").read_text()
 assert "MatchesCompileInputTrace" in cache
 assert "kCacheSlots = 4" in cache
+assert "NativeComputeCacheLookup* outcome = nullptr" in cache
+assert "kMaxCachedSpirvWords = 256 * 1024" in cache
+assert "kMaxCachedImageWords = 64 * 1024" in cache
 assert "Settings::values." not in cache
 assert '#include "video_core/renderer_vulkan/native_compute_compile_cache.h"' in cost
 assert "class NativeComputeCompileCache final" not in cost
@@ -85,12 +108,57 @@ assert "qmd_env.EndCompileInputTrace()" in cost
 assert "std::make_unique<NativeComputeCompileCache>()" in cost
 assert "native_compute_compile_cache->Find(" in cost
 assert "native_compute_compile_cache->Insert(" in cost
+assert "EDEN_NS2_COMPUTE_COMPILE_CACHE" in cost
+assert "LogNativeComputeCompileCache" in cost
+assert "NativeComputeLookupMissReason" in cost
+assert "NativeComputeStoreFailureReason" in cost
 assert "template <" not in cache
 assert "class NativeComputeCompileCache final" in cache
 assert "NativeMaxwellEnvironment& env" in cache
 assert "class NativeComputeCompileCache;" in header
 assert "NativeComputeCompileCache<" not in header
 assert "std::unique_ptr<NativeComputeCompileCache> native_compute_compile_cache;" in header
+
+# Lock every QMD environment override: compiler-visible guest reads must be
+# recorded in the trace, and every other override must stay non-read or fixed
+# by the cache key.
+qmd = (ROOT / "vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/"
+       "native_qmd_compute_environment.h").read_text()
+assert "kMaxCompileInputEvents = 16 * 1024" in qmd
+traced_reads = {
+    "ReadCbufValue",
+    "ReadTextureType",
+    "ReadTexturePixelFormat",
+    "IsTexturePixelFormatInteger",
+    "GetReplaceConstBuffer",
+}
+fixed_reads = {
+    "ReadInstruction",
+    "ReadViewportTransformState",
+    "TextureBoundBuffer",
+    "LocalMemorySize",
+    "LocalMemoryHighSize",
+    "SharedMemorySize",
+    "WorkgroupSize",
+    "HasHLEMacroState",
+    "Dump",
+}
+overrides = {}
+for match in re.finditer(
+        r"([A-Za-z_]\w*)\s*\([^;{}]*\)\s*(?:const\s*)?override\s*\{", qmd):
+    body_end = qmd.find("\n    }", match.end())
+    assert body_end != -1, f"unterminated override: {match.group(1)}"
+    overrides[match.group(1)] = qmd[match.end():body_end]
+assert set(overrides) == traced_reads | fixed_reads, (
+    f"unexpected NativeQmdComputeEnvironment overrides: {sorted(overrides)}")
+for name in sorted(traced_reads):
+    assert "RecordCompileInput(" in overrides[name], (
+        f"untraced compiler-visible read: {name}")
+for name in sorted(fixed_reads):
+    assert "RecordCompileInput(" not in overrides[name], (
+        f"fixed read unexpectedly traced: {name}")
+assert qmd.count("ReadStorageDescriptor") == 2, (
+    "ReadStorageDescriptor must stay outside the compiler trace")
 
 base = ROOT / "vendor/sources/eden-cpm"
 ampere = (ROOT / "vendor/encore-active/eden/src/shader_recompiler/frontend/ampere")
@@ -143,5 +211,6 @@ with tempfile.TemporaryDirectory(prefix="eden-native-compute-compile-cache-") as
                   f"{optimization}", flush=True)
 
 print("NATIVE_COMPUTE_COMPILE_CACHE_CONTRACT_PASS "
-      "hit=unchanged miss=CBUF/TIC/settings invalid_trace=refused slots=4 circular=1 "
-      "real_env=NativeMaxwellEnvironment")
+      "hit=unchanged miss=CBUF/TIC/settings/settings-key lookup=key/replay "
+      "invalid_trace=refused trace_limit=16384 spirv_limit=256K slots=4 circular=1 "
+      "outcomes=cached/not_stored traced_reads=5 real_env=NativeMaxwellEnvironment")

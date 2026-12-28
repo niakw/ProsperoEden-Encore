@@ -24,6 +24,8 @@ using NativeQmdComputeEnvironment = Shader::Ampere::NativeQmdComputeEnvironment;
 using NativeMaxwellEnvironment = Shader::Ampere::NativeMaxwellEnvironment;
 using NativeComputeSettings = Vulkan::NativeComputeCompileSettings;
 using NativeComputeCompileCache = Vulkan::NativeComputeCompileCache;
+using NativeComputeCacheLookup = Vulkan::NativeComputeCacheLookup;
+using NativeComputeCacheStore = Vulkan::NativeComputeCacheStore;
 
 void Check(bool ok, const char* why) {
     if (!ok) {
@@ -162,7 +164,7 @@ void TestHitAndMisses() {
         result.words.push_back(integer ? 1U : 0U);
         result.words.push_back(
             replacement ? static_cast<u32>(*replacement) + 1U : 0U);
-        cache.Insert(*h.env, h.mask, h.settings, std::move(trace), result);
+        (void)cache.Insert(*h.env, h.mask, h.settings, std::move(trace), result);
         return result;
     };
     auto run = [&]() -> NativeSpirvResult {
@@ -265,7 +267,7 @@ void TestRealMaxwellEnvironment() {
     auto compiled = MakeResult(1);
     compiled.words.push_back(cbuf);
     compiled.words.push_back(static_cast<u32>(type));
-    cache.Insert(*h.env, h.mask, h.settings, std::move(trace), compiled);
+    (void)cache.Insert(*h.env, h.mask, h.settings, std::move(trace), compiled);
     auto hit = cache.Find(*h.env, *h.qmd, h.mask, h.settings);
     Check(hit && hit->words == compiled.words,
           "real environment unchanged must hit");
@@ -322,8 +324,8 @@ void TestRealMaxwellEnvironment() {
         bank.qmd->BeginCompileInputTrace();
         (void)bank.env->ReadCbufValue(0, 0);
         auto bank_trace = bank.qmd->EndCompileInputTrace();
-        bank_cache.Insert(*bank.env, bank.mask, bank.settings, std::move(bank_trace),
-                          MakeResult(1));
+        (void)bank_cache.Insert(*bank.env, bank.mask, bank.settings,
+                                std::move(bank_trace), MakeResult(1));
         Check(bank_cache.Find(*bank.env, *bank.qmd, bank.mask, bank.settings),
               "image texture buffer bank entry must hit");
         bank.texture->texture_bound_buffer = 9;
@@ -344,25 +346,33 @@ void TestInvalidTrace() {
 
     auto invalid = valid;
     invalid.valid = false;
-    cache.Insert(*h.env, h.mask, h.settings, std::move(invalid), MakeResult(10));
-    Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings) == nullptr,
+    Check(cache.Insert(*h.env, h.mask, h.settings, std::move(invalid), MakeResult(10)) ==
+              NativeComputeCacheStore::TraceInvalid,
           "invalid trace must not be inserted");
+    Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings) == nullptr,
+          "invalid trace leaves the cache empty");
 
     auto malformed = valid;
     malformed.events.push_back({
         static_cast<Shader::Ampere::NativeQmdCompileInputEvent::Kind>(0xff), 0, 0, 0});
-    cache.Insert(*h.env, h.mask, h.settings, std::move(malformed), MakeResult(11));
+    Check(cache.Insert(*h.env, h.mask, h.settings, std::move(malformed), MakeResult(11)) ==
+              NativeComputeCacheStore::Stored,
+          "malformed trace is stored for replay rejection");
     Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings) == nullptr,
           "malformed trace must fail replay");
 
-    cache.Insert(*h.env, h.mask, h.settings, valid, MakeResult(12));
+    Check(cache.Insert(*h.env, h.mask, h.settings, valid, MakeResult(12)) ==
+              NativeComputeCacheStore::Stored,
+          "valid trace is stored");
     auto hit = cache.Find(*h.env, *h.qmd, h.mask, h.settings);
     Check(hit && hit->words.back() == 12,
           "valid trace remains usable after rejected traces");
 
     auto invalid_again = valid;
     invalid_again.valid = false;
-    cache.Insert(*h.env, h.mask, h.settings, std::move(invalid_again), MakeResult(13));
+    Check(cache.Insert(*h.env, h.mask, h.settings, std::move(invalid_again),
+                       MakeResult(13)) == NativeComputeCacheStore::TraceInvalid,
+          "invalid trace is refused after a valid entry");
     auto hit_after_invalid = cache.Find(*h.env, *h.qmd, h.mask, h.settings);
     Check(hit_after_invalid && hit_after_invalid->words.back() == 12,
           "invalid insert must not replace or evict a valid entry");
@@ -377,7 +387,7 @@ void TestCircularEviction() {
     Check(trace.valid && !trace.events.empty(), "eviction trace must be valid");
 
     auto insert = [&](u32 slot, u32 id) {
-        cache.Insert(*h.env, 1U << slot, h.settings, trace, MakeResult(id));
+        (void)cache.Insert(*h.env, 1U << slot, h.settings, trace, MakeResult(id));
     };
     for (u32 i = 0; i < NativeComputeCompileCache::kCacheSlots; ++i) {
         insert(i, i + 1);
@@ -409,6 +419,152 @@ void TestCircularEviction() {
     }
 }
 
+void TestLookupAndStoreOutcomes() {
+    Harness h{};
+    NativeComputeCompileCache cache{};
+    auto lookup = NativeComputeCacheLookup::Hit;
+    Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings, &lookup) == nullptr &&
+              lookup == NativeComputeCacheLookup::KeyMismatch,
+          "empty cache reports a key mismatch");
+
+    h.qmd->BeginCompileInputTrace();
+    (void)h.env->ReadCbufValue(0, 0);
+    auto trace = h.qmd->EndCompileInputTrace();
+    Check(cache.Insert(*h.env, h.mask, h.settings, trace, MakeResult(1)) ==
+              NativeComputeCacheStore::Stored,
+          "valid insert reports stored");
+    Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings, &lookup) != nullptr &&
+              lookup == NativeComputeCacheLookup::Hit,
+          "unchanged lookup reports a hit");
+
+    Check(cache.Find(*h.env, *h.qmd, h.mask | 2U, h.settings, &lookup) == nullptr &&
+              lookup == NativeComputeCacheLookup::KeyMismatch,
+          "changed CBUF mask reports a key mismatch");
+
+    h.memory.value = 0x12345678U;
+    Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings, &lookup) == nullptr &&
+              lookup == NativeComputeCacheLookup::ReplayMismatch,
+          "changed replayed CBUF reports a replay mismatch");
+    h.memory.value = 0xabcdef01U;
+    Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings, &lookup) != nullptr &&
+              lookup == NativeComputeCacheLookup::Hit,
+          "restored CBUF reports a hit");
+
+    h.settings.renderer_debug = true;
+    Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings, &lookup) == nullptr &&
+              lookup == NativeComputeCacheLookup::KeyMismatch,
+          "changed setting reports a key mismatch");
+}
+
+void TestTracedReadCoverage() {
+    Harness h{};
+    h.texture->type = Shader::TextureType::Color2D;
+    h.texture->format = Shader::TexturePixelFormat::R32_FLOAT;
+    h.texture->integer = true;
+    h.texture->replacement = Shader::ReplaceConstant::BaseInstance;
+    h.qmd->BeginCompileInputTrace();
+    const u32 cbuf = h.qmd->ReadCbufValue(0, 0);
+    const auto type = h.qmd->ReadTextureType(3);
+    const auto format = h.qmd->ReadTexturePixelFormat(3);
+    const bool integer = h.qmd->IsTexturePixelFormatInteger(3);
+    const auto replacement = h.qmd->GetReplaceConstBuffer(1, 8);
+    (void)h.qmd->ReadViewportTransformState();
+    (void)h.qmd->TextureBoundBuffer();
+    (void)h.qmd->LocalMemorySize();
+    (void)h.qmd->LocalMemoryHighSize();
+    (void)h.qmd->SharedMemorySize();
+    (void)h.qmd->WorkgroupSize();
+    (void)h.qmd->HasHLEMacroState();
+    h.qmd->Dump(0, 0);
+    auto trace = h.qmd->EndCompileInputTrace();
+    using Kind = Shader::Ampere::NativeQmdCompileInputEvent::Kind;
+    Check(integer && replacement.has_value(),
+          "synthetic TIC integer flag and replacement must be observable");
+    Check(trace.valid && trace.events.size() == 5,
+          "only the five compiler-visible reads are traced");
+    Check(trace.events[0].kind == Kind::CbufValue && trace.events[0].a == 0 &&
+              trace.events[0].b == 0 && trace.events[0].value == cbuf,
+          "CBUF read records its value");
+    Check(trace.events[1].kind == Kind::TextureType && trace.events[1].a == 3 &&
+              trace.events[1].value == static_cast<u32>(type),
+          "TIC type read records its value");
+    Check(trace.events[2].kind == Kind::TexturePixelFormat &&
+              trace.events[2].a == 3 &&
+              trace.events[2].value == static_cast<u32>(format),
+          "TIC format read records its value");
+    Check(trace.events[3].kind == Kind::TextureFormatInteger &&
+              trace.events[3].a == 3 && trace.events[3].value == 1,
+          "TIC integer flag read records its value");
+    Check(trace.events[4].kind == Kind::ReplaceConstBuffer &&
+              trace.events[4].a == 1 && trace.events[4].b == 8 &&
+              trace.events[4].value ==
+                  ((u64{1} << 32) | static_cast<u32>(*replacement)),
+          "ReplaceConstBuffer read records bank, offset and replacement");
+
+    NativeComputeCompileCache cache{};
+    Check(cache.Insert(*h.env, h.mask, h.settings, trace, MakeResult(1)) ==
+              NativeComputeCacheStore::Stored,
+          "full read trace is stored");
+    auto lookup = NativeComputeCacheLookup::KeyMismatch;
+    auto hit = cache.Find(*h.env, *h.qmd, h.mask, h.settings, &lookup);
+    Check(hit && lookup == NativeComputeCacheLookup::Hit,
+          "full read trace replays as a hit");
+
+    h.texture->replacement.reset();
+    lookup = NativeComputeCacheLookup::Hit;
+    Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings, &lookup) == nullptr &&
+              lookup == NativeComputeCacheLookup::ReplayMismatch,
+          "cleared ReplaceConstBuffer reports a replay mismatch");
+}
+
+void TestTraceLimit() {
+    Harness h{};
+    h.qmd->BeginCompileInputTrace();
+    for (u32 i = 0; i <= 16 * 1024; ++i)
+        (void)h.qmd->ReadCbufValue(0, 0);
+    auto overflow = h.qmd->EndCompileInputTrace();
+    Check(!overflow.valid && overflow.events.empty(),
+          "trace over the event limit is invalidated and cleared");
+
+    NativeComputeCompileCache cache{};
+    Check(cache.Insert(*h.env, h.mask, h.settings, std::move(overflow),
+                       MakeResult(1)) == NativeComputeCacheStore::TraceInvalid,
+          "overflowed trace is refused");
+    Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings) == nullptr,
+          "overflowed trace leaves the cache empty");
+}
+
+void TestBoundsAndIndependence() {
+    Harness h{};
+    NativeComputeCompileCache cache{};
+    h.qmd->BeginCompileInputTrace();
+    (void)h.env->ReadCbufValue(0, 0);
+    auto trace = h.qmd->EndCompileInputTrace();
+    Check(trace.valid && !trace.events.empty(), "bounds trace must be valid");
+
+    auto oversized = MakeResult(1);
+    oversized.words.resize(256 * 1024 + 1);
+    Check(cache.Insert(*h.env, h.mask, h.settings, trace, oversized) ==
+              NativeComputeCacheStore::TooLarge,
+          "oversized SPIR-V module is refused");
+    Check(cache.Find(*h.env, *h.qmd, h.mask, h.settings) == nullptr,
+          "oversized module leaves the cache empty");
+
+    auto at_limit = MakeResult(2);
+    at_limit.words.resize(256 * 1024);
+    at_limit.words.back() = 42;
+    Check(cache.Insert(*h.env, h.mask, h.settings, trace, at_limit) ==
+              NativeComputeCacheStore::Stored,
+          "module at the SPIR-V word limit is stored");
+    auto hit = cache.Find(*h.env, *h.qmd, h.mask, h.settings);
+    Check(hit && hit->words.size() == 256 * 1024 && hit->words.back() == 42,
+          "module at the SPIR-V word limit hits");
+
+    NativeComputeCompileCache other{};
+    Check(other.Find(*h.env, *h.qmd, h.mask, h.settings) == nullptr,
+          "a second cache instance keeps its own entries");
+}
+
 } // namespace
 
 int main() {
@@ -416,7 +572,12 @@ int main() {
     TestRealMaxwellEnvironment();
     TestInvalidTrace();
     TestCircularEviction();
+    TestLookupAndStoreOutcomes();
+    TestTracedReadCoverage();
+    TestTraceLimit();
+    TestBoundsAndIndependence();
     std::puts("NS2 native compute compile cache: PASS "
-              "(unchanged/CBUF/TIC/settings/real-env/invalid-trace/circular-eviction)");
+              "(unchanged/CBUF/TIC/settings/real-env/invalid-trace/"
+              "circular-eviction/lookup-store/traced-reads/limits)");
     return 0;
 }

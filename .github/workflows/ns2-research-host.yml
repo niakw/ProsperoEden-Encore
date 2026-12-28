@@ -109,6 +109,8 @@ jobs:
         run: python3 -B tools/ns2/check_native_video_real_ffmpeg_frame_host.py
       - name: P2.3 validate real native SSBO write tracking only after final QMD/TIC admission
         run: python3 -B tools/ns2/check_native_compute_write_commit_host.py
+      - name: P2.3 reuse unchanged native Compute SPIR-V without retranslation
+        run: python3 -B tools/ns2/check_native_compute_compile_cache_host.py
       - name: P2.2b reject same-TIC GPU remaps before pinned Vulkan image dispatch
         run: python3 -B tools/ns2/check_native_image_physical_backing_host.py
       - name: P1.2/P2.7 C++20 syntax of real GPU worker with native kernel and NVDRV-AS overlays

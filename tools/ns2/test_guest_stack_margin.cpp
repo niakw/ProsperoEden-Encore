@@ -136,6 +136,43 @@ int main() {
         assert(scan.find("EDEN_GUEST_FAULT_FRAME idx=2 at=0x10fc8ab090 off=0x90 "
                          "fp=0x10fc8ab1a0 lr=0x82a84c1c") != std::string::npos);
     }
+    // SP below the Stack bottom with a neighbouring mapping: the SP query
+    // points at the neighbour, but the stack scan must still use the declared
+    // thread stack top and scan the real Stack region.
+    {
+        auto process = MakeFc27Process(true);
+        StoreWord(process, kBottom + 0x08, 0x8232daa8ULL);
+        StderrCapture capture;
+        Eden::GuestFaultDump::DumpStackScan(&process, kTop, kBottom - 0x10,
+                                            kNeighbourStart, kNeighbourSize);
+        const std::string scan = capture.Take();
+        assert(scan.find("EDEN_GUEST_FAULT_THREAD_STACK top=0x10fc92b000 "
+                         "sp=0x10fc8aaff0 sp_below_top=0x80010 "
+                         "region_start=0x10fc8ab000 region_size=0x80000") !=
+               std::string::npos);
+        assert(scan.find("EDEN_GUEST_FAULT_STACK_SCAN status=ok chunks=128 "
+                         "failed_chunks=0 words=65536 code_like=1 unique=1") !=
+               std::string::npos);
+        assert(scan.find("EDEN_GUEST_FAULT_STACK_TOP idx=0 value=0x8232daa8 count=1") !=
+               std::string::npos);
+    }
+    // SP below the Stack bottom and no neighbouring mapping: the SP query
+    // fails (caller passes zeroes), while the stack top still locates the
+    // Stack region for the scan.
+    {
+        auto process = MakeFc27Process(false);
+        StoreWord(process, kBottom + 0x08, 0x8232daa8ULL);
+        StderrCapture capture;
+        Eden::GuestFaultDump::DumpStackScan(&process, kTop, kBottom - 0x10, 0, 0);
+        const std::string scan = capture.Take();
+        assert(scan.find("EDEN_GUEST_FAULT_THREAD_STACK top=0x10fc92b000 "
+                         "sp=0x10fc8aaff0 sp_below_top=0x80010 "
+                         "region_start=0x10fc8ab000 region_size=0x80000") !=
+               std::string::npos);
+        assert(scan.find("EDEN_GUEST_FAULT_STACK_SCAN status=ok chunks=128 "
+                         "failed_chunks=0 words=65536 code_like=1 unique=1") !=
+               std::string::npos);
+    }
     // Negative control: SP inside the same Stack region keeps a positive
     // margin and is not reported as exhausted.
     {

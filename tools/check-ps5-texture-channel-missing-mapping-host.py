@@ -17,7 +17,7 @@ assert sampler.count("if (it == channel_state->sampler_ids.end())")==1
 assert image.count("it == channel_state->image_view_ids.end()")==2
 assert image.count("channel_state->image_view_ids.insert_or_assign(map_index, NULL_IMAGE_VIEW_ID);")==2
 assert image.count("IsValidEntry(*gpu_memory, descriptor)")>=2
-assert image.count("++texture_bindings_serial;")==2
+assert image.count("++texture_bindings_serial;")==3
 assert "const bool remapped_cached_view =" in image
 assert "it != channel_state->image_view_ids.end() && is_remapped_view(it->second)" in image
 cmake=(root/"headless/vulkan.cmake").read_text()
@@ -88,6 +88,10 @@ template<class P> struct TextureCache {
         return view;
     }
     void PrepareImageView(ImageViewId id,bool,bool) { if (id) ++prepared; }
+    ImageViewId PrepareOrRecreateImageView(int,ImageViewId id) {
+        if (id) PrepareImageView(id,false,false);
+        return id;
+    }
 };
 """ + sampler + image + r"""
 int main() {

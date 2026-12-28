@@ -258,9 +258,34 @@ assert format_original.count(format_x8z24_old)==1
 assert format_original.count(format_s8z24_old)==1
 format_expected=format_original.replace(format_x8z24_old,format_x8z24_new,1)
 format_expected=format_expected.replace(format_s8z24_old,format_s8z24_new,1)
+format_switch_old="    switch (Hash(format, red, green, blue, alpha, is_srgb)) {\n"
+format_switch_new="""    // R32G32 only stores R and G; hardware ignores the unused B and A component types.
+    if (format == TextureFormat::R32G32) {
+        blue = red;
+        alpha = red;
+    }
+    switch (Hash(format, red, green, blue, alpha, is_srgb)) {
+"""
+assert format_expected.count(format_switch_old)==1
+format_expected=format_expected.replace(format_switch_old,format_switch_new,1)
+format_s8z24_block="""    case Hash(TextureFormat::S8Z24, UNORM, UINT, UINT, UINT, LINEAR):
+    case Hash(TextureFormat::S8Z24, UNORM, UINT, UNORM, UNORM, LINEAR):
+        return PixelFormat::D24_UNORM_S8_UINT;
+"""
+format_g8r24_block="""    case Hash(TextureFormat::S8Z24, UNORM, UINT, UINT, UINT, LINEAR):
+    case Hash(TextureFormat::S8Z24, UNORM, UINT, UNORM, UNORM, LINEAR):
+    case Hash(TextureFormat::G8R24, UNORM, UINT, UNORM, UNORM, LINEAR):
+    case Hash(TextureFormat::G8R24, UNORM, UINT, UINT, UINT, LINEAR):
+        return PixelFormat::D24_UNORM_S8_UINT;
+"""
+assert format_expected.count(format_s8z24_block)==1
+format_expected=format_expected.replace(format_s8z24_block,format_g8r24_block,1)
 assert format_active==format_expected
 assert format_active.count("case Hash(TextureFormat::X8Z24, UNORM, UINT, UNORM, UNORM, LINEAR):")==1
 assert format_active.count("case Hash(TextureFormat::S8Z24, UNORM, UINT, UNORM, UNORM, LINEAR):")==1
+assert format_active.count("if (format == TextureFormat::R32G32)")==1
+assert format_active.count("case Hash(TextureFormat::G8R24, UNORM, UINT, UNORM, UNORM, LINEAR):")==1
+assert format_active.count("case Hash(TextureFormat::G8R24, UNORM, UINT, UINT, UINT, LINEAR):")==1
 cmake=(ROOT/"headless/CMakeLists.txt").read_text()
 assert 'set(EDEN_MAINTAINED_FORMAT_LOOKUP' in cmake
 assert 'list(REMOVE_ITEM video_sources texture_cache/format_lookup_table.cpp)' in cmake

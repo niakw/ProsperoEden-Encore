@@ -566,7 +566,8 @@ assert historical_blob(active_ctx, (
      b"    // shared memory must stay without layout as well.\n"
      b"    const bool plain_workgroup_variables{stage == Stage::Mesh};\n"
      b"    uses_explicit_workgroup_layout =\n"
-     b"        profile.support_explicit_workgroup_layout && !plain_workgroup_variables &&\n",
+     b"        profile.supported_spirv >= 0x00010400 && profile.support_explicit_workgroup_layout &&\n"
+     b"        !plain_workgroup_variables &&\n",
      b"    uses_explicit_workgroup_layout =\n"
      b"        profile.support_explicit_workgroup_layout &&\n"),
     (b"        const Id array_type{TypeLaidOutArray(element_type, num_elements, element_size)};\n",

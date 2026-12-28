@@ -128,16 +128,19 @@ def git_blob(text):
 # while exact Git blobs seal the two complete sources actually compared. This
 # avoids coupling byte identity to obsolete intermediate whitespace/order.
 assert git_blob(pristine)=="02553558a826d31e76c20eb53bf729af8de4a6b7"
-assert git_blob(actual)=="a22e8c635831d970fced9a5b2afaf9c6851b7460"
+assert git_blob(actual)=="d4bd6eb722fcfde5e64a86168720fa110c6e8cc8"
 # IMAD/IMAD32I AvgMode is a 2-bit field, not two independent booleans.
-# Modes 1/2 are reviewed negate-addend/negate-multiplier operations; mode 3
-# remains fail-closed. CC/X/SAT are deliberately still unsupported.
+# Modes 1/2 negate the addend/multiplier, mode 3 adds one; X reads carry;
+# SAT/CC remain deliberately fail-closed. IMAD32I keeps mode 3 refused.
 assert "enum class ImadNegation : u32" in actual
 assert "BitField<51, 2, u64> negation;" in actual
 assert "BitField<55, 2, u64> negation;" in actual
-assert 'throw NotImplementedException("IMAD reserved PlusOne mode")' in actual
 assert 'throw NotImplementedException("IMAD32I reserved PlusOne mode")' in actual
-assert 'throw NotImplementedException("IMAD X/SAT/CC modifiers")' in actual
+assert 'throw NotImplementedException("IMAD SAT/CC modifiers")' in actual
+assert 'else if (negation == ImadNegation::PlusOne)' in actual
+assert 'addend = v.ir.IAdd(addend, v.ir.Imm32(1));' in actual
+assert 'if (imad.extended != 0)' in actual
+assert 'v.ir.GetCFlag()' in actual
 assert 'throw NotImplementedException("IMAD32I CC modifier")' in actual
 assert "negate_addend" not in actual and "negate_a" not in actual
 assert actual.count("ImadNegation::Multiplier") >= 2
@@ -194,30 +197,84 @@ brx_cbuf_bound='''    if (brx_table->cbuf_index >= 18) {
 cfg_limit_old='''    : env{env_}, block_pool{block_pool_}, program_start{start_address}, exits_to_dispatcher{
                                                                             exits_to_dispatcher_} {
 '''
-cfg_limit_new='''    : env{env_}, block_pool{block_pool_}, program_start{start_address},
-      program_size_limit{env_.ProgramSizeLimit()}, exits_to_dispatcher{exits_to_dispatcher_} {
+cfg_limit_new='''    : env{env_}, block_pool{block_pool_}, program_start{start_address}, lowest_read{start_address},
+      program_size_limit{env_.ProgramSizeLimit()},
+      table_entries_left{MaxTableReads(program_size_limit)},
+      exits_to_dispatcher{exits_to_dispatcher_} {
 '''
 cfg_bound_old='''CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
     const Instruction inst{env.ReadInstruction(pc.Offset())};
 '''
 cfg_bound_new='''CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
     // A program with no reachable exit would otherwise be analyzed on through memory without
-    // bound. The subtraction wraps for an address before the start, which is rejected too.
-    if (pc.Offset() - program_start.Offset() >= program_size_limit) {
+    // bound. Code may lie below the entry point (a called function or a branch target), but the
+    // whole range stays within program_size_limit bytes of the entry point.
+    const u32 pc_offset{pc.Offset()};
+    const u32 start_offset{program_start.Offset()};
+    const u32 distance{pc_offset < start_offset ? start_offset - pc_offset : pc_offset - start_offset};
+    if (distance >= program_size_limit) {
         throw RuntimeError("Program analysis reached {:#x}, outside {:#x} bytes from its start "
                            "{:#x}",
                            pc.Offset(), program_size_limit, program_start.Offset());
     }
+    lowest_read = (std::min)(lowest_read, pc);
     const Instruction inst{env.ReadInstruction(pc.Offset())};
+'''
+cfg_helpers='''// The instructions in this many bytes of code: every fourth 8-byte word is a scheduling word.
+static constexpr u32 NumInstructions(u32 bytes) {
+    return bytes / 32 * 3;
+}
+
+// The entries the indirect branch tables of a program may have, in all. The program sets their
+// size, and entries can repeat a target, so this is counted apart from the instructions.
+static constexpr u32 MaxTableReads(u32 program_size_limit) {
+    constexpr u64 factor = 4;
+    return static_cast<u32>((std::min)(u64{NumInstructions(program_size_limit)} * factor,
+                                       u64{(std::numeric_limits<u32>::max)()}));
+}
+
+'''
+brx_track_new='''    const std::optional brx_table{TrackIndirectBranchTable(env, pc, lowest_read)};
+    if (!brx_table) {
+        TrackIndirectBranchTable(env, pc, lowest_read);
+'''
+brx_track_old='''    const std::optional brx_table{TrackIndirectBranchTable(env, pc, program_start)};
+    if (!brx_table) {
+        TrackIndirectBranchTable(env, pc, program_start);
+'''
+brx_budget_new='''    // Counted before any is read
+    if (brx_table->num_entries > table_entries_left) {
+        throw RuntimeError("Program analysis from {:#x} found a table of {} entries for the "
+                           "indirect branch at {:#x}, with {} left of the {} for all its tables",
+                           program_start.Offset(), brx_table->num_entries, pc.Offset(),
+                           table_entries_left, MaxTableReads(program_size_limit));
+    }
+    table_entries_left -= brx_table->num_entries;
 '''
 assert control_pristine.count(pret_flow_old)==1
 assert control_pristine.count(cfg_limit_old)==1
 assert control_pristine.count(cfg_bound_old)==1
 assert control_actual.count(pret_flow_new)==1
 assert control_actual.count(brx_cbuf_bound)==1
+assert control_actual.count(cfg_helpers)==1
 assert control_actual.count(cfg_limit_new)==1
 assert control_actual.count(cfg_bound_new)==1
-assert control_actual.replace(brx_cbuf_bound,'',1).replace(pret_flow_new,pret_flow_old,1).replace(cfg_limit_new,cfg_limit_old,1).replace(cfg_bound_new,cfg_bound_old,1)==control_pristine
+assert control_actual.count(brx_track_new)==1
+assert control_actual.count(brx_budget_new)==1
+assert control_actual.count('    entry_block = label.block;\n')==1
+assert control_actual.count('#include <limits>\n')==1
+assert control_actual.count('NameOf(*function.entry_block)')==1
+assert (control_actual.replace(brx_cbuf_bound,'',1)
+        .replace(pret_flow_new,pret_flow_old,1)
+        .replace(cfg_limit_new,cfg_limit_old,1)
+        .replace(cfg_bound_new,cfg_bound_old,1)
+        .replace(cfg_helpers,'',1)
+        .replace(brx_track_new,brx_track_old,1)
+        .replace(brx_budget_new,'',1)
+        .replace('    entry_block = label.block;\n','',1)
+        .replace('#include <limits>\n','',1)
+        .replace('NameOf(*function.entry_block)','NameOf(*function.blocks.begin())',1)
+        == control_pristine)
 # The shipping Fermi2D owner never samples diagnostics. Reintroducing
 # the helper there produces -Wunused-function on native Clang; only the
 # optional experiment needs the bounded logging helper.

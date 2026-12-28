@@ -159,11 +159,15 @@ cpp = r"""
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 #ifdef PS5_NATIVE
 #include "video_core/renderer_vulkan/guest_shader_retry_policy.h"
 // Production is within Vulkan; this isolated fixture is not.
 namespace GuestShaderRetryPolicy = ::Vulkan::GuestShaderRetryPolicy;
+// Production keeps these counters in the slow path; the stub is silent.
+inline std::atomic<u32> build_logs{};
+inline void LogNativeGraphicsPipelineCache(std::atomic<u32>&, const char*) noexcept {}
 #endif
 namespace Eden::Performance {
 enum class CachePhase { GraphicsPipelineCreate };

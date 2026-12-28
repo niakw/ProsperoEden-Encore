@@ -70,7 +70,10 @@ struct CachePhaseTimer {
     void Stop() noexcept {}
 };
 }}
+using u32 = std::uint32_t;
 using u64 = std::uint64_t;
+// Production keeps the counter inside the slow path; the host stub is silent.
+inline void LogNativeGraphicsPipelineCache(std::atomic<u32>&, const char*) noexcept {}
 """ .replace("__STAGE_DECLARATIONS__", stage_declarations) + cold_trace + r"""
 struct MockGraphicsKey {
     int value{};

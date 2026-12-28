@@ -1,0 +1,1534 @@
+diff --git a/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_ctrl.cpp b/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_ctrl.cpp
+index 01311f097..41cd564fd 100644
+--- a/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_ctrl.cpp
++++ b/encore-active/eden/src/core/hle/service/nvdrv/devices/nvhost_ctrl.cpp
+@@ -235,6 +235,12 @@ NvResult nvhost_ctrl::IocCtrlEventWait(IocCtrlEventWaitParams& params, bool is_a
+         return NvResult::BadParameter;
+     }
+ 
++    // Adapted from ScarletNX src/nx/hle/services/nvdrv.c at e1ceb819bd2b48d11322bafc7852584c6c0a5c84
++    // The guest can wake before Signal returns. Join only that completed fence's callback
++    // so its final store cannot overwrite the next wait. It never takes events_mutex.
++    if (!is_allocation && event.status.load(std::memory_order_acquire) == EventState::Signalling) {
++        host1x_syncpoint_manager.DeregisterHostAction(event.assigned_syncpt, event.wait_handle);
++    }
+     if (event.IsBeingUsed()) {
+         return NvResult::BadParameter;
+     }
+diff --git a/encore-active/eden/src/dynarmic/src/dynarmic/ir/opt_passes.cpp b/encore-active/eden/src/dynarmic/src/dynarmic/ir/opt_passes.cpp
+index 84958ffc8..9701ad447 100644
+--- a/encore-active/eden/src/dynarmic/src/dynarmic/ir/opt_passes.cpp
++++ b/encore-active/eden/src/dynarmic/src/dynarmic/ir/opt_passes.cpp
+@@ -710,7 +710,7 @@ static void FoldAdd(IR::Inst& inst, bool is_32_bit) {
+         const IR::Inst* lhs_inst = lhs.GetInstRecursive();
+         if (lhs_inst->GetOpcode() == inst.GetOpcode() && lhs_inst->GetArg(1).IsImmediate() && lhs_inst->GetArg(2).IsImmediate()) {
+             const u64 combined = rhs.GetImmediateAsU64() + lhs_inst->GetArg(1).GetImmediateAsU64() + lhs_inst->GetArg(2).GetU1();
+-            if (combined == 0) {
++            if (combined == 0 && carry.IsZero()) {
+                 inst.ReplaceUsesWith(lhs_inst->GetArg(0));
+                 return;
+             }
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+index 6e806747e..c97dd3820 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/emit_spirv_context_get_set.cpp
+@@ -651,8 +651,8 @@ Id EmitGetPatch(EmitContext& ctx, IR::Patch patch) {
+     default:
+         throw NotImplementedException("Unsupported tessellation patch {}", patch);
+     }
+-    // Do not manufacture levels when a TCS program did not declare the
+-    // corresponding output. TES always declares the read-only inputs.
++    // Do not manufacture levels when a program did not declare the
++    // corresponding patch variable; TES inputs are declared on read.
+     if (!ValidId(variable)) {
+         throw NotImplementedException("Undeclared tessellation patch {}", patch);
+     }
+diff --git a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+index 4cd7a8f39..88e748882 100644
+--- a/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
++++ b/encore-active/eden/src/shader_recompiler/backend/spirv/spirv_emit_context.cpp
+@@ -794,7 +794,8 @@ void EmitContext::DefineSharedMemory(const IR::Program& program) {
+     // shared memory must stay without layout as well.
+     const bool plain_workgroup_variables{stage == Stage::Mesh};
+     uses_explicit_workgroup_layout =
+-        profile.support_explicit_workgroup_layout && !plain_workgroup_variables &&
++        profile.supported_spirv >= 0x00010400 && profile.support_explicit_workgroup_layout &&
++        !plain_workgroup_variables &&
+         (!program.info.uses_int8 || profile.support_workgroup_layout_8bit_access) &&
+         (!program.info.uses_int16 || profile.support_workgroup_layout_16bit_access);
+     if (program.shared_memory_size == 0) {
+@@ -2181,16 +2182,16 @@ void EmitContext::DefineInputs(const IR::Program& program) {
+         }
+     }
+     if (stage == Stage::TessellationEval) {
+-        // Tessellation level patch reads use built-in Input variables, not
+-        // the TCS Output variables. All four outer and two inner slots are
+-        // declared so that a dynamic IR patch selection cannot read an
+-        // absent interface member.
+-        input_tess_level_outer = DefineInput(
+-            *this, TypeArray(F32[1], Const(4U)), false, spv::BuiltIn::TessLevelOuter);
+-        Decorate(input_tess_level_outer, spv::Decoration::Patch);
+-        input_tess_level_inner = DefineInput(
+-            *this, TypeArray(F32[1], Const(2U)), false, spv::BuiltIn::TessLevelInner);
+-        Decorate(input_tess_level_inner, spv::Decoration::Patch);
++        if (info.loads_tess_level_outer) {
++            const Id type{TypeArray(F32[1], Const(4U))};
++            input_tess_level_outer = DefineInput(*this, type, false, spv::BuiltIn::TessLevelOuter);
++            Decorate(input_tess_level_outer, spv::Decoration::Patch);
++        }
++        if (info.loads_tess_level_inner) {
++            const Id type{TypeArray(F32[1], Const(2U))};
++            input_tess_level_inner = DefineInput(*this, type, false, spv::BuiltIn::TessLevelInner);
++            Decorate(input_tess_level_inner, spv::Decoration::Patch);
++        }
+         for (size_t index = 0; index < info.uses_patches.size(); ++index) {
+             if (!info.uses_patches[index]) {
+                 continue;
+@@ -2414,13 +2415,13 @@ void EmitContext::DefineOutputs(const IR::Program& program) {
+     }
+     switch (stage) {
+     case Stage::TessellationControl:
+-        if (info.stores_tess_level_outer) {
++        if (info.stores_tess_level_outer || info.loads_tess_level_outer) {
+             const Id type{TypeArray(F32[1], Const(4U))};
+             output_tess_level_outer =
+                 DefineOutput(*this, type, std::nullopt, spv::BuiltIn::TessLevelOuter);
+             Decorate(output_tess_level_outer, spv::Decoration::Patch);
+         }
+-        if (info.stores_tess_level_inner) {
++        if (info.stores_tess_level_inner || info.loads_tess_level_inner) {
+             const Id type{TypeArray(F32[1], Const(2U))};
+             output_tess_level_inner =
+                 DefineOutput(*this, type, std::nullopt, spv::BuiltIn::TessLevelInner);
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp
+index 8671d879d..90e1796f7 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <limits>
+ #include <optional>
+ #include <string>
+ #include <utility>
+@@ -179,6 +180,7 @@ Function::Function(ObjectPool<Block>& block_pool, Location start_address)
+     Label& label{labels.emplace_back()};
+     label.address = start_address;
+     label.block = block_pool.Create(Block{});
++    entry_block = label.block;
+     label.block->begin = start_address;
+     label.block->end = start_address;
+     label.block->end_class = EndClass::Branch;
+@@ -187,10 +189,25 @@ Function::Function(ObjectPool<Block>& block_pool, Location start_address)
+     label.block->branch_false = nullptr;
+ }
+ 
++// The instructions in this many bytes of code: every fourth 8-byte word is a scheduling word.
++static constexpr u32 NumInstructions(u32 bytes) {
++    return bytes / 32 * 3;
++}
++
++// The entries the indirect branch tables of a program may have, in all. The program sets their
++// size, and entries can repeat a target, so this is counted apart from the instructions.
++static constexpr u32 MaxTableReads(u32 program_size_limit) {
++    constexpr u64 factor = 4;
++    return static_cast<u32>((std::min)(u64{NumInstructions(program_size_limit)} * factor,
++                                       u64{(std::numeric_limits<u32>::max)()}));
++}
++
+ CFG::CFG(Environment& env_, ObjectPool<Block>& block_pool_, Location start_address,
+          bool exits_to_dispatcher_)
+-    : env{env_}, block_pool{block_pool_}, program_start{start_address},
+-      program_size_limit{env_.ProgramSizeLimit()}, exits_to_dispatcher{exits_to_dispatcher_} {
++    : env{env_}, block_pool{block_pool_}, program_start{start_address}, lowest_read{start_address},
++      program_size_limit{env_.ProgramSizeLimit()},
++      table_entries_left{MaxTableReads(program_size_limit)},
++      exits_to_dispatcher{exits_to_dispatcher_} {
+     if (exits_to_dispatcher) {
+         dispatch_block = block_pool.Create(Block{});
+         dispatch_block->begin = {};
+@@ -274,12 +291,17 @@ bool CFG::InspectVisitedBlocks(FunctionId function_id, const Label& label) {
+ 
+ CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
+     // A program with no reachable exit would otherwise be analyzed on through memory without
+-    // bound. The subtraction wraps for an address before the start, which is rejected too.
+-    if (pc.Offset() - program_start.Offset() >= program_size_limit) {
++    // bound. Code may lie below the entry point (a called function or a branch target), but the
++    // whole range stays within program_size_limit bytes of the entry point.
++    const u32 pc_offset{pc.Offset()};
++    const u32 start_offset{program_start.Offset()};
++    const u32 distance{pc_offset < start_offset ? start_offset - pc_offset : pc_offset - start_offset};
++    if (distance >= program_size_limit) {
+         throw RuntimeError("Program analysis reached {:#x}, outside {:#x} bytes from its start "
+                            "{:#x}",
+                            pc.Offset(), program_size_limit, program_start.Offset());
+     }
++    lowest_read = (std::min)(lowest_read, pc);
+     const Instruction inst{env.ReadInstruction(pc.Offset())};
+     const Opcode opcode{Decode(inst.raw)};
+     switch (opcode) {
+@@ -448,9 +470,9 @@ void CFG::AnalyzeBRA(Block* block, FunctionId function_id, Location pc, Instruct
+ 
+ CFG::AnalysisState CFG::AnalyzeBRX(Block* block, Location pc, Instruction inst, bool is_absolute,
+                                    FunctionId function_id) {
+-    const std::optional brx_table{TrackIndirectBranchTable(env, pc, program_start)};
++    const std::optional brx_table{TrackIndirectBranchTable(env, pc, lowest_read)};
+     if (!brx_table) {
+-        TrackIndirectBranchTable(env, pc, program_start);
++        TrackIndirectBranchTable(env, pc, lowest_read);
+         throw NotImplementedException("Failed to track indirect branch");
+     }
+     if (brx_table->cbuf_index >= 18) {
+@@ -463,6 +485,14 @@ CFG::AnalysisState CFG::AnalyzeBRX(Block* block, Location pc, Instruction inst,
+     if (flow_test != IR::FlowTest::T || pred != Predicate{true}) {
+         throw NotImplementedException("Conditional indirect branch");
+     }
++    // Counted before any is read
++    if (brx_table->num_entries > table_entries_left) {
++        throw RuntimeError("Program analysis from {:#x} found a table of {} entries for the "
++                           "indirect branch at {:#x}, with {} left of the {} for all its tables",
++                           program_start.Offset(), brx_table->num_entries, pc.Offset(),
++                           table_entries_left, MaxTableReads(program_size_limit));
++    }
++    table_entries_left -= brx_table->num_entries;
+     std::vector<u32> targets;
+     targets.reserve(brx_table->num_entries);
+     for (u32 i = 0; i < brx_table->num_entries; ++i) {
+@@ -656,7 +686,7 @@ std::string CFG::Dot() const {
+         if (function.blocks.empty()) {
+             dot += "Start;\n";
+         } else {
+-            dot += fmt::format("\tStart -> {};\n", NameOf(*function.blocks.begin()));
++            dot += fmt::format("\tStart -> {};\n", NameOf(*function.entry_block));
+         }
+         dot += fmt::format("\tStart [shape=diamond];\n");
+     }
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.h b/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.h
+index 0b6f9b404..c8f9b364e 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/control_flow.h
+@@ -99,6 +99,9 @@ struct Function {
+     explicit Function(ObjectPool<Block>& block_pool, Location start_address);
+ 
+     Location entrypoint;
++    /// Where the function starts. It isn't the first of blocks, which are in address order, when
++    /// the function branches to below its entry point.
++    Block* entry_block;
+     boost::container::small_vector<Label, 16> labels;
+     boost::intrusive::set<Block> blocks;
+ };
+@@ -161,7 +164,11 @@ private:
+     ObjectPool<Block>& block_pool;
+     boost::container::small_vector<Function, 1> functions;
+     Location program_start;
++    /// The lowest instruction analyzed: below the program's start if it calls or branches there
++    Location lowest_read;
+     u32 program_size_limit{};
++    /// How many more entries the analysis's indirect branch tables may have, in all
++    u32 table_entries_left{};
+     bool exits_to_dispatcher{};
+     Block* dispatch_block{};
+ };
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/maxwell.inc b/encore-active/eden/src/shader_recompiler/frontend/maxwell/maxwell.inc
+index 5facfb480..de2451f73 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/maxwell.inc
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/maxwell.inc
+@@ -232,6 +232,8 @@ INST(XMAD_imm,     "XMAD (imm)",     "0011 011- 00-- ----")
+ INST(XMAD_rc,      "XMAD (rc)",      "0101 0001 0--- ----")
+ INST(ATOM,         "ATOM",           "1110 1101 ---- ----")
+ INST(ATOMS,        "ATOMS",          "1110 1100 ---- ----")
++INST(ATOM_status,  "ATOM (status)",  "1110 1110 011- ----")
++INST(LDG_status,   "LDG (status)",   "1110 1110 1100 1---")
+ INST(ATOMS_cas,    "ATOMS (cas)",    "1110 1110 ---- ----")
+ INST(DSET_imm,     "DSET (imm)",     "0011 001- 0--- ----")
+ INST(FFMA_imm,     "FFMA (imm)",     "0011 001- 1--- ----")
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp
+index 5f90ca2b3..3b892e83f 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/structured_control_flow.cpp
+@@ -8,6 +8,7 @@
+ #include <memory>
+ #include <span>
+ #include <string>
++#include <unordered_set>
+ #include "common/container/unordered_map.h"
+ #include <utility>
+ #include <vector>
+@@ -324,8 +325,10 @@ bool NeedsLift(Node goto_stmt, Node label_stmt) noexcept {
+ 
+ class GotoPass {
+ public:
+-    explicit GotoPass(Flow::CFG& cfg, ObjectPool<Statement>& stmt_pool, bool converge_exits_)
+-        : pool{stmt_pool}, converge_exits{converge_exits_} {
++    explicit GotoPass(Flow::CFG& cfg, ObjectPool<Statement>& stmt_pool, bool converge_exits_,
++                      u64 max_goto_statements_)
++        : pool{stmt_pool}, converge_exits{converge_exits_},
++          max_goto_statements{max_goto_statements_} {
+         std::vector gotos{BuildTree(cfg)};
+         const auto end{gotos.rend()};
+         for (auto goto_stmt = gotos.rbegin(); goto_stmt != end; ++goto_stmt) {
+@@ -425,6 +428,14 @@ private:
+             local_labels.emplace(&block, label_it);
+             ++label_id;
+         }
++        if (function.entry_block != &*function.blocks.begin()) {
++            // The blocks below the entry point would run first: jump over them.
++            Statement* const always_cond{pool.Create(Identity{}, IR::Condition{true}, &root_stmt)};
++            const Node entry_label{local_labels.at(function.entry_block)};
++            gotos.push_back(
++                root.insert(local_labels.at(&*function.blocks.begin()),
++                            *pool.Create(Goto{}, always_cond, entry_label, &root_stmt)));
++        }
+         for (Flow::Block& block : function.blocks) {
+             const Node label{local_labels.at(&block)};
+             // Insertion point
+@@ -467,8 +478,8 @@ private:
+                 for (const Flow::IndirectBranch& indirect : block.indirect_branches) {
+                     const Node indirect_label{local_labels.at(indirect.block)};
+                     Statement* cond{
+-                        pool.Create(IndirectBranchCond{}, indirect.address, &root_stmt)};
+-                    Statement* goto_stmt{pool.Create(Goto{}, cond, indirect_label, &root_stmt)};
++                        MakeForGoto(IndirectBranchCond{}, indirect.address, &root_stmt)};
++                    Statement* goto_stmt{MakeForGoto(Goto{}, cond, indirect_label, &root_stmt)};
+                     gotos.push_back(root.insert(ip, *goto_stmt));
+                 }
+                 root.insert(ip, *pool.Create(Unreachable{}, &root_stmt));
+@@ -575,12 +586,25 @@ private:
+         }
+     }
+ 
++    /// Makes a statement that counts towards the limit: one for a target of an indirect branch, or
++    /// one that a goto's removal needs. Refused past the limit, before the tree grows further: the
++    /// pool owns every statement, so the caller drops the whole tree.
++    template <typename... Args>
++    [[nodiscard]] Statement* MakeForGoto(Args&&... args) {
++        if (goto_statements == max_goto_statements) {
++            throw NotImplementedException("A program whose gotos take more than {} statements",
++                                          max_goto_statements);
++        }
++        ++goto_statements;
++        return pool.Create(std::forward<Args>(args)...);
++    }
++
+     void EliminateAsConditional(Node goto_stmt, Node label_stmt) {
+         Tree& body{goto_stmt->up->children};
+         Tree if_body;
+         if_body.splice(if_body.begin(), body, std::next(goto_stmt), label_stmt);
+-        Statement* const cond{pool.Create(Not{}, goto_stmt->cond, &root_stmt)};
+-        Statement* const if_stmt{pool.Create(If{}, cond, std::move(if_body), goto_stmt->up)};
++        Statement* const cond{MakeForGoto(Not{}, goto_stmt->cond, &root_stmt)};
++        Statement* const if_stmt{MakeForGoto(If{}, cond, std::move(if_body), goto_stmt->up)};
+         UpdateTreeUp(if_stmt);
+         body.insert(goto_stmt, *if_stmt);
+         body.erase(goto_stmt);
+@@ -591,7 +615,7 @@ private:
+         Tree loop_body;
+         loop_body.splice(loop_body.begin(), body, label_stmt, goto_stmt);
+         Statement* const cond{goto_stmt->cond};
+-        Statement* const loop{pool.Create(Loop{}, cond, std::move(loop_body), goto_stmt->up)};
++        Statement* const loop{MakeForGoto(Loop{}, cond, std::move(loop_body), goto_stmt->up)};
+         UpdateTreeUp(loop);
+         body.insert(goto_stmt, *loop);
+         body.erase(goto_stmt);
+@@ -616,15 +640,15 @@ private:
+         const u32 label_id{label->id};
+ 
+         Statement* const goto_cond{goto_stmt->cond};
+-        Statement* const set_var{pool.Create(SetVariable{}, label_id, goto_cond, parent)};
++        Statement* const set_var{MakeForGoto(SetVariable{}, label_id, goto_cond, parent)};
+         body.insert(goto_stmt, *set_var);
+ 
+         Tree if_body;
+         if_body.splice(if_body.begin(), body, std::next(goto_stmt), label_nested_stmt);
+-        Statement* const variable{pool.Create(Variable{}, label_id, &root_stmt)};
+-        Statement* const neg_var{pool.Create(Not{}, variable, &root_stmt)};
++        Statement* const variable{MakeForGoto(Variable{}, label_id, &root_stmt)};
++        Statement* const neg_var{MakeForGoto(Not{}, variable, &root_stmt)};
+         if (!if_body.empty()) {
+-            Statement* const if_stmt{pool.Create(If{}, neg_var, std::move(if_body), parent)};
++            Statement* const if_stmt{MakeForGoto(If{}, neg_var, std::move(if_body), parent)};
+             UpdateTreeUp(if_stmt);
+             body.insert(goto_stmt, *if_stmt);
+         }
+@@ -634,7 +658,7 @@ private:
+         case StatementType::If:
+             // Update nested if condition
+             label_nested_stmt->cond =
+-                pool.Create(Or{}, variable, label_nested_stmt->cond, &root_stmt);
++                MakeForGoto(Or{}, variable, label_nested_stmt->cond, &root_stmt);
+             break;
+         case StatementType::Loop:
+             break;
+@@ -642,7 +666,7 @@ private:
+             throw LogicError("Invalid inward movement");
+         }
+         Tree& nested_tree{label_nested_stmt->children};
+-        Statement* const new_goto{pool.Create(Goto{}, variable, label, &*label_nested_stmt)};
++        Statement* const new_goto{MakeForGoto(Goto{}, variable, label, &*label_nested_stmt)};
+         return nested_tree.insert(nested_tree.begin(), *new_goto);
+     }
+ 
+@@ -656,16 +680,16 @@ private:
+         Tree loop_body;
+         loop_body.splice(loop_body.begin(), body, label_nested_stmt, goto_stmt);
+         SanitizeNoBreaks(loop_body);
+-        Statement* const variable{pool.Create(Variable{}, label_id, &root_stmt)};
+-        Statement* const loop_stmt{pool.Create(Loop{}, variable, std::move(loop_body), parent)};
++        Statement* const variable{MakeForGoto(Variable{}, label_id, &root_stmt)};
++        Statement* const loop_stmt{MakeForGoto(Loop{}, variable, std::move(loop_body), parent)};
+         UpdateTreeUp(loop_stmt);
+         body.insert(goto_stmt, *loop_stmt);
+ 
+-        Statement* const new_goto{pool.Create(Goto{}, variable, label, loop_stmt)};
++        Statement* const new_goto{MakeForGoto(Goto{}, variable, label, loop_stmt)};
+         loop_stmt->children.push_front(*new_goto);
+         const Node new_goto_node{loop_stmt->children.begin()};
+ 
+-        Statement* const set_var{pool.Create(SetVariable{}, label_id, goto_stmt->cond, loop_stmt)};
++        Statement* const set_var{MakeForGoto(SetVariable{}, label_id, goto_stmt->cond, loop_stmt)};
+         loop_stmt->children.push_back(*set_var);
+ 
+         body.erase(goto_stmt);
+@@ -677,22 +701,22 @@ private:
+         Tree& body{parent->children};
+         const u32 label_id{goto_stmt->label->id};
+         Statement* const goto_cond{goto_stmt->cond};
+-        Statement* const set_goto_var{pool.Create(SetVariable{}, label_id, goto_cond, &*parent)};
++        Statement* const set_goto_var{MakeForGoto(SetVariable{}, label_id, goto_cond, &*parent)};
+         body.insert(goto_stmt, *set_goto_var);
+ 
+         Tree if_body;
+         if_body.splice(if_body.begin(), body, std::next(goto_stmt), body.end());
+         if_body.pop_front();
+-        Statement* const cond{pool.Create(Variable{}, label_id, &root_stmt)};
+-        Statement* const neg_cond{pool.Create(Not{}, cond, &root_stmt)};
+-        Statement* const if_stmt{pool.Create(If{}, neg_cond, std::move(if_body), &*parent)};
++        Statement* const cond{MakeForGoto(Variable{}, label_id, &root_stmt)};
++        Statement* const neg_cond{MakeForGoto(Not{}, cond, &root_stmt)};
++        Statement* const if_stmt{MakeForGoto(If{}, neg_cond, std::move(if_body), &*parent)};
+         UpdateTreeUp(if_stmt);
+         body.insert(goto_stmt, *if_stmt);
+ 
+         body.erase(goto_stmt);
+ 
+-        Statement* const new_cond{pool.Create(Variable{}, label_id, &root_stmt)};
+-        Statement* const new_goto{pool.Create(Goto{}, new_cond, goto_stmt->label, parent->up)};
++        Statement* const new_cond{MakeForGoto(Variable{}, label_id, &root_stmt)};
++        Statement* const new_goto{MakeForGoto(Goto{}, new_cond, goto_stmt->label, parent->up)};
+         Tree& parent_tree{parent->up->children};
+         return parent_tree.insert(std::next(parent), *new_goto);
+     }
+@@ -702,16 +726,16 @@ private:
+         Tree& body{parent->children};
+         const u32 label_id{goto_stmt->label->id};
+         Statement* const goto_cond{goto_stmt->cond};
+-        Statement* const set_goto_var{pool.Create(SetVariable{}, label_id, goto_cond, parent)};
+-        Statement* const cond{pool.Create(Variable{}, label_id, &root_stmt)};
+-        Statement* const break_stmt{pool.Create(Break{}, cond, parent)};
++        Statement* const set_goto_var{MakeForGoto(SetVariable{}, label_id, goto_cond, parent)};
++        Statement* const cond{MakeForGoto(Variable{}, label_id, &root_stmt)};
++        Statement* const break_stmt{MakeForGoto(Break{}, cond, parent)};
+         body.insert(goto_stmt, *set_goto_var);
+         body.insert(goto_stmt, *break_stmt);
+         body.erase(goto_stmt);
+ 
+         const Node loop{Tree::s_iterator_to(*goto_stmt->up)};
+-        Statement* const new_goto_cond{pool.Create(Variable{}, label_id, &root_stmt)};
+-        Statement* const new_goto{pool.Create(Goto{}, new_goto_cond, goto_stmt->label, loop->up)};
++        Statement* const new_goto_cond{MakeForGoto(Variable{}, label_id, &root_stmt)};
++        Statement* const new_goto{MakeForGoto(Goto{}, new_goto_cond, goto_stmt->label, loop->up)};
+         Tree& parent_tree{loop->up->children};
+         return parent_tree.insert(std::next(loop), *new_goto);
+     }
+@@ -720,6 +744,8 @@ private:
+     Statement root_stmt{FunctionTag{}};
+     bool converge_exits{};
+     std::optional<Node> exit_label;
++    u64 max_goto_statements;
++    u64 goto_statements{};
+     static constexpr size_t MaxCallDepth{64};
+     /// The most blocks inlining may give the tree, unless the program has more blocks of its own.
+     /// Measured on a release build, an inlined block costs about 13 to 14 KB to translate, on
+@@ -771,8 +797,13 @@ public:
+         IR::Block& first_block{*syntax_list.front().data.block};
+         IR::IREmitter ir(first_block, first_block.begin());
+         ir.Prologue();
+-        if (uses_demote_to_helper && host_info.needs_demote_reorder) {
+-            DemoteCombinationPass();
++        const bool joins_demotes{uses_demote_to_helper && host_info.needs_demote_reorder};
++        // The unreached returns count too, so before their blocks are emptied
++        const std::size_t num_epilogues{joins_demotes ? CountEpilogues() : 0};
++        // Before the demotes are joined, which uses the conditions of all of them at the end
++        EmptyUnreachedBlocks();
++        if (joins_demotes) {
++            DemoteCombinationPass(num_epilogues);
+         }
+     }
+ 
+@@ -977,11 +1008,76 @@ private:
+         return block_pool.Create(inst_pool);
+     }
+ 
+-    void DemoteCombinationPass() {
++    /// Code after a call that never returns isn't reached. Most passes and the info for the
++    /// backend leave it out, but the backend goes through the whole syntax list. So take its
++    /// instructions, which could need something that isn't declared then. The branches stay, with
++    /// a condition that is false. No reached block uses the values: until the SSA pass, those only
++    /// cross blocks through registers, predicates and other variables.
++    void EmptyUnreachedBlocks() {
++        std::unordered_set<const IR::Block*> reached{syntax_list.front().data.block};
++        std::vector<const IR::Block*> pending{syntax_list.front().data.block};
++        while (!pending.empty()) {
++            const IR::Block* const block{pending.back()};
++            pending.pop_back();
++            for (const IR::Block* const next : block->ImmSuccessors()) {
++                if (reached.insert(next).second) {
++                    pending.push_back(next);
++                }
++            }
++        }
++        IR::Block* previous{}; // The block right before a node, if a block is there
++        const auto never{[&](IR::U1& cond) {
++            if (!previous) {
++                throw LogicError("Condition without a block before it");
++            }
++            if (!reached.contains(previous)) {
++                IR::IREmitter ir{*previous};
++                cond = ir.ConditionRef(ir.Imm1(false));
++            }
++        }};
++        for (IR::AbstractSyntaxNode& node : syntax_list) {
++            switch (node.type) {
++            case IR::AbstractSyntaxNode::Type::Block:
++                previous = node.data.block;
++                if (!reached.contains(previous)) {
++                    previous->Instructions().clear();
++                }
++                continue;
++            case IR::AbstractSyntaxNode::Type::If:
++                never(node.data.if_node.cond);
++                break;
++            case IR::AbstractSyntaxNode::Type::Break:
++                never(node.data.break_node.cond);
++                break;
++            case IR::AbstractSyntaxNode::Type::Repeat:
++                never(node.data.repeat.cond);
++                break;
++            default:
++                break;
++            }
++            previous = nullptr;
++        }
++    }
++
++    /// Returns count at any depth: a nested early return (an EXIT under two conditions, as native
++    /// fragment programs end their discarded invocations) would otherwise leave before the demote
++    /// moved to the end, and write its colours.
++    std::size_t CountEpilogues() const {
++        std::size_t count{};
++        for (const IR::AbstractSyntaxNode& node : syntax_list) {
++            if (node.type == IR::AbstractSyntaxNode::Type::Block) {
++                count += std::ranges::count(node.data.block->Instructions(), IR::Opcode::Epilogue,
++                                            &IR::Inst::GetOpcode);
++            }
++        }
++        return count;
++    }
++
++    /// Takes the number of returns, with those that aren't reached
++    void DemoteCombinationPass(std::size_t num_epilogues) {
+         using Type = IR::AbstractSyntaxNode::Type;
+         std::vector<IR::Block*> demote_blocks;
+         std::vector<IR::U1> demote_conds;
+-        u32 num_epilogues{};
+         u32 branch_depth{};
+         // A demote in a loop stays: its condition is one iteration's value, and a break before
+         // it can leave the loop on a path that never computed it
+@@ -1012,9 +1108,7 @@ private:
+                         demote_blocks.push_back(node.data.block);
+                     break;
+                 }
+-                if (op == IR::Opcode::Epilogue) {
+-                    ++num_epilogues;
+-                }
++
+             }
+         }
+         if (demote_blocks.size() == 0) {
+@@ -1173,10 +1267,11 @@ private:
+ 
+ IR::AbstractSyntaxList BuildASL(ObjectPool<IR::Inst>& inst_pool, ObjectPool<IR::Block>& block_pool,
+                                 Environment& env, Flow::CFG& cfg,
+-                                const HostTranslateInfo& host_info) {
++                                const HostTranslateInfo& host_info, u64 max_goto_statements) {
+     ObjectPool<Statement> stmt_pool{64};
+     const Stage stage{env.ShaderStage()};
+-    GotoPass goto_pass{cfg, stmt_pool, stage == Stage::Task || stage == Stage::Mesh};
++    GotoPass goto_pass{cfg, stmt_pool, stage == Stage::Task || stage == Stage::Mesh,
++                       max_goto_statements};
+     Statement& root{goto_pass.RootStatement()};
+     IR::AbstractSyntaxList syntax_list;
+     TranslatePass{inst_pool, block_pool, stmt_pool, env, root, syntax_list, host_info};
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/structured_control_flow.h b/encore-active/eden/src/shader_recompiler/frontend/maxwell/structured_control_flow.h
+index 70e8d9700..b4ece7e0f 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/structured_control_flow.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/structured_control_flow.h
+@@ -14,9 +14,22 @@ namespace Shader {
+ struct HostTranslateInfo;
+ namespace Maxwell {
+ 
++/// The most statements a program's gotos may take in its tree: two for each target of an indirect
++/// branch, and those that removing any goto adds. A goto moved through nested statements leaves
++/// some at every level, so switches with many cases multiply: a short program can make tens of
++/// millions, before and besides the blocks translated from them. A plain if takes two, so without
++/// nesting only a program of 2^16 ifs reaches it. A lone switch of n cases that go on to the same
++/// place takes 6n^2 - 2n, so one of 147 cases is built and one of 148 is refused. Measured on a
++/// release build on macOS, on eight shapes of switches, the largest programs it allows take up to
++/// 0.6 GB in BuildASL and 1.1 GB in the whole of TranslateProgram. It is a size chosen for memory,
++/// not taken from real programs.
++inline constexpr u64 MaxGotoStatements{u64{1} << 17};
++
++/// Throws NotImplementedException for a program it can't build, as one past max_goto_statements.
+ [[nodiscard]] IR::AbstractSyntaxList BuildASL(ObjectPool<IR::Inst>& inst_pool,
+                                               ObjectPool<IR::Block>& block_pool, Environment& env,
+-                                              Flow::CFG& cfg, const HostTranslateInfo& host_info);
++                                              Flow::CFG& cfg, const HostTranslateInfo& host_info,
++                                              u64 max_goto_statements = MaxGotoStatements);
+ 
+ /// The blocks the last BuildASL on this thread put into its tree, with every call inlined: as
+ /// counted before inlining, 0 if the program was refused, and as inlined (for tests).
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp
+index 2ad31b790..79170b2af 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/floating_point_conversion_integer.cpp
+@@ -42,9 +42,9 @@ union F2I {
+     BitField<39, 2, Rounding> rounding;
+     BitField<41, 1, u64> half;
+     BitField<44, 1, u64> ftz;
+-    BitField<45, 1, u64> abs;
++    BitField<45, 1, u64> neg;
+     BitField<47, 1, u64> cc;
+-    BitField<49, 1, u64> neg;
++    BitField<49, 1, u64> abs;
+ };
+ 
+ size_t BitSize(DestFormat dest_format) {
+@@ -133,6 +133,8 @@ void TranslateF2I(TranslatorVisitor& v, u64 insn, const IR::F16F32F64& src_a) {
+     }()};
+     const bool is_signed{f2i.is_signed != 0};
+     const auto [max_bound, min_bound] = ClampBounds(f2i.dest_format, is_signed);
++    const bool unsigned_f32_i64{f2i.dest_format == DestFormat::I64 &&
++                                f2i.src_format == SrcFormat::F32 && !is_signed};
+     const bool f64_i64{f2i.dest_format == DestFormat::I64 && f2i.src_format == SrcFormat::F64};
+     // The 64-bit bounds as doubles are 2^63 and 2^64, which the conversion can't take. The
+     // largest double below them isn't a safe clamp on its own either: when float64 is lowered and
+@@ -143,13 +145,12 @@ void TranslateF2I(TranslatorVisitor& v, u64 insn, const IR::F16F32F64& src_a) {
+     std::optional<IR::U1> at_limit;
+     // Clamps a float32 operand for a 16-bit, 32-bit or 64-bit destination. The 32-bit and 64-bit
+     // bounds as float32 round up to 2^31, 2^32, 2^63 or 2^64, which the conversion can't take.
+-    // An operand at or above that limit, or NaN, is replaced by 0, the clamp's upper bound is
+-    // the largest float32 below the limit, and the limit's saturated result is selected after
+-    // the conversion.
++    // As F32 to U64 does below, an operand at or above that limit, or NaN, is replaced by 0, the
++    // clamp's upper bound is the largest float32 below the limit, and the limit's saturated
++    // result is selected after the conversion.
+     const auto clamp_f32 = [&](IR::F32 value) -> IR::F32 {
+         const IR::F32 min_val{v.ir.Imm32(static_cast<f32>(min_bound))};
+-        if (f2i.dest_format == DestFormat::I16 ||
+-            f2i.dest_format == DestFormat::I8) {
++        if (f2i.dest_format == DestFormat::I16) {
+             const IR::F32 safe_value{v.ir.Select(v.ir.FPIsNan(value), min_val, value)};
+             return v.ir.FPClamp(safe_value, min_val, v.ir.Imm32(static_cast<f32>(max_bound)));
+         }
+@@ -166,15 +167,44 @@ void TranslateF2I(TranslatorVisitor& v, u64 insn, const IR::F16F32F64& src_a) {
+     IR::F16F32F64 intermediate;
+     switch (f2i.src_format) {
+     case SrcFormat::F16: {
+-        intermediate = clamp_f32(v.ir.FPConvert(32, IR::F16{rounded_value}));
++        if (f2i.dest_format != DestFormat::I8) {
++            // Clamped as float32, which holds every float16 exactly: as float16, the 32-bit and
++            // 64-bit bounds and u16 max are infinity, and s16 max rounds up to 32768.
++            intermediate = clamp_f32(v.ir.FPConvert(32, IR::F16{rounded_value}));
++            break;
++        }
++        const IR::F16 max_val{v.ir.FPConvert(16, v.ir.Imm32(static_cast<f32>(max_bound)))};
++        const IR::F16 min_val{v.ir.FPConvert(16, v.ir.Imm32(static_cast<f32>(min_bound)))};
++        const IR::F32 widened{v.ir.FPConvert(32, IR::F16{rounded_value})};
++        const IR::F32 selected{
++            v.ir.Select(v.ir.FPIsNan(op_a), v.ir.Imm32(static_cast<f32>(min_bound)), widened)};
++        const IR::F16 safe_value{v.ir.FPConvert(16, selected)};
++        intermediate = v.ir.FPClamp(safe_value, min_val, max_val);
+         break;
+     }
+     case SrcFormat::F32: {
+-        intermediate = clamp_f32(IR::F32{rounded_value});
++        if (!unsigned_f32_i64 && f2i.dest_format != DestFormat::I8) {
++            intermediate = clamp_f32(IR::F32{rounded_value});
++            break;
++        }
++        const IR::F32 max_val{
++            v.ir.Imm32(unsigned_f32_i64 ? 0x1.fffffep63f : static_cast<f32>(max_bound))};
++        const IR::F32 min_val{v.ir.Imm32(static_cast<f32>(min_bound))};
++        IR::F32 safe_value{rounded_value};
++        if (unsigned_f32_i64 || f2i.dest_format == DestFormat::I8) {
++            safe_value = IR::F32{v.ir.Select(v.ir.FPIsNan(op_a), min_val, safe_value)};
++        }
++        intermediate = v.ir.FPClamp(safe_value, min_val, max_val);
+         break;
+     }
+     case SrcFormat::F64: {
+-        if (f64_i64) {
++        if (f2i.dest_format == DestFormat::I8) {
++            const IR::F32 max_val{v.ir.Imm32(static_cast<f32>(max_bound))};
++            const IR::F32 min_val{v.ir.Imm32(static_cast<f32>(min_bound))};
++            const IR::F32 narrowed{v.ir.FPConvert(32, rounded_value)};
++            const IR::F32 safe_value{v.ir.Select(v.ir.FPIsNan(op_a), min_val, narrowed)};
++            intermediate = v.ir.FPClamp(safe_value, min_val, max_val);
++        } else if (f64_i64) {
+             // An operand at or above the limit, or NaN, is replaced before the clamp, so the
+             // conversion only sees values below the limit, also with float64 lowered to float32;
+             // the limit's saturated result is selected after it.
+@@ -185,9 +215,7 @@ void TranslateF2I(TranslatorVisitor& v, u64 insn, const IR::F16F32F64& src_a) {
+             const f64 below_limit{is_signed ? 0x1.fffffffffffffp62 : 0x1.fffffffffffffp63};
+             intermediate = v.ir.FPClamp(in_range, v.ir.Imm64(min_bound), v.ir.Imm64(below_limit));
+         } else {
+-            const IR::F64 max_val{v.ir.Imm64(max_bound)};
+-            const IR::F64 min_val{v.ir.Imm64(min_bound)};
+-            intermediate = v.ir.FPClamp(rounded_value, min_val, max_val);
++            intermediate = v.ir.FPClamp(rounded_value, v.ir.Imm64(min_bound), v.ir.Imm64(max_bound));
+         }
+         break;
+     }
+@@ -208,6 +236,10 @@ void TranslateF2I(TranslatorVisitor& v, u64 insn, const IR::F16F32F64& src_a) {
+             result = IR::U32{v.ir.Select(*at_limit, v.ir.Imm32(saturated), result)};
+         }
+     }
++    if (unsigned_f32_i64) {
++        result = IR::U64{v.ir.Select(v.ir.FPGreaterThanEqual(op_a, v.ir.Imm32(0x1p64f)),
++                                     v.ir.Imm64((std::numeric_limits<u64>::max)()), result)};
++    }
+ 
+     bool handled_special_case = false;
+     const bool special_nan_cases =
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/not_implemented.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/not_implemented.cpp
+index a22e8c635..d4bd6eb72 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/not_implemented.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate/impl/not_implemented.cpp
+@@ -35,6 +35,14 @@ namespace Shader::Maxwell {
+     throw NotImplementedException("Instruction {} is not implemented", opcode);
+ }
+ 
++void TranslatorVisitor::ATOM_status(u64) {
++    ThrowNotImplemented(Opcode::ATOM_status);
++}
++
++void TranslatorVisitor::LDG_status(u64) {
++    ThrowNotImplemented(Opcode::LDG_status);
++}
++
+ namespace {
+ // Maxwell GM107 IMUL encoding: envytools gm107.c tab5c38_{0,1}/tab1f00_{0,1}.
+ // Algorithm adapted from carafe-nx/carafe-lab b1f10cef (GPL-3.0-or-later).
+@@ -105,15 +113,15 @@ enum class ImadNegation : u32 {
+     None = 0,
+     Addend = 1,
+     Multiplier = 2,
+-    Reserved = 3,
++    PlusOne = 3,
+ };
+ 
+ // Maxwell GM107 IMAD: low multiplication is sign-independent modulo 2^32;
+ // HI uses the same signed/unsigned high-word product as IMUL, then adds C.
+ // AvgMode 51..52 is shared by the register/cbuf/immediate forms:
+-// 1 negates the addend, 2 negates the multiplier, 3 is reserved.
+-// X/SAT/CC have independent carry/saturation/flag semantics and remain
+-// deliberately fail-closed until those contracts are implemented.
++// 1 negates the addend, 2 negates the multiplier, 3 adds one to the addend.
++// X adds the carry flag; SAT/CC have independent saturation/flag semantics
++// and remain deliberately fail-closed until those contracts are implemented.
+ void TranslateIMad(TranslatorVisitor& v, u64 insn, const IR::U32& src_b,
+                    const IR::U32& src_c) {
+     union {
+@@ -129,15 +137,11 @@ void TranslateIMad(TranslatorVisitor& v, u64 insn, const IR::U32& src_b,
+         BitField<54, 1, u64> high;
+     } const imad{insn};
+ 
+-    if (imad.extended != 0 || imad.saturate != 0 || imad.cc != 0) {
+-        throw NotImplementedException("IMAD X/SAT/CC modifiers");
++    if (imad.saturate != 0 || imad.cc != 0) {
++        throw NotImplementedException("IMAD SAT/CC modifiers");
+     }
+ 
+     const ImadNegation negation{static_cast<ImadNegation>(imad.negation.Value())};
+-    if (negation == ImadNegation::Reserved) {
+-        throw NotImplementedException("IMAD reserved PlusOne mode");
+-    }
+-
+     const IR::U32 src_a{v.X(imad.src_reg_a)};
+     IR::U32 multiplier{src_b};
+     IR::U32 addend{src_c};
+@@ -145,6 +149,12 @@ void TranslateIMad(TranslatorVisitor& v, u64 insn, const IR::U32& src_b,
+         multiplier = v.ir.ISub(v.ir.Imm32(0), multiplier);
+     } else if (negation == ImadNegation::Addend) {
+         addend = v.ir.ISub(v.ir.Imm32(0), addend);
++    } else if (negation == ImadNegation::PlusOne) {
++        addend = v.ir.IAdd(addend, v.ir.Imm32(1));
++    }
++    if (imad.extended != 0) {
++        const IR::U32 carry{v.ir.Select(v.ir.GetCFlag(), v.ir.Imm32(1), v.ir.Imm32(0))};
++        addend = v.ir.IAdd(addend, carry);
+     }
+ 
+     const IR::U32 product{
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate_program.cpp b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate_program.cpp
+index 3a021e731..ef99a9b63 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate_program.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/maxwell/translate_program.cpp
+@@ -45,11 +45,9 @@ IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
+ }
+ 
+ void RemoveUnreachableBlocks(IR::Program& program) {
+-    // Some blocks might be unreachable if a function call exists unconditionally
+-    // If this happens the number of blocks and post order blocks will mismatch
+-    if (program.blocks.size() == program.post_order_blocks.size()) {
+-        return;
+-    }
++    // Some blocks might be unreachable if a function call exists unconditionally. BuildASL left
++    // them empty; the ones that nothing comes before go. The number of blocks doesn't tell whether
++    // there are any: the pass that joins demotes takes reached blocks out of the syntax list.
+     const auto begin{program.blocks.begin() + 1};
+     const auto end{program.blocks.end()};
+     const auto pred{[](IR::Block* block) { return block->ImmPredecessors().empty(); }};
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp
+index 416c4faaf..c3b3b835a 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/collect_shader_info_pass.cpp
+@@ -75,10 +75,15 @@ u32 GetElementSize(IR::Type& used_type, Shader::IR::Opcode opcode) {
+ }
+ 
+ void GetPatch(Info& info, IR::Patch patch) {
+-    if (!IR::IsGeneric(patch)) {
+-        throw NotImplementedException("Reading non-generic patch {}", patch);
++    if (IR::IsGeneric(patch)) {
++        info.uses_patches.at(IR::GenericPatchIndex(patch)) = true;
++    } else if (patch <= IR::Patch::TessellationLodBottom) {
++        info.loads_tess_level_outer = true;
++    } else if (patch <= IR::Patch::TessellationLodInteriorV) {
++        info.loads_tess_level_inner = true;
++    } else {
++        throw NotImplementedException("Read patch {}", patch);
+     }
+-    info.uses_patches.at(IR::GenericPatchIndex(patch)) = true;
+ }
+ 
+ void SetPatch(Info& info, IR::Patch patch) {
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/ssa_rewrite_pass.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/ssa_rewrite_pass.cpp
+index 26c42a990..ca524b1df 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/ssa_rewrite_pass.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/ssa_rewrite_pass.cpp
+@@ -234,6 +234,21 @@ public:
+         block->SsaSeal();
+     }
+ 
++    /// A reached block can come after one that isn't, which is never visited nor sealed: what was
++    /// read through that one is undefined. Call it once every reached block is sealed.
++    void DefineUnreachedReads() {
++        for (auto& [block, phis] : incomplete_phis) {
++            if (block->IsSsaSealed()) {
++                continue;
++            }
++            for (const auto& [variant, phi] : phis) {
++                const IR::Opcode undef_opcode{std::visit(
++                    [](const auto& variable) { return UndefOpcode(variable); }, variant)};
++                TryRemoveTrivialPhi(*phi, block, undef_opcode);
++            }
++        }
++    }
++
+ private:
+     template <typename Type>
+     IR::Value AddPhiOperands(Type variable, IR::Inst& phi, IR::Block* block) {
+@@ -381,6 +396,7 @@ void SsaRewritePass(IR::Program& program) {
+     for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
+         VisitBlock(pass, *block);
+     }
++    pass.DefineUnreachedReads();
+     for (auto block = program.post_order_blocks.rbegin(); block != end; ++block) {
+         for (IR::Inst& inst : (*block)->Instructions()) {
+             if (inst.GetOpcode() == IR::Opcode::Phi) {
+diff --git a/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp b/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp
+index 5ee9f81be..6a64854d2 100644
+--- a/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp
++++ b/encore-active/eden/src/shader_recompiler/ir_opt/texture_pass.cpp
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <bit>
+ #include <exception>
+ #include <optional>
+@@ -1739,6 +1740,11 @@ thread_local u32 g_handle_slot_count{};
+ thread_local int g_handle_depth{};
+ thread_local bool g_handle_too_deep{};
+ constexpr int MaxHandleDepth = 256;
++// Each level leaves at most three values on the evaluator's stack while it builds an operand (the
++// second mask of a BitFieldInsert), and the deepest one keeps at most four itself, so every
++// program a build within the bound gives can be evaluated.
++constexpr size_t MaxHandlePending = 3;
++static_assert(MaxHandleDepth * MaxHandlePending + 1 <= MAX_HANDLE_PROGRAM_STACK);
+ 
+ bool BuildHandleNode(const IR::Value& value, std::vector<u32>& code, int& budget,
+                      const IR::Block* block);
+@@ -2175,6 +2181,19 @@ TextureInst MakeInst(Environment& env, IR::Block* block, IR::Inst& inst, const H
+                 g_handle_failure = IR::Opcode::Void;
+                 g_handle_too_deep = false;
+                 built = BuildHandleProgram(inst.Arg(0), code, budget, block) && !g_handle_too_deep;
++                if (const size_t need{built ? HandleProgramStackNeed(code) : 0};
++                    need > MAX_HANDLE_PROGRAM_STACK) {
++                    // Can't happen while MaxHandlePending holds
++                    static std::atomic<int> refusals{};
++                    if (refusals.fetch_add(1, std::memory_order_relaxed) < 32) {
++                        LOG_WARNING(Shader,
++                                    "Bindless {} handle program needs {} stack entries, over {}: "
++                                    "not used",
++                                    inst.GetOpcode(), need, MAX_HANDLE_PROGRAM_STACK);
++                    }
++                    g_handle_failure = IR::Opcode::Void; // No operation stopped the build
++                    built = false;
++                }
+                 if (built) {
+                     auto& programs{*g_handle_programs};
+                     auto it{std::ranges::find(programs, code)};
+@@ -2458,8 +2477,10 @@ void TexturePass(Environment& env, IR::Program& program, const HostTranslateInfo
+             to_replace.push_back(MakeInst(env, block, inst, host_info));
+         }
+     }
+-    // Sort instructions to visit textures by constant buffer index, then by offset
+-    std::ranges::sort(to_replace, [](const auto& a, const auto& b) {
++    // Sort instructions to visit textures by constant buffer index, then by offset. The ones
++    // that share both stay in order: the numbers of their descriptors and the type of a size
++    // query depend on it, and must not depend on the standard library.
++    std::ranges::stable_sort(to_replace, [](const auto& a, const auto& b) {
+         if (a.cbuf.index != b.cbuf.index) return a.cbuf.index < b.cbuf.index;
+         if (a.cbuf.offset != b.cbuf.offset) return a.cbuf.offset < b.cbuf.offset;
+         return a.cbuf.handle_program < b.cbuf.handle_program;
+diff --git a/encore-active/eden/src/shader_recompiler/shader_info.h b/encore-active/eden/src/shader_recompiler/shader_info.h
+index 9c9a4f546..83ac7c0a7 100644
+--- a/encore-active/eden/src/shader_recompiler/shader_info.h
++++ b/encore-active/eden/src/shader_recompiler/shader_info.h
+@@ -6,6 +6,7 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
+ #include <array>
+ #include <bitset>
+ #include <map>
+@@ -13,6 +14,7 @@
+ #include <span>
+ #include <vector>
+ 
++#include "common/assert.h"
+ #include "common/common_types.h"
+ #include "shader_recompiler/frontend/ir/type.h"
+ #include "shader_recompiler/varying_state.h"
+@@ -420,6 +422,8 @@ struct Info {
+     bool stores_sample_mask{};
+     bool stores_frag_depth{};
+ 
++    bool loads_tess_level_outer{};
++    bool loads_tess_level_inner{};
+     bool stores_tess_level_outer{};
+     bool stores_tess_level_inner{};
+ 
+@@ -660,21 +664,78 @@ enum class HandleOp : u32 {
+     Index,  ///< the element of the descriptor array being computed
+ };
+ 
+-/// Runs a handle program; read_cbuf(index, offset) and read_storage(binding, offset) return the
+-/// words it reads, and element is the descriptor array element computed (HandleOp::Index).
+-/// Returns nothing for a malformed program.
+-template <typename ReadCbuf, typename ReadStorage>
+-std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
+-                                         ReadStorage&& read_storage, u32 element = 0) {
+-    std::array<u32, 64> stack{};
++/// How many values EvaluateHandleProgram keeps at once. The texture pass uses no program that needs
++/// more, and nests its build too little to make one (see MaxHandleDepth there).
++inline constexpr size_t MAX_HANDLE_PROGRAM_STACK = 1024;
++/// Programs of up to this many words are evaluated on a stack of as many entries, which they can't
++/// overflow: an operation takes a word at least and leaves one value more at most. Longer programs
++/// are rare, and a large stack costs each evaluation (a frame over a page is probed on Windows).
++inline constexpr size_t SHORT_HANDLE_PROGRAM_WORDS = 128;
++
++/// The most values evaluating a handle program keeps at once.
++[[nodiscard]] inline size_t HandleProgramStackNeed(std::span<const u32> code) {
++    size_t size{};
++    size_t need{};
++    // As in the evaluator, an operation short of operands still leaves its result.
++    const auto replace = [&size](size_t operands) { size = size - (std::min)(size, operands) + 1; };
++    for (size_t pc = 0; pc < code.size();) {
++        switch (static_cast<HandleOp>(code[pc++])) {
++        case HandleOp::Cbuf:
++            pc += 2;
++            replace(0);
++            break;
++        case HandleOp::Immediate:
++        case HandleOp::Load:
++            ++pc;
++            replace(0);
++            break;
++        case HandleOp::Index:
++            replace(0);
++            break;
++        case HandleOp::CbufDynamic:
++        case HandleOp::Storage:
++            ++pc;
++            replace(1);
++            break;
++        case HandleOp::Neg:
++        case HandleOp::Not:
++        case HandleOp::LNot:
++            replace(1);
++            break;
++        case HandleOp::Tee:
++            ++pc;
++            break;
++        case HandleOp::Select:
++            replace(3);
++            break;
++        default: // The operations on two values
++            replace(2);
++            break;
++        }
++        need = (std::max)(need, size);
++    }
++    return need;
++}
++
++/// EvaluateHandleProgram on a stack of StackSize entries, checked where the code can overflow it.
++template <size_t StackSize, typename ReadCbuf, typename ReadStorage>
++std::optional<u32> RunHandleProgram(std::span<const u32> code, ReadCbuf& read_cbuf,
++                                    ReadStorage& read_storage, u32 element) {
++    std::array<u32, StackSize> stack{};
+     std::array<u32, 256> slots{};
+     size_t size = 0;
+     const auto pop = [&]() -> u32 { return size > 0 ? stack[--size] : 0; };
+-    const auto push = [&](u32 value) {
+-        if (size < stack.size()) stack[size++] = value;
+-    };
++    const auto push = [&](u32 value) { stack[size++] = value; };
+     for (size_t pc = 0; pc < code.size();) {
+         const HandleOp op = static_cast<HandleOp>(code[pc++]);
++        if constexpr (StackSize > SHORT_HANDLE_PROGRAM_WORDS) {
++            // The operations that take no value off the stack for the one they put on it. Going on
++            // without a value would give another handle than the program's.
++            if (size == stack.size() && (op == HandleOp::Immediate || op == HandleOp::Cbuf ||
++                                         op == HandleOp::Load || op == HandleOp::Index)) {
++                return std::nullopt;
++            }
++        }
+         const auto operand = [&]() -> u32 { return pc < code.size() ? code[pc++] : 0; };
+         if (op == HandleOp::Immediate) {
+             push(operand());
+@@ -755,4 +816,24 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
+     return stack[0];
+ }
+ 
++/// Not inlined, to keep its stack out of the callers' frames.
++template <typename ReadCbuf, typename ReadStorage>
++YUZU_NO_INLINE std::optional<u32> RunLongHandleProgram(std::span<const u32> code,
++                                                       ReadCbuf& read_cbuf,
++                                                       ReadStorage& read_storage, u32 element) {
++    return RunHandleProgram<MAX_HANDLE_PROGRAM_STACK>(code, read_cbuf, read_storage, element);
++}
++
++/// Runs a handle program; read_cbuf(index, offset) and read_storage(binding, offset) return the
++/// words it reads, and element is the descriptor array element computed (HandleOp::Index).
++/// Returns nothing for a malformed program or one needing more than MAX_HANDLE_PROGRAM_STACK.
++template <typename ReadCbuf, typename ReadStorage>
++std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
++                                         ReadStorage&& read_storage, u32 element = 0) {
++    if (code.size() > SHORT_HANDLE_PROGRAM_WORDS) {
++        return RunLongHandleProgram(code, read_cbuf, read_storage, element);
++    }
++    return RunHandleProgram<SHORT_HANDLE_PROGRAM_WORDS>(code, read_cbuf, read_storage, element);
++}
++
+ } // namespace Shader
+diff --git a/encore-active/eden/src/video_core/engines/draw_manager.cpp b/encore-active/eden/src/video_core/engines/draw_manager.cpp
+index 5b105d603..ff1fd7bd1 100644
+--- a/encore-active/eden/src/video_core/engines/draw_manager.cpp
++++ b/encore-active/eden/src/video_core/engines/draw_manager.cpp
+@@ -251,6 +251,8 @@ void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d, u32 instance_count, b
+         draw_state.base_instance = maxwell3d.regs.global_base_instance_index;
+         draw_state.base_index = maxwell3d.regs.global_base_vertex_index;
+         draw_state.index_buffer = maxwell3d.regs.index_buffer;
++        // The registers' first index is of the index buffer in memory; the inline ones start at 0
++        draw_state.index_buffer.first = 0;
+         draw_state.index_buffer.count = u32(draw_state.inline_index_draw_indexes.size() / 4);
+         draw_state.index_buffer.format = Maxwell3D::Regs::IndexFormat::UnsignedInt;
+         maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
+@@ -258,6 +260,8 @@ void Maxwell3D::DrawManager::DrawEnd(Maxwell3D& maxwell3d, u32 instance_count, b
+         draw_state.inline_index_draw_indexes.clear();
+         // The next ordinary draw cannot reuse the host-only inline slot,
+         // even if its first/count registers happen to match this draw.
++        draw_state.draw_mode = DrawMode::General;
++        draw_state.draw_indexed = false;
+         maxwell3d.dirty.flags[VideoCommon::Dirty::IndexBuffer] = true;
+         break;
+     }
+diff --git a/encore-active/eden/src/video_core/engines/sw_blitter/converter.cpp b/encore-active/eden/src/video_core/engines/sw_blitter/converter.cpp
+index 3aeaa11d1..97263d017 100644
+--- a/encore-active/eden/src/video_core/engines/sw_blitter/converter.cpp
++++ b/encore-active/eden/src/video_core/engines/sw_blitter/converter.cpp
+@@ -29,6 +29,7 @@ enum class Swizzle : size_t {
+     B = 2,
+     A = 3,
+     None,
++    One,
+ };
+ 
+ enum class ComponentType : u32 {
+@@ -277,13 +278,14 @@ struct R16G16B16X16_FLOATTraits {
+         Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::None};
+ };
+ 
++// Adapted from ScarletNX src/nx/gpu/maxwell/fermi2d.c at e1ceb819bd2b48d11322bafc7852584c6c0a5c84
+ struct A8R8G8B8_UNORMTraits {
+     static constexpr size_t num_components = 4;
+     static constexpr std::array<ComponentType, num_components> component_types = {
+         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::A, Swizzle::R, Swizzle::G, Swizzle::B};
++        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::A};
+ };
+ 
+ struct A8R8G8B8_SRGBTraits {
+@@ -292,7 +294,7 @@ struct A8R8G8B8_SRGBTraits {
+         ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::A, Swizzle::R, Swizzle::G, Swizzle::B};
++        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::A};
+ };
+ 
+ struct A2B10G10R10_UNORMTraits {
+@@ -328,7 +330,7 @@ struct A8B8G8R8_UNORMTraits {
+         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
++        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
+ };
+ 
+ struct A8B8G8R8_SRGBTraits {
+@@ -337,7 +339,7 @@ struct A8B8G8R8_SRGBTraits {
+         ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
++        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
+ };
+ 
+ struct A8B8G8R8_SNORMTraits {
+@@ -346,7 +348,7 @@ struct A8B8G8R8_SNORMTraits {
+         ComponentType::SNORM, ComponentType::SNORM, ComponentType::SNORM, ComponentType::SNORM};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
++        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
+ };
+ 
+ struct A8B8G8R8_SINTTraits {
+@@ -355,7 +357,7 @@ struct A8B8G8R8_SINTTraits {
+         ComponentType::SINT, ComponentType::SINT, ComponentType::SINT, ComponentType::SINT};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
++        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
+ };
+ 
+ struct A8B8G8R8_UINTTraits {
+@@ -364,7 +366,7 @@ struct A8B8G8R8_UINTTraits {
+         ComponentType::UINT, ComponentType::UINT, ComponentType::UINT, ComponentType::UINT};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::A, Swizzle::B, Swizzle::G, Swizzle::R};
++        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};
+ };
+ 
+ struct R16G16_UNORMTraits {
+@@ -451,7 +453,7 @@ struct X8R8G8B8_UNORMTraits {
+         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::None, Swizzle::R, Swizzle::G, Swizzle::B};
++        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::One};
+ };
+ 
+ struct X8R8G8B8_SRGBTraits {
+@@ -460,7 +462,7 @@ struct X8R8G8B8_SRGBTraits {
+         ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::None, Swizzle::R, Swizzle::G, Swizzle::B};
++        Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::One};
+ };
+ 
+ struct R5G6B5_UNORMTraits {
+@@ -469,7 +471,7 @@ struct R5G6B5_UNORMTraits {
+         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
+     static constexpr std::array<size_t, num_components> component_sizes = {5, 6, 5};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::R, Swizzle::G, Swizzle::B};
++        Swizzle::B, Swizzle::G, Swizzle::R};
+ };
+ 
+ struct A1R5G5B5_UNORMTraits {
+@@ -604,7 +606,7 @@ struct X8B8G8R8_UNORMTraits {
+         ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM, ComponentType::UNORM};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::None, Swizzle::B, Swizzle::G, Swizzle::R};
++        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::One};
+ };
+ 
+ struct X8B8G8R8_SRGBTraits {
+@@ -613,9 +615,48 @@ struct X8B8G8R8_SRGBTraits {
+         ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB, ComponentType::SRGB};
+     static constexpr std::array<size_t, num_components> component_sizes = {8, 8, 8, 8};
+     static constexpr std::array<Swizzle, num_components> component_swizzle = {
+-        Swizzle::None, Swizzle::B, Swizzle::G, Swizzle::R};
++        Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::One};
+ };
+ 
++// Half conversion adapted from Eglantine 556ca226d8add9dc40935aa10a35a006f0e283a5.
++static f32 DecodeHalf(u32 bits) {
++    const u32 sign = (bits & 0x8000) << 16;
++    const u32 exponent = (bits >> 10) & 0x1f;
++    const u32 mantissa = bits & 0x3ff;
++    if (exponent == 0) {
++        const f32 magnitude = std::ldexp(static_cast<f32>(mantissa), -24);
++        return sign != 0 ? -magnitude : magnitude;
++    }
++    const u32 biased_exponent = exponent == 31 ? 255 : exponent + 112;
++    return std::bit_cast<f32>(sign | (biased_exponent << 23) | (mantissa << 13));
++}
++
++static u16 EncodeHalf(f32 value) {
++    const u32 bits = std::bit_cast<u32>(value);
++    const u32 sign = (bits >> 16) & 0x8000;
++    const u32 exponent = (bits >> 23) & 0xff;
++    const u32 mantissa = bits & 0x7fffff;
++    if (exponent == 255) {
++        const u32 payload = mantissa != 0 ? ((mantissa >> 13) | 0x200) : 0;
++        return static_cast<u16>(sign | 0x7c00 | payload);
++    }
++    const s32 half_exponent = static_cast<s32>(exponent) - 112;
++    if (half_exponent >= 31) {
++        return static_cast<u16>(sign | 0x7c00);
++    }
++    if (half_exponent < -10) {
++        return static_cast<u16>(sign);
++    }
++    const auto round_even = [](u32 significand, u32 shift) {
++        return (significand + (1u << (shift - 1)) - 1 + ((significand >> shift) & 1)) >> shift;
++    };
++    if (half_exponent <= 0) {
++        return static_cast<u16>(sign | round_even(mantissa | 0x800000, 14 - half_exponent));
++    }
++    const u32 magnitude = (static_cast<u32>(half_exponent) << 10) + round_even(mantissa, 13);
++    return static_cast<u16>(sign | magnitude);
++}
++
+ template <class ConverterTraits>
+ class ConverterImpl : public Converter {
+ private:
+@@ -742,11 +783,7 @@ private:
+             if constexpr (component_sizes[which_component] == 32) {
+                 out_component = std::bit_cast<f32>(value);
+             } else if constexpr (component_sizes[which_component] == 16) {
+-                static constexpr u32 sign_mask = 0x8000;
+-                static constexpr u32 mantissa_mask = 0x8000;
+-                out_component = std::bit_cast<f32>(((value & sign_mask) << 16) |
+-                                                     (((value & 0x7c00) + 0x1C000) << 13) |
+-                                                     ((value & mantissa_mask) << 13));
++                out_component = DecodeHalf(value);
+             } else {
+                 out_component = from_fp_n(value, component_sizes[which_component],
+                                           component_sizes[which_component] - 5);
+@@ -778,10 +815,11 @@ private:
+             size_t shift_towards = fp32_mantissa_bits - mantissa;
+             return tmp_value >> shift_towards;
+         };
++        // Adapted from ScarletNX src/nx/gpu/texture/pixel_convert.glsl at e1ceb819bd2b48d11322bafc7852584c6c0a5c84
+         const auto calculate_unorm = [&]() {
+-            return static_cast<u32>(
+-                static_cast<f32>(in_component) *
+-                static_cast<f32>((1ULL << (component_sizes[which_component])) - 1ULL));
++            const f32 clamped = (std::min)(1.0f, (std::max)(0.0f, in_component));
++            constexpr u64 maximum = (1ULL << component_sizes[which_component]) - 1;
++            return static_cast<u32>(std::nearbyint(clamped * static_cast<f64>(maximum)));
+         };
+         if constexpr (component_types[which_component] == ComponentType::SNORM ||
+                       component_types[which_component] == ComponentType::SNORM_FORCE_FP16) {
+@@ -805,14 +843,7 @@ private:
+                 u32 tmp_word = std::bit_cast<u32>(in_component);
+                 insert_to_word(tmp_word);
+             } else if constexpr (component_sizes[which_component] == 16) {
+-                static constexpr u32 sign_mask = 0x8000;
+-                static constexpr u32 mantissa_mask = 0x03ff;
+-                static constexpr u32 exponent_mask = 0x7c00;
+-                const u32 tmp_word = std::bit_cast<u32>(in_component);
+-                const u32 half = ((tmp_word >> 16) & sign_mask) |
+-                                 ((((tmp_word & 0x7f800000) - 0x38000000) >> 13) & exponent_mask) |
+-                                 ((tmp_word >> 13) & mantissa_mask);
+-                insert_to_word(half);
++                insert_to_word(EncodeHalf(in_component));
+             } else {
+                 insert_to_word(to_fp_n(in_component, component_sizes[which_component],
+                                        component_sizes[which_component] - 5));
+@@ -870,7 +901,9 @@ public:
+                 new_components[2] = 0.0f;
+             }
+             if constexpr (num_components >= 4) {
+-                if constexpr (component_swizzle[3] != Swizzle::None) {
++                if constexpr (component_swizzle[3] == Swizzle::One) {
++                    new_components[3] = 1.0f;
++                } else if constexpr (component_swizzle[3] != Swizzle::None) {
+                     ConvertToComponent<3>(
+                         words[bound_words[3]],
+                         new_components[static_cast<size_t>(component_swizzle[3])]);
+@@ -908,7 +941,9 @@ public:
+                 }
+             }
+             if constexpr (num_components >= 4) {
+-                if constexpr (component_swizzle[3] != Swizzle::None) {
++                if constexpr (component_swizzle[3] == Swizzle::One) {
++                    words[bound_words[3]] |= component_mask[3];
++                } else if constexpr (component_swizzle[3] != Swizzle::None) {
+                     ConvertFromComponent<3>(
+                         words[bound_words[3]],
+                         old_components[static_cast<size_t>(component_swizzle[3])]);
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/fixed_pipeline_state.h b/encore-active/eden/src/video_core/renderer_vulkan/fixed_pipeline_state.h
+index 21d47b3ab..5a7ce7617 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/fixed_pipeline_state.h
++++ b/encore-active/eden/src/video_core/renderer_vulkan/fixed_pipeline_state.h
+@@ -57,6 +57,12 @@ struct FixedPipelineState {
+     static u32 PackCullFace(Maxwell::CullFace cull) noexcept;
+     static Maxwell::CullFace UnpackCullFace(u32 packed) noexcept;
+ 
++    /// The line stipple factor, 1 to 256, of the key's `line_stipple_factor`. The key keeps the
++    /// register's field, which holds the factor minus one (0 to 255).
++    static constexpr u32 UnpackLineStippleFactor(u32 packed) noexcept {
++        return packed + 1;
++    }
++
+     static u32 PackFrontFace(Maxwell::FrontFace face) noexcept;
+     static Maxwell::FrontFace UnpackFrontFace(u32 packed) noexcept;
+ 
+@@ -268,7 +274,7 @@ struct FixedPipelineState {
+     u32 depth_bounds_min;
+     u32 depth_bounds_max;
+ 
+-    u32 line_stipple_factor;
++    u32 line_stipple_factor; ///< The register's factor minus one (UnpackLineStippleFactor)
+     u32 line_stipple_pattern;
+ 
+     void Refresh(Tegra::Engines::Maxwell3D& maxwell3d, DynamicFeatures& features);
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+index d9ccc062c..ab50813c6 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_graphics_pipeline.cpp
+@@ -1147,7 +1147,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, VkPipelineCreateFl
+                                      : VK_LINE_RASTERIZATION_MODE_RECTANGULAR_EXT,
+         .stippledLineEnable =
+             (dynamic.line_stipple_enable && stippled_lines_supported) ? VK_TRUE : VK_FALSE,
+-        .lineStippleFactor = key.state.line_stipple_factor,
++        .lineStippleFactor =
++            FixedPipelineState::UnpackLineStippleFactor(key.state.line_stipple_factor),
+         .lineStipplePattern = static_cast<uint16_t>(key.state.line_stipple_pattern),
+     };
+     VkPipelineRasterizationConservativeStateCreateInfoEXT conservative_raster{
+diff --git a/encore-active/eden/src/video_core/texture_cache/format_lookup_table.cpp b/encore-active/eden/src/video_core/texture_cache/format_lookup_table.cpp
+index 3376ec037..3845387f9 100644
+--- a/encore-active/eden/src/video_core/texture_cache/format_lookup_table.cpp
++++ b/encore-active/eden/src/video_core/texture_cache/format_lookup_table.cpp
+@@ -44,6 +44,11 @@ constexpr u32 Hash(TextureFormat format, ComponentType component, bool is_srgb =
+ PixelFormat PixelFormatFromTextureInfo(TextureFormat format, ComponentType red, ComponentType green,
+                                        ComponentType blue, ComponentType alpha,
+                                        bool is_srgb) noexcept {
++    // R32G32 only stores R and G; hardware ignores the unused B and A component types.
++    if (format == TextureFormat::R32G32) {
++        blue = red;
++        alpha = red;
++    }
+     switch (Hash(format, red, green, blue, alpha, is_srgb)) {
+     case Hash(TextureFormat::A8B8G8R8, UNORM):
+         return PixelFormat::A8B8G8R8_UNORM;
+@@ -160,6 +165,8 @@ PixelFormat PixelFormatFromTextureInfo(TextureFormat format, ComponentType red,
+         return PixelFormat::S8_UINT_D24_UNORM;
+     case Hash(TextureFormat::S8Z24, UNORM, UINT, UINT, UINT, LINEAR):
+     case Hash(TextureFormat::S8Z24, UNORM, UINT, UNORM, UNORM, LINEAR):
++    case Hash(TextureFormat::G8R24, UNORM, UINT, UNORM, UNORM, LINEAR):
++    case Hash(TextureFormat::G8R24, UNORM, UINT, UINT, UINT, LINEAR):
+         return PixelFormat::D24_UNORM_S8_UINT;
+     case Hash(TextureFormat::Z32_X24S8, FLOAT, UINT, UNORM, UNORM, LINEAR):
+         return PixelFormat::D32_FLOAT_S8_UINT;
+diff --git a/encore-active/eden/src/video_core/texture_cache/texture_cache.h b/encore-active/eden/src/video_core/texture_cache/texture_cache.h
+index e55b4a41e..c8d6ba7d3 100644
+--- a/encore-active/eden/src/video_core/texture_cache/texture_cache.h
++++ b/encore-active/eden/src/video_core/texture_cache/texture_cache.h
+@@ -1091,11 +1091,17 @@ ImageViewId TextureCache<P>::AcquireNativeImageView(
+         if (fresh != pair->second) ++texture_bindings_serial;
+         pair->second = fresh;
+     }
+-    if (pair->second != NULL_IMAGE_VIEW_ID)
++    ImageViewId view_id = pair->second;
++    if (view_id != NULL_IMAGE_VIEW_ID) {
+         // Acquisition may be followed by a refused QMD or pipeline. Refresh
+         // contents/aliases now, but publish shader writes only on enqueue.
+-        PrepareImageView(pair->second, false, false);
+-    return pair->second;
++        const ImageViewId prepared = PrepareOrRecreateImageView(descriptor, view_id);
++        if (prepared != view_id) {
++            ++texture_bindings_serial;
++            view_id = prepared;
++        }
++    }
++    return view_id;
+ }
+ 
+ template <class P>
+@@ -1253,9 +1259,9 @@ ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
+             if (is_new_tc)
+ #endif
+                 pair->second = CreateImageView(descriptor);
+-            PrepareImageView(pair->second, false, false);
+-            channel_state->image_view_ids.insert_or_assign(map_index, pair->second);
+-            return pair->second;
++            const ImageViewId view_id = PrepareOrRecreateImageView(descriptor, pair->second);
++            channel_state->image_view_ids.insert_or_assign(map_index, view_id);
++            return view_id;
+         }
+         channel_state->image_view_ids.insert_or_assign(map_index, NULL_IMAGE_VIEW_ID);
+         return NULL_IMAGE_VIEW_ID;
+@@ -1280,13 +1286,13 @@ ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
+         if (is_new_tc || pair->second == NULL_IMAGE_VIEW_ID ||
+             is_remapped_view(pair->second))
+             pair->second = CreateImageView(descriptor);
+-        PrepareImageView(pair->second, false, false);
++        const ImageViewId view_id = PrepareOrRecreateImageView(descriptor, pair->second);
+         // Publish both valid->NULL and NULL->valid generation transitions.
+         // A failed reconstruction also retires the previously bound view.
+-        if (pair->second != NULL_IMAGE_VIEW_ID || remapped_cached_view)
++        if (view_id != NULL_IMAGE_VIEW_ID || remapped_cached_view)
+             ++texture_bindings_serial;
+-        channel_state->image_view_ids.insert_or_assign(map_index, pair->second);
+-        return pair->second;
++        channel_state->image_view_ids.insert_or_assign(map_index, view_id);
++        return view_id;
+     }
+     if (it == channel_state->image_view_ids.end() || remapped_cached_view) {
+         // If its backing is not resident, publish NULL until it returns.
+@@ -1297,9 +1303,16 @@ ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {
+         return NULL_IMAGE_VIEW_ID;
+     }
+ #endif
+-    if (it->second != NULL_IMAGE_VIEW_ID)
+-        PrepareImageView(it->second, false, false);
+-    return it->second;
++    const ImageViewId cached = it->second;
++    if (cached != NULL_IMAGE_VIEW_ID) {
++        const ImageViewId prepared = PrepareOrRecreateImageView(descriptor, cached);
++        if (prepared != cached) {
++            ++texture_bindings_serial;
++            channel_state->image_view_ids.insert_or_assign(map_index, prepared);
++        }
++        return prepared;
++    }
++    return cached;
+ }
+ 
+ template <class P>
+@@ -4904,6 +4917,30 @@ void TextureCache<P>::PrepareImageView(ImageViewId image_view_id, bool is_modifi
+     PrepareImage(image_view.image_id, is_modification, invalidate);
+ }
+ 
++template <class P>
++ImageViewId TextureCache<P>::PrepareOrRecreateImageView(const TICEntry& descriptor,
++                                                        ImageViewId image_view_id) {
++    for (u32 attempt = 0; attempt < 2; ++attempt) {
++        if (image_view_id == NULL_IMAGE_VIEW_ID) {
++            return NULL_IMAGE_VIEW_ID;
++        }
++        PrepareImageView(image_view_id, false, false);
++        if (slot_image_views.contains(image_view_id)) {
++            return image_view_id;
++        }
++        // Preparing can synchronize a newer alias and rescale the image, which
++        // retires all views of the old scale and erases their channel entries.
++        // Do not touch the erased iterator or return the retired view: build a
++        // view on the rescaled image and prepare it once more.
++        const auto [pair, is_new] = channel_state->image_views.try_emplace(descriptor);
++        if (is_new || pair->second == NULL_IMAGE_VIEW_ID) {
++            pair->second = CreateImageView(descriptor);
++        }
++        image_view_id = pair->second;
++    }
++    return NULL_IMAGE_VIEW_ID;
++}
++
+ template <class P>
+ void TextureCache<P>::CopyImage(ImageId dst_id, ImageId src_id, std::vector<ImageCopy> copies) {
+     Image& dst = slot_images[dst_id];
+diff --git a/encore-active/eden/src/video_core/texture_cache/texture_cache_base.h b/encore-active/eden/src/video_core/texture_cache/texture_cache_base.h
+index 8bf104778..a0c3ceb64 100644
+--- a/encore-active/eden/src/video_core/texture_cache/texture_cache_base.h
++++ b/encore-active/eden/src/video_core/texture_cache/texture_cache_base.h
+@@ -515,6 +515,10 @@ private:
+     /// Prepare an image view to be used
+     void PrepareImageView(ImageViewId image_view_id, bool is_modification, bool invalidate);
+ 
++    /// Prepare a view and rebuild it on the rescaled image if preparing retired it
++    [[nodiscard]] ImageViewId PrepareOrRecreateImageView(const TICEntry& descriptor,
++                                                        ImageViewId image_view_id);
++
+     /// Execute copies from one image to the other, even if they are incompatible
+     void CopyImage(ImageId dst_id, ImageId src_id, std::vector<ImageCopy> copies);
+ 
+diff --git a/tests/evaluate_texture_handle_fail_closed_host.py b/tests/evaluate_texture_handle_fail_closed_host.py
+index 0ffd37aae..ffb1e02dd 100644
+--- a/tests/evaluate_texture_handle_fail_closed_host.py
++++ b/tests/evaluate_texture_handle_fail_closed_host.py
+@@ -13,8 +13,8 @@ import tempfile
+ root = pathlib.Path(__file__).resolve().parents[1]
+ handle = (root / "encore-active/eden/src/video_core/shader_handle_program.h").read_text()
+ info = (root / "encore-active/eden/src/shader_recompiler/shader_info.h").read_text()
+-ops = info[info.index("enum class HandleOp"):info.index("/// Runs a handle program")]
+-program = info[info.index("template <typename ReadCbuf, typename ReadStorage>"):
++ops = info[info.index("enum class HandleOp"):info.index("/// How many values EvaluateHandleProgram")]
++program = info[info.index("/// How many values EvaluateHandleProgram"):
+                info.index("} // namespace Shader", info.index("EvaluateHandleProgram"))]
+ resolver = handle[handle.index("template <typename CbufAddress>"):
+                   handle.index("/// The address of storage buffer")]
+@@ -26,13 +26,16 @@ assert "constexpr u32 failed_handle = ~u32{0};" in evaluate
+ assert ".value_or(failed_handle);" in evaluate
+ assert "return 0U;" not in evaluate
+ cpp = r"""
++#include <algorithm>
+ #include <array>
+ #include <cassert>
++#include <cstddef>
+ #include <cstdint>
+ #include <optional>
+ #include <span>
+ #include <type_traits>
+ #include <vector>
++#define YUZU_NO_INLINE __attribute__((noinline))
+ using u32 = std::uint32_t;
+ using u64 = std::uint64_t;
+ using s32 = std::int32_t;

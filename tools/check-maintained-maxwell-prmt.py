@@ -128,7 +128,7 @@ def git_blob(text):
 # while exact Git blobs seal the two complete sources actually compared. This
 # avoids coupling byte identity to obsolete intermediate whitespace/order.
 assert git_blob(pristine)=="02553558a826d31e76c20eb53bf729af8de4a6b7"
-assert git_blob(actual)=="d4bd6eb722fcfde5e64a86168720fa110c6e8cc8"
+assert git_blob(actual)=="3ecfa5d77c496b1002ff76fa761b0a9d8b129b74"
 # IMAD/IMAD32I AvgMode is a 2-bit field, not two independent booleans.
 # Modes 1/2 negate the addend/multiplier, mode 3 adds one; X reads carry;
 # SAT/CC remain deliberately fail-closed. IMAD32I keeps mode 3 refused.

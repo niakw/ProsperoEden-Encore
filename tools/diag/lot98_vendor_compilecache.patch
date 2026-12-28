@@ -1,0 +1,694 @@
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h b/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h
+index 484b96631..e66239e9d 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/ampere/native_qmd_compute_environment.h
+@@ -2137,6 +2137,29 @@ struct NativeQmdComputeCbufCapture {
+     void* context{};
+ };
+ 
++// Exact compiler-visible guest observations. A successful native compute
++// compilation records these reads so an unchanged environment can reuse
++// its SPIR-V without retranslation; any changed value or failed replay
++// falls back to the normal compiler path.
++struct NativeQmdCompileInputEvent {
++    enum class Kind : std::uint8_t {
++        CbufValue,
++        TextureType,
++        TexturePixelFormat,
++        TextureFormatInteger,
++        ReplaceConstBuffer,
++    };
++    Kind kind{};
++    u32 a{};
++    u32 b{};
++    u64 value{};
++};
++
++struct NativeQmdCompileInputTrace {
++    std::vector<NativeQmdCompileInputEvent> events;
++    bool valid{true};
++};
++
+ [[nodiscard]] inline std::optional<u32> ReadNativeQmdComputeCaptureCbuf(
+     void* context, u32 bank, u32 offset) {
+     const auto* const owner =
+@@ -2197,17 +2220,28 @@ public:
+         u32 value{};
+         if (!read(context, cbuf.gpu_address + offset, &value, sizeof(value)))
+             throw std::out_of_range{"native Compute CBUF GMMU is unmapped"};
++        RecordCompileInput(NativeQmdCompileInputEvent::Kind::CbufValue, index,
++                           offset, value);
+         return value;
+     }
+ 
+     [[nodiscard]] Shader::TextureType ReadTextureType(u32 handle) override {
+-        return texture_source->ReadTextureType(handle);
++        const auto result = texture_source->ReadTextureType(handle);
++        RecordCompileInput(NativeQmdCompileInputEvent::Kind::TextureType, handle,
++                           0, static_cast<u32>(result));
++        return result;
+     }
+     [[nodiscard]] Shader::TexturePixelFormat ReadTexturePixelFormat(u32 handle) override {
+-        return texture_source->ReadTexturePixelFormat(handle);
++        const auto result = texture_source->ReadTexturePixelFormat(handle);
++        RecordCompileInput(NativeQmdCompileInputEvent::Kind::TexturePixelFormat,
++                           handle, 0, static_cast<u32>(result));
++        return result;
+     }
+     [[nodiscard]] bool IsTexturePixelFormatInteger(u32 handle) override {
+-        return texture_source->IsTexturePixelFormatInteger(handle);
++        const bool result = texture_source->IsTexturePixelFormatInteger(handle);
++        RecordCompileInput(NativeQmdCompileInputEvent::Kind::TextureFormatInteger,
++                           handle, 0, result ? 1U : 0U);
++        return result;
+     }
+     [[nodiscard]] u32 ReadViewportTransformState() override {
+         return texture_source->ReadViewportTransformState();
+@@ -2232,7 +2266,12 @@ public:
+     }
+     [[nodiscard]] std::optional<Shader::ReplaceConstant> GetReplaceConstBuffer(
+         u32 bank, u32 offset) override {
+-        return texture_source->GetReplaceConstBuffer(bank, offset);
++        auto replacement = texture_source->GetReplaceConstBuffer(bank, offset);
++        const u64 encoded = replacement
++            ? (u64{1} << 32) | static_cast<u32>(*replacement) : 0;
++        RecordCompileInput(NativeQmdCompileInputEvent::Kind::ReplaceConstBuffer,
++                           bank, offset, encoded);
++        return replacement;
+     }
+     void Dump(u64, u64) override {
+         // Never use the Switch 1 shader dumper on NS2 Ampere code.
+@@ -2611,14 +2650,94 @@ public:
+         return result;
+     }
+ 
++    // Record the exact compiler-visible environment observations. A cache
++    // hit replays them against this live environment; every mismatch or
++    // exception is a miss, never a partial match. Inactive by default.
++    void BeginCompileInputTrace() noexcept {
++        compile_input_trace = {};
++        trace_active = true;
++    }
++    [[nodiscard]] NativeQmdCompileInputTrace EndCompileInputTrace() noexcept {
++        trace_active = false;
++        return std::move(compile_input_trace);
++    }
++    [[nodiscard]] bool MatchesCompileInputTrace(
++        const NativeQmdCompileInputTrace& expected) {
++        if (!expected.valid) return false;
++        const bool was_active = trace_active;
++        trace_active = false;
++        bool matches = true;
++        try {
++            for (const auto& event : expected.events) {
++                u64 value{};
++                switch (event.kind) {
++                case NativeQmdCompileInputEvent::Kind::CbufValue:
++                    value = ReadCbufValue(event.a, event.b);
++                    break;
++                case NativeQmdCompileInputEvent::Kind::TextureType:
++                    value = static_cast<u32>(ReadTextureType(event.a));
++                    break;
++                case NativeQmdCompileInputEvent::Kind::TexturePixelFormat:
++                    value = static_cast<u32>(ReadTexturePixelFormat(event.a));
++                    break;
++                case NativeQmdCompileInputEvent::Kind::TextureFormatInteger:
++                    value = IsTexturePixelFormatInteger(event.a) ? 1U : 0U;
++                    break;
++                case NativeQmdCompileInputEvent::Kind::ReplaceConstBuffer: {
++                    const auto replacement =
++                        GetReplaceConstBuffer(event.a, event.b);
++                    value = replacement
++                        ? (u64{1} << 32) | static_cast<u32>(*replacement) : 0;
++                    break;
++                }
++                default:
++                    matches = false;
++                    break;
++                }
++                if (!matches || value != event.value) {
++                    matches = false;
++                    break;
++                }
++            }
++        } catch (...) {
++            matches = false;
++        }
++        trace_active = was_active;
++        return matches;
++    }
++
+     [[nodiscard]] const Tegra::NativeComputeLaunch& Launch() const noexcept {
+         return launch;
+     }
+ 
+ private:
++    void FailCompileInputTrace() noexcept {
++        // Never cache a truncated or failed trace as an empty match.
++        compile_input_trace.valid = false;
++        compile_input_trace.events.clear();
++        trace_active = false;
++    }
++    void RecordCompileInput(NativeQmdCompileInputEvent::Kind kind, u32 a,
++                            u32 b, u64 value) noexcept {
++        if (!trace_active) return;
++        if (compile_input_trace.events.size() >= kMaxCompileInputEvents) {
++            FailCompileInputTrace();
++            return;
++        }
++        try {
++            compile_input_trace.events.push_back({kind, a, b, value});
++        } catch (...) {
++            // Recording failure must not reject an otherwise valid compile.
++            FailCompileInputTrace();
++        }
++    }
++
++    static constexpr std::size_t kMaxCompileInputEvents = 16 * 1024;
+     Tegra::NativeComputeLaunch launch;
+     NativeQmdRead read{};
+     void* context{};
+     std::unique_ptr<Shader::Environment> texture_source;
++    NativeQmdCompileInputTrace compile_input_trace;
++    bool trace_active{};
+ };
+ } // namespace Shader::Ampere
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/native_compute_compile_cache.h b/encore-active/eden/src/video_core/renderer_vulkan/native_compute_compile_cache.h
+new file mode 100644
+index 000000000..aea62991b
+--- /dev/null
++++ b/encore-active/eden/src/video_core/renderer_vulkan/native_compute_compile_cache.h
+@@ -0,0 +1,184 @@
++// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
++// SPDX-License-Identifier: GPL-3.0-or-later
++
++#pragma once
++
++#include <array>
++#include <cstddef>
++#include <optional>
++#include <utility>
++
++#include "shader_recompiler/frontend/ampere/maxwell_environment.h"
++#include "shader_recompiler/frontend/ampere/maxwell_image.h"
++#include "shader_recompiler/frontend/ampere/native_qmd_compute_environment.h"
++#include "shader_recompiler/frontend/ampere/renderer_spirv_bridge.h"
++
++namespace Vulkan {
++
++// Scalar compiler inputs read from Settings::values once per dispatch.
++struct NativeComputeCompileSettings {
++    bool disable_loop_safety_checks{};
++    bool renderer_debug{};
++    bool rescale_hack{};
++    u32 resolution_up_scale{};
++    u32 resolution_down_shift{};
++    u32 resolution_up_factor_bits{};
++    u32 resolution_down_factor_bits{};
++    bool resolution_active{};
++
++    bool operator==(const NativeComputeCompileSettings&) const noexcept = default;
++};
++
++// Diagnostic outcome of one lookup or insertion. It never changes caching
++// behavior; the caller uses it for bounded console diagnostics only.
++enum class NativeComputeCacheLookup : u8 {
++    Hit,
++    KeyMismatch,
++    ReplayMismatch,
++    CaptureFailed,
++};
++
++enum class NativeComputeCacheStore : u8 {
++    Stored,
++    TraceInvalid,
++    TooLarge,
++    CaptureFailed,
++};
++
++// Successful native Compute SPIR-V is cached on the GPU-owner thread only
++// when the exact shader image, QMD mask, compiler settings and replayed
++// environment reads are unchanged. Four fixed slots cover the active native
++// shaders without dynamic allocation or eviction bookkeeping. A mismatch,
++// allocation failure or exception always falls through to the normal
++// compiler; all later resource, image, descriptor and write-commit checks
++// still run.
++class NativeComputeCompileCache final {
++public:
++    using Result = Shader::Ampere::NativeSpirvResult;
++    static constexpr std::size_t kCacheSlots = 4;
++
++    // The returned pointer stays valid until the next Insert.
++    [[nodiscard]] const Result* Find(
++        Shader::Ampere::NativeMaxwellEnvironment& env,
++        Shader::Ampere::NativeQmdComputeEnvironment& qmd_env,
++        u32 qmd_enabled_cbuf_mask,
++        const NativeComputeCompileSettings& settings,
++        NativeComputeCacheLookup* outcome = nullptr) {
++        const auto& image = env.Image();
++        ScalarState scalars{};
++        if (!ScalarState::Capture(env, settings, &scalars)) {
++            if (outcome) *outcome = NativeComputeCacheLookup::CaptureFailed;
++            return nullptr;
++        }
++        bool key_matched{};
++        for (auto& slot : entries_) {
++            if (!slot || slot->qmd_enabled_cbuf_mask != qmd_enabled_cbuf_mask ||
++                !SameImage(slot->image, image) || !(slot->scalars == scalars))
++                continue;
++            key_matched = true;
++            if (!qmd_env.MatchesCompileInputTrace(slot->trace)) continue;
++            if (outcome) *outcome = NativeComputeCacheLookup::Hit;
++            return &slot->compiled;
++        }
++        if (outcome)
++            *outcome = key_matched ? NativeComputeCacheLookup::ReplayMismatch
++                                   : NativeComputeCacheLookup::KeyMismatch;
++        return nullptr;
++    }
++
++    [[nodiscard]] NativeComputeCacheStore Insert(
++        Shader::Ampere::NativeMaxwellEnvironment& env,
++        u32 qmd_enabled_cbuf_mask,
++        const NativeComputeCompileSettings& settings,
++        Shader::Ampere::NativeQmdCompileInputTrace trace,
++        const Result& compiled) {
++        if (!trace.valid) return NativeComputeCacheStore::TraceInvalid;
++        const auto& image = env.Image();
++        if (compiled.words.size() > kMaxCachedSpirvWords ||
++            image.code.size() > kMaxCachedImageWords)
++            return NativeComputeCacheStore::TooLarge;
++        ScalarState scalars{};
++        if (!ScalarState::Capture(env, settings, &scalars))
++            return NativeComputeCacheStore::CaptureFailed;
++        Entry entry;
++        entry.image = image;
++        entry.qmd_enabled_cbuf_mask = qmd_enabled_cbuf_mask;
++        entry.scalars = scalars;
++        entry.trace = std::move(trace);
++        entry.compiled = compiled;
++        for (auto& slot : entries_) {
++            if (!slot) {
++                slot.emplace(std::move(entry));
++                return NativeComputeCacheStore::Stored;
++            }
++        }
++        entries_[next_replace_].emplace(std::move(entry));
++        next_replace_ = (next_replace_ + 1) % entries_.size();
++        return NativeComputeCacheStore::Stored;
++    }
++
++private:
++    struct ScalarState {
++        // Stage, start address, native/proprietary flags and viewport
++        // state are fixed by CreateComputeOwned/image or never read for
++        // Compute. Keep only live compiler-visible environment values.
++        u32 texture_bound_buffer{};
++        u32 local_memory_size{};
++        u32 local_memory_high_size{};
++        u32 shared_memory_size{};
++        std::array<u32, 3> workgroup_size{};
++        bool hle_macro_state{};
++        NativeComputeCompileSettings settings{};
++
++        bool operator==(const ScalarState&) const noexcept = default;
++
++        static bool Capture(Shader::Ampere::NativeMaxwellEnvironment& env,
++                            const NativeComputeCompileSettings& settings,
++                            ScalarState* out) {
++            try {
++                ScalarState state;
++                state.texture_bound_buffer = env.TextureBoundBuffer();
++                state.local_memory_size = env.LocalMemorySize();
++                state.local_memory_high_size = env.LocalMemoryHighSize();
++                state.shared_memory_size = env.SharedMemorySize();
++                state.workgroup_size = env.WorkgroupSize();
++                state.hle_macro_state = env.HasHLEMacroState();
++                state.settings = settings;
++                *out = state;
++                return true;
++            } catch (...) {
++                return false;
++            }
++        }
++    };
++
++    struct Entry {
++        Shader::Ampere::MaxwellShaderImage image{};
++        u32 qmd_enabled_cbuf_mask{};
++        ScalarState scalars{};
++        Shader::Ampere::NativeQmdCompileInputTrace trace{};
++        Result compiled{};
++    };
++
++    static bool SameImage(const Shader::Ampere::MaxwellShaderImage& a,
++                          const Shader::Ampere::MaxwellShaderImage& b) {
++        return a.status == b.status &&
++               a.lowering_status == b.lowering_status &&
++               a.failed_native_offset == b.failed_native_offset &&
++               a.consumed_native_bytes == b.consumed_native_bytes &&
++               a.first_instruction_address == b.first_instruction_address &&
++               a.instruction_end_address == b.instruction_end_address &&
++               a.cached_highest_address == b.cached_highest_address &&
++               a.diagnostic_cache_key == b.diagnostic_cache_key &&
++               a.native_stage == b.native_stage &&
++               a.required_texture_buffer == b.required_texture_buffer &&
++               a.code == b.code;
++    }
++
++    static constexpr std::size_t kMaxCachedSpirvWords = 256 * 1024;
++    static constexpr std::size_t kMaxCachedImageWords = 64 * 1024;
++    std::array<std::optional<Entry>, kCacheSlots> entries_{};
++    std::size_t next_replace_{};
++};
++
++} // namespace Vulkan
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.h b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+index d46792bef..fd52ea405 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.h
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache.h
+@@ -46,7 +46,11 @@ class ShaderNotify;
+ }
+ 
+ #ifdef PS5_NATIVE
+-namespace Shader::Ampere { class NativeMaxwellEnvironment; struct NativeSpirvResult; }
++namespace Shader::Ampere {
++class NativeMaxwellEnvironment;
++class NativeQmdComputeEnvironment;
++struct NativeSpirvResult;
++}
+ #include "video_core/renderer_vulkan/native_compute_reuse_cache.h"
+ #endif
+ namespace Vulkan {
+@@ -88,6 +92,9 @@ namespace Vulkan {
+ class ComputePipeline;
+ class DescriptorPool;
+ class Device;
++#ifdef PS5_NATIVE
++class NativeComputeCompileCache;
++#endif
+ class PipelineStatistics;
+ class RenderPassCache;
+ class Scheduler;
+@@ -129,6 +136,12 @@ public:
+     [[nodiscard]] Shader::Ampere::NativeSpirvResult CompileNativeComputeSpirv(
+         Shader::Ampere::NativeMaxwellEnvironment& env,
+         u32 qmd_enabled_cbuf_mask = 0xffU) const;
++    // Reuse the compiled module when the validated compute environment is
++    // unchanged. Only the direct native compute dispatch calls this path.
++    [[nodiscard]] Shader::Ampere::NativeSpirvResult CompileNativeComputeSpirvCached(
++        Shader::Ampere::NativeMaxwellEnvironment& env,
++        Shader::Ampere::NativeQmdComputeEnvironment& qmd_env,
++        u32 qmd_enabled_cbuf_mask);
+     // Shared GPU timeline owner and bounded native pipeline reuse.
+     [[nodiscard]] std::shared_ptr<ComputePipeline> CreateNativeComputePipeline(
+         const Shader::Ampere::NativeSpirvResult& shader, u64 shader_hash);
+@@ -195,6 +208,7 @@ private:
+         std::shared_ptr<ComputePipeline> pipeline;
+     };
+     NativeComputeReuseCache<NativeComputeReuse> native_compute_reuse;
++    std::unique_ptr<NativeComputeCompileCache> native_compute_compile_cache;
+ #endif
+ #ifdef PS5_NATIVE
+     // GPU-owner-only: four fixed positive entries avoid repeatedly hashing
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp
+index cd440d492..1e7e1dc41 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vk_pipeline_cache_cost.cpp
+@@ -93,6 +93,8 @@
+ #endif
+ #ifdef PS5_NATIVE
+ #include "shader_recompiler/frontend/ampere/renderer_spirv_bridge.h"
++#include "shader_recompiler/frontend/ampere/translation_cache.h"
++#include "video_core/renderer_vulkan/native_compute_compile_cache.h"
+ #endif
+ #include "video_core/gpu_logging/gpu_logging.h"
+ 
+@@ -622,6 +624,117 @@ bool GraphicsPipelineCacheKey::operator==(const GraphicsPipelineCacheKey& rhs) c
+     return std::memcmp(&rhs, this, Size()) == 0;
+ }
+ 
++#ifdef PS5_NATIVE
++namespace {
++[[nodiscard]] std::optional<NativeComputeCompileSettings>
++CaptureNativeComputeCompileSettings() noexcept {
++    try {
++        NativeComputeCompileSettings settings;
++        settings.disable_loop_safety_checks =
++            Settings::values.disable_shader_loop_safety_checks.GetValue();
++        settings.renderer_debug = Settings::values.renderer_debug.GetValue();
++        settings.rescale_hack = Settings::values.rescale_hack.GetValue();
++        const auto& resolution = Settings::values.resolution_info;
++        settings.resolution_up_scale = resolution.up_scale;
++        settings.resolution_down_shift = resolution.down_shift;
++        settings.resolution_up_factor_bits =
++            std::bit_cast<u32>(resolution.up_factor);
++        settings.resolution_down_factor_bits =
++            std::bit_cast<u32>(resolution.down_factor);
++        settings.resolution_active = resolution.active;
++        return settings;
++    } catch (...) {
++        return std::nullopt;
++    }
++}
++
++// Sparse counters keep console diagnostics bounded without changing the
++// compile, cache or validation path.
++void LogNativeComputeCompileCache(std::atomic<u32>& counter, const char* event,
++                                  const char* reason) noexcept {
++    const u32 n = counter.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (n <= 16 || (n & (n - 1)) == 0) {
++        std::fprintf(stderr,
++                     "EDEN_NS2_COMPUTE_COMPILE_CACHE count=%u event=%s reason=%s\n",
++                     n, event, reason);
++        std::fflush(stderr);
++    }
++}
++
++[[nodiscard]] const char* NativeComputeLookupMissReason(
++    NativeComputeCacheLookup lookup) noexcept {
++    switch (lookup) {
++    case NativeComputeCacheLookup::KeyMismatch:
++        return "key";
++    case NativeComputeCacheLookup::ReplayMismatch:
++        return "replay";
++    case NativeComputeCacheLookup::CaptureFailed:
++        return "scalar_capture";
++    case NativeComputeCacheLookup::Hit:
++        break;
++    }
++    return "unknown";
++}
++
++[[nodiscard]] const char* NativeComputeStoreFailureReason(
++    NativeComputeCacheStore store) noexcept {
++    switch (store) {
++    case NativeComputeCacheStore::TraceInvalid:
++        return "trace_invalid";
++    case NativeComputeCacheStore::TooLarge:
++        return "too_large";
++    case NativeComputeCacheStore::CaptureFailed:
++        return "scalar_capture";
++    case NativeComputeCacheStore::Stored:
++        break;
++    }
++    return "unknown";
++}
++
++// Sparse graphics cache counters: one bounded line per event at the first
++// 16 occurrences and at every power of two. They never alter cache state.
++void LogNativeGraphicsPipelineCache(std::atomic<u32>& counter,
++                                    const char* event) noexcept {
++    const u32 n = counter.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (n <= 16 || (n & (n - 1)) == 0) {
++        std::fprintf(stderr,
++                     "EDEN_NS2_GRAPHICS_PIPELINE_CACHE count=%u event=%s\n",
++                     n, event);
++        std::fflush(stderr);
++    }
++}
++
++void LogNativeGraphicsTranslationCache(
++    std::atomic<u32>& counter,
++    const Shader::Ampere::NativeTranslationCache& cache) noexcept {
++    const u32 n = counter.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (n > 16 && (n & (n - 1)) != 0) return;
++    try {
++        const auto stats = cache.Stats();
++        std::fprintf(stderr,
++                     "EDEN_NS2_GRAPHICS_TRANSLATION_CACHE count=%u hits=%llu "
++                     "misses=%llu translations=%llu rejected=%llu "
++                     "negative_hits=%llu evictions=%llu invalidations=%llu "
++                     "invalidated_translations=%llu entries=%llu bytes=%llu\n",
++                     n, static_cast<unsigned long long>(stats.hits),
++                     static_cast<unsigned long long>(stats.misses),
++                     static_cast<unsigned long long>(stats.translations),
++                     static_cast<unsigned long long>(stats.rejected),
++                     static_cast<unsigned long long>(stats.negative_hits),
++                     static_cast<unsigned long long>(stats.evictions),
++                     static_cast<unsigned long long>(stats.invalidations),
++                     static_cast<unsigned long long>(
++                         stats.invalidated_translations),
++                     static_cast<unsigned long long>(stats.entries),
++                     static_cast<unsigned long long>(stats.bytes));
++        std::fflush(stderr);
++    } catch (...) {
++        // Diagnostics must never reject a valid graphics draw.
++    }
++}
++} // Anonymous namespace
++#endif
++
+ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
+                              const Device& device_, Scheduler& scheduler_,
+                              DescriptorPool& descriptor_pool_,
+@@ -974,6 +1087,10 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline() {
+ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineForMsaa(
+     VkSampleCountFlagBits requested_samples) {
+ #ifdef PS5_NATIVE
++    static std::atomic<u32> call_logs{};
++    static std::atomic<u32> next_logs{};
++    static std::atomic<u32> translation_logs{};
++    LogNativeGraphicsPipelineCache(call_logs, "call");
+     // A real 0xC797 GPU bind, never title/firmware heuristics, chooses the
+     // native 128-bit shader reader. RefreshStages interprets 64-bit Maxwell
+     // words and must NOT touch an authenticated Ampere graphics channel.
+@@ -1112,6 +1229,12 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineForMsaa(
+         current_pipeline = nullptr;
+         return nullptr;
+     }
++#ifdef PS5_NATIVE
++    if (native_translation_cache) {
++        LogNativeGraphicsTranslationCache(translation_logs,
++                                          *native_translation_cache);
++    }
++#endif
+     graphics_key.state.Refresh(*maxwell3d, dynamic_features);
+     if (requested_samples != VK_SAMPLE_COUNT_1_BIT) {
+         using Tegra::Texture::MsaaMode;
+@@ -1193,6 +1316,7 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineForMsaa(
+                 current_pipeline = nullptr;
+                 return nullptr;
+             }
++            LogNativeGraphicsPipelineCache(next_logs, "next_hit");
+ #endif
+             return BuiltPipeline(current_pipeline);
+         }
+@@ -1231,6 +1355,65 @@ Shader::Ampere::NativeSpirvResult PipelineCache::CompileNativeComputeSpirv(
+         Shader::Backend::Bindings{}, qmd_enabled_cbuf_mask);
+ }
+ 
++Shader::Ampere::NativeSpirvResult PipelineCache::CompileNativeComputeSpirvCached(
++    Shader::Ampere::NativeMaxwellEnvironment& env,
++    Shader::Ampere::NativeQmdComputeEnvironment& qmd_env,
++    u32 qmd_enabled_cbuf_mask) {
++    static std::atomic<u32> hit_logs{};
++    static std::atomic<u32> miss_logs{};
++    static std::atomic<u32> store_logs{};
++    if (!native_compute_compile_cache) {
++        try {
++            native_compute_compile_cache =
++                std::make_unique<NativeComputeCompileCache>();
++        } catch (const std::bad_alloc&) {
++            // Cache allocation must not reject a valid dispatch.
++        }
++        if (!native_compute_compile_cache) {
++            LogNativeComputeCompileCache(miss_logs, "miss", "cache_alloc");
++            return CompileNativeComputeSpirv(env, qmd_enabled_cbuf_mask);
++        }
++    }
++    const auto settings = CaptureNativeComputeCompileSettings();
++    if (!settings) {
++        LogNativeComputeCompileCache(miss_logs, "miss", "settings");
++        return CompileNativeComputeSpirv(env, qmd_enabled_cbuf_mask);
++    }
++    NativeComputeCacheLookup lookup{};
++    if (const auto* cached = native_compute_compile_cache->Find(
++            env, qmd_env, qmd_enabled_cbuf_mask, *settings, &lookup)) {
++        try {
++            auto result = *cached;
++            LogNativeComputeCompileCache(hit_logs, "hit", "unchanged");
++            return result;
++        } catch (...) {
++            // A copy failure must fall through to the normal compiler.
++            LogNativeComputeCompileCache(miss_logs, "miss", "copy");
++        }
++    } else {
++        LogNativeComputeCompileCache(miss_logs, "miss",
++                                     NativeComputeLookupMissReason(lookup));
++    }
++    qmd_env.BeginCompileInputTrace();
++    auto compiled = CompileNativeComputeSpirv(env, qmd_enabled_cbuf_mask);
++    auto trace = qmd_env.EndCompileInputTrace();
++    if (compiled.ComputeMetadataReady()) {
++        try {
++            const auto store = native_compute_compile_cache->Insert(
++                env, qmd_enabled_cbuf_mask, *settings, std::move(trace), compiled);
++            if (store != NativeComputeCacheStore::Stored) {
++                LogNativeComputeCompileCache(
++                    store_logs, "not_stored",
++                    NativeComputeStoreFailureReason(store));
++            }
++        } catch (...) {
++            // Cache allocation must not reject an already valid dispatch.
++            LogNativeComputeCompileCache(store_logs, "not_stored", "exception");
++        }
++    }
++    return compiled;
++}
++
+ std::shared_ptr<ComputePipeline> PipelineCache::CreateNativeComputePipeline(
+     const Shader::Ampere::NativeSpirvResult& shader, u64 shader_hash) {
+     if (!shader_hash || !shader.ComputeMetadataReady() ||
+@@ -1902,6 +2085,11 @@ void PipelineCache::QueueVulkanPipelineCacheFlush() {
+ }
+ 
+ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
++#ifdef PS5_NATIVE
++    static std::atomic<u32> cache_hit_logs{};
++    static std::atomic<u32> build_logs{};
++    static std::atomic<u32> retry_logs{};
++#endif
+     const auto [pair, is_new]{graphics_cache.try_emplace(graphics_key)};
+     auto& pipeline{pair->second};
+     if (is_new) {
+@@ -1917,6 +2105,7 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
+ #ifdef PS5_NATIVE
+         ColdShaderMissTrace cold_miss{"graphics", graphics_key.Hash(), false};
+         GuestShaderRetryPolicy::BeginFirstUse();
++        LogNativeGraphicsPipelineCache(build_logs, "build");
+ #endif
+         pipeline = CreateGraphicsPipeline();
+ #ifdef PS5_NATIVE
+@@ -1951,6 +2140,7 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
+             // Publish the attempted bit BEFORE the potentially expensive
+             // guest IR/SPIR-V translation. Repeated failed HUD draws stay O(1).
+             failed->second.attempted = true;
++            LogNativeGraphicsPipelineCache(retry_logs, "retry");
+             ::Eden::Performance::CachePhaseTimer retry_cpu_cost{
+                 ::Eden::Performance::CachePhase::GraphicsPipelineCreate,
+                 ::Eden::Performance::detailed_gpu_profile.load(std::memory_order_relaxed)};
+@@ -1963,6 +2153,8 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
+             // exhaust the 64-key budget after unrelated transient failures.
+             failed_graphics_retries.erase(failed);
+         }
++    } else {
++        LogNativeGraphicsPipelineCache(cache_hit_logs, "cache_hit");
+     }
+ #endif
+     if (!pipeline) {
+diff --git a/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp b/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
+index ddf576a6c..5f6f03263 100644
+--- a/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
++++ b/encore-active/eden/src/video_core/renderer_vulkan/vulkan_rasterizer.cpp
+@@ -2181,8 +2181,8 @@ bool RasterizerVulkan::DispatchNativeCompute(const Tegra::NativeComputeLaunch& l
+         auto environment = Shader::Ampere::NativeMaxwellEnvironment::CreateComputeOwned(
+             std::move(qmd_context), std::move(captured.image));
+         if (!environment) return NativeComputeReject(__LINE__);
+-        auto compiled = pipeline_cache.CompileNativeComputeSpirv(
+-            *environment, Tegra::NativeComputeEnabledCbufMask(launch));
++        auto compiled = pipeline_cache.CompileNativeComputeSpirvCached(
++            *environment, *resource_owner, Tegra::NativeComputeEnabledCbufMask(launch));
+         if (!compiled.ComputeMetadataReady()) {
+             static std::atomic<u32> compile_logs{};
+             const auto count = compile_logs.fetch_add(1, std::memory_order_relaxed) + 1;

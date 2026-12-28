@@ -451,8 +451,11 @@ assert "ctx.TypeLaidOutArray(type, 65536U / element_size, element_size)" in cont
 assert "TypeLaidOutArray(element_type, num_elements, element_size)" in context
 assert context.count("= TypeLaidOutArray(U32[1],") == 2
 assert "const bool plain_workgroup_variables{stage == Stage::Mesh};" in context
+assert "profile.supported_spirv >= 0x00010400 && profile.support_explicit_workgroup_layout &&" in context
 assert context.index("const bool plain_workgroup_variables{stage == Stage::Mesh};") < context.index(
-    "profile.support_explicit_workgroup_layout && !plain_workgroup_variables &&")
+    "uses_explicit_workgroup_layout =")
+assert context.index("uses_explicit_workgroup_layout =") < context.index(
+    "profile.supported_spirv >= 0x00010400 && profile.support_explicit_workgroup_layout &&")
 laid_body = section(context, "Id EmitContext::TypeLaidOutArray(Id element_type, u32 length, u32 stride) {",
                     "\n}\n", "TypeLaidOutArray")
 laid_fixture = r'''
@@ -2262,7 +2265,8 @@ assert "inline constexpr u32 MAX_PROGRAM_SIZE{0x100000};" in env_header
 assert "virtual u32 ProgramSizeLimit() const" in env_header
 assert "u32 program_size_limit{};" in flow_header
 assert "program_size_limit{env_.ProgramSizeLimit()}" in flow_source
-assert "pc.Offset() - program_start.Offset() >= program_size_limit" in flow_source
+assert "const u32 distance{pc_offset < start_offset ? start_offset - pc_offset : pc_offset - start_offset};" in flow_source
+assert "if (distance >= program_size_limit) {" in flow_source
 assert "Program analysis reached {:#x}, outside {:#x} bytes from its start " in flow_source
 assert "u32 FileEnvironment::ProgramSizeLimit() const" in shader_env_source
 assert "return std::numeric_limits<u32>::max();" in shader_env_source
@@ -2563,6 +2567,13 @@ assert "at_limit = v.ir.FPGreaterThanEqual(rounded, v.ir.Imm64(f64_i64_limit));"
 assert "const f64 below_limit{is_signed ? 0x1.fffffffffffffp62 : 0x1.fffffffffffffp63};" in f2i_conv_source
 assert "result = IR::U64{v.ir.Select(*at_limit, v.ir.Imm64(saturated), result)};" in f2i_conv_source
 assert "result = IR::U32{v.ir.Select(*at_limit, v.ir.Imm32(saturated), result)};" in f2i_conv_source
+assert "BitField<45, 1, u64> neg;" in f2i_conv_source
+assert "BitField<49, 1, u64> abs;" in f2i_conv_source
+assert "FPAbsNeg(src_a, f2i.abs != 0, f2i.neg != 0)" in f2i_conv_source
+assert "const bool unsigned_f32_i64{f2i.dest_format == DestFormat::I64 &&" in f2i_conv_source
+assert "v.ir.Imm32(unsigned_f32_i64 ? 0x1.fffffep63f : static_cast<f32>(max_bound))" in f2i_conv_source
+assert "v.ir.FPGreaterThanEqual(op_a, v.ir.Imm32(0x1p64f))" in f2i_conv_source
+assert "if (f2i.dest_format != DestFormat::I8) {" in f2i_conv_source
 dest_enum = "enum class DestFormat : u64 {" + section(
     f2i_conv_source, "enum class DestFormat : u64 {", "\n};\n", "DestFormat") + "\n};\n"
 clamp_bounds_fn = "std::pair<f64, f64> ClampBounds(DestFormat format, bool is_signed) {" + section(
@@ -2660,10 +2671,7 @@ __CLAMP_FN__
     assert(!at && out == -32768.0f);
     run(DestFormat::I16, false, inf, out, at);
     assert(!at && out == 65535.0f);
-    run(DestFormat::I8, true, inf, out, at);
-    assert(!at && out == 127.0f);
-    run(DestFormat::I8, false, inf, out, at);
-    assert(!at && out == 255.0f);
+    // 8-bit destinations use the dedicated F16/F32/F64 clamp branches, not clamp_f32.
     f64 double_limit{};
     run(DestFormat::I64, true, 0.0f, out, at);
     double_limit = 0x1.fffffffffffffp62;
@@ -3121,8 +3129,9 @@ assert "const u64 guest_bytes =\n                            VideoCommon::Calcul
 assert "u64 guest_bytes{};" in lot24_rasterizer_source
 assert "bool Overlaps(u64 address, u64 bytes) const" in lot24_rasterizer_source
 assert "bytes > Shader::Ampere::kNativeQmdMaxContiguousBytes" in lot24_rasterizer_source
-assert "image_base, bytes, [this](u64 address) {" in lot24_rasterizer_source
-assert "image_base, static_cast<u32>(bytes), [this](u64 address) {" not in lot24_rasterizer_source
+assert "const auto map_image_page = [this](u64 address) {" in lot24_rasterizer_source
+assert "image_base, bytes, map_image_page);" in lot24_rasterizer_source
+assert "image_base, static_cast<u32>(bytes), map_image_page);" not in lot24_rasterizer_source
 lot24_deferred_source = (SRC / "video_core/renderer_vulkan/vk_rasterizer_deferred.cpp").read_text()
 assert "const u64 bytes = VideoCommon::CalculateGuestSizeInBytes(info);" in lot24_deferred_source
 assert "const u64 guest_bytes =\n                            VideoCommon::CalculateGuestSizeInBytes(pinned_info);" in lot24_deferred_source
@@ -5114,9 +5123,133 @@ assert 'throw NotImplementedException("Storage buffer failed to track");' in lot
 assert 'throw NotImplementedException("Storage buffer offset low address could not be tracked");' in lot82b_ssbo
 assert "using global memory fallbacks" not in lot82b_ssbo
 assert "UConvert(32, IR::U64{inst.Arg(0)})" not in lot82b_ssbo
+# --- Lichii 2026-12-27/28: shader, texture and software blitter fixes --------
+maxwell_inc_source = (SHADER / "frontend/maxwell/maxwell.inc").read_text()
+assert 'INST(ATOM_status,  "ATOM (status)",  "1110 1110 011- ----")' in maxwell_inc_source
+assert 'INST(LDG_status,   "LDG (status)",   "1110 1110 1100 1---")' in maxwell_inc_source
+assert maxwell_inc_source.index("INST(ATOM_status,") < maxwell_inc_source.index("INST(ATOMS_cas,")
+assert maxwell_inc_source.index("INST(LDG_status,") < maxwell_inc_source.index("INST(ATOMS_cas,")
+ni_source = (SHADER / "frontend/maxwell/translate/impl/not_implemented.cpp").read_text()
+assert "void TranslatorVisitor::ATOM_status(u64)" in ni_source
+assert "ThrowNotImplemented(Opcode::ATOM_status);" in ni_source
+assert "void TranslatorVisitor::LDG_status(u64)" in ni_source
+assert "ThrowNotImplemented(Opcode::LDG_status);" in ni_source
+assert "ImadNegation::PlusOne" in ni_source
+assert "imad.extended != 0" in ni_source and "IMAD SAT/CC modifiers" in ni_source
+fold_add_source = (SRC / "dynarmic/src/dynarmic/ir/opt_passes.cpp").read_text()
+assert "if (combined == 0 && carry.IsZero()) {" in fold_add_source
+shader_info_new = (SHADER / "shader_info.h").read_text()
+assert "bool loads_tess_level_outer{};" in shader_info_new
+assert "bool loads_tess_level_inner{};" in shader_info_new
+collect_source = (SHADER / "ir_opt/collect_shader_info_pass.cpp").read_text()
+assert "info.loads_tess_level_outer = true;" in collect_source
+assert "info.loads_tess_level_inner = true;" in collect_source
+spirv_context_new = (SHADER / "backend/spirv/spirv_emit_context.cpp").read_text()
+assert "if (info.loads_tess_level_outer) {" in spirv_context_new
+assert "if (info.loads_tess_level_inner) {" in spirv_context_new
+assert "if (info.stores_tess_level_outer || info.loads_tess_level_outer) {" in spirv_context_new
+assert "if (info.stores_tess_level_inner || info.loads_tess_level_inner) {" in spirv_context_new
+format_source_new = (SRC / "video_core/texture_cache/format_lookup_table.cpp").read_text()
+assert "if (format == TextureFormat::R32G32) {\n        blue = red;\n        alpha = red;\n    }" in format_source_new
+assert "Hash(TextureFormat::G8R24, UNORM, UINT, UNORM, UNORM, LINEAR)" in format_source_new
+converter_source = (SRC / "video_core/engines/sw_blitter/converter.cpp").read_text()
+assert "    One,\n};" in converter_source
+for token in ("Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::A};",
+              "Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::A};",
+              "Swizzle::B, Swizzle::G, Swizzle::R, Swizzle::One};",
+              "Swizzle::R, Swizzle::G, Swizzle::B, Swizzle::One};"):
+    assert token in converter_source, token
+assert "out_component = DecodeHalf(value);" in converter_source
+assert "insert_to_word(EncodeHalf(in_component));" in converter_source
+assert "static_cast<u32>(std::nearbyint(clamped * static_cast<f64>(maximum)))" in converter_source
+converter_half_body = section(
+    converter_source,
+    "// Half conversion adapted from Eglantine 556ca226d8add9dc40935aa10a35a006f0e283a5.\n",
+    "\ntemplate <class ConverterTraits>", "half conversion")
+converter_half_fixture = r'''
+#include <bit>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <initializer_list>
+using u16 = std::uint16_t;
+using u32 = std::uint32_t;
+using s32 = std::int32_t;
+using f32 = float;
+__HALF_BODY__
+int main() {
+    assert(DecodeHalf(0x0000) == 0.0f);
+    assert(DecodeHalf(0x3c00) == 1.0f);
+    assert(DecodeHalf(0xbc00) == -1.0f);
+    assert(DecodeHalf(0x3800) == 0.5f);
+    assert(EncodeHalf(1.0f) == 0x3c00);
+    assert(EncodeHalf(-1.0f) == 0xbc00);
+    assert(EncodeHalf(0.5f) == 0x3800);
+    assert(EncodeHalf(0.0f) == 0x0000);
+    assert(EncodeHalf(-0.0f) == 0x8000);
+    assert(EncodeHalf(65536.0f) == 0x7c00);
+    for (u32 bits : {0x0000u, 0x8000u, 0x3c00u, 0xbc00u, 0x3800u, 0x7bffu}) {
+        const u16 half = static_cast<u16>(bits);
+        assert(EncodeHalf(DecodeHalf(half)) == half);
+    }
+    std::puts("NS2_SW_BLITTER_HALF_HOST_PASS");
+}
+'''.replace("__HALF_BODY__", converter_half_body)
+compile_and_run("sw-blitter-half", converter_half_fixture)
+texture_cache_base_new = (SRC / "video_core/texture_cache/texture_cache_base.h").read_text()
+texture_cache_new = (SRC / "video_core/texture_cache/texture_cache.h").read_text()
+assert "PrepareOrRecreateImageView(const TICEntry& descriptor," in texture_cache_base_new
+assert "TextureCache<P>::PrepareOrRecreateImageView" in texture_cache_new
+assert "PrepareImageView(pair->second" not in texture_cache_new
+assert "slot_image_views.contains(image_view_id)" in texture_cache_new
+assert "const ImageViewId prepared = PrepareOrRecreateImageView(descriptor, view_id);" in texture_cache_new
+assert "const ImageViewId prepared = PrepareOrRecreateImageView(descriptor, cached);" in texture_cache_new
+assert texture_cache_new.count("PrepareOrRecreateImageView(") >= 5
+assert "inline constexpr size_t MAX_HANDLE_PROGRAM_STACK = 1024;" in shader_info_new
+assert "HandleProgramStackNeed(std::span<const u32> code)" in shader_info_new
+assert "RunLongHandleProgram" in shader_info_new
+texture_pass_new = (SRC / "shader_recompiler/ir_opt/texture_pass.cpp").read_text()
+assert "constexpr size_t MaxHandlePending = 3;" in texture_pass_new
+assert "HandleProgramStackNeed(code)" in texture_pass_new
+assert "std::ranges::stable_sort(to_replace" in texture_pass_new
+assert "last_format_handle" in texture_pass_new
+nvhost_ctrl_new = (SRC / "core/hle/service/nvdrv/devices/nvhost_ctrl.cpp").read_text()
+assert ("EventState::Signalling) {\n        host1x_syncpoint_manager.DeregisterHostAction("
+        "event.assigned_syncpt, event.wait_handle);") in nvhost_ctrl_new
+flow_source_new = (SHADER / "frontend/maxwell/structured_control_flow.cpp").read_text()
+flow_header_new = (SHADER / "frontend/maxwell/structured_control_flow.h").read_text()
+assert "MakeForGoto" in flow_source_new
+assert "A program whose gotos take more than {} statements" in flow_source_new
+assert "MaxGotoStatements" in flow_header_new
+assert "max_goto_statements = MaxGotoStatements" in flow_header_new
+assert "EmptyUnreachedBlocks" in flow_source_new
+assert "CountEpilogues" in flow_source_new
+assert "DefineUnreachedReads" in (SHADER / "ir_opt/ssa_rewrite_pass.cpp").read_text()
+translate_source_new = (SHADER / "frontend/maxwell/translate_program.cpp").read_text()
+assert "BuildASL left" in translate_source_new
+assert "if (program.blocks.size() == program.post_order_blocks.size())" not in translate_source_new
+fixed_state_new = (SRC / "video_core/renderer_vulkan/fixed_pipeline_state.h").read_text()
+assert "UnpackLineStippleFactor(u32 packed)" in fixed_state_new
+assert "line_stipple_factor; ///< The register's factor minus one" in fixed_state_new
+assert "FixedPipelineState::UnpackLineStippleFactor(key.state.line_stipple_factor)" in (
+    SRC / "video_core/renderer_vulkan/vk_graphics_pipeline.cpp").read_text()
+draw_manager_new = (SRC / "video_core/engines/draw_manager.cpp").read_text()
+assert "draw_state.index_buffer.first = 0;" in draw_manager_new
+assert "draw_state.draw_mode = DrawMode::General;" in draw_manager_new
+assert "draw_state.draw_indexed = false;" in draw_manager_new
+control_flow_new = (SHADER / "frontend/maxwell/control_flow.cpp").read_text()
+control_flow_header_new = (SHADER / "frontend/maxwell/control_flow.h").read_text()
+assert "Block* entry_block;" in control_flow_header_new
+assert "entry_block = label.block;" in control_flow_new
+assert "Location lowest_read;" in control_flow_header_new
+assert "table_entries_left{MaxTableReads(program_size_limit)}" in control_flow_new
+assert "NameOf(*function.entry_block)" in control_flow_new
+assert "if (function.entry_block != &*function.blocks.begin())" in flow_source_new
+
 subprocess.run(["python3", "-B", str(ROOT / "vendor/tests/evaluate_texture_handle_fail_closed_host.py")],
                check=True)
 subprocess.run(["python3", "-B", str(ROOT / "vendor/tests/handle_program_tic_guard_host.py")],
                check=True)
 
-print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1 astc_batch_submit=1 nca_lazy_sections=1 compile_stall_gate=1 ns2_narrow_global_loads=1 ns2_video_ready_tick=1 storage_view_swizzle=1 dma_full_surface_copy=1 cpu_astc_sse41=1 cpu_bcn_sse41=1 native_build_fix=1 runtime_regressions=1")
+print("NS2_FC27_GENERIC_VENDOR_FIXES_PASS identity=1 shf=1 uniform_image=1 laid_out_array=1 wide_storage=1 mesh_lane=1 object_pool_free=1 compute_ir_release=1 network_eagain=1 query_flush_reuse=1 one_shot_timer=1 swapchain_view_formats=1 ipc_cmd_buf_zero=1 playback_queue_limit=1 amd_legacy_gcn=1 qualcomm_push_descriptor=1 iadd_overflow_boundary=1 nca_verify_stall=1 kernel_core_threads=1 fp_to_fixed_negative=1 ips_empty_record=1 logging_oom=1 bcat_name_nul=1 range_map_empty=1 audio_depop_bounds=1 audio_perf_bounds=1 audio_resample_ratio=1 nfc_key_magic=1 isberd_index=1 ips32_shift=1 texture_transcode_format=1 fp64_lower_imm=1 fp64_bias=1 f2i_double_cbuf=1 cbuf_bank_bound=1 tcs_invocation_id=1 compressed_storage_bounds=1 ssbo_bool_stop=1 image_grad_1d=1 glasm_grad_3d=1 compressed_read_short=1 f2i64_split=1 glasm_attr_slot=1 scalar_nan_lane=1 fdiv2s_lanes=1 fccmp_skip_exc=1 recip_est_lanes=1 indirect_short_read=1 demote_loop_keep=1 header_stage_inputs=1 tcs_vertex_outputs=1 queue_family_compute=1 shutdown_wait_stop=1 host1x_stop_devices=1 cfg_size_limit=1 track_miss_cache=1 push_descriptor_policy=1 dynarmic_x64_fixes=1 fp_estimate_refine=1 avx_vector_minmax=1 getq_zero_upper=1 structured_inline_bounds=1 spirv_declared_caps=1 storage_image_signed=1 barrier_scope=1 gradient_2d=1 tessellation_inputs=1 f2i_operand_range=1 qt_compress_symlink=1 texture_emission_order=1 subgroup_fadd=1 avx_vector_nan=1 cmd_robustness=1 gpu_bounds=1 audio_bounds=1 guest_bounds=1 service_bounds=1 audio_hardening=1 layer_nvhost_macro_bounds=1 applet_font_bounds=1 texture_size_bounds=1 syncpoint_invalid_actions=1 nvmap_unlock_allocated=1 npdm_kac_cap=1 nifm_ssid_bounds=1 cnmt_content_type=1 browser_url_bounds=1 cert_store_bounds=1 adpcm_param_bounds=1 swkbd_inline_storage=1 fermi2d_method_range=1 voice_channel_bounds=1 romfs_path_names=1 graphics_texture_buffer_limit=1 swkbd_inline_limits=1 shadow_depth_no_rescale=1 stage_cbuf_banks=1 readblock_mapping_lock=1 audio_stop_stalled_stream=1 opus_decode_out_bytes=1 time_zone_empty_output=1 ro_null_process=1 ssl_socket_null=1 hid_null_tmem=1 path_terminated_sf=1 nifm_temp_profile_bounds=1 host1x_bitstream_bounds=1 applet_arg_bounds=1 fsp_controller_guards=1 profile_atomic_save=1 lm_log_reader_bounds=1 swkbd_parse_bounds=1 vfs_file_lifetime=1 nvmap_close_deferred_release=1 audio_process_suspend=1 fsp_switch1_manual=1 vulkan_msaa_samples=1 astc_batch_submit=1 nca_lazy_sections=1 compile_stall_gate=1 ns2_narrow_global_loads=1 ns2_video_ready_tick=1 storage_view_swizzle=1 dma_full_surface_copy=1 cpu_astc_sse41=1 cpu_bcn_sse41=1 native_build_fix=1 runtime_regressions=1 f2i_bits=1 atom_status=1 foldadd_carry=1 tess_patch_load=1 spirv_layout14=1 r32g32=1 sw_blitter_channels=1 texture_prepare_recreate=1 handle_stack=1 texture_stable_sort=1 nvhost_signalling_rearm=1 goto_limit=1 unreachable_cleanup=1 line_stipple=1 inline_indices=1 entry_block=1 table_entries=1")

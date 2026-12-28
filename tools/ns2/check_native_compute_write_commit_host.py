@@ -182,7 +182,21 @@ struct Buffer {
     }
     void MarkUsage(u64,u32) {}
 };
+constexpr VkDeviceSize FALLBACK_BUFFER_SIZE = 0x10000;
+struct MockLogicalDevice {
+    VkDeviceAddress GetBufferDeviceAddress(VkBuffer) const { return 0; }
+};
+struct MockDevice {
+    bool HasNullDescriptor() const { return true; }
+    bool IsBufferDeviceAddressSupported() const { return false; }
+    MockLogicalDevice GetLogical() const { return {}; }
+};
+struct MockRuntime {
+    VkBuffer NullStorageBuffer() { return 0; }
+};
 struct StageCache {
+    MockDevice device;
+    MockRuntime runtime;
     Buffer initial{11}, merged{22}, invalid{33,true};
     bool changed{}, deleted{}, reject{}, wrong_lookup{};
     unsigned attempts{};
@@ -211,6 +225,7 @@ bool StageOwners(const Shader::Ampere::NativeQmdResourcePlan& resources,
     const size_t num_descriptor_entries=resources.uniform_buffers.size()+
         resources.storage_buffers.size()+texels.size();
     const auto configure_reject = [](const char*) { return false; };
+    auto& device = buffer_cache.device;
     const auto mapped=[&](u64 a,u32 n,u64* cpu=nullptr){
         const auto map=[&](u64 addr){ return gpu_memory.GpuToCpuAddress(addr); };
         if (cpu) return Shader::Ampere::NativeQmdContiguousGpuSpanAddress(a,n,map,cpu);

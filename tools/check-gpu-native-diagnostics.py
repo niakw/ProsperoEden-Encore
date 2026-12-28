@@ -54,7 +54,8 @@ assert "BitField<54, 1, u64> is_a_signed;" in prmt
 assert "BitField<55, 1, u64> is_b_signed;" in prmt
 assert 'throw NotImplementedException("IMUL.CC")' in prmt
 # Bounded regular IMAD: all four ordinary operand forms translate LOW/HI,
-# while extended carry, saturation and condition-code publication remain refused.
+# AvgMode 3 adds one and extended reads carry, while saturation and condition-code
+# publication remain refused. IMAD32I keeps AvgMode 3 refused.
 for imad_name in ("IMAD_reg", "IMAD_rc", "IMAD_cr", "IMAD_imm"):
     old = extract_method(pinned_prmt, imad_name)
     new = extract_method(prmt, imad_name)
@@ -69,8 +70,11 @@ assert "BitField<53, 1, u64> is_b_signed;" in prmt
 assert "BitField<54, 1, u64> high;" in prmt
 assert "enum class ImadNegation : u32" in prmt
 assert "ImadNegation::Addend" in prmt and "ImadNegation::Multiplier" in prmt
-assert 'throw NotImplementedException("IMAD reserved PlusOne mode")' in prmt
-assert 'throw NotImplementedException("IMAD X/SAT/CC modifiers")' in prmt
+assert 'throw NotImplementedException("IMAD SAT/CC modifiers")' in prmt
+assert 'else if (negation == ImadNegation::PlusOne)' in prmt
+assert 'addend = v.ir.IAdd(addend, v.ir.Imm32(1));' in prmt
+assert 'if (imad.extended != 0)' in prmt
+assert 'v.ir.GetCFlag()' in prmt
 imad32_old = extract_method(pinned_prmt, "IMAD32I")
 imad32_new = extract_method(prmt, "IMAD32I")
 assert "ThrowNotImplemented(Opcode::IMAD32I);" in imad32_old
@@ -142,26 +146,79 @@ brx_cbuf_new = '''    if (brx_table->cbuf_index >= 18) {
 cfg_limit_old='''    : env{env_}, block_pool{block_pool_}, program_start{start_address}, exits_to_dispatcher{
                                                                             exits_to_dispatcher_} {
 '''
-cfg_limit_new='''    : env{env_}, block_pool{block_pool_}, program_start{start_address},
-      program_size_limit{env_.ProgramSizeLimit()}, exits_to_dispatcher{exits_to_dispatcher_} {
+cfg_limit_new='''    : env{env_}, block_pool{block_pool_}, program_start{start_address}, lowest_read{start_address},
+      program_size_limit{env_.ProgramSizeLimit()},
+      table_entries_left{MaxTableReads(program_size_limit)},
+      exits_to_dispatcher{exits_to_dispatcher_} {
 '''
 cfg_bound_old='''CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
     const Instruction inst{env.ReadInstruction(pc.Offset())};
 '''
 cfg_bound_new='''CFG::AnalysisState CFG::AnalyzeInst(Block* block, FunctionId function_id, Location pc) {
     // A program with no reachable exit would otherwise be analyzed on through memory without
-    // bound. The subtraction wraps for an address before the start, which is rejected too.
-    if (pc.Offset() - program_start.Offset() >= program_size_limit) {
+    // bound. Code may lie below the entry point (a called function or a branch target), but the
+    // whole range stays within program_size_limit bytes of the entry point.
+    const u32 pc_offset{pc.Offset()};
+    const u32 start_offset{program_start.Offset()};
+    const u32 distance{pc_offset < start_offset ? start_offset - pc_offset : pc_offset - start_offset};
+    if (distance >= program_size_limit) {
         throw RuntimeError("Program analysis reached {:#x}, outside {:#x} bytes from its start "
                            "{:#x}",
                            pc.Offset(), program_size_limit, program_start.Offset());
     }
+    lowest_read = (std::min)(lowest_read, pc);
     const Instruction inst{env.ReadInstruction(pc.Offset())};
+'''
+cfg_helpers='''// The instructions in this many bytes of code: every fourth 8-byte word is a scheduling word.
+static constexpr u32 NumInstructions(u32 bytes) {
+    return bytes / 32 * 3;
+}
+
+// The entries the indirect branch tables of a program may have, in all. The program sets their
+// size, and entries can repeat a target, so this is counted apart from the instructions.
+static constexpr u32 MaxTableReads(u32 program_size_limit) {
+    constexpr u64 factor = 4;
+    return static_cast<u32>((std::min)(u64{NumInstructions(program_size_limit)} * factor,
+                                       u64{(std::numeric_limits<u32>::max)()}));
+}
+
+'''
+brx_track_new='''    const std::optional brx_table{TrackIndirectBranchTable(env, pc, lowest_read)};
+    if (!brx_table) {
+        TrackIndirectBranchTable(env, pc, lowest_read);
+'''
+brx_track_old='''    const std::optional brx_table{TrackIndirectBranchTable(env, pc, program_start)};
+    if (!brx_table) {
+        TrackIndirectBranchTable(env, pc, program_start);
+'''
+brx_budget_new='''    // Counted before any is read
+    if (brx_table->num_entries > table_entries_left) {
+        throw RuntimeError("Program analysis from {:#x} found a table of {} entries for the "
+                           "indirect branch at {:#x}, with {} left of the {} for all its tables",
+                           program_start.Offset(), brx_table->num_entries, pc.Offset(),
+                           table_entries_left, MaxTableReads(program_size_limit));
+    }
+    table_entries_left -= brx_table->num_entries;
 '''
 assert pinned_control.count(cfg_limit_old)==1 and pinned_control.count(cfg_bound_old)==1
 assert native_control.count(brx_cbuf_new) == 1
+assert native_control.count(cfg_helpers)==1
 assert native_control.count(cfg_limit_new)==1 and native_control.count(cfg_bound_new)==1
-assert native_control.replace(brx_cbuf_new, "", 1).replace(pret_flow_new,pret_flow_old,1).replace(cfg_limit_new,cfg_limit_old,1).replace(cfg_bound_new,cfg_bound_old,1)==pinned_control
+assert native_control.count(brx_track_new)==1 and native_control.count(brx_budget_new)==1
+assert native_control.count('    entry_block = label.block;\n')==1
+assert native_control.count('#include <limits>\n')==1
+assert native_control.count('NameOf(*function.entry_block)')==1
+assert (native_control.replace(brx_cbuf_new, "", 1)
+        .replace(pret_flow_new,pret_flow_old,1)
+        .replace(cfg_limit_new,cfg_limit_old,1)
+        .replace(cfg_bound_new,cfg_bound_old,1)
+        .replace(cfg_helpers,'',1)
+        .replace(brx_track_new,brx_track_old,1)
+        .replace(brx_budget_new,'',1)
+        .replace('    entry_block = label.block;\n','',1)
+        .replace('#include <limits>\n','',1)
+        .replace('NameOf(*function.entry_block)','NameOf(*function.blocks.begin())',1)
+        == pinned_control)
 pret_old=extract_method(pinned_prmt,"PRET")
 pret_new=extract_method(prmt,"PRET")
 assert "ThrowNotImplemented(Opcode::PRET);" in pret_old

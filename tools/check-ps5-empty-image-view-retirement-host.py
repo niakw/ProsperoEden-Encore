@@ -30,9 +30,9 @@ assert (root / "headless/vulkan.cmake").read_text().count('file(COPY "${EDEN_ACT
 header="ImageViewId TextureCache<P>::VisitImageView(u32 index, bool compute) {"
 assert src.count(header)==1
 method=src.split(header,1)[1].split("\ntemplate <class P>",1)[0]
-marker="        if (pair->second != NULL_IMAGE_VIEW_ID || remapped_cached_view)\n            ++texture_bindings_serial;"
+marker="        if (view_id != NULL_IMAGE_VIEW_ID || remapped_cached_view)\n            ++texture_bindings_serial;"
 assert method.count(marker)==1
-assert method.index(marker) < method.index("channel_state->image_view_ids.insert_or_assign(map_index, pair->second);",method.index("const bool remapped_cached_view"))
+assert method.index(marker) < method.index("channel_state->image_view_ids.insert_or_assign(map_index, view_id);",method.index("const bool remapped_cached_view"))
 assert "'F07 P0.4 remap-to-NULL view binding generation'" in gen
 notification=marker
 
@@ -118,9 +118,7 @@ struct RemapGeneration {
     static constexpr int NULL_IMAGE_VIEW_ID=0;
     int texture_bindings_serial{};
     void Publish(int reconstructed_view, bool remapped_cached_view) {
-        struct Entry { int second; };
-        Entry entry{reconstructed_view};
-        Entry* pair=&entry;
+        const int view_id = reconstructed_view;
 ''' + notification + r'''
     }
 };

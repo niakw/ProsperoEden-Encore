@@ -76,7 +76,7 @@ base_owned_sha = subprocess.check_output([
 ], text=True).strip()
 # Reviewed canonical owner: merged NS1/NS2 cache ABI, ASTC declarations,
 # draw-time handle texture admission (ReadImageTableEntry) and clear state.
-assert base_owned_sha == "8bf104778b9f120df5f11d4ab2c11bebe9e71a09", (
+assert base_owned_sha == "a0c3ceb6430a10916a1e5530da2ec74a2b8adfc9", (
     "N60/0078 CacheBase selected source owner drift", base_owned_sha
 )
 base_footer = "\n    /// Fill image_view_ids"
@@ -107,7 +107,13 @@ assert base_owned.count(
     "    [[nodiscard]] std::optional<TICEntry> ReadImageTableEntry(u32 index, bool compute);\n"
 ) == 1, "N60/0078 draw-time texture table reader declaration drift"
 legacy_base = base_owned.replace(astc_declarations, "    struct PendingUnswizzle {", 1)
-for removed in (owner_marker, clear_flag, "#include <memory>\n", "\n" + base_native):
+prepare_recreate_decl = (
+    "    /// Prepare a view and rebuild it on the rescaled image if preparing retired it\n"
+    "    [[nodiscard]] ImageViewId PrepareOrRecreateImageView(const TICEntry& descriptor,\n"
+    "                                                        ImageViewId image_view_id);\n\n"
+)
+for removed in (owner_marker, clear_flag, "#include <memory>\n",
+                prepare_recreate_decl, "\n" + base_native):
     assert legacy_base.count(removed) == 1, "N60 legacy base reversal drift"
     legacy_base = legacy_base.replace(removed, "", 1)
 legacy_base_sha = hashlib.sha1(
@@ -129,7 +135,7 @@ assert impl_native == native_block(
 owner_full_sha = subprocess.check_output(
     ["git", "hash-object", str(OWNER / "texture_cache.h")], text=True
 ).strip()
-assert owner_full_sha in {"744bf30e1421dcce212146f7e26e9d90558676a8", "0d99f9a861c645562519f71d62f4f49bfedd8101", "859a9e46fb63a97fee82c8ea6b1566317264f98f", "c7cb95ecaf388b925fc29582499bbd4b54a77f75", "b09d417956f2e2998079d85fd7f510ce53274aa0"}, (
+assert owner_full_sha in {"744bf30e1421dcce212146f7e26e9d90558676a8", "0d99f9a861c645562519f71d62f4f49bfedd8101", "859a9e46fb63a97fee82c8ea6b1566317264f98f", "c7cb95ecaf388b925fc29582499bbd4b54a77f75", "b09d417956f2e2998079d85fd7f510ce53274aa0", "c8d6ba7d304b5cf32bc60853401699cb410d16ff"}, (
     "N60/R4 selected TextureCache owner drift", owner_full_sha)
 if owner_full_sha == "744bf30e1421dcce212146f7e26e9d90558676a8":
     legacy_tex = reverse_r23_checked_astc(

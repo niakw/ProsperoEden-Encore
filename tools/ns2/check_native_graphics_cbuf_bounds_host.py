@@ -24,7 +24,7 @@ assert source.index(root_branch) < source.index('if (bank >= buffers.size()) ret
 capture = (ROOT / 'vendor/encore-active/eden/src/shader_recompiler/frontend/ampere/program_capture.h').read_text()
 assert 'const bool root_table = bank >= 24 && bank <= 31;' in capture
 assert 'const u32 window = root_table ? 256U : 0x10000U;' in capture
-assert '(!root_table && bank >= 18)' in capture
+assert '(root_table || bank < 18)' in capture
 
 assert HEADER.is_file()
 env=dict(os.environ)

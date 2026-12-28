@@ -33,7 +33,7 @@ for content in (shipping_method, native_method):
     assert content.count("ImageFlagBits::Remapped") == 1
     assert "if (remapped_cached_view)" in content
     assert content.index("is_remapped_view(pair->second)") < content.index(
-        "PrepareImageView(pair->second, false, false);")
+        "PrepareOrRecreateImageView(descriptor, pair->second);")
     assert "channel_state->image_view_ids.insert_or_assign(map_index, NULL_IMAGE_VIEW_ID);" in content
 assert "image_view_ids.end() && is_remapped_view(it->second)" in native_method
 assert "image_view_ids.end() && is_remapped_view(it->second)" in shipping_method
@@ -110,6 +110,10 @@ template<class P>struct TextureCache {
         ++prepared;
         if (slot_images[slot_image_views[id].image_id].flags.remapped)
             ++prepared_remapped;
+    }
+    ImageViewId PrepareOrRecreateImageView(int,ImageViewId id) {
+        if (id) PrepareImageView(id,false,false);
+        return id;
     }
     ImageViewId VisitImageView(u32,bool);
 };

@@ -178,7 +178,7 @@ int main() {
     Emit(indirect_native,pt|0x819U|(5U<<16)|(4U<<24),2U,0x000006ffU);
     Emit(indirect_native,pt|0xb82U|(6U<<16)|(5U<<24),
          (7U<<22)|(0xffc0U<<6),0x00000800U);       // LDC CBUF[7]
-    Emit(indirect_native,pt|0x949U|(6U<<24),0xffffffc0U,0x0383ffffU); // BRX
+    Emit(indirect_native,pt|0x949U|(6U<<24),0xffffff40U,0x0383ffffU); // BRX, table base -0x80
     Emit(indirect_native,pt|0x94dU,0,exit_true);    // first EXIT
     for (u32 i=0;i<4;++i) Emit(indirect_native,pt|0x918U);
     Emit(indirect_native,pt|0x94dU,0,exit_true);    // post-EXIT target

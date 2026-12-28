@@ -163,7 +163,10 @@ assert "CreateImageView(descriptor)" in impl
 assert "inline TICEntry TextureViewHeader(TICEntry entry, bool native)" in (
     overlay / "image_info.h").read_text()
 assert "const TICEntry config = TextureViewHeader(raw_config, native);" in impl
-assert "PrepareImageView(pair->second, false, false)" in impl
+assert "PrepareOrRecreateImageView(descriptor, view_id)" in impl
+assert "PrepareOrRecreateImageView(descriptor, cached)" in impl
+assert "PrepareImageView(image_view_id, false, false)" in impl
+assert "slot_image_views.contains(image_view_id)" in impl
 assert "ResolveNativePinnedImage(" in impl
 assert "slot_image_views.contains(id)" in impl
 assert "return FindSampler(descriptor, true);" in impl

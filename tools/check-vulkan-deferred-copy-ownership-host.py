@@ -19,7 +19,7 @@ edits = next(ast.literal_eval(n.value) for n in tree.body
 # source only by reversing the reviewed generator transforms. Unrelated drift
 # is rejected by both the whole-file blob pins and the per-edit counts.
 current_blobs = {
-    'vk_buffer_cache': '2a797ab01680ae9dbcd778511809444914782510',
+    'vk_buffer_cache': '92edc00ef397b831e27ec165264916ce5f9963e7',
     'vk_texture_cache': 'bd0afaafb40afcb0030b8800e1187050cd0878d2',
 }
 # The F07 upload-record rollback guard also checks that this oracle pins the

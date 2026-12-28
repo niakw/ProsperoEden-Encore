@@ -570,6 +570,45 @@ assert historical_blob(active_ctx, (
      b"        !plain_workgroup_variables &&\n",
      b"    uses_explicit_workgroup_layout =\n"
      b"        profile.support_explicit_workgroup_layout &&\n"),
+    # Reverse the reviewed tessellation patch-input declaration delta.
+    (b"    if (stage == Stage::TessellationEval) {\n"
+     b"        if (info.loads_tess_level_outer) {\n"
+     b"            const Id type{TypeArray(F32[1], Const(4U))};\n"
+     b"            input_tess_level_outer = DefineInput(*this, type, false, spv::BuiltIn::TessLevelOuter);\n"
+     b"            Decorate(input_tess_level_outer, spv::Decoration::Patch);\n"
+     b"        }\n"
+     b"        if (info.loads_tess_level_inner) {\n"
+     b"            const Id type{TypeArray(F32[1], Const(2U))};\n"
+     b"            input_tess_level_inner = DefineInput(*this, type, false, spv::BuiltIn::TessLevelInner);\n"
+     b"            Decorate(input_tess_level_inner, spv::Decoration::Patch);\n"
+     b"        }\n",
+     b"    if (stage == Stage::TessellationEval) {\n"
+     b"        // Tessellation level patch reads use built-in Input variables, not\n"
+     b"        // the TCS Output variables. All four outer and two inner slots are\n"
+     b"        // declared so that a dynamic IR patch selection cannot read an\n"
+     b"        // absent interface member.\n"
+     b"        input_tess_level_outer = DefineInput(\n"
+     b"            *this, TypeArray(F32[1], Const(4U)), false, spv::BuiltIn::TessLevelOuter);\n"
+     b"        Decorate(input_tess_level_outer, spv::Decoration::Patch);\n"
+     b"        input_tess_level_inner = DefineInput(\n"
+     b"            *this, TypeArray(F32[1], Const(2U)), false, spv::BuiltIn::TessLevelInner);\n"
+     b"        Decorate(input_tess_level_inner, spv::Decoration::Patch);\n"),
+    (b"    case Stage::TessellationControl:\n"
+     b"        if (info.stores_tess_level_outer || info.loads_tess_level_outer) {\n"
+     b"            const Id type{TypeArray(F32[1], Const(4U))};\n"
+     b"            output_tess_level_outer =\n"
+     b"                DefineOutput(*this, type, std::nullopt, spv::BuiltIn::TessLevelOuter);\n"
+     b"            Decorate(output_tess_level_outer, spv::Decoration::Patch);\n"
+     b"        }\n"
+     b"        if (info.stores_tess_level_inner || info.loads_tess_level_inner) {\n",
+     b"    case Stage::TessellationControl:\n"
+     b"        if (info.stores_tess_level_outer) {\n"
+     b"            const Id type{TypeArray(F32[1], Const(4U))};\n"
+     b"            output_tess_level_outer =\n"
+     b"                DefineOutput(*this, type, std::nullopt, spv::BuiltIn::TessLevelOuter);\n"
+     b"            Decorate(output_tess_level_outer, spv::Decoration::Patch);\n"
+     b"        }\n"
+     b"        if (info.stores_tess_level_inner) {\n"),
     (b"        const Id array_type{TypeLaidOutArray(element_type, num_elements, element_size)};\n",
      b"        const Id array_type{TypeArray(element_type, Const(num_elements))};\n"
      b"        Decorate(array_type, spv::Decoration::ArrayStride, element_size);\n"),

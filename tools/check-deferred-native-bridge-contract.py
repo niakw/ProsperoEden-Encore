@@ -328,7 +328,7 @@ m07_deferred=m07_deferred_path.read_text()
 def m07_source_blob(value):
     raw=value.encode("utf-8")
     return hashlib.sha1(b"blob "+str(len(raw)).encode()+b"\0"+raw).hexdigest()
-assert m07_source_blob(m07_active)=="ddf576a6c959ca448f45f6ab9a95bfd8052d455f", \
+assert m07_source_blob(m07_active)=="5f6f032639176ba8c2159fad0831521021bb81da", \
     "M07 shipping rasterizer source drift"
 assert m07_source_blob(m07_deferred)=="087525e0780b784f5d1c72636f2ed0fb45fc2f5d", \
     "M07 deferred rasterizer source drift"

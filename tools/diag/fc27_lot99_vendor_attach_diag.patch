@@ -1,0 +1,239 @@
+diff --git a/encore-active/eden/src/core/hle/service/nvnflinger/buffer_queue_producer.cpp b/encore-active/eden/src/core/hle/service/nvnflinger/buffer_queue_producer.cpp
+index d17bf37b5..3b44917b4 100644
+--- a/encore-active/eden/src/core/hle/service/nvnflinger/buffer_queue_producer.cpp
++++ b/encore-active/eden/src/core/hle/service/nvnflinger/buffer_queue_producer.cpp
+@@ -23,6 +23,9 @@
+ #include "core/hle/service/nvnflinger/consumer_listener.h"
+ #include "core/hle/service/nvnflinger/parcel.h"
+ #include "core/hle/service/nvnflinger/producer_listener.h"
++#include <atomic>
++#include <cstdio>
++#include <thread>
+ #include <unordered_map>
+ #include "core/hle/service/nvnflinger/ui/graphic_buffer.h"
+ #include "core/hle/service/nvnflinger/window.h"
+@@ -522,6 +525,58 @@ Status BufferQueueProducer::DetachNextBuffer(std::shared_ptr<GraphicBuffer>* out
+     return Status::NoError;
+ }
+ 
++#ifdef PS5_NATIVE
++namespace {
++// Bounded evidence for VI2 nonblocking AttachBuffer rejections. A failed
++// try_lock cannot inspect slots without owning core->mutex, so lock_busy
++// reports only that contention; no_slot/allocating dump the producer slots
++// while the queue mutex is still owned.
++void LogAttachBlocked(const char* reason, u32 retries, s32 max_buffer_count,
++                      const BufferSlot* slots) {
++    static std::atomic<u32> blocked_count{};
++    const auto count = blocked_count.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (count > 8 && (count & (count - 1)) != 0) return;
++    std::fprintf(stderr,
++                 "EDEN_NS2_ATTACH_BLOCK count=%u reason=%s retries=%u max=%d slots=",
++                 count, reason, retries, max_buffer_count);
++    if (slots == nullptr) {
++        std::fputs("na\n", stderr);
++        return;
++    }
++    const s32 limit = max_buffer_count < 0 ? 0 :
++        (max_buffer_count > BufferQueueDefs::NUM_BUFFER_SLOTS
++             ? BufferQueueDefs::NUM_BUFFER_SLOTS : max_buffer_count);
++    for (s32 slot = 0; slot < limit; ++slot) {
++        const auto& s = slots[slot];
++        char state = '?';
++        switch (s.buffer_state) {
++        case BufferState::Free: state = 'F'; break;
++        case BufferState::Dequeued: state = 'D'; break;
++        case BufferState::Queued: state = 'Q'; break;
++        case BufferState::Acquired: state = 'A'; break;
++        }
++        char flags[5]{};
++        u32 n = 0;
++        if (s.graphic_buffer) flags[n++] = 'g';
++        if (s.needs_cleanup_on_release) flags[n++] = 'c';
++        if (s.request_buffer_called) flags[n++] = 'r';
++        if (s.is_preallocated) flags[n++] = 'p';
++        std::fprintf(stderr, "%s%d:%c%s", slot == 0 ? "" : " ", slot, state,
++                     n == 0 ? "-" : flags);
++    }
++    std::fputc('\n', stderr);
++}
++
++void LogAttachRetry(u32 retries) {
++    static std::atomic<u32> retry_count{};
++    const auto count = retry_count.fetch_add(1, std::memory_order_relaxed) + 1;
++    if (count > 8 && (count & (count - 1)) != 0) return;
++    std::fprintf(stderr, "EDEN_NS2_ATTACH_RETRY count=%u retries=%u\n",
++                 count, retries);
++}
++} // namespace
++#endif
++
+ Status BufferQueueProducer::AttachBuffer(s32* out_slot,
+                                          const std::shared_ptr<GraphicBuffer>& buffer,
+                                          bool nonblocking) {
+@@ -534,11 +589,33 @@ Status BufferQueueProducer::AttachBuffer(s32* out_slot,
+     }
+ 
+     std::unique_lock lock{core->mutex, std::defer_lock};
++    u32 lock_retries = 0;
+     if (nonblocking) {
+-        // Present holds the VI2 service lock: waiting for allocator progress
+-        // here could starve the release poll that wakes the guest. The caller
+-        // retries without publishing a slot or an incorrect release fence.
+-        if (!lock.try_lock() || core->is_allocating) {
++        // Present holds the VI2 service lock: never sleep in this path, or
++        // the 1 ms release poll that wakes the guest cannot run. A failed
++        // try_lock is brief mutex contention, so retry it a bounded number
++        // of times with yield. Exhausted slots and an in-progress allocation
++        // are not transient lock contention and fail immediately, without
++        // publishing a slot or an incorrect release fence.
++        constexpr u32 MaxAttachLockAttempts = 8;
++        while (!lock.try_lock()) {
++            ++lock_retries;
++            if (lock_retries >= MaxAttachLockAttempts) {
++#ifdef PS5_NATIVE
++                LogAttachBlocked("lock_busy", lock_retries, -1, nullptr);
++#endif
++                return Status::WouldBlock;
++            }
++            std::this_thread::yield();
++        }
++#ifdef PS5_NATIVE
++        if (lock_retries > 0) LogAttachRetry(lock_retries);
++#endif
++        if (core->is_allocating) {
++#ifdef PS5_NATIVE
++            LogAttachBlocked("allocating", lock_retries,
++                             core->GetMaxBufferCountLocked(false), slots.data());
++#endif
+             return Status::WouldBlock;
+         }
+     } else {
+@@ -567,6 +644,9 @@ Status BufferQueueProducer::AttachBuffer(s32* out_slot,
+     if (found == BufferQueueCore::INVALID_BUFFER_SLOT) {
+         // The VI2 poll cannot acquire its service lock while AttachBuffer
+         // is waiting. Fail without stealing a slot or blocking that poll.
++#ifdef PS5_NATIVE
++        LogAttachBlocked("no_slot", lock_retries, max_buffer_count, slots.data());
++#endif
+         return Status::WouldBlock;
+     }
+ 
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp b/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp
+index 047d9ceb1..20d50d177 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp
++++ b/encore-active/eden/src/shader_recompiler/frontend/ampere/capture.cpp
+@@ -3,6 +3,10 @@
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
++#ifdef PS5_NATIVE
++#include <atomic>
++#include <cstdio>
++#endif
+ #include <exception>
+ #include <limits>
+ #include <utility>
+@@ -221,6 +225,30 @@ NativeCaptureResult CaptureNativeShader(
+                 const bool header_origin = pc_base == -s64{0x80};
+                 if (!tracked_ok || (pc_base != 0 && !header_origin) ||
+                     (compute && header_origin)) {
++#ifdef PS5_NATIVE
++                    {
++                        static std::atomic<u32> brx_trace{};
++                        const u32 n = brx_trace.fetch_add(
++                            1, std::memory_order_relaxed) + 1;
++                        if (n <= 8) {
++                            std::size_t brx = 0;
++                            while (brx < native.size() &&
++                                   native[brx].Bits(0, 12) != 0x949 &&
++                                   native[brx].Bits(0, 12) != 0x958)
++                                ++brx;
++                            std::fprintf(stderr,
++                                "EDEN_NS2_BRX_TRACK_REJECT count=%u native=%zu brx=%zu tracked=%zu\n",
++                                n, native.size(), brx, tracked_branches.size());
++                            const std::size_t begin = brx > 12 ? brx - 12 : 0;
++                            for (std::size_t i = begin;
++                                 i <= brx && i < native.size(); ++i)
++                                std::fprintf(stderr,
++                                    "EDEN_NS2_BRX_TRACK_INSN pos=%zu words=%08X,%08X,%08X,%08X\n",
++                                    i, native[i].words[0], native[i].words[1],
++                                    native[i].words[2], native[i].words[3]);
++                        }
++                    }
++#endif
+                     result.status =
+                         NativeCaptureStatus::UnresolvedIndirectBranch;
+                     result.first_error_offset = header_bytes +
+diff --git a/encore-active/eden/src/shader_recompiler/frontend/ampere/program_capture.h b/encore-active/eden/src/shader_recompiler/frontend/ampere/program_capture.h
+index 35acfeb1f..e135f4748 100644
+--- a/encore-active/eden/src/shader_recompiler/frontend/ampere/program_capture.h
++++ b/encore-active/eden/src/shader_recompiler/frontend/ampere/program_capture.h
+@@ -150,17 +150,42 @@ inline s64 CaptureRelativeOffset48(const Instruction& instruction) {
+ // branch that does not match is simply not tracked.
+ inline std::vector<CaptureIndirectBranch> TrackCaptureIndirectBranches(std::span<const Instruction> code) {
+     std::vector<CaptureIndirectBranch> result;
++    // A native NOP carries only scheduling control in word 3; LowerToMaxwell
++    // accepts it on words 1 and 2 alone (case 0x918), and real captured NOPs
++    // keep the standard control word (for example 0x000fea00).
++    const auto canonical_nop = [](const Instruction& instruction) {
++        return instruction.Bits(0, 12) == 0x918 && instruction.Bits(12, 4) == 7 &&
++               !instruction.words[1] && !instruction.words[2];
++    };
++    const auto bra_target = [](const Instruction& instruction, u32 index) {
++        u64 raw = (instruction.words[1] & ~3U) |
++                  (u64{instruction.words[2] & 0x3ffffU} << 32);
++        s64 relative = static_cast<s64>(raw << 14) >> 14;
++        if ((instruction.words[2] & ~0x3ffffU) == 0x0b800000U)
++            relative &= ~s64{3};
++        return s64{index} * s64{sizeof(Instruction)} + s64{sizeof(Instruction)} +
++               relative;
++    };
+     // We have no general native def-use proof for interleaved instructions.
+     // Never bind an older clamp/scale/load sequence to a newer branch after an
+-    // intervening register write. Only canonical NOPs may separate the
+-    // reviewed operations; other instruction layouts fail closed.
++    // intervening register write. Only canonical NOPs and branches that keep
++    // the register state may separate the reviewed operations; other
++    // instruction layouts fail closed.
+     const auto transparent_gap = [&](u32 after, u32 before) {
+         if (before < after || before - after > 32) return false;
+         for (u32 i = after; i < before; ++i) {
+             const auto& instruction = code[i];
+-            if (instruction.words[0] != ((7U << 12) | 0x918U) ||
+-                instruction.words[1] || instruction.words[2] ||
+-                instruction.words[3]) return false;
++            if (canonical_nop(instruction)) continue;
++            if (instruction.Bits(0, 12) == 0x947) {
++                // A conditional BRA keeps its fallthrough edge into the next
++                // instruction with unchanged registers. An unconditional BRA
++                // is transparent only when it lands on that next instruction.
++                if (instruction.Bits(12, 4) != 7 ||
++                    bra_target(instruction, i) ==
++                        s64{before} * s64{sizeof(Instruction)})
++                    continue;
++            }
++            return false;
+         }
+         return true;
+     };
+@@ -226,8 +251,7 @@ inline std::vector<CaptureIndirectBranch> TrackCaptureIndirectBranches(std::span
+                 const bool negated = instruction.Bits(90, 1) != 0;
+                 for (u32 j = index; j-- > 0;) {
+                     const auto& cmp = code[j];
+-                    if (cmp.Bits(0, 12) == 0x918 && cmp.Bits(12, 4) == 7 &&
+-                        !cmp.words[1] && !cmp.words[2] && !cmp.words[3])
++                    if (canonical_nop(cmp))
+                         continue;
+                     if (!transparent_gap(j + 1, index)) break;
+                     if (cmp.Bits(0, 12) == 0x80c && cmp.Bits(12, 4) == 7 &&
+@@ -277,8 +301,7 @@ inline std::vector<CaptureIndirectBranch> TrackCaptureIndirectBranches(std::span
+             const bool negated = instruction.Bits(90, 1) != 0;
+             for (u32 j = index; j-- > 0;) {
+                 const auto& cmp = code[j];
+-                if (cmp.Bits(0, 12) == 0x918 && cmp.Bits(12, 4) == 7 &&
+-                    !cmp.words[1] && !cmp.words[2] && !cmp.words[3])
++                if (canonical_nop(cmp))
+                     continue;
+                 if (!transparent_gap(j + 1, index)) break;
+                 if (cmp.Bits(0, 12) == 0x88c && cmp.Bits(12, 4) == 7 &&

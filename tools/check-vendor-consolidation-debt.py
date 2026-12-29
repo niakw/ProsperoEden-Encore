@@ -355,6 +355,102 @@ dequeue_maintained = (active / "eden/src" / dequeue_rel).read_text()
 def queue_blob(source):
     raw = source.encode()
     return hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+# VI2 AttachBuffer: bounded WouldBlock cause log and transient lock-contention
+# retry. Project exactly this reviewed delta away before reconciling the
+# historical producer-dequeue receipts; any other source drift fails closed.
+if queue_blob(dequeue_maintained) != "d17bf37b527d2df727f82b950018548855e8295e":
+    attach_include_new = (
+        '#include "core/hle/service/nvnflinger/producer_listener.h"\n'
+        '#include <atomic>\n'
+        '#include <cstdio>\n'
+        '#include <thread>\n'
+        '#include <unordered_map>\n')
+    attach_include_old = (
+        '#include "core/hle/service/nvnflinger/producer_listener.h"\n'
+        '#include <unordered_map>\n')
+    assert dequeue_maintained.count(attach_include_new) == 1
+    dequeue_maintained = dequeue_maintained.replace(
+        attach_include_new, attach_include_old, 1)
+    attach_diag_begin = "#ifdef PS5_NATIVE\nnamespace {\n// Bounded evidence for VI2 nonblocking AttachBuffer rejections."
+    attach_diag_end = "Status BufferQueueProducer::AttachBuffer("
+    assert dequeue_maintained.count(attach_diag_begin) == 1
+    diag_start = dequeue_maintained.index(attach_diag_begin)
+    diag_end = dequeue_maintained.index(attach_diag_end, diag_start)
+    diag_block = dequeue_maintained[diag_start:diag_end]
+    diag_fingerprint = 14695981039346656037
+    for b in diag_block.encode("utf-8"):
+        diag_fingerprint = ((diag_fingerprint ^ b) * 1099511628211) & ((1 << 64) - 1)
+    assert diag_fingerprint == 0x6D03D3873D2A6748, (
+        "VI2 AttachBuffer diagnostic block changed")
+    dequeue_maintained = (
+        dequeue_maintained[:diag_start] + dequeue_maintained[diag_end:])
+    attach_lock_new = r'''    std::unique_lock lock{core->mutex, std::defer_lock};
+    u32 lock_retries = 0;
+    if (nonblocking) {
+        // Present holds the VI2 service lock: never sleep in this path, or
+        // the 1 ms release poll that wakes the guest cannot run. A failed
+        // try_lock is brief mutex contention, so retry it a bounded number
+        // of times with yield. Exhausted slots and an in-progress allocation
+        // are not transient lock contention and fail immediately, without
+        // publishing a slot or an incorrect release fence.
+        constexpr u32 MaxAttachLockAttempts = 8;
+        while (!lock.try_lock()) {
+            ++lock_retries;
+            if (lock_retries >= MaxAttachLockAttempts) {
+#ifdef PS5_NATIVE
+                LogAttachBlocked("lock_busy", lock_retries, -1, nullptr);
+#endif
+                return Status::WouldBlock;
+            }
+            std::this_thread::yield();
+        }
+#ifdef PS5_NATIVE
+        if (lock_retries > 0) LogAttachRetry(lock_retries);
+#endif
+        if (core->is_allocating) {
+#ifdef PS5_NATIVE
+            LogAttachBlocked("allocating", lock_retries,
+                             core->GetMaxBufferCountLocked(false), slots.data());
+#endif
+            return Status::WouldBlock;
+        }
+    } else {
+        lock.lock();
+        core->WaitWhileAllocatingLocked();
+    }'''
+    attach_lock_old = r'''    std::unique_lock lock{core->mutex, std::defer_lock};
+    if (nonblocking) {
+        // Present holds the VI2 service lock: waiting for allocator progress
+        // here could starve the release poll that wakes the guest. The caller
+        // retries without publishing a slot or an incorrect release fence.
+        if (!lock.try_lock() || core->is_allocating) {
+            return Status::WouldBlock;
+        }
+    } else {
+        lock.lock();
+        core->WaitWhileAllocatingLocked();
+    }'''
+    assert dequeue_maintained.count(attach_lock_new) == 1
+    dequeue_maintained = dequeue_maintained.replace(
+        attach_lock_new, attach_lock_old, 1)
+    attach_noslot_new = r'''    if (found == BufferQueueCore::INVALID_BUFFER_SLOT) {
+        // The VI2 poll cannot acquire its service lock while AttachBuffer
+        // is waiting. Fail without stealing a slot or blocking that poll.
+#ifdef PS5_NATIVE
+        LogAttachBlocked("no_slot", lock_retries, max_buffer_count, slots.data());
+#endif
+        return Status::WouldBlock;
+    }'''
+    attach_noslot_old = r'''    if (found == BufferQueueCore::INVALID_BUFFER_SLOT) {
+        // The VI2 poll cannot acquire its service lock while AttachBuffer
+        // is waiting. Fail without stealing a slot or blocking that poll.
+        return Status::WouldBlock;
+    }'''
+    assert dequeue_maintained.count(attach_noslot_new) == 1
+    dequeue_maintained = dequeue_maintained.replace(
+        attach_noslot_new, attach_noslot_old, 1)
+    assert queue_blob(dequeue_maintained) == "d17bf37b527d2df727f82b950018548855e8295e", (
+        "VI2 AttachBuffer diagnostic/retry delta diverged from reviewed predecessor")
 # Reconcile the verified VI host-dequeue stop-token fix before legacy
 # producer receipts. This is an audit copy; no native runtime is altered.
 if queue_blob(dequeue_maintained) == "d17bf37b527d2df727f82b950018548855e8295e":

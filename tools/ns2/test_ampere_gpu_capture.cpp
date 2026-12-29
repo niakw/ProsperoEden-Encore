@@ -350,6 +350,39 @@ int main() {
     spaced_motif[4].words[1]=0xffffffb0U;
     Require(TrackCaptureIndirectBranches(spaced_motif).size()==1,
             "canonical NOP between jump-table definitions is transparent");
+    // Real NVIDIA NOPs carry scheduling control in word 3 (for example
+    // 0x000fea00); the lowerer ignores word 3, so the selector tracker must
+    // treat them exactly like the all-zero fixture NOP.
+    auto scheduled_nop_motif=motif;
+    scheduled_nop_motif.insert(scheduled_nop_motif.begin()+1,
+        Instruction{{pred_true|0x918U,0,0,0x000fea00U}});
+    scheduled_nop_motif.insert(scheduled_nop_motif.begin()+3,
+        Instruction{{pred_true|0x918U,0,0,0x000fea00U}});
+    scheduled_nop_motif.insert(scheduled_nop_motif.begin()+5,
+        Instruction{{pred_true|0x918U,0,0,0x000fea00U}});
+    scheduled_nop_motif[6].words[1]=0xffffff90U; // BRX index 6: base zero
+    const auto scheduled_nops=TrackCaptureIndirectBranches(scheduled_nop_motif);
+    Require(scheduled_nops.size()==1 && scheduled_nops[0].index==6 &&
+            scheduled_nops[0].entries==16 &&
+            scheduled_nops[0].cbuf_index==7 &&
+            scheduled_nops[0].cbuf_offset==0xffc0U,
+            "scheduling-control NOP words between selector stages are transparent");
+    // The documented native pattern loads the c[1] table, then runs a
+    // conditional BRA before the BRX: its fallthrough keeps the loaded value.
+    auto conditional_branch_motif=motif;
+    conditional_branch_motif.insert(conditional_branch_motif.begin()+3,
+        Instruction{{0x947U,0U,0x03800000U,0x000fea00U}}); // @P0 BRA next
+    conditional_branch_motif[4].words[1]=0xffffffb0U; // BRX index 4: base zero
+    Require(TrackCaptureIndirectBranches(conditional_branch_motif).size()==1,
+            "conditional BRA between LDC and BRX keeps the tracked selector");
+    // An unconditional BRA that skips past the BRX cannot prove the load
+    // reaches the branch through fallthrough.
+    auto skipping_branch_motif=motif;
+    skipping_branch_motif.insert(skipping_branch_motif.begin()+3,
+        Instruction{{pred_true|0x947U,0x10U,0x03800000U,0x000fea00U}});
+    skipping_branch_motif[4].words[1]=0xffffffb0U;
+    Require(TrackCaptureIndirectBranches(skipping_branch_motif).empty(),
+            "unconditional BRA skipping over BRX cannot reuse the stale load");
     auto clobbered_motif=motif;
     clobbered_motif.insert(clobbered_motif.begin()+3,
                           Instruction{{pred_true|0x202U|(6U<<16),0,0,0}});

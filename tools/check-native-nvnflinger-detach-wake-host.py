@@ -254,6 +254,31 @@ int main() {
         assert(output == retained && fence.sequence == 19);
         assert(busy.dequeue_epoch.load() == 1 && poll.event.signals.load() == 1);
     }
+    // Nonblocking AttachBuffer must not block under VI2's service lock: a
+    // held queue mutex is retried a bounded number of times, then returns
+    // WouldBlock without publishing a slot or fence.
+    {
+        BufferQueueCore busy{};
+        BufferQueueProducer present(busy);
+        auto b = std::make_shared<GraphicBuffer>(GraphicBuffer{99});
+        s32 slot = -1;
+        std::atomic<bool> done{};
+        Status result = Status::NoError;
+        std::unique_lock held{busy.mutex};
+        std::thread worker([&] {
+            result = present.AttachBuffer(&slot, b, true);
+            done.store(true, std::memory_order_release);
+        });
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!done.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        const bool returned_while_locked = done.load(std::memory_order_acquire);
+        held.unlock();
+        worker.join();
+        assert(returned_while_locked && result == Status::WouldBlock);
+        assert(slot == -1 && busy.slots[0].buffer_state == BufferState::Free);
+        assert(!busy.slots[0].graphic_buffer);
+    }
     // The consumer releases A after the VI2 poll but before attaching B.
     // The old A identity/fence must remain available to DetachNextBuffer.
     {
@@ -278,6 +303,7 @@ int main() {
         racing.slots[3].graphic_buffer=b; // free but awaiting detach
         const auto previous=slot;
         assert(producer.AttachBuffer(&slot,b)==Status::WouldBlock && slot==previous);
+        assert(producer.AttachBuffer(&slot,b,true)==Status::WouldBlock && slot==previous);
         assert(racing.slots[3].graphic_buffer==b);
         assert(producer.AttachBuffer(nullptr,b)==Status::BadValue);
         assert(producer.AttachBuffer(&slot,{})==Status::BadValue);

@@ -389,12 +389,52 @@ int main() {
     clobbered_motif[4].words[1]=0xffffffb0U;
     Require(TrackCaptureIndirectBranches(clobbered_motif).empty(),
             "intervening register overwrite cannot reuse stale LDC target");
+    // Work scheduled between the selector stages is stepped over as long
+    // as it does not write a tracked register (the real DKB vertex shader
+    // interleaves MUFU/FMUL/SHF between clamp, scale, LDC and BRX).
     auto interleaved_motif=motif;
     interleaved_motif.insert(interleaved_motif.begin()+1,
-                            Instruction{{pred_true|0x202U|(9U<<16),0,0,0}});
-    interleaved_motif[4].words[1]=0xffffffb0U;
-    Require(TrackCaptureIndirectBranches(interleaved_motif).empty(),
-            "unproved interleaved source instructions fail closed");
+        Instruction{{0x000B7B08U,0x00C06C00U,0x00001000U,0x000E2600U}}); // MUFU R11
+    interleaved_motif.insert(interleaved_motif.begin()+3,
+        Instruction{{0x0B0B7A20U,0x00C06900U,0x00410000U,0x000FE200U}}); // FMUL R11
+    interleaved_motif[5].words[1]=0xffffffa0U;
+    const auto interleaved_table=TrackCaptureIndirectBranches(interleaved_motif);
+    Require(interleaved_table.size()==1 && interleaved_table[0].index==5 &&
+            interleaved_table[0].entries==16,
+            "interleaved writes to unrelated registers keep the selector chain");
+    auto interleaved_clobber=motif;
+    interleaved_clobber.insert(interleaved_clobber.begin()+1,
+        Instruction{{pred_true|0x202U|(4U<<16),9U,0x00000f00U,0}}); // MOV R4, R9
+    interleaved_clobber[4].words[1]=0xffffffb0U;
+    Require(TrackCaptureIndirectBranches(interleaved_clobber).empty(),
+            "interleaved write to a tracked selector register fails closed");
+    // Real DKB SilverStar vertex shader (build bc43fefcd3, pos 54..66):
+    // IMNMX R6,[0,13]; MUFU/FMUL/SHF unrelated; SHF R12=R6<<2;
+    // LDC R6=c[1][R12]; MUFU/FMUL/SHF unrelated; BRX R6.
+    std::vector<Instruction> dkb_motif(67, Instruction{{pred_true|0x918U,0,0,0}});
+    const std::array<std::array<u32,4>,13> dkb_words{{
+        {{0x05057812U,0x0000000FU,0x078EC0FFU,0x000FCE00U}}, // 54 LOP3
+        {{0x00008947U,0x00000680U,0x03800000U,0x000FEA00U}}, // 55 @!P0 BRA
+        {{0x05067817U,0x0000000DU,0x03800000U,0x000FE200U}}, // 56 IMNMX R6,[0,13]
+        {{0x000B7B08U,0x00C06C00U,0x00001000U,0x000E2600U}}, // 57 MUFU R11
+        {{0x060C7819U,0x00000002U,0x000006FFU,0x000FC800U}}, // 58 SHF.L R12=R6<<2
+        {{0x0C067B82U,0x00400000U,0x00000800U,0x000E6200U}}, // 59 LDC R6=c[1][R12]
+        {{0x000A7B08U,0x00C06D00U,0x00001000U,0x000EA200U}}, // 60 MUFU R10
+        {{0x0B097A20U,0x00C06800U,0x00410000U,0x041FE200U}}, // 61 FMUL R9
+        {{0x0B0B7A20U,0x00C06900U,0x00410000U,0x000FE200U}}, // 62 FMUL R11
+        {{0x0A087A20U,0x00C06A00U,0x00410000U,0x044FE200U}}, // 63 FMUL R8
+        {{0x0A0A7A20U,0x00C06B00U,0x00410000U,0x000FE200U}}, // 64 FMUL R10
+        {{0xFF077819U,0x0000001FU,0x00011406U,0x002FC800U}}, // 65 SHF.R R7=R6>>31
+        {{0x06007949U,0xFFFFFBD0U,0x0383FFFFU,0x000FEA00U}}, // 66 BRX R6
+    }};
+    for(std::size_t i=0;i<dkb_words.size();++i)
+        dkb_motif[54+i]=Instruction{{dkb_words[i][0],dkb_words[i][1],
+                                     dkb_words[i][2],dkb_words[i][3]}};
+    const auto dkb_table=TrackCaptureIndirectBranches(dkb_motif);
+    Require(dkb_table.size()==1 && dkb_table[0].index==66 &&
+            dkb_table[0].cbuf_index==1 && dkb_table[0].cbuf_offset==0 &&
+            dkb_table[0].entries==14 && dkb_table[0].pc_base==0,
+            "DKB scheduled MUFU/FMUL/SHF work around selector chain stays tracked");
     motif[2].words[1]=(7U<<22)|(0xffc4U<<6);
     Require(TrackCaptureIndirectBranches(motif).empty(),
             "BRX table crossing 64-KiB CBUF boundary must not be read");
@@ -442,12 +482,18 @@ int main() {
     spaced_brxu[5].words[1]=0xffffffa0U;
     Require(TrackCaptureIndirectBranches(spaced_brxu).size()==1,
             "canonical NOP before BRXU is transparent");
+    auto interleaved_brxu=brxu_motif;
+    interleaved_brxu.insert(interleaved_brxu.begin()+4,
+        Instruction{{pred_true|0x202U|(9U<<16),0U,0x00000f00U,0}}); // MOV R9, R0
+    interleaved_brxu[5].words[1]=0xffffffa0U;
+    Require(TrackCaptureIndirectBranches(interleaved_brxu).size()==1,
+            "unrelated GPR write between ULDC and BRXU leaves the chain intact");
     auto clobbered_brxu=brxu_motif;
     clobbered_brxu.insert(clobbered_brxu.begin()+4,
-        Instruction{{pred_true|0x202U|(9U<<16),0,0,0}});
+        Instruction{{pred_true|0xc82U|(12U<<16),4U,0x08000000U,0}}); // UMOV U12, U4
     clobbered_brxu[5].words[1]=0xffffffa0U;
     Require(TrackCaptureIndirectBranches(clobbered_brxu).empty(),
-            "non-NOP instruction between ULDC and BRXU fails closed");
+            "uniform overwrite between ULDC and BRXU fails closed");
     auto no_r2ur=brxu_motif;
     no_r2ur.erase(no_r2ur.begin()+2);
     no_r2ur[3].words[1]=0xffffffc0U;

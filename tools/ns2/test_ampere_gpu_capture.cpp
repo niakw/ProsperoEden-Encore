@@ -733,40 +733,96 @@ int main() {
             "verified BRX CBUF snapshot produces exact compiler dispatch plan");
     auto native_origin_source=source_motif;
     auto native_origin_state=initial_capture;
+    IndirectBranchRejection reject{};
     Require(!ResolveCaptureIndirectBranchesChecked(
                 native_origin_source,native_origin_state,
                 CaptureIndirectValueOrigin::NativeCode,
-                tail_reader,cbuf_reader) &&
-            native_origin_source.size()==source_motif.size(),
+                tail_reader,cbuf_reader,&reject) &&
+            native_origin_source.size()==source_motif.size() &&
+            reject.kind==IndirectBranchRejectKind::PcBase &&
+            reject.branch==3 && reject.branches==1,
             "BRX table origin must agree with the encoded native branch base");
     auto malformed_capture=*extended;
     malformed_capture.tables[0].cbuf_index=18;
-    Require(!MakeNativeIndirectBranchPlans(malformed_capture,extended_source),
+    reject={};
+    Require(!MakeNativeIndirectBranchPlans(malformed_capture,extended_source,&reject) &&
+            reject.kind==IndirectBranchRejectKind::PlanMismatch &&
+            reject.branch==3 && reject.bank==18,
             "BRX plan cannot bind a different CBUF bank than captured shader");
     malformed_capture=*extended;
     malformed_capture.tables[0].values[1]=0x91U;
-    Require(!MakeNativeIndirectBranchPlans(malformed_capture,extended_source),
+    reject={};
+    Require(!MakeNativeIndirectBranchPlans(malformed_capture,extended_source,&reject) &&
+            reject.kind==IndirectBranchRejectKind::ValueMisaligned &&
+            reject.branch==3 && reject.bank==7 && reject.offset==0xffc0U &&
+            reject.entry==1 && reject.value==0x91U,
             "BRX plan rejects non-16-byte native target alignment");
+    malformed_capture=*extended;
+    malformed_capture.tables[0].values[1]=0x120U;
+    reject={};
+    Require(!MakeNativeIndirectBranchPlans(malformed_capture,extended_source,&reject) &&
+            reject.kind==IndirectBranchRejectKind::TargetOutOfCapture &&
+            reject.branch==3 && reject.entry==1 && reject.value==0x120U &&
+            reject.target==10,
+            "BRX plan rejects a target beyond the captured native program");
     auto mutated_source=extended_source;
     mutated_source[3].words[0]=pred_true|0x958U;
-    Require(!MakeNativeIndirectBranchPlans(*extended,mutated_source),
+    reject={};
+    Require(!MakeNativeIndirectBranchPlans(*extended,mutated_source,&reject) &&
+            reject.kind==IndirectBranchRejectKind::MotifMismatch,
             "BRX plan must reject a newly replaced BRXU opcode");
     guest_targets[1]=0x81U;
     auto bad_source=source_motif;
     auto bad_state=initial_capture;
+    reject={};
     Require(!ResolveCaptureIndirectBranchesChecked(
                 bad_source,bad_state,CaptureIndirectValueOrigin::GraphicsHeader,
-                tail_reader,cbuf_reader) && bad_source.size()==source_motif.size(),
+                tail_reader,cbuf_reader,&reject) && bad_source.size()==source_motif.size() &&
+            reject.kind==IndirectBranchRejectKind::ValueMisaligned &&
+            reject.branch==3 && reject.bank==7 && reject.offset==0xffc0U &&
+            reject.entry==1 && reject.value==0x81U,
             "misaligned BRX CBUF target rejects without mutating source");
+    guest_targets[1]=0x100U;
+    const auto missing_cbuf_word=[&](u32 bank,u32 offset)->std::optional<u32> {
+        if (offset==0xffc4U) return {};
+        return cbuf_reader(bank,offset);
+    };
+    bad_source=source_motif;
+    bad_state=initial_capture;
+    reject={};
+    Require(!ResolveCaptureIndirectBranchesChecked(
+                bad_source,bad_state,CaptureIndirectValueOrigin::GraphicsHeader,
+                tail_reader,missing_cbuf_word,&reject) &&
+            bad_source.size()==source_motif.size() &&
+            reject.kind==IndirectBranchRejectKind::CbufMissing &&
+            reject.branch==3 && reject.bank==7 && reject.offset==0xffc0U &&
+            reject.entry==1,
+            "missing BRX CBUF table word rejects with bank, offset and entry");
+    guest_targets[1]=0x100080U; // (value - 0x80) / 16 == 65536
+    bad_source=source_motif;
+    bad_state=initial_capture;
+    reject={};
+    Require(!ResolveCaptureIndirectBranchesChecked(
+                bad_source,bad_state,CaptureIndirectValueOrigin::GraphicsHeader,
+                tail_reader,cbuf_reader,&reject) &&
+            bad_source.size()==source_motif.size() &&
+            reject.kind==IndirectBranchRejectKind::TargetOutOfCapture &&
+            reject.branch==3 && reject.entry==1 && reject.value==0x100080U &&
+            reject.target==ProgramCaptureState::MaximumInstructions,
+            "BRX target beyond the capture window rejects before reading");
     guest_targets[1]=0x100U;
     bad_source=source_motif;
     bad_state=initial_capture;
     const auto faulting_tail=[&](u32 index)->std::optional<Instruction> {
         return index>=8 ? std::nullopt : tail_reader(index);
     };
+    reject={};
     Require(!ResolveCaptureIndirectBranchesChecked(
                 bad_source,bad_state,CaptureIndirectValueOrigin::GraphicsHeader,
-                faulting_tail,cbuf_reader) && bad_source.size()==source_motif.size(),
+                faulting_tail,cbuf_reader,&reject) &&
+            bad_source.size()==source_motif.size() &&
+            reject.kind==IndirectBranchRejectKind::TailUnmapped &&
+            reject.target==8,
             "BRX GMMU fault while extending shader rolls back all appended instructions");
     bad_source=source_motif;
     bad_state=initial_capture;
@@ -774,9 +830,13 @@ int main() {
         if (index==6) return Instruction{{pred_true|0x958,0,0,0}};
         return tail_reader(index);
     };
+    reject={};
     Require(!ResolveCaptureIndirectBranchesChecked(
                 bad_source,bad_state,CaptureIndirectValueOrigin::GraphicsHeader,
-                unexpected_brx,cbuf_reader) && bad_source.size()==source_motif.size(),
+                unexpected_brx,cbuf_reader,&reject) &&
+            bad_source.size()==source_motif.size() &&
+            reject.kind==IndirectBranchRejectKind::TailUntrackedBranch &&
+            reject.target==6,
             "BRX extended tail must reject newly discovered untracked BRXU");
     bad_source=source_motif;
     bad_state=initial_capture;
@@ -788,18 +848,25 @@ int main() {
         return snapshot_reads>16 && offset==0xffc0U
             ? std::optional<u32>{0x100U} : value;
     };
+    reject={};
     Require(!ResolveCaptureIndirectBranchesChecked(
                 bad_source,bad_state,CaptureIndirectValueOrigin::GraphicsHeader,
-                tail_reader,changing_table) && bad_source.size()==source_motif.size(),
+                tail_reader,changing_table,&reject) &&
+            bad_source.size()==source_motif.size() &&
+            reject.kind==IndirectBranchRejectKind::CbufChanged &&
+            reject.branch==3 && reject.entry==0 && reject.value==0x100U,
             "BRX changed guest CBUF between read and capture must roll back");
     bad_source=source_motif;
     bad_state=initial_capture;
     const auto throwing_table=[&](u32,u32)->std::optional<u32> {
         throw std::runtime_error("guest CBUF mapping changed");
     };
+    reject={};
     Require(!ResolveCaptureIndirectBranchesChecked(
                 bad_source,bad_state,CaptureIndirectValueOrigin::GraphicsHeader,
-                tail_reader,throwing_table) && bad_source.size()==source_motif.size(),
+                tail_reader,throwing_table,&reject) &&
+            bad_source.size()==source_motif.size() &&
+            reject.kind==IndirectBranchRejectKind::Exception,
             "BRX throwing CBUF reader must roll back without publishing a shader");
 
 

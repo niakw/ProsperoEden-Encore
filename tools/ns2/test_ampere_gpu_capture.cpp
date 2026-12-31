@@ -1135,6 +1135,60 @@ int main() {
             compute_legacy.image.code.empty(),
             "compute BRX without authenticated CBUF callback remains fail-closed");
 
+    // A computed switch inside a BSSY/BSYNC scope is valid when every
+    // dispatch target stays inside that scope; the join is still executed.
+    {
+        auto scoped_brx = [&] {
+            MappedMemory m{};
+            // BSSY B0 targets the instruction after BSYNC at index 10.
+            Push(m.data,pred_true|0x945U,10U*16U,0x03800000U);
+            Push(m.data,pred_true|0x817U|(4U<<16),15U,0x03800000U);
+            Push(m.data,pred_true|0x819U|(5U<<16)|(4U<<24),2U,0x000006ffU);
+            Push(m.data,pred_true|0xb82U|(6U<<16)|(5U<<24),
+                 (7U<<22)|(0xffc0U<<6),0x00000800U);
+            Push(m.data,pred_true|0x949U|(6U<<24),0xffffffb0U,0x0383ffffU);
+            Push(m.data,pred_true|0x94dU,0,exit_true);
+            for(u32 i=0;i<4;++i) Push(m.data,pred_true|0x918U);
+            Push(m.data,pred_true|0x941U,0,0x03800000U);
+            Push(m.data,pred_true|0x947U,0xfffffff0U,0x0383ffffU);
+            m.mapped_bytes=m.data.size();
+            return m;
+        };
+        auto scoped=scoped_brx();
+        CbufFixture scoped_cbuf{};
+        for(u32 i=0;i<scoped_cbuf.entries.size();++i)
+            scoped_cbuf.entries[i]=i&1 ? 9U*16U : 1U*16U;
+        const auto scoped_checked=CaptureNativeComputeShaderChecked(
+            scoped.base,Read,&scoped,ReadCheckedCbuf,&scoped_cbuf);
+        Require(scoped_checked.Ready() &&
+                scoped_checked.image.ValidForCompiler() &&
+                scoped_checked.image.TranslateNativeAddress(1*16).has_value() &&
+                scoped_checked.image.TranslateNativeAddress(9*16).has_value() &&
+                scoped_checked.image.TranslateNativeAddress(10*16).has_value(),
+                "BRX inside BSSY scope lowers when every target stays inside the scope");
+        for(u32 i=0;i<scoped_cbuf.entries.size();++i)
+            scoped_cbuf.entries[i]=i&1 ? 11U*16U : 1U*16U;
+        const auto escaped=CaptureNativeComputeShaderChecked(
+            scoped.base,Read,&scoped,ReadCheckedCbuf,&scoped_cbuf);
+        Require(!escaped.Ready() && escaped.image.code.empty(),
+                "BRX target leaving its BSSY scope remains fail-closed");
+    }
+    // Full-mask WARPSYNC inside a scope is a convergence hint, not a reason
+    // to drop the shader; Eden executes the lanes as written.
+    {
+        MappedMemory warpsync{};
+        Push(warpsync.data,pred_true|0x945U,2U*16U,0x03800000U);
+        Push(warpsync.data,0x7948U,0xffffffffU,0x03800000U);
+        Push(warpsync.data,pred_true|0x941U,0,0x03800000U);
+        Push(warpsync.data,pred_true|0x94dU,0,exit_true);
+        warpsync.mapped_bytes=warpsync.data.size();
+        const auto warpsync_checked=CaptureNativeComputeShader(
+            warpsync.base,Read,&warpsync);
+        Require(warpsync_checked.Ready() &&
+                warpsync_checked.image.ValidForCompiler(),
+                "full-mask WARPSYNC inside a BSSY scope lowers as a convergence hint");
+    }
+
     mem.data.resize(0x80);
     Push(mem.data,pred_true|0xfff);
     Push(mem.data,pred_true|0x94d,0,exit_true);

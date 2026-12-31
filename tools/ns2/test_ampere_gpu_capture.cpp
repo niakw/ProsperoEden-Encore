@@ -111,6 +111,19 @@ int main() {
             "compute capture must use a separate headerless stage domain");
     Require(mem.reads==8,
             "compute capture rechecks its real QMD code without a graphics header");
+    // A lowering failure must preserve its bounded diagnostic reason for
+    // the production capture log (never a silent reset).
+    std::array<u8, 0x50> empty_header{};
+    std::vector<u8> unknown_code;
+    Push(unknown_code, 0x00000fffU);
+    const auto rejected_image = BuildMaxwellShaderImage(
+        empty_header, unknown_code, static_cast<u32>(Shader::Stage::Fragment));
+    Require(!rejected_image.Ready() &&
+            rejected_image.status == MaxwellImageStatus::LoweringFailed &&
+            rejected_image.lowering_status == LowerBridgeStatus::UnrecognizedOpcode &&
+            rejected_image.failed_native_offset == 0 &&
+            !rejected_image.lowering_reason.empty(),
+            "lowering failure preserves its bounded diagnostic reason");
     // Native QMD3 shader code can live above the 32-bit-PCAS or legacy
     // 40-bit GPU address window. The capture reader must not alias the
     // low guest address when a valid 49-bit GPU VA is supplied.
@@ -653,8 +666,15 @@ int main() {
                 captured_table,ok.image,CaptureIndirectValueOrigin::GraphicsHeader),
             "BRX misaligned entry invalidates complete target map");
     captured_table.tables[0].values={0x80U,0xa0U};
+    CaptureIndirectTranslateDiagnostic translate_diag{};
     Require(!TranslateCaptureIndirectTargets(
-                captured_table,ok.image,CaptureIndirectValueOrigin::GraphicsHeader),
+                captured_table,ok.image,CaptureIndirectValueOrigin::GraphicsHeader,
+                0x80, &translate_diag) &&
+            std::strcmp(translate_diag.check, "target-beyond-consumed") == 0 &&
+            translate_diag.branch == 0 && translate_diag.cbuf_index == 7 &&
+            translate_diag.cbuf_offset == 0xfff8U &&
+            translate_diag.entry == 1 && translate_diag.value == 0xa0U &&
+            translate_diag.native_offset == 0x20U,
             "BRX target beyond captured shader invalidates complete target map");
     captured_table.tables[0].values={0x80U,0x90U};
     captured_table.tables[0].cbuf_offset=0xfffcU;
@@ -675,9 +695,16 @@ int main() {
         aliased_image.code[aliased_image.code.size()-2]);
     const std::size_t map_start=aliased_image.code.size()-map_count-2;
     aliased_image.code[map_start+1]=aliased_image.code[map_start];
+    translate_diag = {};
     Require(aliased_image.ValidForCompiler() &&
             !TranslateCaptureIndirectTargets(
-                captured_table,aliased_image,CaptureIndirectValueOrigin::GraphicsHeader),
+                captured_table,aliased_image,CaptureIndirectValueOrigin::GraphicsHeader,
+                0x80, &translate_diag) &&
+            std::strcmp(translate_diag.check, "duplicate-maxwell") == 0 &&
+            translate_diag.entry == 1 &&
+            translate_diag.native_offset == 16 &&
+            translate_diag.maxwell_offset ==
+                *aliased_image.TranslateNativeAddress(0),
             "two distinct native BRX targets must not alias one Maxwell PC");
     captured_table.tables.push_back(captured_table.tables[0]);
     Require(!TranslateCaptureIndirectTargets(

@@ -2635,6 +2635,31 @@ int main() {
         layout.texture_descriptors[0].is_integer = false;
         layout.texture_descriptors[0].type = Shader::TextureType::Color3D;
         assert(!Shader::Ampere::NativeQmdTypedImageLayoutMatches(layout, *typed));
+        Shader::Ampere::NativeQmdTypedLayoutDiagnostic mismatch_diag{};
+        assert(!Shader::Ampere::NativeQmdTypedImageLayoutFirstMismatch(
+            layout, *typed, false, mismatch_diag));
+        assert(std::strcmp(mismatch_diag.check, "shader_type") == 0);
+        assert(mismatch_diag.index == 0);
+        assert(mismatch_diag.desc_type ==
+               static_cast<u32>(Shader::TextureType::Color3D));
+        assert(mismatch_diag.desc_cbuf_index ==
+               layout.texture_descriptors[0].cbuf_index);
+        assert(mismatch_diag.desc_cbuf_offset ==
+               layout.texture_descriptors[0].cbuf_offset);
+        assert(mismatch_diag.desc_shift_left ==
+               layout.texture_descriptors[0].shift_left);
+        assert(mismatch_diag.desc_primary_mask ==
+               layout.texture_descriptors[0].primary_mask);
+        assert(mismatch_diag.desc_literal_bits ==
+               layout.texture_descriptors[0].literal_bits);
+        assert(mismatch_diag.desc_size_shift ==
+               layout.texture_descriptors[0].size_shift);
+        assert(mismatch_diag.desc_handle_program ==
+               layout.texture_descriptors[0].handle_program);
+        assert(mismatch_diag.desc_has_secondary == 0);
+        assert(mismatch_diag.tic_index == (*typed)[0].tic_index);
+        assert(mismatch_diag.tsc_index == (*typed)[0].tsc_index);
+        assert(mismatch_diag.tic_address == (*typed)[0].tic.Address());
         // Maxwell TEX/SULD/SUST reflection spells 2D images Color2D even for
         // a TIC with normalized_coords=0 (Rect). Both coordinate modes must
         // match either reflected 2D spelling; the view type is the same.

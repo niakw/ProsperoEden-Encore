@@ -995,6 +995,99 @@ int main() {
             const auto none = tables.Capture(*plan, reader);
             assert(none && none->empty());
         }
+        // Compile-time handle programs (bindless handles computed from CBUF
+        // words) must be evaluated against the live QMD CBUF. Reading the
+        // placeholder CBUF[0][0] word instead decoded an unrelated TIC (DKB
+        // Color2D descriptor vs CubeArray TIC rejection).
+        {
+            using HandleOp = Shader::HandleOp;
+            const auto make_plan = [&](const std::vector<u32>& program,
+                                       const Shader::TextureDescriptor& desc,
+                                       Shader::Ampere::NativeQmdPlanDiagnostic* diag = nullptr) {
+                Shader::Info handle_info = shader_info;
+                handle_info.texture_descriptors.push_back(desc);
+                handle_info.handle_programs.push_back(program);
+                return env.BuildResourcePlan(handle_info, diag);
+            };
+            Shader::TextureDescriptor handle_tex{};
+            handle_tex.type = Shader::TextureType::Color2D;
+            handle_tex.cbuf_index = 0;
+            handle_tex.cbuf_offset = 0;
+            handle_tex.count = 1;
+            handle_tex.size_shift = 2;
+            handle_tex.handle_program = 0;
+            // Cbuf(0, 4) yields 0x10000, not the placeholder CBUF[0][0] 0x12345000.
+            const std::vector<u32> simple_program{
+                static_cast<u32>(HandleOp::Cbuf), 0U, 4U};
+            const auto hp = make_plan(simple_program, handle_tex);
+            assert(hp && hp->image_handles.size() == 1);
+            assert(hp->image_handles[0].word_resolved);
+            assert(hp->image_handles[0].primary_word == 0x10000U);
+            assert(hp->image_handles[0].primary_shift == 0);
+            assert(!hp->image_handles[0].has_secondary);
+            assert(hp->image_handles[0].literal_bits == 0);
+            // Changed program output invalidates SameBufferBindings.
+            memory.words[1] = 0x80U;
+            const auto changed = make_plan(simple_program, handle_tex);
+            assert(changed && changed->image_handles[0].primary_word == 0x80U);
+            assert(!changed->SameBufferBindings(*hp));
+            memory.words[1] = 0x10000U;
+            const auto again = make_plan(simple_program, handle_tex);
+            assert(again && again->SameBufferBindings(*hp));
+            // ForEachCapturedRecord uses the evaluated raw word.
+            using Shader::Ampere::NativeQmdTextureTables;
+            const u64 tic_base = 0x1000000200000ULL;
+            const u64 tsc_base = 0x1000002000000ULL;
+            NativeQmdTextureTables handle_tables{
+                .tic_base = tic_base, .tsc_base = tsc_base,
+                .tic_limit = 0x45000U, .tsc_limit = 0x123U};
+            const auto handle_reader = [&](u64 address, void* out, std::size_t bytes) {
+                if (bytes != 32 || !out) return false;
+                auto* words = static_cast<u32*>(out);
+                for (unsigned i = 0; i < 8; ++i) words[i] = 0xabc00000U + i;
+                return address == tic_base + u64{0x10000} * 32 ||
+                       address == tsc_base;
+            };
+            const auto handle_records = handle_tables.Capture(*hp, handle_reader);
+            assert(handle_records && handle_records->size() == 1 &&
+                   (*handle_records)[0].raw_handle == 0x10000U &&
+                   (*handle_records)[0].tic_index == 0x10000U &&
+                   (*handle_records)[0].tsc_index == 0U &&
+                   (*handle_records)[0].has_sampler);
+            // Storage-backed handle programs stay fail-closed.
+            Shader::Ampere::NativeQmdPlanDiagnostic hp_diag{};
+            const auto storage = make_plan(
+                {static_cast<u32>(HandleOp::Immediate), 0U,
+                 static_cast<u32>(HandleOp::Storage), 0U}, handle_tex, &hp_diag);
+            assert(!storage && std::strcmp(hp_diag.reason, "handle_program_storage") == 0);
+            // Unmapped CBUF reads in a handle program fail closed.
+            hp_diag = {};
+            const auto unmapped = make_plan(
+                {static_cast<u32>(HandleOp::Cbuf), 8U, 0U}, handle_tex, &hp_diag);
+            assert(!unmapped && std::strcmp(hp_diag.reason, "handle_program_read") == 0);
+            // Malformed programs and non-canonical descriptor shapes fail closed.
+            hp_diag = {};
+            const auto malformed = make_plan({0xffffffffU}, handle_tex, &hp_diag);
+            assert(!malformed && std::strcmp(hp_diag.reason, "handle_program_invalid") == 0);
+            auto bad_shape = handle_tex;
+            bad_shape.count = 2;
+            hp_diag = {};
+            const auto shaped = make_plan(simple_program, bad_shape, &hp_diag);
+            assert(!shaped && std::strcmp(hp_diag.reason, "handle_program_shape") == 0);
+            auto bad_index = handle_tex;
+            bad_index.handle_program = 1;
+            hp_diag = {};
+            const auto indexed = make_plan(simple_program, bad_index, &hp_diag);
+            assert(!indexed && std::strcmp(hp_diag.reason, "handle_program_index") == 0);
+            // Only word_resolved words reject stray shift/literal fields.
+            auto forged = *hp;
+            forged.image_handles[0].word_resolved = false;
+            assert(!forged.SameBufferBindings(*hp));
+            forged.image_handles[0].word_resolved = true;
+            forged.image_handles[0].literal_bits = 1;
+            assert(!handle_tables.Capture(forged, handle_reader));
+            memory.words[1] = 0x10000U;
+        }
         // A separate sampler/texture word must never be mistaken for a
         // contiguous NS1 TIC/TSC table, even when both source banks match.
         tex.has_secondary = true;

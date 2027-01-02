@@ -240,7 +240,7 @@ def main():
     # reflected descriptor plans. No PS5 GPU work is submitted here.
     for mode in ("direct", "dispatcher", "fragment", "merged", "compute", "cbuf0", "cbuf7",
                  "graphics-cbuf8", "graphics-cbuf17", "graphics-indirect-cbuf",
-                 "compute-indirect-cbuf", "brx"):
+                 "compute-indirect-cbuf", "brx", "dynamic-aoffi"):
         path = OUT / f"synthetic-{mode}.spv"
         print(run([validator, "--target-env", "spv1.5", str(path)]).stdout, end="")
         print(f"spirv-val SPIR-V 1.5 {mode}: PASS")

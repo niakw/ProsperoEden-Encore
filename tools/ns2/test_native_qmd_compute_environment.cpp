@@ -1054,12 +1054,73 @@ int main() {
                    (*handle_records)[0].tic_index == 0x10000U &&
                    (*handle_records)[0].tsc_index == 0U &&
                    (*handle_records)[0].has_sampler);
-            // Storage-backed handle programs stay fail-closed.
+            // Storage-backed handle programs read bounded words from the
+            // authenticated SSBO plan instead of being rejected outright.
             Shader::Ampere::NativeQmdPlanDiagnostic hp_diag{};
-            const auto storage = make_plan(
+            const auto saved_words = memory.words;
+            const auto saved_accessible = memory.accessible_bytes;
+            memory.accessible_bytes = 0x200;
+            const u64 storage_target = memory.address + 0x100U;
+            memory.words.fill(0);
+            memory.words[0] = static_cast<u32>(storage_target);
+            memory.words[1] = static_cast<u32>(storage_target >> 32);
+            memory.words[2] = 0x40U;
+            memory.words[0x100 / sizeof(u32)] = 0x5a5a1234U;
+            memory.words[0x104 / sizeof(u32)] = 0x7b7b5678U;
+            const auto storage_ok = make_plan(
                 {static_cast<u32>(HandleOp::Immediate), 0U,
                  static_cast<u32>(HandleOp::Storage), 0U}, handle_tex, &hp_diag);
-            assert(!storage && std::strcmp(hp_diag.reason, "handle_program_storage") == 0);
+            assert(storage_ok && storage_ok->image_handles.size() == 1 &&
+                   storage_ok->image_handles[0].word_resolved &&
+                   storage_ok->image_handles[0].primary_word == 0x5a5a1234U &&
+                   storage_ok->storage_buffers.size() == 1 &&
+                   storage_ok->storage_buffers[0].gpu_address == storage_target);
+            hp_diag = {};
+            const auto storage_offset_ok = make_plan(
+                {static_cast<u32>(HandleOp::Immediate), 4U,
+                 static_cast<u32>(HandleOp::Storage), 0U}, handle_tex, &hp_diag);
+            assert(storage_offset_ok &&
+                   storage_offset_ok->image_handles[0].primary_word == 0x7b7b5678U);
+            // Out-of-range binding, misaligned/out-of-range offsets, unknown
+            // or null records, and unmapped storage reads stay fail-closed.
+            const auto reject_storage = [&](const std::vector<u32>& storage_program,
+                                            const char* reason) {
+                hp_diag = {};
+                const auto rejected = make_plan(storage_program, handle_tex, &hp_diag);
+                assert(!rejected && std::strcmp(hp_diag.reason, reason) == 0);
+            };
+            reject_storage({static_cast<u32>(HandleOp::Immediate), 0U,
+                            static_cast<u32>(HandleOp::Storage), 1U},
+                           "handle_program_storage");
+            reject_storage({static_cast<u32>(HandleOp::Immediate), 0x40U,
+                            static_cast<u32>(HandleOp::Storage), 0U},
+                           "handle_program_storage");
+            reject_storage({static_cast<u32>(HandleOp::Immediate), 0x3eU,
+                            static_cast<u32>(HandleOp::Storage), 0U},
+                           "handle_program_storage");
+            memory.words[2] = 0U;
+            reject_storage({static_cast<u32>(HandleOp::Immediate), 0U,
+                            static_cast<u32>(HandleOp::Storage), 0U},
+                           "handle_program_storage");
+            memory.words[2] = 0x40U;
+            memory.words[3] = 1U;
+            reject_storage({static_cast<u32>(HandleOp::Immediate), 0U,
+                            static_cast<u32>(HandleOp::Storage), 0U},
+                           "handle_program_storage");
+            memory.words = {0U, 0U, 0U, 0U};
+            reject_storage({static_cast<u32>(HandleOp::Immediate), 0U,
+                            static_cast<u32>(HandleOp::Storage), 0U},
+                           "handle_program_storage");
+            memory.words.fill(0);
+            memory.words[0] = static_cast<u32>(storage_target);
+            memory.words[1] = static_cast<u32>(storage_target >> 32);
+            memory.words[2] = 0x40U;
+            memory.accessible_bytes = 0x10;
+            reject_storage({static_cast<u32>(HandleOp::Immediate), 0U,
+                            static_cast<u32>(HandleOp::Storage), 0U},
+                           "handle_program_read");
+            memory.words = saved_words;
+            memory.accessible_bytes = saved_accessible;
             // Unmapped CBUF reads in a handle program fail closed.
             hp_diag = {};
             const auto unmapped = make_plan(

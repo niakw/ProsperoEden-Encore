@@ -1188,6 +1188,96 @@ int main() {
                 warpsync_checked.image.ValidForCompiler(),
                 "full-mask WARPSYNC inside a BSSY scope lowers as a convergence hint");
     }
+    // Only the full-warp mask is a convergence hint for independent lanes.
+    // A partial-mask WARPSYNC must stay fail-closed.
+    {
+        MappedMemory partial{};
+        Push(partial.data,pred_true|0x945U,2U*16U,0x03800000U);
+        Push(partial.data,0x7948U,1U,0x03800000U);
+        Push(partial.data,pred_true|0x941U,0,0x03800000U);
+        Push(partial.data,pred_true|0x94dU,0,exit_true);
+        partial.mapped_bytes=partial.data.size();
+        const auto partial_checked=CaptureNativeComputeShader(partial.base,Read,&partial);
+        Require(!partial_checked.Ready() && partial_checked.image.code.empty(),
+                "partial-mask WARPSYNC remains fail-closed");
+    }
+    const auto lower_compute_sequence =
+        [&](const std::vector<std::array<u32, 4>>& sequence, const char* why) {
+            MappedMemory fixture{};
+            for (const auto& insn : sequence)
+                Push(fixture.data, insn[0], insn[1], insn[2], insn[3]);
+            Push(fixture.data, pred_true | 0x94dU, 0, exit_true);
+            fixture.mapped_bytes = fixture.data.size();
+            auto lowered = CaptureNativeComputeShader(fixture.base, Read, &fixture);
+            Require(lowered.Ready() && lowered.image.ValidForCompiler(), why);
+            return std::move(lowered.image);
+        };
+    const auto maxwell_has = [](const auto& image, u64 mask, u64 value) {
+        for (u32 address = image.first_instruction_address;
+             address < image.instruction_end_address; address += 8) {
+            const auto word = image.ReadMaxwellInstruction(address);
+            if (word && (*word & mask) == value) return true;
+        }
+        return false;
+    };
+    // Recent Ampere AOFFI forms (word2 bit 76) lower into Maxwell's packed
+    // signed-offset encodings instead of being rejected.
+    const std::array<u32, 4> tex_aoffi_words{
+        0xB60U | pred_true, 4U | (1U << 29),
+        2U | 0xF00U | (1U << 12) | (7U << 17), 0U};
+    const auto tex_aoffi = lower_compute_sequence({tex_aoffi_words},
+                                                  "Ampere 0xb60 2D AOFFI lowers");
+    Require(maxwell_has(tex_aoffi, 0xff00000000000000ULL | (1ULL << 54),
+                        0xc000000000000000ULL | (1ULL << 54)),
+            "Ampere 0xb60 AOFFI reaches Maxwell TEX with offset bit");
+    const std::array<u32, 4> tld4_aoffi_words{
+        0xB63U | pred_true, 4U | (1U << 29),
+        2U | 0xF00U | (1U << 12) | (7U << 17), 0U};
+    const auto tld4_aoffi = lower_compute_sequence({tld4_aoffi_words},
+                                                   "Ampere 0xb63 2D AOFFI lowers");
+    Require(maxwell_has(tld4_aoffi, 0xff00000000000000ULL | (1ULL << 51),
+                        0xdf00000000000000ULL | (1ULL << 51)),
+            "Ampere 0xb63 AOFFI reaches Maxwell TLD4S with offset bit");
+    const std::array<u32, 4> tld_aoffi_words{
+        0xB66U | pred_true, 4U | (1U << 29),
+        2U | 0xF00U | (1U << 12) | (7U << 17) | (1U << 23), 0U};
+    const auto tld_aoffi = lower_compute_sequence({tld_aoffi_words},
+                                                  "Ampere 0xb66 2D AOFFI lowers");
+    Require(maxwell_has(tld_aoffi,
+                        0xff00000000000000ULL | (0xfULL << 53),
+                        0xda00000000000000ULL | (4ULL << 53)),
+            "Ampere 0xb66 AOFFI reaches Maxwell TLDS paired-offset encoding");
+    const std::array<u32, 4> txd_aoffi_words{
+        0xB6CU | pred_true | (2U << 24), 1U << 29,
+        2U | 0xF00U | (1U << 12) | (7U << 17) | (1U << 20), 0U};
+    const auto txd_aoffi = lower_compute_sequence({txd_aoffi_words},
+                                                  "Ampere 0xb6c 2D AOFFI lowers");
+    Require(maxwell_has(txd_aoffi, 0xff00000000000000ULL | (1ULL << 35),
+                        0xde00000000000000ULL | (1ULL << 35)),
+            "Ampere 0xb6c AOFFI reaches Maxwell TXD with offset bit");
+    // Authentic Ampere shared/local spills lower to Maxwell STS/LDS/STL/LDL.
+    {
+        MappedMemory spill_mem{};
+        Push(spill_mem.data, pred_true | 0x388U | (255U << 24), 1U, 4U << 9);
+        Push(spill_mem.data, pred_true | 0x984U | (2U << 16) | (255U << 24), 0U, 4U << 9);
+        Push(spill_mem.data, pred_true | 0x387U | (255U << 24), 2U, 0x00100800U);
+        Push(spill_mem.data, pred_true | 0x983U | (3U << 16) | (255U << 24), 0U, 0x00100800U);
+        Push(spill_mem.data, pred_true | 0x94dU, 0, exit_true);
+        spill_mem.mapped_bytes = spill_mem.data.size();
+        const auto spill_checked = CaptureNativeComputeShader(spill_mem.base, Read, &spill_mem);
+        Require(spill_checked.Ready() && spill_checked.image.ValidForCompiler(),
+                "native STS/LDS/STL/LDL spill sequence lowers");
+        constexpr u64 width_mask = 0xfff8000000000000ULL;
+        Require(maxwell_has(spill_checked.image, width_mask,
+                            0xef58000000000000ULL) &&
+                maxwell_has(spill_checked.image, width_mask,
+                            0xef48000000000000ULL) &&
+                maxwell_has(spill_checked.image, width_mask,
+                            0xef50000000000000ULL) &&
+                maxwell_has(spill_checked.image, width_mask,
+                            0xef40000000000000ULL),
+                "native STS/LDS/STL/LDL lower to Maxwell memory operations");
+    }
 
     mem.data.resize(0x80);
     Push(mem.data,pred_true|0xfff);
